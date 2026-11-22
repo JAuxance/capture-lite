@@ -1,0 +1,184 @@
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+/// Presets repris de la politique de qualité d'origine (docs/recording-quality-policy.md).
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum QualityPreset {
+    Low,
+    Standard,
+    High,
+    Custom,
+}
+
+impl QualityPreset {
+    pub const ALL: [QualityPreset; 4] = [Self::Low, Self::Standard, Self::High, Self::Custom];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Basse · 720p 30 i/s",
+            Self::Standard => "Standard · 720p 60 i/s",
+            Self::High => "Haute · 1080p 60 i/s",
+            Self::Custom => "Personnalisée",
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn short(self) -> &'static str {
+        match self {
+            Self::Low => "Basse",
+            Self::Standard => "Standard",
+            Self::High => "Haute",
+            Self::Custom => "Perso",
+        }
+    }
+
+    /// (hauteur, fps, débit vidéo kbps)
+    pub fn params(self, s: &Settings) -> (u32, u32, u32) {
+        match self {
+            Self::Low => (720, 30, 5333),
+            Self::Standard => (720, 60, 8000),
+            Self::High => (1080, 60, 15000),
+            Self::Custom => (s.custom_height, s.custom_fps, s.custom_kbps),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum CaptureMethod {
+    Dda,
+    Gdi,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum Appearance {
+    System,
+    Light,
+    Dark,
+}
+
+/// Jeux détectés pour l'enregistrement automatique : (nom, exécutable).
+pub const KNOWN_GAMES: [(&str, &[&str]); 6] = [
+    ("League of Legends", &["League of Legends.exe"]),
+    ("VALORANT", &["VALORANT-Win64-Shipping.exe"]),
+    ("Counter-Strike 2", &["cs2.exe"]),
+    ("Fortnite", &["FortniteClient-Win64-Shipping.exe"]),
+    ("Rocket League", &["RocketLeague.exe"]),
+    ("Apex Legends", &["r5apex.exe", "r5apex_dx12.exe"]),
+];
+
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct Settings {
+    pub appearance: Appearance,
+    pub output_dir: PathBuf,
+    pub preset: QualityPreset,
+    pub custom_height: u32,
+    pub custom_fps: u32,
+    pub custom_kbps: u32,
+    pub encoder: String,
+    pub capture: CaptureMethod,
+    pub monitor: u32,
+    // Audio
+    pub system_audio: bool,
+    pub system_device: String,
+    pub system_volume: f32,
+    pub mic: bool,
+    pub mic_device: String,
+    pub mic_volume: f32,
+    pub mic_denoise: u8,
+    // Replay
+    pub replay_secs: u32,
+    pub auto_start_buffer: bool,
+    // Jeux
+    pub auto_record: bool,
+    pub auto_games: Vec<String>,
+    // Raccourcis
+    pub hotkey_save_replay: String,
+    pub hotkey_toggle_record: String,
+    pub hotkey_toggle_buffer: String,
+    // Stockage
+    pub auto_delete: bool,
+    pub max_storage_gb: f32,
+    pub max_age_days: u32,
+    pub purge_trash_days: u32,
+    pub ffmpeg_path: String,
+    // YouTube
+    pub yt_client_id: String,
+    pub yt_client_secret: String,
+    pub yt_refresh_token: String,
+    pub yt_channel: String,
+    pub launch_at_startup: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        let output_dir = dirs::video_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Capture Lite");
+        Self {
+            appearance: Appearance::Dark,
+            output_dir,
+            preset: QualityPreset::Standard,
+            custom_height: 1080,
+            custom_fps: 60,
+            custom_kbps: 12000,
+            encoder: "auto".into(),
+            capture: CaptureMethod::Dda,
+            monitor: 0,
+            system_audio: true,
+            system_device: String::new(),
+            system_volume: 1.0,
+            mic: false,
+            mic_device: String::new(),
+            mic_volume: 1.0,
+            mic_denoise: 2,
+            replay_secs: 30,
+            auto_start_buffer: true,
+            auto_record: true,
+            auto_games: vec!["League of Legends".into()],
+            hotkey_save_replay: "F8".into(),
+            hotkey_toggle_record: "F9".into(),
+            hotkey_toggle_buffer: "F10".into(),
+            auto_delete: true,
+            max_storage_gb: 50.0,
+            max_age_days: 0,
+            purge_trash_days: 30,
+            ffmpeg_path: String::new(),
+            yt_client_id: String::new(),
+            yt_client_secret: String::new(),
+            yt_refresh_token: String::new(),
+            yt_channel: String::new(),
+            launch_at_startup: true,
+        }
+    }
+}
+
+impl Settings {
+    /// Paramètres qui imposent de relancer la capture s'ils changent.
+    pub fn capture_changed(&self, o: &Settings) -> bool {
+        self.preset.params(self) != o.preset.params(o)
+            || self.encoder != o.encoder
+            || self.capture != o.capture
+            || self.monitor != o.monitor
+            || self.system_audio != o.system_audio
+            || self.system_device != o.system_device
+            || (self.system_volume - o.system_volume).abs() > 0.001
+            || self.mic != o.mic
+            || self.mic_device != o.mic_device
+            || (self.mic_volume - o.mic_volume).abs() > 0.001
+            || self.mic_denoise != o.mic_denoise
+            || self.ffmpeg_path != o.ffmpeg_path
+    }
+
+    pub fn has_audio(&self) -> bool {
+        self.system_audio || self.mic
+    }
+
+    /// Estimation Go/heure (décimal) : vidéo + piste audio 192 kbps.
+    pub fn estimate_gb_per_hour(&self) -> f64 {
+        let (_, _, kbps) = self.preset.params(self);
+        let audio = if self.has_audio() { 192 } else { 0 };
+        (kbps + audio) as f64 * 1000.0 / 8.0 * 3600.0 / 1e9
+    }
+}

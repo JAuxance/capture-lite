@@ -1,0 +1,6 @@
+/target/
+/installer/target/
+/dist/
+*.exe
+*.sqlite3
+.env

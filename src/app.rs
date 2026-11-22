@@ -1,0 +1,1741 @@
+use crate::db::{Db, GameEvent, VideoRow};
+use crate::youtube::{self, Upload};
+use std::sync::{Arc, Mutex};
+use crate::hotkeys::{self, Hotkeys};
+use crate::player::Player;
+use crate::recorder::{self, Action, AppEvent, Shared};
+use crate::settings::*;
+use crate::theme::{self, ic, icf, p, Kind};
+use crate::{audio, ffmpeg, paths, util};
+use eframe::egui::{
+    self, pos2, vec2, Align, Align2, Color32, FontFamily, FontId, Layout, Margin, Rect, RichText, Rounding, Sense,
+    Stroke, TextureHandle, TextureId, Ui,
+};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, PartialEq)]
+enum Coll {
+    All,
+    Replays,
+    Recordings,
+    Clips,
+    Favorites,
+    Trash,
+    Game(String),
+}
+
+impl Coll {
+    fn title(&self) -> String {
+        match self {
+            Coll::All => "Toutes les vidéos".into(),
+            Coll::Replays => "Replays".into(),
+            Coll::Recordings => "Enregistrements".into(),
+            Coll::Clips => "Clips".into(),
+            Coll::Favorites => "Favoris".into(),
+            Coll::Trash => "Supprimés récemment".into(),
+            Coll::Game(g) => g.clone(),
+        }
+    }
+
+    fn matches(&self, v: &VideoRow) -> bool {
+        match self {
+            Coll::Trash => v.recycled(),
+            _ if v.recycled() => false,
+            Coll::All => true,
+            Coll::Replays => v.kind == "replay",
+            Coll::Recordings => v.kind == "recording",
+            Coll::Clips => v.kind == "clip",
+            Coll::Favorites => v.favorite,
+            Coll::Game(g) => v.game.as_deref() == Some(g.as_str()),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum View {
+    Library,
+    Player,
+    Settings,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum TrimHandle {
+    Start,
+    End,
+}
+
+struct Toast {
+    text: String,
+    error: bool,
+    at: Instant,
+}
+
+struct Status {
+    buffer: bool,
+    recording: Option<(f64, Option<String>)>,
+    ffmpeg: bool,
+}
+
+pub struct App {
+    ctx: egui::Context,
+    db: Db,
+    shared: Shared,
+    rx: Receiver<AppEvent>,
+    hotkeys: Option<Hotkeys>,
+    settings: Settings,
+    draft: Settings,
+    view: View,
+    coll: Coll,
+    search: String,
+    videos: Vec<VideoRow>,
+    thumbs: HashMap<String, Option<TextureHandle>>,
+    thumb_requested: HashSet<String>,
+    toasts: Vec<Toast>,
+    // Lecteur
+    player: Option<Player>,
+    player_video: Option<VideoRow>,
+    scrub: Option<f64>,
+    last_seek: Instant,
+    trim: Option<(f64, f64)>,
+    trim_drag: Option<TrimHandle>,
+    rename: Option<String>,
+    fullscreen: bool,
+    last_mouse_move: Instant,
+    confirm_delete: bool,
+    // Réglages
+    outputs: Vec<String>,
+    inputs: Vec<String>,
+    capturing_hotkey: Option<usize>,
+    restart_at: Option<Instant>,
+    ffmpeg_dirty: bool,
+    // Événements de jeu + YouTube
+    events: Vec<GameEvent>,
+    yt_urls: HashMap<String, String>,
+    uploads: HashMap<String, Arc<Mutex<Upload>>>,
+    yt_dialog: Option<YtDialog>,
+    yt_connect: Option<Arc<Mutex<Option<Result<(String, String), String>>>>>,
+}
+
+struct YtDialog {
+    uuid: String,
+    title: String,
+    description: String,
+    privacy: &'static str,
+}
+
+const SIDEBAR_W: f32 = 236.0;
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext, db: Db, shared: Shared, rx: Receiver<AppEvent>, settings: Settings) -> Self {
+        theme::setup_fonts(&cc.egui_ctx);
+        theme::apply(&cc.egui_ctx, Self::wants_dark(&settings));
+        shared.lock().unwrap().ctx = Some(cc.egui_ctx.clone());
+        let mut app = Self {
+            ctx: cc.egui_ctx.clone(),
+            videos: db.list(),
+            db,
+            hotkeys: None,
+            draft: settings.clone(),
+            settings,
+            rx,
+            view: View::Library,
+            coll: Coll::All,
+            search: String::new(),
+            thumbs: HashMap::new(),
+            thumb_requested: HashSet::new(),
+            toasts: Vec::new(),
+            player: None,
+            player_video: None,
+            scrub: None,
+            last_seek: Instant::now(),
+            trim: None,
+            trim_drag: None,
+            rename: None,
+            fullscreen: false,
+            last_mouse_move: Instant::now(),
+            confirm_delete: false,
+            outputs: Vec::new(),
+            inputs: Vec::new(),
+            capturing_hotkey: None,
+            restart_at: None,
+            ffmpeg_dirty: false,
+            events: Vec::new(),
+            yt_urls: HashMap::new(),
+            uploads: HashMap::new(),
+            yt_dialog: None,
+            yt_connect: None,
+            shared,
+        };
+        match Hotkeys::new(app.shared.clone()) {
+            Ok(mut hk) => {
+                for e in hk.apply(&app.settings) {
+                    app.toast(e, true);
+                }
+                app.hotkeys = Some(hk);
+            }
+            Err(e) => app.toast(format!("Raccourcis globaux indisponibles : {e}"), true),
+        }
+        if app.shared.lock().unwrap().ffmpeg.is_none() {
+            app.toast("FFmpeg introuvable : indique son chemin dans Réglages › Avancé.".into(), true);
+        }
+        app.reload();
+        if app.settings.launch_at_startup {
+            util::set_autostart(true);
+        }
+        if std::env::args().any(|a| a == "--minimized") {
+            app.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+        app
+    }
+
+    /// Événements de jeu tombant dans la vidéo, en secondes depuis son début.
+    fn video_events(&self, v: &VideoRow) -> Vec<(f64, GameEvent)> {
+        let Some(start) = v.start_ms else { return vec![] };
+        let end = start + v.duration * 1000.0;
+        self.events
+            .iter()
+            .filter(|e| e.ts >= start && e.ts <= end)
+            .map(|e| (((e.ts - start) / 1000.0).max(0.0), e.clone()))
+            .collect()
+    }
+
+    fn kda(&self, v: &VideoRow) -> Option<(usize, usize, usize)> {
+        let evs = self.video_events(v);
+        if evs.is_empty() {
+            return None;
+        }
+        let n = |k: &str| evs.iter().filter(|(_, e)| e.kind == k).count();
+        Some((n("kill"), n("death"), n("assist")))
+    }
+
+    // ================================================================ YouTube
+
+    fn open_yt_dialog(&mut self, v: &VideoRow) {
+        if self.settings.yt_refresh_token.is_empty() {
+            self.toast("Connecte d'abord ton compte YouTube dans Réglages".into(), true);
+            return;
+        }
+        self.yt_dialog = Some(YtDialog { uuid: v.uuid.clone(), title: v.display_name(), description: String::new(), privacy: "unlisted" });
+    }
+
+    fn start_upload(&mut self, d: YtDialog) {
+        let Some(v) = self.videos.iter().find(|v| v.uuid == d.uuid).cloned() else { return };
+        let state = Arc::new(Mutex::new(Upload::Running(0.0)));
+        self.uploads.insert(v.uuid.clone(), state.clone());
+        let req = youtube::Request {
+            client_id: self.settings.yt_client_id.clone(),
+            client_secret: self.settings.yt_client_secret.clone(),
+            refresh_token: self.settings.yt_refresh_token.clone(),
+            title: d.title,
+            description: d.description,
+            privacy: d.privacy,
+        };
+        let ctx = self.ctx.clone();
+        let uuid = v.uuid.clone();
+        std::thread::spawn(move || {
+            let res = youtube::upload(&req, std::path::Path::new(&v.path), &state);
+            *state.lock().unwrap() = match res {
+                Ok(url) => {
+                    if let Ok(db) = Db::open(&paths::get().db) {
+                        let _ = db.set_youtube(&uuid, &url);
+                    }
+                    Upload::Done(url)
+                }
+                Err(e) => Upload::Failed(e),
+            };
+            ctx.request_repaint();
+        });
+    }
+
+    /// Suit les envois en cours (notifications à la fin).
+    fn poll_uploads(&mut self) {
+        let mut finished = Vec::new();
+        for (uuid, st) in &self.uploads {
+            match &*st.lock().unwrap() {
+                Upload::Done(url) => finished.push((uuid.clone(), Ok(url.clone()))),
+                Upload::Failed(e) => finished.push((uuid.clone(), Err(e.clone()))),
+                _ => {}
+            }
+        }
+        for (uuid, r) in finished {
+            self.uploads.remove(&uuid);
+            match r {
+                Ok(url) => {
+                    self.ctx.copy_text(url.clone());
+                    self.yt_urls.insert(uuid, url.clone());
+                    self.toast(format!("En ligne sur YouTube · lien copié\n{url}"), false);
+                }
+                Err(e) => self.toast(format!("Échec de l'envoi YouTube : {e}"), true),
+            }
+        }
+        if let Some(c) = self.yt_connect.clone() {
+            let done = c.lock().unwrap().take();
+            if let Some(r) = done {
+                self.yt_connect = None;
+                match r {
+                    Ok((token, channel)) => {
+                        self.draft.yt_refresh_token = token;
+                        self.draft.yt_channel = channel.clone();
+                        self.apply_settings();
+                        self.toast(format!("Connecté à {channel}"), false);
+                    }
+                    Err(e) => self.toast(format!("Connexion YouTube : {e}"), true),
+                }
+            }
+        }
+        if !self.uploads.is_empty() || self.yt_connect.is_some() {
+            self.ctx.request_repaint_after(Duration::from_millis(300));
+        }
+    }
+
+    fn yt_dialog_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut d) = self.yt_dialog.take() else { return };
+        let c = p();
+        let mut keep = true;
+        let mut send = false;
+        // voile
+        egui::Area::new(egui::Id::new("yt-veil")).order(egui::Order::Foreground).fixed_pos(pos2(0.0, 0.0)).show(ctx, |ui| {
+            let r = ctx.screen_rect();
+            ui.painter().rect_filled(r, Rounding::ZERO, Color32::from_black_alpha(110));
+            if ui.allocate_rect(r, Sense::click()).clicked() {
+                keep = false;
+            }
+        });
+        egui::Area::new(egui::Id::new("yt-sheet")).order(egui::Order::Tooltip).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            egui::Frame::none()
+                .fill(if theme::is_dark() { Color32::from_rgb(0x2C, 0x2C, 0x2E) } else { Color32::WHITE })
+                .rounding(Rounding::same(14.0))
+                .stroke(Stroke::new(0.5_f32, c.separator))
+                .shadow(egui::epaint::Shadow { offset: vec2(0.0, 12.0), blur: 40.0, spread: 0.0, color: c.shadow })
+                .inner_margin(Margin::same(20.0))
+                .show(ui, |ui| {
+                    ui.set_width(420.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(ic::YOUTUBE_LOGO).size(22.0).color(Color32::from_rgb(0xFF, 0x30, 0x30)));
+                        ui.label(theme::bold("Publier sur YouTube", 16.0));
+                    });
+                    ui.add_space(14.0);
+                    ui.label(theme::secondary("Titre", 12.0));
+                    ui.add(egui::TextEdit::singleline(&mut d.title).desired_width(f32::INFINITY).char_limit(100).margin(vec2(8.0, 6.0)));
+                    ui.add_space(8.0);
+                    ui.label(theme::secondary("Description", 12.0));
+                    ui.add(egui::TextEdit::multiline(&mut d.description).desired_width(f32::INFINITY).desired_rows(3).margin(vec2(8.0, 6.0)));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.label(theme::secondary("Visibilité", 12.0));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            theme::segmented(ui, &mut d.privacy, &[("private", "Privée"), ("unlisted", "Non répertoriée"), ("public", "Publique")]);
+                        });
+                    });
+                    ui.add_space(16.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::button(ui, Kind::Primary, Some(ic::UPLOAD_SIMPLE), "Publier").clicked() {
+                            send = true;
+                        }
+                        if theme::button(ui, Kind::Secondary, None, "Annuler").clicked() {
+                            keep = false;
+                        }
+                    });
+                });
+        });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            keep = false;
+        }
+        if send {
+            self.start_upload(d);
+        } else if keep {
+            self.yt_dialog = Some(d);
+        }
+    }
+
+    fn wants_dark(s: &Settings) -> bool {
+        match s.appearance {
+            Appearance::Dark => true,
+            Appearance::Light => false,
+            Appearance::System => theme::system_dark(),
+        }
+    }
+
+    fn toast(&mut self, text: String, error: bool) {
+        self.toasts.push(Toast { text, error, at: Instant::now() });
+        if self.toasts.len() > 4 {
+            self.toasts.remove(0);
+        }
+    }
+
+    fn reload(&mut self) {
+        self.videos = self.db.list();
+        self.events = self.db.all_events();
+        self.yt_urls = self.db.youtube_urls();
+        if let Some(pv) = &self.player_video {
+            if let Some(v) = self.videos.iter().find(|v| v.uuid == pv.uuid) {
+                self.player_video = Some(v.clone());
+            }
+        }
+    }
+
+    fn status(&self) -> Status {
+        let r = self.shared.lock().unwrap();
+        Status {
+            buffer: r.is_running(),
+            recording: r.recording.as_ref().map(|s| (s.started.elapsed().as_secs_f64(), s.game.clone())),
+            ffmpeg: r.ffmpeg.is_some(),
+        }
+    }
+
+    fn process_events(&mut self) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                AppEvent::VideoSaved { uuid, kind } => {
+                    self.thumbs.remove(&uuid);
+                    self.reload();
+                    self.toast(format!("{} enregistré dans la bibliothèque", util::kind_label(&kind)), false);
+                }
+                AppEvent::ThumbReady(uuid) => {
+                    self.thumbs.remove(&uuid);
+                }
+                AppEvent::LibraryChanged => self.reload(),
+                AppEvent::Error(e) => self.toast(e, true),
+                AppEvent::Info(i) => self.toast(i, false),
+            }
+        }
+    }
+
+    // ================================================================ Miniatures
+
+    fn thumb(&mut self, v: &VideoRow) -> Option<TextureId> {
+        if let Some(t) = self.thumbs.get(&v.uuid) {
+            return t.as_ref().map(|t| t.id());
+        }
+        let path = paths::get().thumbs.join(format!("{}.jpg", v.uuid));
+        let tex = image::open(&path).ok().map(|img| {
+            let img = img.to_rgba8();
+            let size = [img.width() as usize, img.height() as usize];
+            self.ctx.load_texture(&v.uuid, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), egui::TextureOptions::LINEAR)
+        });
+        if tex.is_none() && self.thumb_requested.insert(v.uuid.clone()) {
+            if let Some(job) = self.shared.lock().unwrap().job_ctx() {
+                let (uuid, src, dur) = (v.uuid.clone(), PathBuf::from(&v.path), v.duration);
+                std::thread::spawn(move || {
+                    if ffmpeg::thumbnail(&job.ffmpeg, &src, &path, (dur / 2.0).min(3.0)).is_ok() {
+                        job.send(AppEvent::ThumbReady(uuid));
+                    }
+                });
+            }
+        }
+        let id = tex.as_ref().map(|t| t.id());
+        self.thumbs.insert(v.uuid.clone(), tex);
+        id
+    }
+
+    fn paint_image(ui: &Ui, rect: Rect, tex: Option<TextureId>, rounding: Rounding) {
+        match tex {
+            Some(id) => {
+                egui::Image::new((id, rect.size())).rounding(rounding).paint_at(ui, rect);
+            }
+            None => {
+                ui.painter().rect_filled(rect, rounding, p().thumb);
+                ui.painter().text(rect.center(), Align2::CENTER_CENTER, ic::FILM_STRIP, FontId::proportional(26.0), p().text3);
+            }
+        }
+    }
+
+    // ================================================================ Barre latérale
+
+    fn sidebar(&mut self, ctx: &egui::Context) {
+        let c = p();
+        let st = self.status();
+        let live: Vec<&VideoRow> = self.videos.iter().filter(|v| !v.recycled()).collect();
+        let count = |f: &dyn Fn(&VideoRow) -> bool| live.iter().filter(|v| f(v)).count();
+        let counts = [
+            count(&|_| true),
+            count(&|v| v.kind == "replay"),
+            count(&|v| v.kind == "recording"),
+            count(&|v| v.kind == "clip"),
+            count(&|v| v.favorite),
+            self.videos.iter().filter(|v| v.recycled()).count(),
+        ];
+        let mut game_names: Vec<String> = live.iter().filter_map(|v| v.game.clone()).collect();
+        game_names.sort();
+        game_names.dedup();
+        let games: Vec<(String, usize)> = game_names
+            .into_iter()
+            .map(|g| {
+                let n = live.iter().filter(|v| v.game.as_deref() == Some(g.as_str())).count();
+                (g, n)
+            })
+            .collect();
+        drop(live);
+
+        egui::SidePanel::left("sidebar")
+            .exact_width(SIDEBAR_W)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(egui::Frame::none().fill(c.sidebar).inner_margin(Margin { left: 10.0, right: 10.0, top: 16.0, bottom: 12.0 }))
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.add_space(8.0);
+
+                let items: [(Coll, &str, &str, usize); 4] = [
+                    (Coll::All, ic::SQUARES_FOUR, "Toutes les vidéos", counts[0]),
+                    (Coll::Replays, ic::ARROW_COUNTER_CLOCKWISE, "Replays", counts[1]),
+                    (Coll::Recordings, ic::VIDEO_CAMERA, "Enregistrements", counts[2]),
+                    (Coll::Clips, ic::SCISSORS, "Clips", counts[3]),
+                ];
+                side_header(ui, "Bibliothèque");
+                for (coll, icon, label, n) in items {
+                        if coll == Coll::Replays && n == 0 {
+                            continue; // anciens replays seulement
+                        }
+                    let sel = self.view != View::Settings && self.coll == coll;
+                    if side_item(ui, icon, label, Some(n), sel).clicked() {
+                        self.go_collection(coll);
+                    }
+                }
+                ui.add_space(12.0);
+                side_header(ui, "Collections");
+                for (coll, icon, label, n) in [
+                    (Coll::Favorites, ic::STAR, "Favoris", counts[4]),
+                    (Coll::Trash, ic::TRASH, "Supprimés récemment", counts[5]),
+                ] {
+                    let sel = self.view != View::Settings && self.coll == coll;
+                    if side_item(ui, icon, label, Some(n), sel).clicked() {
+                        self.go_collection(coll);
+                    }
+                }
+                if !games.is_empty() {
+                    ui.add_space(12.0);
+                    side_header(ui, "Jeux");
+                    for (g, n) in games {
+                        let coll = Coll::Game(g.clone());
+                        let sel = self.view != View::Settings && self.coll == coll;
+                        if side_item(ui, ic::GAME_CONTROLLER, &g, Some(n), sel).clicked() {
+                            self.go_collection(coll);
+                        }
+                    }
+                }
+
+                // ---- Bas : état de la capture + Réglages
+                let bottom_h = 104.0;
+                ui.add_space((ui.available_height() - bottom_h).max(8.0));
+                theme::separator_h(ui, ui.cursor().top(), ui.min_rect().left() + 6.0..=ui.min_rect().right() - 6.0);
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(8.0);
+                    let (dot, title) = match &st.recording {
+                        Some(_) => (c.red, "Enregistrement"),
+                        None if st.buffer => (c.green, "Capture en cours"),
+                        None => (c.text3, "Prêt à enregistrer"),
+                    };
+                    let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 4.0, dot);
+                    ui.label(theme::bold(title, 13.0));
+                });
+                let line2 = match &st.recording {
+                    Some((t, g)) => format!("{} · {}", util::fmt_dur(*t), g.clone().unwrap_or_else(|| "manuel".into())),
+                    None if !st.ffmpeg => "FFmpeg introuvable".into(),
+                    None if self.settings.auto_record => "Enregistrement auto des parties".into(),
+                    None => format!("{} pour enregistrer", self.settings.hotkey_toggle_record),
+                };
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0);
+                    ui.label(RichText::new(line2).size(11.5).color(if st.recording.is_some() { c.red } else { c.text2 }));
+                });
+                ui.add_space(8.0);
+                if side_item(ui, ic::GEAR, "Réglages", None, self.view == View::Settings).clicked() {
+                    self.open_settings();
+                }
+            });
+    }
+
+    fn go_collection(&mut self, coll: Coll) {
+        self.close_player();
+        self.coll = coll;
+        self.view = View::Library;
+    }
+
+    fn open_settings(&mut self) {
+        self.close_player();
+        self.draft = self.settings.clone();
+        self.outputs = audio::list_outputs();
+        self.inputs = audio::list_inputs();
+        self.view = View::Settings;
+    }
+
+    // ================================================================ Bibliothèque
+
+    fn filtered(&self) -> Vec<VideoRow> {
+        let q = self.search.trim().to_lowercase();
+        self.videos
+            .iter()
+            .filter(|v| self.coll.matches(v))
+            .filter(|v| {
+                q.is_empty()
+                    || v.display_name().to_lowercase().contains(&q)
+                    || v.game.as_deref().unwrap_or("").to_lowercase().contains(&q)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn toolbar_frame() -> egui::Frame {
+        egui::Frame::none().inner_margin(Margin { left: 28.0, right: 20.0, top: 16.0, bottom: 14.0 })
+    }
+
+    fn library(&mut self, ui: &mut Ui) {
+        let c = p();
+        let rows = self.filtered();
+        let st = self.status();
+        Self::toolbar_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(theme::bold(self.coll.title(), 20.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if let Some((t, _)) = st.recording {
+                        if theme::button(ui, Kind::Destructive, Some(icf::STOP), &util::fmt_dur(t))
+                            .on_hover_text(format!("Arrêter l'enregistrement ({})", self.settings.hotkey_toggle_record))
+                            .clicked()
+                        {
+                            recorder::dispatch_async(&self.shared, Action::ToggleRecord);
+                        }
+                    } else if theme::button(ui, Kind::Record, Some(icf::RECORD), "Enregistrer")
+                        .on_hover_text(format!("Démarrer un enregistrement ({})", self.settings.hotkey_toggle_record))
+                        .clicked()
+                    {
+                        recorder::dispatch_async(&self.shared, Action::ToggleRecord);
+                    }
+                    if self.coll == Coll::Trash && !rows.is_empty() {
+                        if theme::button(ui, Kind::Destructive, None, "Tout supprimer").clicked() {
+                            for v in &rows {
+                                let _ = self.db.delete_forever(v, false);
+                                self.thumbs.remove(&v.uuid);
+                            }
+                            self.reload();
+                        }
+                    }
+                    ui.add_space(4.0);
+                    theme::search_field(ui, &mut self.search, 200.0);
+                });
+            });
+        });
+        let r = ui.max_rect();
+        theme::separator_h(ui, ui.cursor().top(), r.left()..=r.right());
+
+        if rows.is_empty() {
+            let (icon, t, s) = match self.coll {
+                Coll::Trash => (ic::TRASH, "Aucun élément supprimé", "Les vidéos supprimées restent ici 30 jours."),
+                Coll::Favorites => (ic::STAR, "Aucun favori", "Ajoute une vidéo aux favoris depuis le lecteur."),
+                _ if !self.search.is_empty() => (ic::MAGNIFYING_GLASS, "Aucun résultat", "Essaie un autre nom."),
+                _ => (ic::FILM_STRIP, "Aucune vidéo", "Lance une partie ou appuie sur F9 pour enregistrer."),
+            };
+            empty_state(ui, icon, t, s);
+            return;
+        }
+
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            egui::Frame::none().inner_margin(Margin { left: 28.0, right: 28.0, top: 18.0, bottom: 28.0 }).show(ui, |ui| {
+                let gap = 18.0;
+                let avail = ui.available_width();
+                let cols = ((avail + gap) / (232.0 + gap)).floor().max(1.0) as usize;
+                let w = (avail - gap * (cols as f32 - 1.0)) / cols as f32;
+                let mut open: Option<VideoRow> = None;
+                let mut i = 0;
+                while i < rows.len() {
+                    let key = util::day_key(rows[i].created_ms);
+                    let mut j = i;
+                    while j < rows.len() && util::day_key(rows[j].created_ms) == key {
+                        j += 1;
+                    }
+                    ui.label(theme::bold(util::day_label(rows[i].created_ms), 15.0));
+                    ui.add_space(8.0);
+                    for chunk in rows[i..j].chunks(cols) {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            for v in chunk {
+                                if self.tile(ui, v, w).clicked() {
+                                    open = Some(v.clone());
+                                }
+                            }
+                        });
+                        ui.add_space(gap);
+                    }
+                    ui.add_space(8.0);
+                    i = j;
+                }
+                if let Some(v) = open {
+                    self.open_player(v);
+                }
+            });
+        });
+        let _ = c;
+    }
+
+    fn tile(&mut self, ui: &mut Ui, v: &VideoRow, w: f32) -> egui::Response {
+        let c = p();
+        let th = w * 9.0 / 16.0;
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, th + 48.0), Sense::click());
+        if !ui.is_rect_visible(rect) {
+            return resp;
+        }
+        let tex = self.thumb(v);
+        let hovered = resp.hovered();
+        let trect = Rect::from_min_size(rect.min, vec2(w, th));
+        let rr = Rounding::same(8.0);
+        Self::paint_image(ui, trect, tex, rr);
+        let painter = ui.painter();
+        // dégradé bas pour la lisibilité
+        let band = Rect::from_min_max(pos2(trect.left(), trect.bottom() - 34.0), trect.max);
+        let mut mesh = egui::Mesh::default();
+        let clear = Color32::from_black_alpha(0);
+        let dark = Color32::from_black_alpha(150);
+        mesh.colored_vertex(band.left_top(), clear);
+        mesh.colored_vertex(band.right_top(), clear);
+        mesh.colored_vertex(band.right_bottom(), dark);
+        mesh.colored_vertex(band.left_bottom(), dark);
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        painter.add(egui::Shape::mesh(mesh));
+        if hovered {
+            painter.rect_filled(trect, rr, Color32::from_black_alpha(50));
+            painter.circle_filled(trect.center(), 22.0, Color32::from_white_alpha(225));
+            painter.text(trect.center() + vec2(2.0, 0.0), Align2::CENTER_CENTER, icf::PLAY, FontId::new(18.0, theme::fill_family()), Color32::from_rgb(0x1D, 0x1D, 0x1F));
+        }
+        let kind_icon = match v.kind.as_str() {
+            "replay" => ic::ARROW_COUNTER_CLOCKWISE,
+            "recording" => ic::VIDEO_CAMERA,
+            _ => ic::SCISSORS,
+        };
+        painter.text(trect.left_bottom() + vec2(9.0, -8.0), Align2::LEFT_BOTTOM, kind_icon, FontId::proportional(14.0), Color32::WHITE);
+        painter.text(
+            trect.right_bottom() + vec2(-9.0, -8.0),
+            Align2::RIGHT_BOTTOM,
+            util::fmt_dur(v.duration),
+            FontId::new(12.0, theme::bold_family()),
+            Color32::WHITE,
+        );
+        if v.favorite {
+            painter.text(trect.right_top() + vec2(-8.0, 7.0), Align2::RIGHT_TOP, icf::STAR, FontId::new(15.0, theme::fill_family()), Color32::WHITE);
+        }
+        // K/D/A façon Insights
+        if let Some((k, d, a)) = self.kda(v) {
+            let txt = format!("{k} / {d} / {a}");
+            let galley = painter.layout_no_wrap(txt, FontId::new(11.5, theme::bold_family()), Color32::WHITE);
+            let chip = Rect::from_min_size(trect.left_top() + vec2(8.0, 8.0), galley.size() + vec2(14.0, 6.0));
+            painter.rect_filled(chip, Rounding::same(chip.height() / 2.0), Color32::from_black_alpha(150));
+            painter.galley(chip.min + vec2(7.0, 3.0), galley, Color32::WHITE);
+        }
+        if self.yt_urls.contains_key(&v.uuid) {
+            let x = if v.favorite { -28.0 } else { -8.0 };
+            painter.text(trect.right_top() + vec2(x, 6.0), Align2::RIGHT_TOP, icf::YOUTUBE_LOGO, FontId::new(16.0, theme::fill_family()), Color32::WHITE);
+        }
+        let max_chars = ((w - 4.0) / 6.9) as usize;
+        painter.text(
+            rect.min + vec2(2.0, th + 8.0),
+            Align2::LEFT_TOP,
+            util::truncate(&v.display_name(), max_chars),
+            FontId::new(13.0, theme::bold_family()),
+            c.text,
+        );
+        let meta = format!(
+            "{} · {} · {}",
+            v.game.clone().unwrap_or_else(|| util::kind_label(&v.kind).to_string()),
+            util::fmt_time(v.created_ms),
+            util::fmt_size(v.size)
+        );
+        painter.text(rect.min + vec2(2.0, th + 27.0), Align2::LEFT_TOP, util::truncate(&meta, max_chars + 4), FontId::proportional(11.5), c.text2);
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    }
+
+    // ================================================================ Lecteur
+
+    fn open_player(&mut self, v: VideoRow) {
+        if !std::path::Path::new(&v.path).exists() {
+            self.toast("Fichier introuvable sur le disque".into(), true);
+            return;
+        }
+        let Some(ff) = self.shared.lock().unwrap().ffmpeg.clone() else {
+            self.toast("FFmpeg introuvable".into(), true);
+            return;
+        };
+        match Player::open(&ff, std::path::Path::new(&v.path), &v.uuid) {
+            Ok(pl) => {
+                self.player = Some(pl);
+                self.player_video = Some(v);
+                self.view = View::Player;
+                self.trim = None;
+                self.rename = None;
+                self.scrub = None;
+                self.confirm_delete = false;
+            }
+            Err(e) => self.toast(e, true),
+        }
+    }
+
+    fn close_player(&mut self) {
+        if self.fullscreen {
+            self.fullscreen = false;
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+        self.player = None;
+        self.player_video = None;
+        self.trim = None;
+        if self.view == View::Player {
+            self.view = View::Library;
+        }
+    }
+
+    fn set_fullscreen(&mut self, on: bool) {
+        self.fullscreen = on;
+        self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+    }
+
+    fn player_view(&mut self, ui: &mut Ui) {
+        let Some(v) = self.player_video.clone() else {
+            self.view = View::Library;
+            return;
+        };
+        let Some(mut pl) = self.player.take() else {
+            self.view = View::Library;
+            return;
+        };
+        pl.update(ui.ctx());
+        let mut close = false;
+        let evs = self.video_events(&v);
+
+        // Clavier
+        let typing = ui.ctx().wants_keyboard_input() || self.yt_dialog.is_some();
+        if !typing {
+            let (space, left, right, f, esc) = ui.input(|i| {
+                (
+                    i.key_pressed(egui::Key::Space),
+                    i.key_pressed(egui::Key::ArrowLeft),
+                    i.key_pressed(egui::Key::ArrowRight),
+                    i.key_pressed(egui::Key::F),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+            if space {
+                pl.toggle_pause();
+            }
+            if left {
+                pl.seek(pl.position() - 5.0);
+            }
+            if right {
+                pl.seek(pl.position() + 5.0);
+            }
+            if f {
+                self.set_fullscreen(!self.fullscreen);
+            }
+            if esc {
+                if self.fullscreen {
+                    self.set_fullscreen(false);
+                } else if self.trim.is_some() {
+                    self.trim = None;
+                } else {
+                    close = true;
+                }
+            }
+        }
+        if ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
+            self.last_mouse_move = Instant::now();
+        }
+
+        if self.fullscreen {
+            let full = ui.max_rect();
+            ui.painter().rect_filled(full, Rounding::ZERO, Color32::BLACK);
+            let vr = fit(full, pl.aspect());
+            let resp = ui.interact(full, ui.id().with("fs-video"), Sense::click());
+            if let Some(t) = pl.texture() {
+                egui::Image::new((t, vr.size())).paint_at(ui, vr);
+            }
+            if resp.double_clicked() {
+                self.set_fullscreen(false);
+            } else if resp.clicked() {
+                pl.toggle_pause();
+            }
+            let show = self.last_mouse_move.elapsed() < Duration::from_millis(2500) || pl.paused;
+            if show {
+                let w = (full.width() - 80.0).min(900.0);
+                let bar = Rect::from_center_size(pos2(full.center().x, full.bottom() - 48.0), vec2(w, 52.0));
+                ui.painter().rect_filled(bar, Rounding::same(14.0), Color32::from_black_alpha(170));
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(14.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
+                self.controls(&mut child, &mut pl, &v, true);
+            } else {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+            }
+            ui.ctx().request_repaint_after(Duration::from_millis(250));
+            self.player = Some(pl);
+            return;
+        }
+
+        // Barre d'outils
+        let c = p();
+        Self::toolbar_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if theme::button(ui, Kind::Plain, Some(ic::CARET_LEFT), &self.coll.title()).clicked() {
+                    close = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if v.recycled() {
+                        let label = if self.confirm_delete { "Confirmer la suppression" } else { "Supprimer" };
+                        if theme::button(ui, Kind::Destructive, None, label).clicked() {
+                            if self.confirm_delete {
+                                let _ = self.db.delete_forever(&v, false);
+                                self.thumbs.remove(&v.uuid);
+                                close = true;
+                                self.reload();
+                            } else {
+                                self.confirm_delete = true;
+                            }
+                        }
+                        if theme::button(ui, Kind::Secondary, Some(ic::ARROW_COUNTER_CLOCKWISE), "Restaurer").clicked() {
+                            let _ = self.db.set_recycled(&v.uuid, false);
+                            self.reload();
+                        }
+                    } else {
+                        if theme::icon_button(ui, ic::TRASH, false, "Mettre à la corbeille").clicked() {
+                            let _ = self.db.set_recycled(&v.uuid, true);
+                            self.reload();
+                            self.toast("Déplacé dans « Supprimés récemment »".into(), false);
+                            close = true;
+                        }
+                        if theme::icon_button(ui, ic::FOLDER_OPEN, false, "Afficher dans l'Explorateur").clicked() {
+                            util::reveal(&v.path);
+                        }
+                        if theme::icon_button(ui, ic::SCISSORS, self.trim.is_some(), "Couper un clip").clicked() {
+                            self.trim = if self.trim.is_some() {
+                                None
+                            } else {
+                                let pos = pl.position();
+                                let d = pl.duration();
+                                let start = (pos - 5.0).max(0.0);
+                                Some((start, (start + 15.0).min(d)))
+                            };
+                        }
+                        if theme::icon_button(ui, if v.favorite { icf::STAR } else { ic::STAR }, v.favorite, "Favori").clicked() {
+                            let _ = self.db.set_favorite(&v.uuid, !v.favorite);
+                            self.reload();
+                        }
+                        let uploading = self.uploads.get(&v.uuid).map(|s| match &*s.lock().unwrap() { Upload::Running(f) => *f, _ => 1.0 });
+                        if let Some(f) = uploading {
+                            ui.add(egui::Spinner::new().size(14.0));
+                            ui.label(theme::secondary(format!("YouTube {:.0} %", f * 100.0), 12.0));
+                        } else if let Some(url) = self.yt_urls.get(&v.uuid).cloned() {
+                            if theme::icon_button(ui, icf::YOUTUBE_LOGO, true, "Ouvrir sur YouTube (déjà publié)").clicked() {
+                                util::open_external(&url);
+                            }
+                        } else if theme::icon_button(ui, ic::YOUTUBE_LOGO, false, "Publier sur YouTube").clicked() {
+                            self.open_yt_dialog(&v);
+                        }
+                    }
+                });
+            });
+        });
+        let r = ui.max_rect();
+        theme::separator_h(ui, ui.cursor().top(), r.left()..=r.right());
+
+        egui::Frame::none().inner_margin(Margin { left: 28.0, right: 28.0, top: 20.0, bottom: 16.0 }).show(ui, |ui| {
+            let avail = ui.available_rect_before_wrap();
+            let area = Rect::from_min_size(avail.min, vec2(avail.width(), (avail.height() - (if evs.is_empty() { 120.0 } else { 160.0 })).max(160.0)));
+            let vr = fit(area, pl.aspect());
+            let (outer, resp) = ui.allocate_exact_size(vec2(avail.width(), area.height()), Sense::click());
+            let vr = vr.translate(vec2(0.0, outer.top() - area.top()));
+            ui.painter().rect_filled(vr, Rounding::same(10.0), Color32::BLACK);
+            if let Some(t) = pl.texture() {
+                egui::Image::new((t, vr.size())).rounding(Rounding::same(10.0)).paint_at(ui, vr);
+            }
+            if pl.paused && !pl.ended {
+                ui.painter().circle_filled(vr.center(), 30.0, Color32::from_black_alpha(140));
+                ui.painter().text(vr.center() + vec2(2.0, 0.0), Align2::CENTER_CENTER, icf::PLAY, FontId::new(24.0, theme::fill_family()), Color32::WHITE);
+            }
+            if resp.double_clicked() {
+                self.set_fullscreen(true);
+            } else if resp.clicked() {
+                pl.toggle_pause();
+            }
+
+            ui.add_space(12.0);
+            let ctrl = Rect::from_min_size(pos2(vr.left(), ui.cursor().top()), vec2(vr.width(), 32.0));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(ctrl).layout(Layout::left_to_right(Align::Center)));
+            self.controls(&mut child, &mut pl, &v, false);
+            ui.advance_cursor_after_rect(ctrl);
+            ui.add_space(14.0);
+
+            // Infos
+            let info = Rect::from_min_size(pos2(vr.left(), ui.cursor().top()), vec2(vr.width(), 60.0));
+            let mut iu = ui.new_child(egui::UiBuilder::new().max_rect(info).layout(Layout::top_down(Align::Min)));
+            iu.horizontal(|ui| {
+                if let Some(buf) = self.rename.as_mut() {
+                    let r = ui.add(
+                        egui::TextEdit::singleline(buf)
+                            .font(FontId::new(17.0, theme::bold_family()))
+                            .desired_width(vr.width() * 0.6)
+                            .margin(vec2(6.0, 3.0)),
+                    );
+                    r.request_focus();
+                    if r.lost_focus() {
+                        let name = buf.clone();
+                        let _ = self.db.rename(&v.uuid, &name);
+                        self.rename = None;
+                        self.reload();
+                    }
+                } else {
+                    ui.label(theme::bold(v.display_name(), 17.0));
+                    if theme::icon_button(ui, ic::PENCIL_SIMPLE, false, "Renommer").clicked() {
+                        self.rename = Some(v.display_name());
+                    }
+                }
+            });
+            let mut meta = vec![util::kind_label(&v.kind).to_string()];
+            if let Some(g) = &v.game {
+                meta.push(g.clone());
+            }
+            meta.push(util::fmt_date_long(v.created_ms));
+            meta.push(format!("{}×{}", pl.info.width, pl.info.height));
+            meta.push(util::fmt_size(v.size));
+            iu.label(theme::secondary(meta.join("  ·  "), 12.0));
+            ui.advance_cursor_after_rect(info);
+
+            // Moments forts (kills, morts, objectifs) : clic = aller 3 s avant
+            if !evs.is_empty() {
+                ui.add_space(4.0);
+                let row = Rect::from_min_size(pos2(vr.left(), ui.cursor().top()), vec2(vr.width(), 30.0));
+                let mut eu = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)));
+                egui::ScrollArea::horizontal().id_salt("events").show(&mut eu, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        for (t, e) in &evs {
+                            if event_chip(ui, e, *t).clicked() {
+                                pl.seek((t - 3.0).max(0.0));
+                                pl.set_paused(false);
+                            }
+                        }
+                    });
+                });
+                ui.advance_cursor_after_rect(row);
+            }
+            let _ = c;
+        });
+
+        if close {
+            self.close_player();
+        } else {
+            self.player = Some(pl);
+        }
+    }
+
+    /// Barre de contrôle (lecture, temps, barre de progression ou de découpe).
+    fn controls(&mut self, ui: &mut Ui, pl: &mut Player, v: &VideoRow, overlay: bool) {
+        let c = p();
+        let fg = if overlay { Color32::WHITE } else { c.text };
+        let dur = pl.duration();
+        let pos = self.scrub.unwrap_or_else(|| if pl.paused { pl.shown.max(pl.position()) } else { pl.position() });
+        ui.spacing_mut().item_spacing.x = 10.0;
+
+        let play_icon = if pl.paused { icf::PLAY } else { icf::PAUSE };
+        let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(r, Rounding::same(7.0), if overlay { Color32::from_white_alpha(30) } else { c.hover });
+        }
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, play_icon, FontId::new(17.0, theme::fill_family()), fg);
+        if resp.clicked() {
+            pl.toggle_pause();
+        }
+        ui.label(RichText::new(util::fmt_dur(pos)).monospace().size(12.0).color(fg));
+
+        let right_w = if self.trim.is_some() && !overlay { 250.0 } else { 175.0 };
+        let bar_w = (ui.available_width() - right_w).max(80.0);
+
+        if let (Some((mut a, mut b)), false) = (self.trim, overlay) {
+            // ---- Barre de découpe (jaune, façon QuickTime)
+            let (rect, _) = ui.allocate_exact_size(vec2(bar_w, 30.0), Sense::hover());
+            let x_of = |t: f64| rect.left() + (t / dur.max(0.001)) as f32 * rect.width();
+            let t_of = |x: f32| ((x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64 * dur;
+            let painter = ui.painter();
+            painter.rect_filled(rect, Rounding::same(6.0), c.control);
+            let sel = Rect::from_min_max(pos2(x_of(a), rect.top()), pos2(x_of(b), rect.bottom()));
+            painter.rect_filled(sel, Rounding::same(6.0), c.yellow.gamma_multiply(0.18));
+            painter.rect_stroke(sel, Rounding::same(6.0), Stroke::new(3.0_f32, c.yellow));
+            for (hx, handle) in [(sel.left(), TrimHandle::Start), (sel.right(), TrimHandle::End)] {
+                let hr = Rect::from_center_size(pos2(hx, rect.center().y), vec2(12.0, 30.0));
+                painter.rect_filled(hr, Rounding::same(4.0), c.yellow);
+                painter.vline(hx, rect.center().y - 6.0..=rect.center().y + 6.0, Stroke::new(1.5_f32, Color32::from_black_alpha(130)));
+                let resp = ui.interact(hr.expand(4.0), ui.id().with(("trim", handle as u8)), Sense::drag());
+                if resp.drag_started() {
+                    self.trim_drag = Some(handle);
+                }
+                if resp.dragged() {
+                    if let Some(px) = resp.interact_pointer_pos() {
+                        let t = t_of(px.x);
+                        match handle {
+                            TrimHandle::Start => a = t.min(b - 1.0).max(0.0),
+                            TrimHandle::End => b = t.max(a + 1.0).min(dur),
+                        }
+                        if self.last_seek.elapsed() > Duration::from_millis(120) {
+                            pl.seek(if handle == TrimHandle::Start { a } else { b });
+                            self.last_seek = Instant::now();
+                        }
+                    }
+                }
+                if resp.drag_stopped() {
+                    self.trim_drag = None;
+                    pl.seek(if handle == TrimHandle::Start { a } else { b });
+                }
+                resp.on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+            }
+            ui.painter().vline(x_of(pos), rect.top() - 2.0..=rect.bottom() + 2.0, Stroke::new(2.0_f32, c.text));
+            self.trim = Some((a, b));
+            ui.label(RichText::new(util::fmt_dur(b - a)).monospace().size(12.0).color(c.text2));
+            if theme::button(ui, Kind::Secondary, None, "Annuler").clicked() {
+                self.trim = None;
+            }
+            if theme::button(ui, Kind::Primary, None, "Créer le clip").clicked() {
+                self.start_trim(v, a, b);
+                self.trim = None;
+            }
+            return;
+        }
+
+        // ---- Barre de progression
+        let (rect, resp) = ui.allocate_exact_size(vec2(bar_w, 22.0), Sense::click_and_drag());
+        let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0));
+        let frac = (pos / dur.max(0.001)).clamp(0.0, 1.0) as f32;
+        let painter = ui.painter();
+        let base = if overlay { Color32::from_white_alpha(70) } else { c.control_hi };
+        painter.rect_filled(track, Rounding::same(2.0), base);
+        painter.rect_filled(Rect::from_min_size(track.min, vec2(track.width() * frac, 4.0)), Rounding::same(2.0), if overlay { Color32::WHITE } else { c.accent });
+        // Marqueurs d'événements de jeu sur la timeline
+        for (t, e) in self.video_events(v) {
+            let x = track.left() + track.width() * (t / dur.max(0.001)).clamp(0.0, 1.0) as f32;
+            painter.circle_filled(pos2(x, track.center().y), 4.0, event_color(&e.kind));
+            painter.circle_stroke(pos2(x, track.center().y), 4.0, Stroke::new(1.0_f32, if overlay { Color32::from_black_alpha(160) } else { c.bg }));
+        }
+        let knob = pos2(track.left() + track.width() * frac, track.center().y);
+        let active = resp.hovered() || resp.dragged();
+        if active {
+            painter.circle_filled(knob + vec2(0.0, 0.5), 7.5, Color32::from_black_alpha(60));
+            painter.circle_filled(knob, 7.0, Color32::WHITE);
+        }
+        if let Some(px) = resp.interact_pointer_pos() {
+            let t = ((px.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64 * dur;
+            if resp.dragged() || resp.drag_started() {
+                self.scrub = Some(t);
+                if self.last_seek.elapsed() > Duration::from_millis(150) {
+                    pl.seek(t);
+                    self.last_seek = Instant::now();
+                }
+            }
+            if resp.clicked() {
+                pl.seek(t);
+                self.scrub = None;
+            }
+        }
+        if resp.drag_stopped() {
+            if let Some(t) = self.scrub.take() {
+                pl.seek(t);
+            }
+        }
+        if let Some(hp) = resp.hover_pos() {
+            let t = ((hp.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64 * dur;
+            resp.on_hover_text_at_pointer(util::fmt_dur(t));
+        }
+        ui.label(RichText::new(util::fmt_dur(dur)).monospace().size(12.0).color(if overlay { Color32::from_white_alpha(180) } else { c.text2 }));
+
+        // Volume
+        let vol_icon = if pl.muted || pl.volume() == 0.0 {
+            ic::SPEAKER_X
+        } else if pl.volume() < 0.5 {
+            ic::SPEAKER_LOW
+        } else {
+            ic::SPEAKER_HIGH
+        };
+        let (r, vresp) = ui.allocate_exact_size(vec2(24.0, 28.0), Sense::click());
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, vol_icon, FontId::proportional(16.0), fg);
+        if vresp.clicked() {
+            pl.toggle_mute();
+        }
+        let mut vol = pl.volume();
+        ui.spacing_mut().slider_width = 64.0;
+        ui.spacing_mut().interact_size.y = 12.0;
+        if ui.add(egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false)).changed() {
+            pl.set_volume(vol);
+        }
+        let fs_icon = if self.fullscreen { ic::CORNERS_IN } else { ic::CORNERS_OUT };
+        let (r, fresp) = ui.allocate_exact_size(vec2(26.0, 28.0), Sense::click());
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, fs_icon, FontId::proportional(16.0), fg);
+        if fresp.on_hover_text("Plein écran (F)").clicked() {
+            let on = !self.fullscreen;
+            self.set_fullscreen(on);
+        }
+    }
+
+    fn start_trim(&mut self, v: &VideoRow, start: f64, end: f64) {
+        let Some(job) = self.shared.lock().unwrap().job_ctx() else {
+            self.toast("FFmpeg introuvable".into(), true);
+            return;
+        };
+        let src = PathBuf::from(&v.path);
+        let dir = src.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| self.settings.output_dir.clone());
+        let (uuid, game) = (v.uuid.clone(), v.game.clone());
+        self.toast("Création du clip…".into(), false);
+        std::thread::spawn(move || {
+            let out = util::unique_path(&dir, "Clip", "mp4");
+            match ffmpeg::trim(&job.ffmpeg, &src, start, end, &out) {
+                Ok(()) => recorder::finish_video(&job, &out, "clip", util::now_ms(), game.as_deref(), Some((&uuid, start, end)), None),
+                Err(e) => job.send(AppEvent::Error(format!("Échec du clip : {e}"))),
+            }
+        });
+    }
+
+    // ================================================================ Réglages
+
+    fn settings_view(&mut self, ui: &mut Ui) {
+        Self::toolbar_frame().show(ui, |ui| {
+            ui.label(theme::bold("Réglages", 20.0));
+        });
+        let r = ui.max_rect();
+        theme::separator_h(ui, ui.cursor().top(), r.left()..=r.right());
+
+        let ffmpeg_found = self.shared.lock().unwrap().ffmpeg.clone();
+        let used: i64 = self.videos.iter().map(|v| v.size).sum();
+        let mut pick_folder = false;
+        let mut yt_start = false;
+        let yt_busy = self.yt_connect.is_some();
+
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let width = ui.available_width().min(640.0);
+            let pad = ((ui.available_width() - width) / 2.0).max(24.0);
+            egui::Frame::none().inner_margin(Margin { left: pad, right: pad, top: 22.0, bottom: 40.0 }).show(ui, |ui| {
+                ui.set_width(width);
+                let Self { draft: d, outputs, inputs, capturing_hotkey, .. } = self;
+
+                theme::group(ui, "Général", None, width, |g| {
+                    g.row("Apparence", None, |ui| {
+                        theme::segmented(
+                            ui,
+                            &mut d.appearance,
+                            &[(Appearance::System, "Auto"), (Appearance::Light, "Clair"), (Appearance::Dark, "Sombre")],
+                        );
+                    });
+                    g.row("Lancer au démarrage de Windows", None, |ui| {
+                        theme::toggle(ui, &mut d.launch_at_startup);
+                    });
+                    let folder = util::truncate(&d.output_dir.to_string_lossy(), 34);
+                    g.row("Dossier des vidéos", Some(&folder), |ui| {
+                        if theme::button(ui, Kind::Secondary, None, "Choisir…").clicked() {
+                            pick_folder = true;
+                        }
+                    });
+                });
+
+                let (h, fps, kbps) = d.preset.params(d);
+                let foot = format!(
+                    "{h}p · {fps} i/s · {:.1} Mb/s — environ {:.1} Go par heure",
+                    kbps as f64 / 1000.0,
+                    d.estimate_gb_per_hour()
+                )
+                .replace('.', ",") + ".";
+                theme::group(ui, "Vidéo", Some(&foot), width, |g| {
+                    g.row("Qualité", None, |ui| {
+                        egui::ComboBox::from_id_salt("preset").selected_text(d.preset.label()).show_ui(ui, |ui| {
+                            for q in QualityPreset::ALL {
+                                ui.selectable_value(&mut d.preset, q, q.label());
+                            }
+                        });
+                    });
+                    if d.preset == QualityPreset::Custom {
+                        g.row("Hauteur", None, |ui| {
+                            ui.add(egui::DragValue::new(&mut d.custom_height).range(360..=2160).suffix(" p"));
+                        });
+                        g.row("Images par seconde", None, |ui| {
+                            ui.add(egui::DragValue::new(&mut d.custom_fps).range(15..=240));
+                        });
+                        g.row("Débit", None, |ui| {
+                            ui.add(egui::DragValue::new(&mut d.custom_kbps).range(1000..=100000).speed(100).suffix(" kb/s"));
+                        });
+                    }
+                    g.row("Encodeur", None, |ui| {
+                        let mut options = vec!["auto".to_string()];
+                        match ffmpeg::cached_encoders() {
+                            Some(list) => options.extend(list.iter().cloned()),
+                            None => options.extend(ffmpeg::ENCODER_ORDER.iter().map(|s| s.to_string())),
+                        }
+                        egui::ComboBox::from_id_salt("encoder").selected_text(ffmpeg::encoder_label(&d.encoder)).show_ui(ui, |ui| {
+                            for o in options {
+                                ui.selectable_value(&mut d.encoder, o.clone(), ffmpeg::encoder_label(&o));
+                            }
+                        });
+                    });
+                    g.row("Méthode de capture", None, |ui| {
+                        theme::segmented(ui, &mut d.capture, &[(CaptureMethod::Dda, "Duplication"), (CaptureMethod::Gdi, "GDI")]);
+                    });
+                    if d.capture == CaptureMethod::Dda {
+                        g.row("Écran", None, |ui| {
+                            ui.add(egui::DragValue::new(&mut d.monitor).range(0..=7));
+                        });
+                    }
+                });
+
+                theme::group(
+                    ui,
+                    "Audio",
+                    None,
+                    width,
+                    |g| {
+                        g.row("Son du système", None, |ui| {
+                            theme::toggle(ui, &mut d.system_audio);
+                        });
+                        if d.system_audio {
+                            g.row("Sortie", None, |ui| {
+                                device_combo(ui, "out", &mut d.system_device, outputs);
+                            });
+                            g.row("Volume du système", None, |ui| {
+                                ui.label(theme::secondary(format!("{:.0} %", d.system_volume * 100.0), 12.0));
+                                ui.add(egui::Slider::new(&mut d.system_volume, 0.0..=2.0).show_value(false));
+                            });
+                        }
+                        g.row("Micro", None, |ui| {
+                            theme::toggle(ui, &mut d.mic);
+                        });
+                        if d.mic {
+                            g.row("Entrée", None, |ui| {
+                                device_combo(ui, "in", &mut d.mic_device, inputs);
+                            });
+                            g.row("Volume du micro", None, |ui| {
+                                ui.label(theme::secondary(format!("{:.0} %", d.mic_volume * 100.0), 12.0));
+                                ui.add(egui::Slider::new(&mut d.mic_volume, 0.0..=2.0).show_value(false));
+                            });
+                            g.row("Réduction de bruit", None, |ui| {
+                                theme::segmented(ui, &mut d.mic_denoise, &[(0, "Non"), (1, "Légère"), (2, "Moyenne"), (3, "Forte")]);
+                            });
+                        }
+                    },
+                );
+
+                theme::group(
+                    ui,
+                    "Enregistrement automatique",
+                    None,
+                    width,
+                    |g| {
+                        g.row("Enregistrer mes parties", None, |ui| {
+                            theme::toggle(ui, &mut d.auto_record);
+                        });
+                        if d.auto_record {
+                            for (name, _) in KNOWN_GAMES {
+                                g.row(name, None, |ui| {
+                                    let mut on = d.auto_games.iter().any(|x| x == name);
+                                    if theme::toggle(ui, &mut on).changed() {
+                                        if on {
+                                            d.auto_games.push(name.to_string());
+                                        } else {
+                                            d.auto_games.retain(|x| x != name);
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    },
+                );
+
+                theme::group(ui, "Raccourcis", None, width, |g| {
+                    let rows: [(&str, usize); 1] = [("Démarrer / arrêter l'enregistrement", 1)];
+                    for (label, i) in rows {
+                        let value = match i {
+                            0 => d.hotkey_save_replay.clone(),
+                            1 => d.hotkey_toggle_record.clone(),
+                            _ => d.hotkey_toggle_buffer.clone(),
+                        };
+                        g.row(label, None, |ui| {
+                            let active = *capturing_hotkey == Some(i);
+                            let shown = if active { "Appuie sur une touche…".to_string() } else if value.is_empty() { "Aucun".into() } else { value.clone() };
+                            if theme::keycap(ui, &shown, active).clicked() {
+                                *capturing_hotkey = if active { None } else { Some(i) };
+                            }
+                            if !value.is_empty() && hotkeys::parse(&value).is_err() {
+                                ui.label(RichText::new("invalide").size(11.0).color(p().red));
+                            }
+                        });
+                    }
+                });
+
+                let limit = d.max_storage_gb as f64 * 1e9;
+                theme::group(ui, "Stockage", None, width, |g| {
+                    g.custom(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(theme::text("Espace utilisé", 13.0));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(theme::secondary(format!("{} sur {:.0} Go", util::fmt_size(used), d.max_storage_gb), 12.0));
+                            });
+                        });
+                        ui.add_space(6.0);
+                        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
+                        let frac = (used as f64 / limit.max(1.0)).clamp(0.0, 1.0) as f32;
+                        ui.painter().rect_filled(rect, Rounding::same(4.0), p().control);
+                        let col = if frac > 0.9 { p().red } else if frac > 0.75 { p().yellow } else { p().accent };
+                        ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2((rect.width() * frac).max(4.0), 8.0)), Rounding::same(4.0), col);
+                    });
+                    g.row("Suppression automatique", None, |ui| {
+                        theme::toggle(ui, &mut d.auto_delete);
+                    });
+                    if d.auto_delete {
+                        g.row("Espace maximum", None, |ui| {
+                            ui.label(theme::secondary(format!("{:.0} Go", d.max_storage_gb), 12.0));
+                            ui.add(egui::Slider::new(&mut d.max_storage_gb, 5.0..=1000.0).logarithmic(true).show_value(false));
+                        });
+                        g.row("Supprimer les vidéos de plus de", None, |ui| {
+                            days_combo(ui, "age", &mut d.max_age_days, &[0, 7, 14, 30, 90, 180]);
+                        });
+                    }
+                    g.row("Vider « Supprimés récemment » après", None, |ui| {
+                        days_combo(ui, "trash", &mut d.purge_trash_days, &[0, 1, 7, 30]);
+                    });
+                });
+
+                theme::group(ui, "YouTube", None, width, |g| {
+                    if d.yt_refresh_token.is_empty() {
+                        g.row("ID client OAuth", None, |ui| {
+                            ui.add(egui::TextEdit::singleline(&mut d.yt_client_id).hint_text("xxxx.apps.googleusercontent.com").desired_width(260.0));
+                        });
+                        g.row("Code secret du client", None, |ui| {
+                            ui.add(egui::TextEdit::singleline(&mut d.yt_client_secret).password(true).desired_width(260.0));
+                        });
+                        g.row("Compte", None, |ui| {
+                            if yt_busy {
+                                ui.add(egui::Spinner::new().size(14.0));
+                                ui.label(theme::secondary("Termine la connexion dans le navigateur…", 12.0));
+                            } else if theme::button(ui, Kind::Primary, Some(ic::YOUTUBE_LOGO), "Se connecter").clicked() {
+                                yt_start = true;
+                            }
+                        });
+                    } else {
+                        let ch = d.yt_channel.clone();
+                        g.row(&ch, Some("Connecté"), |ui| {
+                            if theme::button(ui, Kind::Secondary, None, "Déconnecter").clicked() {
+                                d.yt_refresh_token.clear();
+                                d.yt_channel.clear();
+                            }
+                        });
+                    }
+                });
+
+                let found = match &ffmpeg_found {
+                    Some(p) => format!("Utilisé : {}", p.to_string_lossy()),
+                    None => "FFmpeg introuvable".to_string(),
+                };
+                theme::group(ui, "Avancé", Some(&found), width, |g| {
+                    g.row("Chemin de FFmpeg", None, |ui| {
+                        ui.add(egui::TextEdit::singleline(&mut d.ffmpeg_path).hint_text("automatique").desired_width(260.0));
+                    });
+                });
+            });
+        });
+
+        if yt_start {
+            let slot = Arc::new(Mutex::new(None));
+            self.yt_connect = Some(slot.clone());
+            let (id, secret) = (self.draft.yt_client_id.clone(), self.draft.yt_client_secret.clone());
+            let ctx = self.ctx.clone();
+            std::thread::spawn(move || {
+                let r = youtube::connect(&id, &secret);
+                *slot.lock().unwrap() = Some(r);
+                ctx.request_repaint();
+            });
+        }
+        if pick_folder {
+            if let Some(dir) = rfd::FileDialog::new().set_directory(&self.draft.output_dir).pick_folder() {
+                self.draft.output_dir = dir;
+            }
+        }
+    }
+
+    fn handle_hotkey_capture(&mut self, ctx: &egui::Context) {
+        let Some(i) = self.capturing_hotkey else { return };
+        let mut result: Option<Option<String>> = None;
+        ctx.input(|inp| {
+            for ev in &inp.events {
+                if let egui::Event::Key { key, pressed: true, repeat: false, modifiers, .. } = ev {
+                    if *key == egui::Key::Escape {
+                        result = Some(None);
+                        break;
+                    }
+                    let mut s = String::new();
+                    if modifiers.ctrl {
+                        s.push_str("Ctrl+");
+                    }
+                    if modifiers.alt {
+                        s.push_str("Alt+");
+                    }
+                    if modifiers.shift {
+                        s.push_str("Shift+");
+                    }
+                    s.push_str(key.name());
+                    result = Some(Some(s));
+                    break;
+                }
+            }
+        });
+        if let Some(r) = result {
+            if let Some(s) = r {
+                if hotkeys::parse(&s).is_ok() {
+                    match i {
+                        0 => self.draft.hotkey_save_replay = s,
+                        1 => self.draft.hotkey_toggle_record = s,
+                        _ => self.draft.hotkey_toggle_buffer = s,
+                    }
+                } else {
+                    self.toast(format!("« {s} » ne peut pas être utilisé comme raccourci"), true);
+                }
+            }
+            self.capturing_hotkey = None;
+        }
+    }
+
+    fn apply_settings(&mut self) {
+        let new = self.draft.clone();
+        let old = std::mem::replace(&mut self.settings, new.clone());
+        if let Err(e) = self.db.save_settings(&new) {
+            self.toast(format!("Impossible d'enregistrer les réglages : {e}"), true);
+        }
+        self.shared.lock().unwrap().settings = new.clone();
+        if old.hotkey_save_replay != new.hotkey_save_replay
+            || old.hotkey_toggle_record != new.hotkey_toggle_record
+            || old.hotkey_toggle_buffer != new.hotkey_toggle_buffer
+        {
+            if let Some(hk) = self.hotkeys.as_mut() {
+                for e in hk.apply(&new) {
+                    self.toasts.push(Toast { text: e, error: true, at: Instant::now() });
+                }
+            }
+        }
+        if old.launch_at_startup != new.launch_at_startup {
+            util::set_autostart(new.launch_at_startup);
+        }
+        if old.appearance != new.appearance {
+            theme::apply(&self.ctx, Self::wants_dark(&new));
+        }
+        if new.capture_changed(&old) {
+            if old.ffmpeg_path != new.ffmpeg_path {
+                self.ffmpeg_dirty = true;
+            }
+            self.restart_at = Some(Instant::now() + Duration::from_millis(1200));
+        }
+    }
+
+    fn maybe_restart(&mut self) {
+        let Some(at) = self.restart_at else { return };
+        if Instant::now() < at || self.ctx.input(|i| i.pointer.any_down()) {
+            return;
+        }
+        let (running, recording) = {
+            let r = self.shared.lock().unwrap();
+            (r.is_running(), r.recording.is_some())
+        };
+        if recording {
+            return; // appliqué après l'enregistrement
+        }
+        self.restart_at = None;
+        if self.ffmpeg_dirty {
+            self.ffmpeg_dirty = false;
+            let ff = ffmpeg::find_ffmpeg(&self.settings.ffmpeg_path);
+            self.shared.lock().unwrap().ffmpeg = ff;
+        }
+        if running {
+            recorder::restart_async(&self.shared);
+        }
+    }
+
+    // ================================================================ Notifications
+
+    fn toasts_ui(&mut self, ctx: &egui::Context) {
+        self.toasts.retain(|t| t.at.elapsed() < Duration::from_secs(if t.error { 7 } else { 4 }));
+        if self.toasts.is_empty() {
+            return;
+        }
+        let c = p();
+        egui::Area::new(egui::Id::new("toasts"))
+            .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -8.0))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                for t in &self.toasts {
+                    let age = t.at.elapsed().as_secs_f32();
+                    let alpha = (age / 0.18).min(1.0);
+                    egui::Frame::none()
+                        .fill(if theme::is_dark() { Color32::from_rgb(0x32, 0x32, 0x35) } else { Color32::WHITE })
+                        .stroke(Stroke::new(0.5_f32, c.separator))
+                        .rounding(Rounding::same(12.0))
+                        .shadow(egui::epaint::Shadow { offset: vec2(0.0, 6.0), blur: 20.0, spread: 0.0, color: c.shadow })
+                        .inner_margin(Margin::symmetric(12.0, 10.0))
+                        .multiply_with_opacity(alpha)
+                        .show(ui, |ui| {
+                            ui.set_width(300.0);
+                            ui.horizontal(|ui| {
+                                let (icon, col) = if t.error { (icf::WARNING_CIRCLE, c.red) } else { (icf::CHECK_CIRCLE, c.accent) };
+                                ui.label(RichText::new(icon).family(theme::fill_family()).size(18.0).color(col));
+                                ui.add(egui::Label::new(RichText::new(&t.text).size(12.5).color(c.text)).wrap());
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
+            });
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+}
+
+// ==================================================================== Helpers
+
+fn fit(area: Rect, aspect: f32) -> Rect {
+    let (mut w, mut h) = (area.width(), area.width() / aspect);
+    if h > area.height() {
+        h = area.height();
+        w = h * aspect;
+    }
+    Rect::from_center_size(area.center(), vec2(w, h))
+}
+
+fn side_header(ui: &mut Ui, label: &str) {
+    ui.horizontal(|ui| {
+        ui.add_space(10.0);
+        ui.label(RichText::new(label).size(11.0).color(p().text3).family(theme::bold_family()));
+    });
+    ui.add_space(2.0);
+}
+
+fn side_item(ui: &mut Ui, icon: &str, label: &str, count: Option<usize>, selected: bool) -> egui::Response {
+    let c = p();
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, Rounding::same(6.0), c.selected);
+    } else if resp.hovered() {
+        painter.rect_filled(rect, Rounding::same(6.0), c.hover);
+    }
+    painter.text(rect.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, icon, FontId::proportional(15.5), c.accent);
+    painter.text(rect.left_center() + vec2(36.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(13.0), c.text);
+    if let Some(n) = count {
+        painter.text(rect.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, n.to_string(), FontId::proportional(12.0), c.text3);
+    }
+    resp
+}
+
+fn device_combo(ui: &mut Ui, id: &str, value: &mut String, devices: &[String]) {
+    let shown = if value.is_empty() { "Par défaut".to_string() } else { util::truncate(value, 30) };
+    egui::ComboBox::from_id_salt(id).selected_text(shown).width(240.0).show_ui(ui, |ui| {
+        ui.selectable_value(value, String::new(), "Par défaut");
+        for d in devices {
+            ui.selectable_value(value, d.clone(), d);
+        }
+    });
+}
+
+fn days_combo(ui: &mut Ui, id: &str, value: &mut u32, options: &[u32]) {
+    let label = |d: u32| match d {
+        0 => "Jamais".to_string(),
+        1 => "1 jour".to_string(),
+        d => format!("{d} jours"),
+    };
+    egui::ComboBox::from_id_salt(id).selected_text(label(*value)).width(120.0).show_ui(ui, |ui| {
+        for &d in options {
+            ui.selectable_value(value, d, label(d));
+        }
+    });
+}
+
+fn empty_state(ui: &mut Ui, icon: &str, title: &str, sub: &str) {
+    let c = p();
+    ui.add_space((ui.available_height() / 2.0 - 90.0).max(30.0));
+    ui.vertical_centered(|ui| {
+        ui.label(RichText::new(icon).size(46.0).color(c.text3));
+        ui.add_space(8.0);
+        ui.label(theme::bold(title, 17.0));
+        ui.label(theme::secondary(sub, 13.0));
+    });
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.process_events();
+        self.poll_uploads();
+        self.handle_hotkey_capture(ctx);
+        if self.draft != self.settings && self.view == View::Settings {
+            self.apply_settings();
+        }
+        self.maybe_restart();
+
+        let fullscreen_player = self.view == View::Player && self.fullscreen;
+        if !fullscreen_player {
+            self.sidebar(ctx);
+        }
+        let c = p();
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(c.bg)).show(ctx, |ui| {
+            if !fullscreen_player {
+                let r = ui.max_rect();
+                ui.painter().vline(r.left(), r.top()..=r.bottom(), Stroke::new(0.5_f32, c.separator));
+            }
+            match self.view {
+                View::Library => self.library(ui),
+                View::Player => self.player_view(ui),
+                View::Settings => self.settings_view(ui),
+            }
+        });
+        self.yt_dialog_ui(ctx);
+        self.toasts_ui(ctx);
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.player = None;
+        recorder::shutdown(&self.shared);
+    }
+}
+
+#[allow(dead_code)]
+fn _unused(_: FontFamily) {}
+
+fn event_color(kind: &str) -> Color32 {
+    let c = p();
+    match kind {
+        "kill" => c.green,
+        "death" => c.red,
+        "assist" => c.teal,
+        "multikill" => c.yellow,
+        _ => c.purple,
+    }
+}
+
+fn event_icon(kind: &str) -> &'static str {
+    match kind {
+        "kill" => icf::SWORD,
+        "death" => icf::SKULL,
+        "assist" => icf::HANDSHAKE,
+        "multikill" => icf::FIRE,
+        _ => icf::CROWN,
+    }
+}
+
+/// Pastille cliquable « ⚔ Kill · Ahri  12:04 ».
+fn event_chip(ui: &mut Ui, e: &GameEvent, t: f64) -> egui::Response {
+    let c = p();
+    let col = event_color(&e.kind);
+    let icon = ui.painter().layout_no_wrap(event_icon(&e.kind).to_string(), FontId::new(13.0, theme::fill_family()), col);
+    let label = ui.painter().layout_no_wrap(e.label.clone(), FontId::proportional(12.0), c.text);
+    let time = ui.painter().layout_no_wrap(util::fmt_dur(t), FontId::monospace(11.0), c.text2);
+    let w = 10.0 + icon.size().x + 6.0 + label.size().x + 8.0 + time.size().x + 10.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+    let fill = if resp.hovered() { c.control_hi } else { c.control };
+    ui.painter().rect_filled(rect, Rounding::same(13.0), fill);
+    let mut x = rect.left() + 10.0;
+    let cy = rect.center().y;
+    let iw = icon.size();
+    ui.painter().galley(pos2(x, cy - iw.y / 2.0), icon, col);
+    x += iw.x + 6.0;
+    let lw = label.size();
+    ui.painter().galley(pos2(x, cy - lw.y / 2.0), label, c.text);
+    x += lw.x + 8.0;
+    let tw = time.size();
+    ui.painter().galley(pos2(x, cy - tw.y / 2.0), time, c.text2);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}

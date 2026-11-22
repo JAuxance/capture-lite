@@ -1,0 +1,16 @@
+Capture Lite
+============
+
+Capture Lite est distribué avec FFmpeg (build « essentials » de gyan.dev, version 9.0.2).
+
+FFmpeg est un logiciel libre sous licence GNU GPL version 3 (cette build est compilée avec
+--enable-gpl --enable-version3). Tu peux le redistribuer et le modifier selon les termes de
+cette licence.
+
+  - Texte de la licence : https://www.gnu.org/licenses/gpl-3.0.txt
+  - Code source de FFmpeg : https://ffmpeg.org/download.html  (https://github.com/FFmpeg/FFmpeg)
+  - Build et sources des bibliothèques : https://www.gyan.dev/ffmpeg/builds/
+  - Mentions légales FFmpeg : https://ffmpeg.org/legal.html
+
+FFmpeg est fourni sans aucune garantie. Capture Lite utilise ffmpeg.exe comme programme
+séparé (aucune modification).
