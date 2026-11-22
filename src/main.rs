@@ -1,0 +1,74 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod audio;
+mod db;
+mod ffmpeg;
+mod games;
+mod hotkeys;
+mod icon_px;
+mod lol;
+mod paths;
+mod player;
+mod recorder;
+mod settings;
+mod theme;
+mod util;
+mod youtube;
+
+use eframe::egui;
+use std::time::Duration;
+
+fn main() -> eframe::Result<()> {
+    let p = paths::get();
+    let db = db::Db::open(&p.db).expect("Impossible d'ouvrir la base de données");
+    let settings = db.load_settings();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let shared = recorder::Recorder::new(settings.clone(), tx);
+
+    // Surveillance de FFmpeg + purge des vieux segments.
+    {
+        let sh = shared.clone();
+        std::thread::spawn(move || loop {
+            recorder::housekeeping(&sh);
+            std::thread::sleep(Duration::from_secs(1));
+        });
+    }
+    // Détection des parties (auto-enregistrement).
+    {
+        let sh = shared.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(Duration::from_secs(2));
+            recorder::game_tick(&sh);
+        });
+    }
+    // Suppression automatique périodique.
+    {
+        let sh = shared.clone();
+        std::thread::spawn(move || loop {
+            recorder::periodic_cleanup(&sh);
+            std::thread::sleep(Duration::from_secs(600));
+        });
+    }
+    lol::spawn();
+    // Détection des encodeurs en tâche de fond pour que le démarrage soit instantané.
+    if let Some(ff) = shared.lock().unwrap().ffmpeg.clone() {
+        std::thread::spawn(move || {
+            ffmpeg::detect_encoders(&ff);
+        });
+    }
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Capture Lite")
+            .with_inner_size([1260.0, 820.0])
+            .with_min_inner_size([920.0, 620.0])
+            .with_icon(theme::app_icon()),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Capture Lite",
+        options,
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, db, shared, rx, settings)))),
+    )
+}

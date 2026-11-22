@@ -1,0 +1,316 @@
+//! Sous-ensemble du schéma SQLite d'origine (video, video_favorited_at,
+//! video_recycled_at, video_clip, setting) + colonne `game`.
+
+use crate::settings::Settings;
+use rusqlite::{params, Connection, OptionalExtension};
+use std::path::Path;
+use std::time::Duration;
+
+pub struct Db {
+    conn: Connection,
+}
+
+#[derive(Clone, Debug)]
+pub struct VideoRow {
+    pub uuid: String,
+    pub kind: String,
+    pub created_ms: f64,
+    pub duration: f64,
+    pub path: String,
+    pub size: i64,
+    pub name: Option<String>,
+    pub game: Option<String>,
+    pub favorite: bool,
+    pub recycled_ms: Option<f64>,
+    pub start_ms: Option<f64>,
+}
+
+impl VideoRow {
+    pub fn recycled(&self) -> bool {
+        self.recycled_ms.is_some()
+    }
+
+    pub fn display_name(&self) -> String {
+        if let Some(n) = self.name.as_ref().filter(|n| !n.trim().is_empty()) {
+            return n.clone();
+        }
+        Path::new(&self.path)
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.clone())
+    }
+}
+
+pub struct NewVideo<'a> {
+    pub uuid: &'a str,
+    pub kind: &'a str,
+    pub created_ms: f64,
+    pub duration: f64,
+    pub path: &'a str,
+    pub size: i64,
+    pub game: Option<&'a str>,
+    pub clip_of: Option<(&'a str, f64, f64)>,
+    pub start_ms: Option<f64>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GameEvent {
+    pub ts: f64,
+    pub kind: String,
+    pub label: String,
+}
+
+const SCHEMA: &str = r#"
+CREATE TABLE IF NOT EXISTS video (
+    uuid TEXT NOT NULL PRIMARY KEY,
+    type TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    duration REAL NOT NULL,
+    file_path TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    user_provided_name TEXT
+);
+CREATE TABLE IF NOT EXISTS video_favorited_at (
+    video_uuid TEXT NOT NULL PRIMARY KEY REFERENCES video(uuid) ON DELETE CASCADE,
+    favorited_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS video_recycled_at (
+    video_uuid TEXT NOT NULL PRIMARY KEY REFERENCES video(uuid) ON DELETE CASCADE,
+    recycled_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS video_clip (
+    video_uuid TEXT NOT NULL REFERENCES video(uuid) ON DELETE CASCADE,
+    source_video_uuid TEXT REFERENCES video(uuid) ON DELETE SET NULL,
+    start_time REAL NOT NULL,
+    end_time REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS video_auto_deleted (
+    video_uuid TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    deleted_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS setting (
+    path TEXT NOT NULL PRIMARY KEY,
+    value TEXT
+);
+CREATE INDEX IF NOT EXISTS video_created_at ON video(created_at);
+CREATE TABLE IF NOT EXISTS game_event (
+    ts REAL NOT NULL,
+    kind TEXT NOT NULL,
+    label TEXT NOT NULL,
+    UNIQUE(ts, kind, label)
+);
+CREATE INDEX IF NOT EXISTS game_event_ts ON game_event(ts);
+CREATE TABLE IF NOT EXISTS video_youtube (
+    video_uuid TEXT NOT NULL PRIMARY KEY REFERENCES video(uuid) ON DELETE CASCADE,
+    url TEXT NOT NULL
+);
+"#;
+
+pub fn now_ms() -> f64 {
+    chrono::Utc::now().timestamp_millis() as f64
+}
+
+impl Db {
+    pub fn open(path: &Path) -> rusqlite::Result<Self> {
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        conn.execute_batch(SCHEMA)?;
+        // Migration : colonne `game`.
+        let has_game: bool = conn
+            .prepare("SELECT 1 FROM pragma_table_info('video') WHERE name = 'game'")?
+            .exists([])?;
+        if !has_game {
+            conn.execute_batch("ALTER TABLE video ADD COLUMN game TEXT")?;
+        }
+        let has_start: bool = conn.prepare("SELECT 1 FROM pragma_table_info('video') WHERE name = 'start_ms'")?.exists([])?;
+        if !has_start {
+            conn.execute_batch("ALTER TABLE video ADD COLUMN start_ms REAL")?;
+        }
+        Ok(Self { conn })
+    }
+
+    pub fn load_settings(&self) -> Settings {
+        self.conn
+            .query_row("SELECT value FROM setting WHERE path = 'app'", [], |r| r.get::<_, String>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_settings(&self, s: &Settings) -> rusqlite::Result<()> {
+        let json = serde_json::to_string(s).unwrap_or_default();
+        self.conn.execute(
+            "INSERT INTO setting(path, value) VALUES('app', ?1)
+             ON CONFLICT(path) DO UPDATE SET value = excluded.value",
+            params![json],
+        )?;
+        Ok(())
+    }
+
+    pub fn insert_video(&self, v: &NewVideo) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT INTO video(uuid, type, created_at, duration, file_path, size, game, start_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![v.uuid, v.kind, v.created_ms, v.duration, v.path, v.size, v.game, v.start_ms],
+        )?;
+        if let Some((src, start, end)) = v.clip_of {
+            self.conn.execute(
+                "INSERT INTO video_clip(video_uuid, source_video_uuid, start_time, end_time) VALUES(?1, ?2, ?3, ?4)",
+                params![v.uuid, src, start, end],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn list(&self) -> Vec<VideoRow> {
+        let sql = "SELECT v.uuid, v.type, v.created_at, v.duration, v.file_path, v.size, v.user_provided_name, v.game,
+                          f.video_uuid IS NOT NULL, r.recycled_at, v.start_ms
+                   FROM video v
+                   LEFT JOIN video_favorited_at f ON f.video_uuid = v.uuid
+                   LEFT JOIN video_recycled_at r ON r.video_uuid = v.uuid
+                   ORDER BY v.created_at DESC";
+        let Ok(mut stmt) = self.conn.prepare(sql) else { return vec![] };
+        let rows = stmt.query_map([], |r| {
+            Ok(VideoRow {
+                uuid: r.get(0)?,
+                kind: r.get(1)?,
+                created_ms: r.get(2)?,
+                duration: r.get(3)?,
+                path: r.get(4)?,
+                size: r.get(5)?,
+                name: r.get(6)?,
+                game: r.get(7)?,
+                favorite: r.get(8)?,
+                recycled_ms: r.get(9)?,
+                start_ms: r.get(10)?,
+            })
+        });
+        match rows {
+            Ok(it) => it.filter_map(Result::ok).collect(),
+            Err(_) => vec![],
+        }
+    }
+
+    pub fn start_of(&self, uuid: &str) -> Option<f64> {
+        self.conn.query_row("SELECT start_ms FROM video WHERE uuid = ?1", params![uuid], |r| r.get::<_, Option<f64>>(0)).ok().flatten()
+    }
+
+    pub fn insert_events(&self, evs: &[GameEvent]) -> rusqlite::Result<()> {
+        for e in evs {
+            self.conn.execute("INSERT OR IGNORE INTO game_event(ts, kind, label) VALUES(?1, ?2, ?3)", params![e.ts, e.kind, e.label])?;
+        }
+        Ok(())
+    }
+
+    pub fn set_youtube(&self, uuid: &str, url: &str) -> rusqlite::Result<()> {
+        self.conn.execute("INSERT OR REPLACE INTO video_youtube(video_uuid, url) VALUES(?1, ?2)", params![uuid, url])?;
+        Ok(())
+    }
+
+    pub fn youtube_urls(&self) -> std::collections::HashMap<String, String> {
+        let Ok(mut stmt) = self.conn.prepare("SELECT video_uuid, url FROM video_youtube") else { return Default::default() };
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.filter_map(Result::ok).collect()).unwrap_or_default()
+    }
+
+    pub fn all_events(&self) -> Vec<GameEvent> {
+        let Ok(mut stmt) = self.conn.prepare("SELECT ts, kind, label FROM game_event ORDER BY ts") else { return vec![] };
+        stmt.query_map([], |r| Ok(GameEvent { ts: r.get(0)?, kind: r.get(1)?, label: r.get(2)? }))
+            .map(|it| it.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn rename(&self, uuid: &str, name: &str) -> rusqlite::Result<()> {
+        let name = name.trim();
+        let value: Option<&str> = if name.is_empty() { None } else { Some(name) };
+        self.conn.execute("UPDATE video SET user_provided_name = ?1 WHERE uuid = ?2", params![value, uuid])?;
+        Ok(())
+    }
+
+    pub fn set_favorite(&self, uuid: &str, fav: bool) -> rusqlite::Result<()> {
+        if fav {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO video_favorited_at(video_uuid, favorited_at) VALUES(?1, ?2)",
+                params![uuid, now_ms()],
+            )?;
+        } else {
+            self.conn.execute("DELETE FROM video_favorited_at WHERE video_uuid = ?1", params![uuid])?;
+        }
+        Ok(())
+    }
+
+    pub fn set_recycled(&self, uuid: &str, recycled: bool) -> rusqlite::Result<()> {
+        if recycled {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO video_recycled_at(video_uuid, recycled_at) VALUES(?1, ?2)",
+                params![uuid, now_ms()],
+            )?;
+        } else {
+            self.conn.execute("DELETE FROM video_recycled_at WHERE video_uuid = ?1", params![uuid])?;
+        }
+        Ok(())
+    }
+
+    /// Supprime fichier, miniature et ligne.
+    pub fn delete_forever(&self, v: &VideoRow, auto: bool) -> rusqlite::Result<()> {
+        let _ = std::fs::remove_file(&v.path);
+        let _ = std::fs::remove_file(crate::paths::get().thumbs.join(format!("{}.jpg", v.uuid)));
+        if auto {
+            self.conn.execute(
+                "INSERT INTO video_auto_deleted(video_uuid, file_path, deleted_at) VALUES(?1, ?2, ?3)",
+                params![v.uuid, v.path, now_ms()],
+            )?;
+        }
+        self.conn.execute("DELETE FROM video WHERE uuid = ?1", params![v.uuid])?;
+        Ok(())
+    }
+
+    /// Suppression automatique. Les favoris ne sont jamais supprimés.
+    /// Ordre : corbeille expirée, vidéos trop anciennes, puis les plus
+    /// anciennes jusqu'à repasser sous la limite d'espace.
+    pub fn auto_delete(&self, s: &Settings) -> usize {
+        let rows = self.list();
+        let now = now_ms();
+        let day = 86_400_000.0;
+        let mut doomed: Vec<&VideoRow> = Vec::new();
+        if s.purge_trash_days > 0 {
+            doomed.extend(rows.iter().filter(|v| v.recycled_ms.is_some_and(|t| t < now - s.purge_trash_days as f64 * day)));
+        }
+        if s.auto_delete {
+            if s.max_age_days > 0 {
+                for v in &rows {
+                    if !v.favorite && v.created_ms < now - s.max_age_days as f64 * day && !doomed.iter().any(|d| d.uuid == v.uuid) {
+                        doomed.push(v);
+                    }
+                }
+            }
+            let limit = (s.max_storage_gb.max(1.0) as f64 * 1e9) as i64;
+            let mut total: i64 =
+                rows.iter().filter(|v| !doomed.iter().any(|d| d.uuid == v.uuid)).map(|v| v.size).sum();
+            if total > limit {
+                // Corbeille d'abord, puis les plus anciennes.
+                let mut candidates: Vec<&VideoRow> = rows
+                    .iter()
+                    .filter(|v| !v.favorite && !doomed.iter().any(|d| d.uuid == v.uuid))
+                    .collect();
+                candidates.sort_by(|a, b| {
+                    b.recycled().cmp(&a.recycled()).then(a.created_ms.partial_cmp(&b.created_ms).unwrap())
+                });
+                for v in candidates {
+                    if total <= limit {
+                        break;
+                    }
+                    total -= v.size;
+                    doomed.push(v);
+                }
+            }
+        }
+        let n = doomed.len();
+        for v in doomed {
+            let _ = self.delete_forever(v, true);
+        }
+        n
+    }
+}
