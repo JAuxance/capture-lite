@@ -92,6 +92,7 @@ pub struct Settings {
     // Jeux
     pub auto_record: bool,
     pub auto_games: Vec<String>,
+    pub auto_titles: bool,
     // Raccourcis
     pub hotkey_save_replay: String,
     pub hotkey_toggle_record: String,
@@ -137,6 +138,7 @@ impl Default for Settings {
             auto_start_buffer: true,
             auto_record: true,
             auto_games: vec!["League of Legends".into()],
+            auto_titles: true,
             hotkey_save_replay: "F8".into(),
             hotkey_toggle_record: "F9".into(),
             hotkey_toggle_buffer: "F10".into(),

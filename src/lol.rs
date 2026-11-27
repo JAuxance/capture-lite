@@ -4,7 +4,7 @@
 //! la timeline de n'importe quelle vidéo (replay, enregistrement, clip).
 
 use crate::db::{Db, GameEvent};
-use crate::paths;
+use crate::{paths, titles};
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,6 +31,7 @@ struct Poller {
     agent: ureq::Agent,
     last_id: i64,
     last_game_time: f64,
+    champion_saved: bool,
 }
 
 impl Poller {
@@ -39,6 +40,7 @@ impl Poller {
         let game_time = data.pointer("/gameData/gameTime").and_then(Value::as_f64)?;
         if game_time + 5.0 < self.last_game_time {
             self.last_id = -1; // nouvelle partie
+            self.champion_saved = false;
         }
         self.last_game_time = game_time;
         let anchor = crate::util::now_ms() - game_time * 1000.0;
@@ -77,6 +79,13 @@ impl Poller {
 
         let events = data.pointer("/events/Events").and_then(Value::as_array).cloned().unwrap_or_default();
         let mut out = Vec::new();
+        if !self.champion_saved {
+            let mine = players.iter().find(|(names, c)| !c.is_empty() && names.iter().any(|n| me_names.contains(n)));
+            if let Some((_, c)) = mine {
+                out.push(GameEvent { ts: crate::util::now_ms(), kind: titles::KIND_CHAMPION.into(), label: c.clone() });
+                self.champion_saved = true;
+            }
+        }
         for e in &events {
             let id = e.get("EventID").and_then(Value::as_i64).unwrap_or(-1);
             if id <= self.last_id {
@@ -129,6 +138,11 @@ impl Poller {
                 "AtakhanKill" => out.push(ev("objective", "Atakhan".into())),
                 "TurretKilled" if is_me(killer) => out.push(ev("objective", "Tourelle".into())),
                 "InhibKilled" if is_me(killer) => out.push(ev("objective", "Inhibiteur".into())),
+                "GameEnd" => match str_of(e, "Result") {
+                    "Win" => out.push(ev(titles::KIND_RESULT, "Victoire".into())),
+                    "Lose" => out.push(ev(titles::KIND_RESULT, "Défaite".into())),
+                    _ => {}
+                },
                 _ => {}
             }
         }
@@ -140,12 +154,13 @@ impl Poller {
 pub fn spawn() {
     std::thread::spawn(|| {
         let Some(agent) = agent() else { return };
-        let mut poller = Poller { agent, last_id: -1, last_game_time: 0.0 };
+        let mut poller = Poller { agent, last_id: -1, last_game_time: 0.0, champion_saved: false };
         loop {
             let in_game = crate::games::running_exes().contains("league of legends.exe");
             if !in_game {
                 poller.last_id = -1;
                 poller.last_game_time = 0.0;
+                poller.champion_saved = false;
                 std::thread::sleep(Duration::from_secs(3));
                 continue;
             }
