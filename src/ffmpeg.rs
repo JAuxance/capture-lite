@@ -1,5 +1,6 @@
 //! Tout ce qui passe par FFmpeg : détection, encodeurs, concaténation, découpe, miniatures.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -171,6 +172,8 @@ pub struct Probe {
     pub width: u32,
     pub height: u32,
     pub fps: f64,
+    /// Fréquence nominale (`tbr`), 0 si inconnue.
+    pub nominal_fps: f64,
     pub has_audio: bool,
 }
 
@@ -206,6 +209,11 @@ pub fn probe(ffmpeg: &Path, file: &Path) -> Option<Probe> {
                         p.fps = f;
                     }
                 }
+                if let Some(f) = tok.strip_suffix(" tbr") {
+                    if let Ok(f) = f.trim().parse::<f64>() {
+                        p.nominal_fps = f;
+                    }
+                }
             }
         }
     }
@@ -225,24 +233,45 @@ pub fn thumbnail(ffmpeg: &Path, video: &Path, out: &Path, at: f64) -> Result<(),
     run(c)
 }
 
+/// Assemble les segments MPEG-TS bout à bout dans FFmpeg, sans ré-encodage.
+/// Leurs timestamps sont continus : le démuxeur `concat` n'est pas utilisé car
+/// il estime la durée de chaque fichier et ajoute ~40 ms de vide par jonction.
 pub fn concat(ffmpeg: &Path, segments: &[PathBuf], out: &Path, has_audio: bool) -> Result<(), String> {
-    let list_path = out.with_extension("txt.tmp");
-    let list: String = segments
-        .iter()
-        .map(|p| format!("file '{}'\n", p.to_string_lossy().replace('\\', "/").replace('\'', r"'\''")))
-        .collect();
-    std::fs::write(&list_path, list).map_err(|e| e.to_string())?;
     let mut c = command(ffmpeg);
-    c.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i"])
-        .arg(&list_path)
-        .args(["-c", "copy"]);
+    c.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "mpegts", "-i", "pipe:0", "-c", "copy"]);
     if has_audio {
         c.args(["-bsf:a", "aac_adtstoasc"]);
     }
-    c.args(["-movflags", "+faststart"]).arg(out);
-    let res = run(c);
-    let _ = std::fs::remove_file(&list_path);
-    res
+    c.args(["-avoid_negative_ts", "make_zero", "-movflags", "+faststart"])
+        .arg(out)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = c.spawn().map_err(|e| format!("Impossible de lancer FFmpeg : {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("Entrée FFmpeg indisponible")?;
+    let stderr = child.stderr.take();
+    // Lu en parallèle : un tube d'erreurs plein bloquerait FFmpeg.
+    let log = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut e) = stderr {
+            let _ = e.read_to_end(&mut bytes);
+        }
+        bytes
+    });
+    let mut copy_error = None;
+    for seg in segments {
+        if let Err(e) = std::fs::File::open(seg).and_then(|mut f| std::io::copy(&mut f, &mut stdin)) {
+            copy_error = Some(format!("{} : {e}", seg.display()));
+            break;
+        }
+    }
+    drop(stdin); // fin du flux : FFmpeg finalise le MP4
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let log = log.join().unwrap_or_default();
+    if !status.success() {
+        return Err(tail(&log, 4));
+    }
+    copy_error.map_or(Ok(()), Err)
 }
 
 /// Découpe sans ré-encodage (précision ≈ 1 s grâce aux images clés chaque seconde).

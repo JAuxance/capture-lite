@@ -286,9 +286,21 @@ fn build_args(s: &Settings, enc: &str, seg_dir: &Path, audio: &[AudioSource]) ->
     if !audio.is_empty() {
         a.extend(["-c:a", "aac", "-b:a", "192k"].map(String::from));
     }
+    // Timestamps continus d'un segment à l'autre : ils sont assemblés bout à bout
+    // (voir `ffmpeg::concat`). Le drapeau évite une fausse alerte de corruption
+    // à chaque jonction, car chaque segment redémarre ses compteurs MPEG-TS.
     a.extend(
-        ["-f", "segment", "-segment_time", "2", "-segment_format", "mpegts", "-reset_timestamps", "1"]
-            .map(String::from),
+        [
+            "-f",
+            "segment",
+            "-segment_time",
+            "2",
+            "-segment_format",
+            "mpegts",
+            "-segment_format_options",
+            "mpegts_flags=+initial_discontinuity",
+        ]
+        .map(String::from),
     );
     a.push(seg_dir.join("seg_%06d.ts").to_string_lossy().into_owned());
     a

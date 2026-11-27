@@ -1,6 +1,7 @@
 //! Lecteur intégré : FFmpeg décode l'image (RGBA) et le son (PCM f32),
 //! egui affiche les images, cpal joue le son. L'horloge démarre quand la
-//! première image et le début du son sont prêts, pour rester synchronisés.
+//! première image et le début du son sont prêts, puis se recale en douceur
+//! sur le son réellement joué : l'image suit toujours le son.
 
 use crate::ffmpeg::{self, Probe};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -9,7 +10,7 @@ use std::collections::VecDeque;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -37,6 +38,12 @@ struct AudioOut {
     stop: Arc<AtomicBool>,
     rate: u32,
     ch: usize,
+    /// Position de lecture à laquelle ce flux a démarré.
+    start: f64,
+    /// Échantillons envoyés à la carte son avant le dernier rappel audio.
+    played: Arc<AtomicU64>,
+    /// Délai estimé entre l'envoi à la carte son et l'écoute, en microsecondes.
+    latency_us: Arc<AtomicU32>,
 }
 
 impl Drop for AudioOut {
@@ -56,6 +63,9 @@ pub struct Player {
     w: u32,
     h: u32,
     fps: f64,
+    /// Secondes de chronologie par seconde réelle. Vaut 1, sauf pour les vidéos
+    /// d'avant la correction, dont la chronologie contient des vides aux jonctions.
+    stretch: f64,
     tex: Option<egui::TextureHandle>,
     video: Option<VideoDec>,
     audio: Option<AudioOut>,
@@ -76,6 +86,16 @@ fn even(x: f64) -> u32 {
     ((x.round() as u32) / 2 * 2).max(2)
 }
 
+/// Détecte les anciennes vidéos : moyenne d'images 0,5 à 5 % sous la fréquence
+/// nominale, signature des vides ajoutés à chaque jonction de segments.
+fn timeline_stretch(info: &Probe) -> f64 {
+    if info.fps <= 0.0 || info.nominal_fps <= 0.0 {
+        return 1.0;
+    }
+    let ratio = info.nominal_fps / info.fps;
+    if (1.005..=1.05).contains(&ratio) { ratio } else { 1.0 }
+}
+
 impl Player {
     pub fn open(ff: &Path, path: &Path, uuid: &str) -> Result<Self, String> {
         let info = ffmpeg::probe(ff, path).ok_or("Impossible de lire cette vidéo")?;
@@ -83,13 +103,16 @@ impl Player {
             return Err("Aucune piste vidéo".into());
         }
         let scale = (1600.0 / info.width as f64).min(900.0 / info.height as f64).min(1.0);
+        let stretch = timeline_stretch(&info);
+        let fps = if stretch > 1.0 { info.nominal_fps } else { info.fps };
         let mut p = Self {
             uuid: uuid.to_string(),
             path: path.to_path_buf(),
             ff: ff.to_path_buf(),
             w: even(info.width as f64 * scale),
             h: even(info.height as f64 * scale),
-            fps: info.fps.clamp(1.0, 60.0),
+            fps: fps.clamp(1.0, 60.0),
+            stretch,
             info,
             tex: None,
             video: None,
@@ -142,8 +165,26 @@ impl Player {
     }
 
     pub fn position(&self) -> f64 {
-        let p = self.clock_base + self.clock_start.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+        let p = self.clock_base + self.clock_start.map(|t| t.elapsed().as_secs_f64() * self.stretch).unwrap_or(0.0);
         p.min(self.info.duration)
+    }
+
+    /// Recale doucement l'horloge sur le son entendu (2 ms max par appel, invisible).
+    fn sync_to_audio(&mut self) {
+        let (Some(a), Some(started)) = (&self.audio, self.clock_start) else { return };
+        // File vide : fin du son ou sous-alimentation, la mesure n'est pas fiable.
+        if a.ring.lock().unwrap().is_empty() {
+            return;
+        }
+        let played = a.played.load(Ordering::Relaxed);
+        if played == 0 {
+            return;
+        }
+        let latency = a.latency_us.load(Ordering::Relaxed) as f64 / 1_000_000.0;
+        let heard = (played as f64 / (a.rate as f64 * a.ch as f64) - latency).max(0.0);
+        let audio_pos = a.start + heard * self.stretch;
+        let clock = self.clock_base + started.elapsed().as_secs_f64() * self.stretch;
+        self.clock_base += ((audio_pos - clock) * 0.05).clamp(-0.002, 0.002);
     }
 
     pub fn seek(&mut self, t: f64) {
@@ -197,9 +238,16 @@ impl Player {
             .arg(format!("{t:.3}"))
             .arg("-i")
             .arg(&self.path)
-            .args(["-an", "-sn", "-vf"])
-            .arg(format!("fps={},scale={}:{}:flags=bilinear", self.fps, self.w, self.h))
-            .args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
+            .args(["-an", "-sn"]);
+        if self.stretch > 1.0 {
+            // Ancienne vidéo : on lit les images sans répéter celles des vides,
+            // comme le son, pour que les deux restent alignés.
+            c.args(["-fps_mode", "passthrough", "-vf"])
+                .arg(format!("scale={}:{}:flags=bilinear", self.w, self.h));
+        } else {
+            c.arg("-vf").arg(format!("fps={},scale={}:{}:flags=bilinear", self.fps, self.w, self.h));
+        }
+        c.args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         let mut child = c.spawn().ok()?;
@@ -209,7 +257,7 @@ impl Player {
         let done = Arc::new(AtomicBool::new(false));
         let done2 = done.clone();
         let size = (self.w * self.h * 4) as usize;
-        let fps = self.fps;
+        let frame_step = self.stretch / self.fps;
         std::thread::spawn(move || {
             let mut n: u64 = 0;
             loop {
@@ -217,7 +265,7 @@ impl Player {
                 if out.read_exact(&mut buf).is_err() {
                     break;
                 }
-                if tx.send((t + n as f64 / fps, buf)).is_err() {
+                if tx.send((t + n as f64 * frame_step, buf)).is_err() {
                     break;
                 }
                 n += 1;
@@ -238,19 +286,34 @@ impl Player {
         let ring: Arc<Mutex<VecDeque<f32>>> = Arc::new(Mutex::new(VecDeque::new()));
         let hold = Arc::new(AtomicBool::new(true));
         let stop = Arc::new(AtomicBool::new(false));
-        let (r2, h2, v2) = (ring.clone(), hold.clone(), self.volume.clone());
+        let played = Arc::new(AtomicU64::new(0));
+        let latency_us = Arc::new(AtomicU32::new(0));
+        let (r2, h2, v2, p2, l2) = (ring.clone(), hold.clone(), self.volume.clone(), played.clone(), latency_us.clone());
+        let mut total: u64 = 0;
         let stream = dev
             .build_output_stream(
                 &cfg,
-                move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
                     if h2.load(Ordering::Relaxed) {
                         data.fill(0.0);
                         return;
                     }
+                    let ts = info.timestamp();
+                    if let Some(d) = ts.playback.duration_since(&ts.callback) {
+                        l2.store(d.as_micros().min(500_000) as u32, Ordering::Relaxed);
+                    }
+                    p2.store(total, Ordering::Relaxed);
                     let vol = f32::from_bits(v2.load(Ordering::Relaxed));
                     let mut r = r2.lock().unwrap();
                     for s in data.iter_mut() {
-                        *s = r.pop_front().unwrap_or(0.0) * vol;
+                        // Seul le vrai son fait avancer l'horloge, pas le silence de secours.
+                        *s = match r.pop_front() {
+                            Some(x) => {
+                                total += 1;
+                                x * vol
+                            }
+                            None => 0.0,
+                        };
                     }
                 },
                 |e| eprintln!("lecture audio : {e}"),
@@ -301,7 +364,7 @@ impl Player {
                 carry.drain(..whole);
             }
         });
-        Some(AudioOut { child, _stream: stream, ring, hold, stop, rate, ch })
+        Some(AudioOut { child, _stream: stream, ring, hold, stop, rate, ch, start: t, played, latency_us })
     }
 
     fn upload(&mut self, ctx: &egui::Context, buf: &[u8]) {
@@ -361,10 +424,11 @@ impl Player {
         if self.paused {
             return;
         }
+        self.sync_to_audio();
         let pos = self.position();
         let mut latest: Option<Frame> = None;
         while let Some(f) = self.next_frame() {
-            if f.0 <= pos + 0.5 / self.fps {
+            if f.0 <= pos + 0.5 * self.stretch / self.fps {
                 latest = Some(f);
             } else {
                 self.pending = Some(f);

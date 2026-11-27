@@ -13,6 +13,7 @@ mod player;
 mod recorder;
 mod settings;
 mod theme;
+mod titles;
 mod util;
 mod youtube;
 

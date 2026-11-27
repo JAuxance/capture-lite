@@ -6,7 +6,7 @@ use crate::player::Player;
 use crate::recorder::{self, Action, AppEvent, Shared};
 use crate::settings::*;
 use crate::theme::{self, ic, icf, p, Kind};
-use crate::{audio, ffmpeg, paths, util};
+use crate::{audio, ffmpeg, paths, titles, util};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, FontFamily, FontId, Layout, Margin, Rect, RichText, Rounding, Sense,
     Stroke, TextureHandle, TextureId, Ui,
@@ -197,9 +197,27 @@ impl App {
         let end = start + v.duration * 1000.0;
         self.events
             .iter()
-            .filter(|e| e.ts >= start && e.ts <= end)
+            .filter(|e| !titles::is_meta(&e.kind) && e.ts >= start && e.ts <= end)
             .map(|e| (((e.ts - start) / 1000.0).max(0.0), e.clone()))
             .collect()
+    }
+
+    /// Nom affiché : celui choisi à la main, sinon le titre automatique.
+    fn title_of(&self, v: &VideoRow) -> String {
+        let has_custom_name = v.name.as_ref().is_some_and(|n| !n.trim().is_empty());
+        if has_custom_name || !self.settings.auto_titles {
+            return v.display_name();
+        }
+        let (mut champion, mut result) = (None, None);
+        if let (Some(start), Some("League of Legends")) = (v.start_ms, v.game.as_deref()) {
+            let end = start + v.duration * 1000.0;
+            // Un clip peut commencer après l'annonce du champion : on remonte dans la partie.
+            let earliest = start - 2.0 * 3_600_000.0;
+            champion = self.events.iter().rev().find(|e| e.kind == titles::KIND_CHAMPION && e.ts <= end && e.ts >= earliest).map(|e| e.label.as_str());
+            result = self.events.iter().find(|e| e.kind == titles::KIND_RESULT && e.ts >= start && e.ts <= end).map(|e| e.label.as_str());
+        }
+        let events: Vec<GameEvent> = self.video_events(v).into_iter().map(|(_, e)| e).collect();
+        titles::auto_title(util::kind_label(&v.kind), v.kind == "recording", v.game.as_deref(), champion, result, &events, &util::fmt_date_long(v.created_ms))
     }
 
     fn kda(&self, v: &VideoRow) -> Option<(usize, usize, usize)> {
@@ -218,7 +236,7 @@ impl App {
             self.toast("Connecte d'abord ton compte YouTube dans Réglages".into(), true);
             return;
         }
-        self.yt_dialog = Some(YtDialog { uuid: v.uuid.clone(), title: v.display_name(), description: String::new(), privacy: "unlisted" });
+        self.yt_dialog = Some(YtDialog { uuid: v.uuid.clone(), title: self.title_of(v), description: String::new(), privacy: "unlisted" });
     }
 
     fn start_upload(&mut self, d: YtDialog) {
@@ -574,7 +592,7 @@ impl App {
             .filter(|v| self.coll.matches(v))
             .filter(|v| {
                 q.is_empty()
-                    || v.display_name().to_lowercase().contains(&q)
+                    || self.title_of(v).to_lowercase().contains(&q)
                     || v.game.as_deref().unwrap_or("").to_lowercase().contains(&q)
             })
             .cloned()
@@ -734,7 +752,7 @@ impl App {
         painter.text(
             rect.min + vec2(2.0, th + 8.0),
             Align2::LEFT_TOP,
-            util::truncate(&v.display_name(), max_chars),
+            util::truncate(&self.title_of(v), max_chars),
             FontId::new(13.0, theme::bold_family()),
             c.text,
         );
@@ -977,14 +995,18 @@ impl App {
                     r.request_focus();
                     if r.lost_focus() {
                         let name = buf.clone();
-                        let _ = self.db.rename(&v.uuid, &name);
                         self.rename = None;
+                        // Titre laissé tel quel : il reste automatique. Vide : il le redevient.
+                        if name.trim() != self.title_of(&v) {
+                            let _ = self.db.rename(&v.uuid, &name);
+                        }
                         self.reload();
                     }
                 } else {
-                    ui.label(theme::bold(v.display_name(), 17.0));
+                    let title = self.title_of(&v);
+                    ui.label(theme::bold(title.clone(), 17.0));
                     if theme::icon_button(ui, ic::PENCIL_SIMPLE, false, "Renommer").clicked() {
-                        self.rename = Some(v.display_name());
+                        self.rename = Some(title);
                     }
                 }
             });
@@ -1107,10 +1129,19 @@ impl App {
         painter.rect_filled(track, Rounding::same(2.0), base);
         painter.rect_filled(Rect::from_min_size(track.min, vec2(track.width() * frac, 4.0)), Rounding::same(2.0), if overlay { Color32::WHITE } else { c.accent });
         // Marqueurs d'événements de jeu sur la timeline
-        for (t, e) in self.video_events(v) {
-            let x = track.left() + track.width() * (t / dur.max(0.001)).clamp(0.0, 1.0) as f32;
-            painter.circle_filled(pos2(x, track.center().y), 4.0, event_color(&e.kind));
-            painter.circle_stroke(pos2(x, track.center().y), 4.0, Stroke::new(1.0_f32, if overlay { Color32::from_black_alpha(160) } else { c.bg }));
+        let mut evs = self.video_events(v);
+        evs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let event_x = |t: f64| track.left() + track.width() * (t / dur.max(0.001)).clamp(0.0, 1.0) as f32;
+        // Zone de survol un peu plus large que le point, pour le viser facilement.
+        let is_near = |t: f64| resp.hover_pos().is_some_and(|h| (event_x(t) - h.x).abs() <= 7.0);
+        // Les points survolés sont dessinés en dernier, donc au-dessus des autres.
+        for near in [false, true] {
+            for (t, e) in evs.iter().filter(|(t, _)| is_near(*t) == near) {
+                let center = pos2(event_x(*t), track.center().y);
+                let radius = if near { 6.0 } else { 4.0 };
+                painter.circle_filled(center, radius, event_color(&e.kind));
+                painter.circle_stroke(center, radius, Stroke::new(1.0_f32, if overlay { Color32::from_black_alpha(160) } else { c.bg }));
+            }
         }
         let knob = pos2(track.left() + track.width() * frac, track.center().y);
         let active = resp.hovered() || resp.dragged();
@@ -1139,7 +1170,26 @@ impl App {
         }
         if let Some(hp) = resp.hover_pos() {
             let t = ((hp.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64 * dur;
-            resp.on_hover_text_at_pointer(util::fmt_dur(t));
+            let near: Vec<&(f64, GameEvent)> = evs.iter().filter(|(et, _)| (event_x(*et) - hp.x).abs() <= 7.0).collect();
+            resp.on_hover_ui_at_pointer(|ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                if near.is_empty() {
+                    ui.label(util::fmt_dur(t));
+                    return;
+                }
+                ui.spacing_mut().item_spacing.y = 4.0;
+                for (et, e) in near.iter().take(6).map(|ev| (ev.0, &ev.1)) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(RichText::new(event_icon(&e.kind)).font(FontId::new(13.0, theme::fill_family())).color(event_color(&e.kind)));
+                        ui.label(RichText::new(&e.label).size(12.0).color(c.text));
+                        ui.label(RichText::new(util::fmt_dur(et)).monospace().size(11.0).color(c.text2));
+                    });
+                }
+                if near.len() > 6 {
+                    ui.label(RichText::new(format!("+ {} autres", near.len() - 6)).size(11.0).color(c.text2));
+                }
+            });
         }
         ui.label(RichText::new(util::fmt_dur(dur)).monospace().size(12.0).color(if overlay { Color32::from_white_alpha(180) } else { c.text2 }));
 
@@ -1339,6 +1389,12 @@ impl App {
                         }
                     },
                 );
+
+                theme::group(ui, "Bibliothèque", None, width, |g| {
+                    g.row("Nommer les vidéos automatiquement", None, |ui| {
+                        theme::toggle(ui, &mut d.auto_titles);
+                    });
+                });
 
                 theme::group(ui, "Raccourcis", None, width, |g| {
                     let rows: [(&str, usize); 1] = [("Démarrer / arrêter l'enregistrement", 1)];
