@@ -169,6 +169,14 @@ pub fn setup_fonts(ctx: &egui::Context) {
         fonts.font_data.insert("mono".into(), FontData::from_owned(b));
         monof.insert(0, "mono".into());
     }
+    // Secours pour le chinois, le japonais et le coréen (sinon : carrés vides).
+    for (name, files) in [("cjk-zh", &["msyh.ttc", "simsun.ttc"][..]), ("cjk-ko", &["malgun.ttf"][..])] {
+        if let Some(b) = read_font(files) {
+            fonts.font_data.insert(name.into(), FontData::from_owned(b));
+            prop.push(name.into());
+            semi.push(name.into());
+        }
+    }
     let mut fill = vec!["phosphor-fill".to_string()];
     fill.extend(prop.iter().cloned());
     fonts.families.insert(FontFamily::Proportional, prop);

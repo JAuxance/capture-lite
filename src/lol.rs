@@ -27,6 +27,67 @@ fn str_of<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
+/// Nom du champion en anglais. `championName` suit la langue du client (en
+/// chinois, il s'affichait en carrés) ; `rawChampionName` contient l'identifiant
+/// interne, ex. « game_character_displayname_MissFortune ».
+fn champion_name(p: &Value) -> String {
+    let id = str_of(p, "rawChampionName").strip_prefix("game_character_displayname_").unwrap_or("");
+    if id.is_empty() {
+        return str_of(p, "championName").to_string();
+    }
+    pretty_champion(id)
+}
+
+fn pretty_champion(id: &str) -> String {
+    let special = match id {
+        "MonkeyKing" => "Wukong",
+        "KogMaw" => "Kog'Maw",
+        "Kaisa" => "Kai'Sa",
+        "Khazix" => "Kha'Zix",
+        "Chogath" => "Cho'Gath",
+        "Velkoz" => "Vel'Koz",
+        "RekSai" => "Rek'Sai",
+        "KSante" => "K'Sante",
+        "Belveth" => "Bel'Veth",
+        "Nunu" => "Nunu & Willump",
+        "Renata" => "Renata Glasc",
+        "DrMundo" => "Dr. Mundo",
+        "JarvanIV" => "Jarvan IV",
+        "FiddleSticks" => "Fiddlesticks",
+        "Leblanc" => "LeBlanc",
+        _ => "",
+    };
+    if !special.is_empty() {
+        return special.into();
+    }
+    // « MissFortune » → « Miss Fortune »
+    let mut out = String::new();
+    let mut prev_lower = false;
+    for ch in id.chars() {
+        if ch.is_uppercase() && prev_lower {
+            out.push(' ');
+        }
+        prev_lower = ch.is_lowercase();
+        out.push(ch);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn champion_names_are_readable() {
+        let p = |raw: &str, name: &str| serde_json::json!({ "rawChampionName": raw, "championName": name });
+        assert_eq!(champion_name(&p("game_character_displayname_MissFortune", "好运姐")), "Miss Fortune");
+        assert_eq!(champion_name(&p("game_character_displayname_Kalista", "克黎思妲")), "Kalista");
+        assert_eq!(champion_name(&p("game_character_displayname_KogMaw", "")), "Kog'Maw");
+        assert_eq!(champion_name(&p("game_character_displayname_MasterYi", "")), "Master Yi");
+        assert_eq!(champion_name(&p("", "Ezreal")), "Ezreal");
+    }
+}
+
 struct Poller {
     agent: ureq::Agent,
     last_id: i64,
@@ -67,7 +128,7 @@ impl Poller {
                             .map(|k| base_name(str_of(p, k)))
                             .filter(|s| !s.is_empty())
                             .collect();
-                        (names, str_of(p, "championName").to_string())
+                        (names, champion_name(p))
                     })
                     .collect()
             })

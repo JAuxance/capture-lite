@@ -12,6 +12,7 @@ mod paths;
 mod player;
 mod recorder;
 mod settings;
+mod stats_link;
 mod theme;
 mod titles;
 mod util;
