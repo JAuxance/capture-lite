@@ -6,6 +6,7 @@ use crate::player::Player;
 use crate::recorder::{self, Action, AppEvent, Shared};
 use crate::settings::*;
 use crate::theme::{self, ic, icf, p, Kind};
+use crate::stats_link::{self, Site};
 use crate::{audio, ffmpeg, paths, titles, util};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, FontFamily, FontId, Layout, Margin, Rect, RichText, Rounding, Sense,
@@ -94,6 +95,10 @@ pub struct App {
     thumbs: HashMap<String, Option<TextureHandle>>,
     thumb_requested: HashSet<String>,
     toasts: Vec<Toast>,
+    // Lien de stats : texte en cours de saisie, logos des sites (None = absent ou en cours)
+    stats_edit: Option<String>,
+    site_icons: HashMap<String, Option<TextureHandle>>,
+    icon_inbox: Arc<Mutex<Vec<(String, Option<egui::ColorImage>)>>>,
     // Lecteur
     player: Option<Player>,
     player_video: Option<VideoRow>,
@@ -147,6 +152,9 @@ impl App {
             thumbs: HashMap::new(),
             thumb_requested: HashSet::new(),
             toasts: Vec::new(),
+            stats_edit: None,
+            site_icons: HashMap::new(),
+            icon_inbox: Arc::new(Mutex::new(Vec::new())),
             player: None,
             player_video: None,
             scrub: None,
@@ -366,6 +374,177 @@ impl App {
             self.start_upload(d);
         } else if keep {
             self.yt_dialog = Some(d);
+        }
+    }
+
+    // ================================================================ Lien de stats
+
+    /// Logo du site : cache disque, sinon téléchargement en arrière-plan (une seule fois).
+    fn site_icon(&mut self, host: &str) -> Option<TextureId> {
+        let arrived = std::mem::take(&mut *self.icon_inbox.lock().unwrap());
+        for (h, img) in arrived {
+            let tex = img.map(|i| self.ctx.load_texture(format!("site-{h}"), i, egui::TextureOptions::LINEAR));
+            self.site_icons.insert(h, tex);
+        }
+        if let Some(t) = self.site_icons.get(host) {
+            return t.as_ref().map(|t| t.id());
+        }
+        if let Some(img) = stats_link::cached_icon(host) {
+            let tex = self.ctx.load_texture(format!("site-{host}"), color_image(&img), egui::TextureOptions::LINEAR);
+            let id = tex.id();
+            self.site_icons.insert(host.to_string(), Some(tex));
+            return Some(id);
+        }
+        self.site_icons.insert(host.to_string(), None); // téléchargement en cours
+        let (inbox, ctx, h) = (self.icon_inbox.clone(), self.ctx.clone(), host.to_string());
+        std::thread::spawn(move || {
+            let img = stats_link::fetch_icon(&h).map(|i| color_image(&i));
+            inbox.lock().unwrap().push((h, img));
+            ctx.request_repaint();
+        });
+        None
+    }
+
+    fn set_stats_link(&mut self, url: String) {
+        self.settings.stats_link = url.clone();
+        self.draft.stats_link = url.clone();
+        self.shared.lock().unwrap().settings.stats_link = url;
+        if let Err(e) = self.db.save_settings(&self.settings) {
+            self.toast(format!("Impossible d'enregistrer le lien : {e}"), true);
+        }
+    }
+
+    /// Bouton de l'en-tête : logo + nom du site, ouvre le lien. Sans lien : « Lien de stats ».
+    fn stats_button(&mut self, ui: &mut Ui) {
+        let url = self.settings.stats_link.clone();
+        let Some(host) = stats_link::host(&url) else {
+            if theme::button(ui, Kind::Plain, Some(ic::LINK_SIMPLE), "Lien de stats")
+                .on_hover_text("Ajouter ton profil U.GG, OP.GG, DPM.LOL…")
+                .clicked()
+            {
+                self.stats_edit = Some(String::new());
+            }
+            return;
+        };
+        let site = stats_link::site(&host);
+        let icon = self.site_icon(&host);
+        let c = p();
+        let name = ui.painter().layout_no_wrap(site.name.clone(), FontId::proportional(13.0), c.text);
+        let w = 10.0 + 18.0 + 7.0 + name.size().x + 8.0 + 13.0 + 10.0;
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+        let bg = if resp.hovered() { c.control_hi } else { c.control };
+        ui.painter().rect_filled(rect, Rounding::same(7.0), bg);
+        let logo = Rect::from_min_size(pos2(rect.left() + 10.0, rect.center().y - 9.0), vec2(18.0, 18.0));
+        site_logo(ui, logo, &site, icon);
+        let ns = name.size();
+        ui.painter().galley(pos2(logo.right() + 7.0, rect.center().y - ns.y / 2.0), name, c.text);
+        ui.painter().text(pos2(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, ic::ARROW_SQUARE_OUT, FontId::proportional(13.0), c.text2);
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Ouvrir {url}"));
+        if resp.clicked() {
+            util::open_url(&url);
+        }
+        resp.context_menu(|ui| {
+            if ui.button("Modifier le lien").clicked() {
+                self.stats_edit = Some(url.clone());
+                ui.close_menu();
+            }
+            if ui.button("Retirer le lien").clicked() {
+                self.set_stats_link(String::new());
+                ui.close_menu();
+            }
+        });
+        if theme::icon_button(ui, ic::PENCIL_SIMPLE, false, "Modifier le lien").clicked() {
+            self.stats_edit = Some(url);
+        }
+    }
+
+    fn stats_dialog_ui(&mut self, ctx: &egui::Context) {
+        let Some(mut text) = self.stats_edit.take() else { return };
+        let c = p();
+        let had_link = !self.settings.stats_link.is_empty();
+        let (mut keep, mut save, mut remove) = (true, false, false);
+        egui::Area::new(egui::Id::new("stats-veil")).order(egui::Order::Foreground).fixed_pos(pos2(0.0, 0.0)).show(ctx, |ui| {
+            let r = ctx.screen_rect();
+            ui.painter().rect_filled(r, Rounding::ZERO, Color32::from_black_alpha(110));
+            if ui.allocate_rect(r, Sense::click()).clicked() {
+                keep = false;
+            }
+        });
+        let icons = &self.site_icons;
+        egui::Area::new(egui::Id::new("stats-sheet")).order(egui::Order::Tooltip).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+            egui::Frame::none()
+                .fill(if theme::is_dark() { Color32::from_rgb(0x2C, 0x2C, 0x2E) } else { Color32::WHITE })
+                .rounding(Rounding::same(14.0))
+                .stroke(Stroke::new(0.5_f32, c.separator))
+                .shadow(egui::epaint::Shadow { offset: vec2(0.0, 12.0), blur: 40.0, spread: 0.0, color: c.shadow })
+                .inner_margin(Margin::same(20.0))
+                .show(ui, |ui| {
+                    ui.set_width(420.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(ic::LINK_SIMPLE).size(20.0).color(c.accent));
+                        ui.label(theme::bold("Lien de stats", 16.0));
+                    });
+                    ui.add_space(6.0);
+                    ui.label(theme::secondary("Colle le lien de ton profil : U.GG, OP.GG, DPM.LOL, League of Graphs, Mobalytics…", 12.0));
+                    ui.add_space(12.0);
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut text)
+                            .hint_text("https://www.op.gg/summoners/euw/…")
+                            .desired_width(f32::INFINITY)
+                            .margin(vec2(8.0, 6.0)),
+                    );
+                    if !edit.has_focus() && text.is_empty() {
+                        edit.request_focus();
+                    }
+                    let link = stats_link::normalize(&text);
+                    let host = link.as_deref().and_then(stats_link::host);
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| match &host {
+                        Some(h) => {
+                            let site = stats_link::site(h);
+                            let icon = icons.get(h).and_then(|t| t.as_ref().map(|t| t.id()));
+                            let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                            site_logo(ui, r, &site, icon);
+                            ui.label(theme::bold(site.name, 13.0));
+                            ui.label(theme::secondary("détecté", 12.0));
+                        }
+                        None if text.trim().is_empty() => {
+                            ui.label(theme::secondary("Le site est reconnu automatiquement.", 12.0));
+                        }
+                        None => {
+                            ui.label(RichText::new("Ce lien n'est pas valide").size(12.0).color(c.red));
+                        }
+                    });
+                    if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && link.is_some() {
+                        save = true;
+                    }
+                    ui.add_space(16.0);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_enabled_ui(link.is_some(), |ui| {
+                            if theme::button(ui, Kind::Primary, None, "Enregistrer").clicked() {
+                                save = true;
+                            }
+                        });
+                        if theme::button(ui, Kind::Secondary, None, "Annuler").clicked() {
+                            keep = false;
+                        }
+                        if had_link && theme::button(ui, Kind::Destructive, None, "Retirer").clicked() {
+                            remove = true;
+                        }
+                    });
+                });
+        });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            keep = false;
+        }
+        if save {
+            if let Some(url) = stats_link::normalize(&text) {
+                self.set_stats_link(url);
+            }
+        } else if remove {
+            self.set_stats_link(String::new());
+        } else if keep {
+            self.stats_edit = Some(text);
         }
     }
 
@@ -610,6 +789,8 @@ impl App {
         Self::toolbar_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.label(theme::bold(self.coll.title(), 20.0));
+                ui.add_space(6.0);
+                self.stats_button(ui);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some((t, _)) = st.recording {
                         if theme::button(ui, Kind::Destructive, Some(icf::STOP), &util::fmt_dur(t))
@@ -1738,6 +1919,7 @@ impl eframe::App for App {
             }
         });
         self.yt_dialog_ui(ctx);
+        self.stats_dialog_ui(ctx);
         self.toasts_ui(ctx);
         ctx.request_repaint_after(Duration::from_millis(500));
     }
@@ -1750,6 +1932,26 @@ impl eframe::App for App {
 
 #[allow(dead_code)]
 fn _unused(_: FontFamily) {}
+
+fn color_image(img: &image::RgbaImage) -> egui::ColorImage {
+    egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw())
+}
+
+/// Logo du site, ou badge à ses couleurs s'il n'a pas pu être récupéré.
+fn site_logo(ui: &Ui, rect: Rect, site: &Site, icon: Option<TextureId>) {
+    let radius = rect.width() * 0.24;
+    match icon {
+        Some(id) => {
+            egui::Image::new((id, rect.size())).rounding(Rounding::same(radius)).paint_at(ui, rect);
+        }
+        None => {
+            let [r, g, b] = site.color;
+            ui.painter().rect_filled(rect, Rounding::same(radius), Color32::from_rgb(r, g, b));
+            let size = if site.short.chars().count() > 1 { rect.height() * 0.42 } else { rect.height() * 0.58 };
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, &site.short, FontId::new(size, theme::bold_family()), Color32::WHITE);
+        }
+    }
+}
 
 fn event_color(kind: &str) -> Color32 {
     let c = p();

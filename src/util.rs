@@ -92,6 +92,15 @@ pub fn open_external(path: &str) {
     let _ = Command::new("explorer").arg(path).spawn();
 }
 
+/// Ouvre un lien http(s) dans le navigateur par défaut (lien déjà vérifié).
+pub fn open_url(url: &str) {
+    if url.starts_with("https://") || url.starts_with("http://") {
+        let mut c = Command::new("rundll32");
+        c.args(["url.dll,FileProtocolHandler", url]);
+        let _ = c.spawn();
+    }
+}
+
 /// Ouvre l'Explorateur avec le fichier sélectionné.
 pub fn reveal(path: &str) {
     let mut c = Command::new("explorer");
