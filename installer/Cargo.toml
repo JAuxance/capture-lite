@@ -1,6 +1,6 @@
 [package]
 name = "capture-lite-setup"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 description = "Installeur de Capture Lite"
 build = "build.rs"

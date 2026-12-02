@@ -1,0 +1,90 @@
+<#
+.SYNOPSIS
+    Publie une nouvelle version de Capture Lite sur GitHub.
+
+.DESCRIPTION
+    1. Met à jour le numéro de version (app + installeur).
+    2. Lance les tests, compile l'app puis l'installeur (qui embarque l'app et FFmpeg).
+    3. Écrit dist\CaptureLite-Setup.exe et son empreinte SHA-256.
+    4. Commite, crée le tag vX.Y.Z, pousse, puis publie la release avec gh.
+
+    Les installations existantes voient la release via l'API GitHub et la proposent.
+
+.EXAMPLE
+    .\scripts\release.ps1 -Version 1.2.0
+    .\scripts\release.ps1 -Version 1.2.0 -NotesFile notes.md
+    .\scripts\release.ps1 -Version 1.2.0 -SkipPublish   # compile seulement
+#>
+param(
+    [Parameter(Mandatory)] [ValidatePattern('^\d+\.\d+\.\d+$')] [string] $Version,
+    [string] $NotesFile,
+    [switch] $SkipPublish
+)
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+Set-Location $root
+
+function Step($msg) { Write-Host "`n==> $msg" -ForegroundColor Cyan }
+function Run($exe, [string[]] $argv) {
+    & $exe @argv
+    if ($LASTEXITCODE -ne 0) { throw "$exe $($argv -join ' ') a échoué ($LASTEXITCODE)" }
+}
+
+$tag = "v$Version"
+if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = 'C:\t' }  # chemins courts (LNK1104)
+$target = Join-Path $env:CARGO_TARGET_DIR 'release'
+
+if (-not $SkipPublish) {
+    Step 'Vérifications'
+    if (git status --porcelain) { throw 'Le dépôt a des modifications non commitées.' }
+    if ((git branch --show-current) -ne 'main') { throw 'Publie depuis la branche main.' }
+    if (git tag --list $tag) { throw "Le tag $tag existe déjà." }
+    Run gh @('auth', 'status')
+}
+$ffmpeg = Join-Path $root 'installer\payload\ffmpeg.exe'
+if (-not (Test-Path $ffmpeg)) { throw "FFmpeg manquant : copie ffmpeg.exe dans installer\payload\." }
+
+Step "Version $Version"
+foreach ($toml in 'Cargo.toml', 'installer\Cargo.toml') {
+    $text = Get-Content $toml -Raw
+    $text = [regex]::Replace($text, '(?m)^version = "[^"]*"', "version = `"$Version`"", 1)
+    [IO.File]::WriteAllText((Join-Path $root $toml), $text)
+}
+
+Step 'Tests'
+Run cargo @('test', '--release')
+
+Step "Compilation de l'app"
+Run cargo @('build', '--release')
+Copy-Item (Join-Path $target 'capture-lite.exe') (Join-Path $root 'installer\payload\CaptureLite.exe') -Force
+
+Step "Compilation de l'installeur"
+Run cargo @('test', '--release', '--manifest-path', 'installer\Cargo.toml')
+Run cargo @('build', '--release', '--manifest-path', 'installer\Cargo.toml')
+
+Step 'Fichiers de la release'
+$dist = Join-Path $root 'dist'
+New-Item -ItemType Directory -Force $dist | Out-Null
+$setup = Join-Path $dist 'CaptureLite-Setup.exe'
+Copy-Item (Join-Path $target 'CaptureLite-Setup.exe') $setup -Force
+$hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+[IO.File]::WriteAllText("$setup.sha256", "$hash  CaptureLite-Setup.exe`n")
+Write-Host "SHA-256 : $hash"
+
+if ($SkipPublish) {
+    Write-Host "`nCompilé dans $dist (non publié)." -ForegroundColor Green
+    return
+}
+
+Step 'Commit et tag'
+Run git @('add', 'Cargo.toml', 'Cargo.lock', 'installer/Cargo.toml', 'installer/Cargo.lock')
+Run git @('commit', '-m', "Version $Version")
+Run git @('tag', '-a', $tag, '-m', "Capture Lite $Version")
+Run git @('push', 'origin', 'main', $tag)
+
+Step 'Release GitHub'
+$notes = if ($NotesFile) { @('--notes-file', $NotesFile) } else { @('--generate-notes') }
+Run gh (@('release', 'create', $tag, $setup, "$setup.sha256", '--title', "Capture Lite $Version") + $notes)
+
+Write-Host "`nVersion $Version publiée." -ForegroundColor Green

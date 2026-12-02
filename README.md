@@ -1,57 +1,173 @@
+<div align="center">
+
 # Capture Lite
 
-Une version minimaliste d'Insights Capture en Rust, avec une interface façon macOS.
+**Enregistreur de parties léger pour Windows, écrit en Rust.**
 
-## Ce que fait l'app
+Enregistrement automatique des parties, capture 100 % GPU, bibliothèque de vidéos, clips et moments forts League of Legends.
 
-| Fonction | Détail |
+[![Dernière version](https://img.shields.io/github/v/release/JAuxance/capture-lite?label=version)](https://github.com/JAuxance/capture-lite/releases/latest)
+[![Licence MIT](https://img.shields.io/badge/licence-MIT-blue)](LICENSE)
+![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6)
+![Rust](https://img.shields.io/badge/Rust-2021-DEA584)
+
+[Télécharger](https://github.com/JAuxance/capture-lite/releases/latest) · [Fonctionnalités](#fonctionnalités) · [Compiler](#compiler-depuis-les-sources) · [Architecture](#architecture)
+
+</div>
+
+---
+
+## Fonctionnalités
+
+| | |
 | --- | --- |
-| Replay buffer | Capture l'écran en continu et garde les N dernières secondes (30 s par défaut) |
-| Sauvegarder le replay | **F8** (raccourci global, fonctionne en jeu) |
-| Enregistrement complet | **F9** pour démarrer ou arrêter (en parallèle du buffer, une seule capture) |
-| Buffer on/off | **F10** |
-| Bibliothèque | Filtres, recherche, favoris, renommage, corbeille, suppression définitive |
-| Clips | Découpe début/fin sans ré-encodage |
-| Paramètres | Qualité (Basse 720p30, Standard 720p60, Haute 1080p60, Personnalisée), encodeur, écran, audio, raccourcis, dossier |
+| **Enregistrement automatique** | Démarre au lancement d'une partie et s'arrête à la fin : League of Legends, VALORANT, Counter-Strike 2, Fortnite, Rocket League, Apex Legends (au choix dans les réglages). |
+| **Enregistrement manuel** | **F9** (raccourci global, fonctionne en jeu) pour démarrer ou arrêter. |
+| **Capture 100 % GPU** | Avec une carte NVIDIA, les images de l'écran vont directement de la Desktop Duplication à NVENC, sans passer par le processeur. |
+| **Résistant à l'alt-tab** | Quand Windows retire l'accès à l'écran (jeu en plein écran exclusif, écran de chargement, UAC), la capture repart en une seconde dans la même vidéo. |
+| **Son** | Son du système (loopback WASAPI) et micro, avec choix des périphériques, volumes et réduction de bruit, mixés dans la vidéo. |
+| **Moments forts LoL** | Kills, morts, assists, multikills, dragons, barons… lus en direct via l'API locale du jeu, affichés sur la timeline et en K/D/A sur les miniatures. |
+| **Titres automatiques** | Champion, K/D/A, meilleur multikill et résultat de la partie. |
+| **Bibliothèque** | Filtres par type et par jeu, recherche, favoris, renommage, corbeille. |
+| **Lecteur intégré** | Lecture avec son, plein écran, raccourcis clavier, saut vers chaque moment fort. |
+| **Clips** | Découpe début/fin sans ré-encodage. |
+| **Publication YouTube** | Envoi en arrière-plan depuis le lecteur, avec titre, description et visibilité. |
+| **Ménage automatique** | Limite d'espace, âge maximum, vidage de la corbeille. Les favoris ne sont jamais supprimés. |
+| **Mises à jour** | Recherche automatique des nouvelles versions et installation en un clic. |
 
-## Comment ça marche
+## Installation
 
-- Un seul processus **FFmpeg** capture l'écran (Desktop Duplication `ddagrab`, ou GDI) et écrit des segments MPEG-TS de 2 s avec une image clé par seconde.
-- Pour un replay, l'app assemble les derniers segments avec `-c copy` (instantané, sans ré-encodage). Pour un enregistrement, elle assemble tous les segments depuis le démarrage.
-- L'encodeur est choisi automatiquement : NVENC, puis AMF, puis Quick Sync, puis x264. Chaque encodeur est testé réellement avant d'être retenu.
-- Les données sont dans une base SQLite (`%APPDATA%\CaptureLite\db.sqlite3`), sur un sous-ensemble du schéma d'origine : `video`, `video_favorited_at`, `video_recycled_at`, `video_clip`, `setting`.
-- FFmpeg est rattaché à un Job Object Windows : il s'arrête avec l'app, même en cas de plantage.
+1. Télécharge `CaptureLite-Setup.exe` depuis la [dernière release](https://github.com/JAuxance/capture-lite/releases/latest).
+2. Lance-le : l'installation se fait pour l'utilisateur courant, sans droits administrateur, dans `%LOCALAPPDATA%\Programs\Capture Lite`.
 
-FFmpeg est cherché dans cet ordre : chemin indiqué dans les paramètres, à côté de l'exe, dans le `PATH`, puis la copie fournie avec Insights Capture.
+FFmpeg est fourni avec l'installeur. Le binaire n'est pas signé : Windows SmartScreen peut demander une confirmation au premier lancement (« Informations complémentaires » puis « Exécuter quand même »).
 
-## Compiler
+**Configuration requise :** Windows 10 ou 11 64 bits. Un GPU NVIDIA (NVENC), AMD (AMF) ou Intel (Quick Sync) est recommandé. Sans GPU compatible, l'encodage se fait au processeur (x264).
+
+## Utilisation
+
+| Action | Comment |
+| --- | --- |
+| Démarrer / arrêter un enregistrement | **F9** (modifiable dans Réglages › Raccourcis) |
+| Enregistrer une partie | Automatique dès que le jeu est détecté |
+| Lecture / pause | Espace |
+| Avancer / reculer de 5 s | → / ← |
+| Plein écran | F ou double-clic |
+| Créer un clip | Bouton ciseaux dans le lecteur, puis bornes jaunes sur la timeline |
+
+Les vidéos sont enregistrées par défaut dans `Vidéos\Capture Lite`.
+
+### Qualité
+
+| Préréglage | Capture via le processeur | Capture 100 % GPU (NVIDIA) |
+| --- | --- | --- |
+| Basse | 720p · 30 i/s · 5,3 Mb/s | Résolution de l'écran, débit ajusté |
+| Standard | 720p · 60 i/s · 8 Mb/s | Résolution de l'écran, débit ajusté |
+| Haute | 1080p · 60 i/s · 15 Mb/s | Résolution de l'écran, débit ajusté |
+| Personnalisée | Hauteur, i/s et débit au choix | Débit ajusté à partir du réglage |
+
+En capture GPU, la vidéo garde la résolution native de l'écran (le redimensionnement sur GPU n'est pas disponible avec FFmpeg). Le débit est augmenté en proportion pour une qualité comparable (environ 19 Mb/s en 1440p pour le préréglage Standard). Le réglage exact est affiché sous la section Vidéo.
+
+### Publication YouTube (facultatif)
+
+L'envoi utilise ton propre projet Google, aucune clé n'est fournie avec l'app.
+
+1. Sur [console.cloud.google.com](https://console.cloud.google.com), crée un projet et active **YouTube Data API v3**.
+2. Dans « Écran de consentement OAuth », choisis le type Externe et ajoute ton adresse dans **Utilisateurs test**.
+3. Dans « Identifiants », crée un **ID client OAuth** de type **Application de bureau**.
+4. Colle l'ID client et le code secret dans Réglages › YouTube, puis « Se connecter ».
+
+Tant que le projet Google n'est pas vérifié, YouTube peut forcer les vidéos envoyées en privé, et le quota gratuit permet environ six envois par jour.
+
+## Architecture
+
+```
+src/
+├── main.rs        démarrage, tâches de fond (surveillance, détection des jeux, ménage)
+├── app.rs         interface egui : bibliothèque, lecteur, réglages
+├── recorder.rs    moteur de capture : processus FFmpeg, segments, enregistrements, relances
+├── ffmpeg.rs      détection de FFmpeg et des encodeurs, assemblage, découpe, miniatures
+├── audio.rs       capture WASAPI (cpal) vers des tubes nommés lus par FFmpeg
+├── games.rs       détection des jeux par nom de processus
+├── lol.rs         événements de partie (Live Client Data API, 127.0.0.1:2999)
+├── titles.rs      titres automatiques
+├── player.rs      lecteur vidéo intégré
+├── db.rs          base SQLite (vidéos, favoris, corbeille, clips, réglages)
+├── updater.rs     mises à jour via les GitHub Releases
+└── youtube.rs     OAuth et envoi YouTube
+installer/         installeur / désinstalleur autonome (app + FFmpeg compressés dedans)
+scripts/           script de publication d'une version
+```
+
+**Capture.** Un seul processus FFmpeg capture l'écran (Desktop Duplication `ddagrab`, ou GDI) et le son, et écrit des segments MPEG-TS de 2 s avec une image clé par seconde. Un enregistrement assemble ensuite ses segments bout à bout avec `-c copy`, sans ré-encodage : la sauvegarde est quasi instantanée.
+
+**Perte de l'écran.** `ddagrab` s'arrête quand Windows retire l'accès à l'écran (`DXGI_ERROR_ACCESS_LOST`). Le journal de FFmpeg est surveillé : la capture est relancée aussitôt en continuant la numérotation des segments, et l'enregistrement en cours couvre les deux processus.
+
+**Encodeur.** Choix automatique dans l'ordre NVENC, AMF, Quick Sync, puis x264. Chaque encodeur est réellement testé avant d'être retenu.
+
+**Robustesse.** FFmpeg est rattaché à un Job Object Windows : il s'arrête avec l'app, même en cas de plantage. Un enregistrement en cours est finalisé à la fermeture.
+
+**Données.** Réglages et bibliothèque dans `%APPDATA%\CaptureLite\db.sqlite3`. Segments temporaires et journal de capture (`capture.log`) dans `%LOCALAPPDATA%\CaptureLite`.
+
+## Mises à jour
+
+Au démarrage puis toutes les 6 heures (désactivable dans Réglages › Mises à jour), l'app consulte la dernière release de ce dépôt. Quand une version plus récente existe et que tu cliques sur « Installer » :
+
+1. l'installeur est téléchargé depuis la release et son empreinte SHA-256 est comparée au fichier `CaptureLite-Setup.exe.sha256` publié avec elle ;
+2. l'app attend la fin d'un éventuel enregistrement, le finalise, lance l'installeur en mode `--update` et se ferme ;
+3. l'installeur remplace les fichiers sans fenêtre et relance Capture Lite.
+
+Seuls les fichiers servis par les releases de ce dépôt sont acceptés.
+
+## Compiler depuis les sources
+
+Prérequis : [Rust](https://rustup.rs) (toolchain MSVC) et les Build Tools de Visual Studio.
 
 ```powershell
+git clone https://github.com/JAuxance/capture-lite.git
+cd capture-lite
+cargo build --release
+cargo test --release
+```
+
+L'app cherche FFmpeg dans cet ordre : chemin indiqué dans les réglages, à côté de l'exécutable, puis dans le `PATH`. La build [essentials de gyan.dev](https://www.gyan.dev/ffmpeg/builds/) convient.
+
+Si l'édition de liens échoue avec `LNK1104` parce que le chemin est trop long, définis un dossier cible plus court : `$env:CARGO_TARGET_DIR = "C:\t"`.
+
+### Installeur
+
+L'installeur embarque `CaptureLite.exe`, `ffmpeg.exe` et `LICENCES.txt` depuis `installer/payload/` (les `.exe` ne sont pas versionnés) :
+
+```powershell
+copy C:\t\release\capture-lite.exe installer\payload\CaptureLite.exe
+copy <chemin>\ffmpeg.exe installer\payload\ffmpeg.exe
+cd installer
 cargo build --release
 ```
 
-Si l'édition de liens échoue avec `LNK1104` parce que le chemin est trop long, définis un dossier cible plus court avant de compiler, par exemple `$env:CARGO_TARGET_DIR="C:\t"`.
+Options : `--silent` (installation sans fenêtre), `--update` (mise à jour lancée par l'app), `--uninstall`.
 
-## Hors périmètre (volontairement)
+### Publier une version
 
-Shards/bounties, overlays en jeu, événements de jeu (Overwolf), upload et YouTube, comptes, pubs, fusion de vidéos.
+```powershell
+.\scripts\release.ps1 -Version 1.2.0
+```
 
-## v2 — nouveautés
+Le script met à jour les numéros de version, lance les tests, compile l'app et l'installeur, calcule l'empreinte SHA-256, commite, crée le tag et publie la release GitHub avec [`gh`](https://cli.github.com). Les installations existantes la proposent ensuite d'elles-mêmes.
 
-- **Interface façon macOS** (barre latérale, grille par jour, réglages en listes groupées, thème clair/sombre/auto).
-- **Lecteur intégré** : lecture avec son, barre de progression, volume, plein écran (F / double-clic), Espace, ←/→ ±5 s, découpe de clip (barre jaune).
-- **Audio** : son du système (loopback WASAPI) + micro, choix des périphériques et volumes, mixés dans la vidéo.
-- **Enregistrement automatique des parties** : démarre quand `League of Legends.exe` se lance (écran de chargement), s'arrête à la fin. Autres jeux activables dans Réglages.
-- **Moments forts LoL** : pendant la partie, l'app lit la Live Client Data API locale (`https://127.0.0.1:2999`) et enregistre kills, morts, assists, multikills, dragons, barons… Ils apparaissent en points de couleur sur la timeline, en pastilles cliquables sous la vidéo (saut 3 s avant), et en K/D/A sur les miniatures. Fonctionne pour les replays, enregistrements et clips.
-- **Suppression automatique** : limite d'espace (les plus anciennes d'abord), âge maximum, vidage de la corbeille. Les favoris ne sont jamais supprimés.
-- **Publication YouTube** : bouton YouTube dans le lecteur (titre, description, visibilité). Envoi en arrière-plan, lien copié à la fin.
+## Confidentialité
 
-### Configurer YouTube (une seule fois)
+Capture Lite ne collecte rien. Les seules connexions réseau sont :
 
-1. https://console.cloud.google.com → créer un projet.
-2. « API et services » → Bibliothèque → activer **YouTube Data API v3**.
-3. « Écran de consentement OAuth » → type Externe, ajouter ton adresse Google dans **Utilisateurs test**.
-4. « Identifiants » → Créer → **ID client OAuth** → type **Application de bureau**.
-5. Coller l'ID client et le code secret dans Réglages › YouTube, puis « Se connecter ».
+- l'API locale de League of Legends (`127.0.0.1`), pendant une partie ;
+- l'API GitHub, pour les mises à jour (désactivable) ;
+- Google / YouTube, uniquement si tu connectes un compte ;
+- le site de stats choisi, pour afficher son logo.
 
-Tant que le projet Google n'est pas vérifié, les vidéos envoyées via l'API peuvent être forcées en privé par YouTube (limitation de Google), et le quota gratuit permet ~6 envois par jour.
+## Licence
+
+Code source sous licence [MIT](LICENSE).
+
+L'installeur distribue [FFmpeg](https://ffmpeg.org) (build essentials de gyan.dev) sous licence GNU GPL v3, comme programme séparé et non modifié. Voir [`installer/payload/LICENCES.txt`](installer/payload/LICENCES.txt).
+
+League of Legends est une marque de Riot Games, Inc. Ce projet n'est affilié ni à Riot Games ni aux éditeurs des autres jeux cités.

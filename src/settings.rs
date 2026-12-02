@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// Presets repris de la politique de qualité d'origine (docs/recording-quality-policy.md).
+/// Préréglages de qualité vidéo.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum QualityPreset {
     Low,
@@ -111,6 +111,8 @@ pub struct Settings {
     pub yt_refresh_token: String,
     pub yt_channel: String,
     pub launch_at_startup: bool,
+    /// Recherche automatique des mises à jour (GitHub Releases).
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -155,6 +157,7 @@ impl Default for Settings {
             yt_refresh_token: String::new(),
             yt_channel: String::new(),
             launch_at_startup: true,
+            auto_update: true,
         }
     }
 }
@@ -181,8 +184,8 @@ impl Settings {
     }
 
     /// Estimation Go/heure (décimal) : vidéo + piste audio 192 kbps.
-    pub fn estimate_gb_per_hour(&self) -> f64 {
-        let (_, _, kbps) = self.preset.params(self);
+    /// Même estimation pour un débit vidéo donné (débit ajusté en capture GPU).
+    pub fn estimate_gb_per_hour_at(&self, kbps: u32) -> f64 {
         let audio = if self.has_audio() { 192 } else { 0 };
         (kbps + audio) as f64 * 1000.0 / 8.0 * 3600.0 / 1e9
     }
