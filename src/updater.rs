@@ -90,6 +90,10 @@ fn trusted(url: &str) -> bool {
 
 /// Dernière release publiée, si elle est plus récente que l'app.
 pub fn check() -> Result<Option<Release>, String> {
+    check_against(VERSION)
+}
+
+fn check_against(current: &str) -> Result<Option<Release>, String> {
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let resp = agent(Duration::from_secs(15))?
         .get(&url)
@@ -102,7 +106,7 @@ pub fn check() -> Result<Option<Release>, String> {
         })?;
     let json: serde_json::Value = resp.into_json().map_err(|e| format!("Réponse de GitHub illisible : {e}"))?;
     let tag = json["tag_name"].as_str().ok_or("Release sans numéro de version")?;
-    if json["draft"].as_bool() == Some(true) || json["prerelease"].as_bool() == Some(true) || !is_newer(tag, VERSION) {
+    if json["draft"].as_bool() == Some(true) || json["prerelease"].as_bool() == Some(true) || !is_newer(tag, current) {
         return Ok(None);
     }
     let asset = |name: &str| -> Option<String> {
@@ -278,6 +282,16 @@ mod tests {
         assert_eq!(parse_sha(&h.to_uppercase()), Some(h));
         assert_eq!(parse_sha("pas une empreinte"), None);
         assert_eq!(parse_sha(""), None);
+    }
+
+    /// Contre la vraie release : `cargo test --release -- --ignored`.
+    #[test]
+    #[ignore]
+    fn finds_and_downloads_latest_release() {
+        let rel = check_against("0.0.0").expect("GitHub").expect("une release publiée");
+        let path = download(&rel, |_| {}).expect("téléchargement vérifié");
+        assert!(std::fs::metadata(&path).unwrap().len() > 1_000_000);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Publie une nouvelle version de Capture Lite sur GitHub.
 
@@ -47,9 +47,11 @@ if (-not (Test-Path $ffmpeg)) { throw "FFmpeg manquant : copie ffmpeg.exe dans i
 
 Step "Version $Version"
 foreach ($toml in 'Cargo.toml', 'installer\Cargo.toml') {
-    $text = Get-Content $toml -Raw
-    $text = [regex]::Replace($text, '(?m)^version = "[^"]*"', "version = `"$Version`"", 1)
-    [IO.File]::WriteAllText((Join-Path $root $toml), $text)
+    $path = Join-Path $root $toml
+    $utf8 = New-Object System.Text.UTF8Encoding $false  # sans BOM, comme cargo
+    $text = [IO.File]::ReadAllText($path, $utf8)
+    $text = ([regex]'(?m)^version = "[^"]*"').Replace($text, "version = `"$Version`"", 1)
+    [IO.File]::WriteAllText($path, $text, $utf8)
 }
 
 Step 'Tests'
@@ -69,7 +71,7 @@ New-Item -ItemType Directory -Force $dist | Out-Null
 $setup = Join-Path $dist 'CaptureLite-Setup.exe'
 Copy-Item (Join-Path $target 'CaptureLite-Setup.exe') $setup -Force
 $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
-[IO.File]::WriteAllText("$setup.sha256", "$hash  CaptureLite-Setup.exe`n")
+[IO.File]::WriteAllText("$setup.sha256", "$hash  CaptureLite-Setup.exe`n", (New-Object System.Text.UTF8Encoding $false))
 Write-Host "SHA-256 : $hash"
 
 if ($SkipPublish) {
@@ -79,7 +81,8 @@ if ($SkipPublish) {
 
 Step 'Commit et tag'
 Run git @('add', 'Cargo.toml', 'Cargo.lock', 'installer/Cargo.toml', 'installer/Cargo.lock')
-Run git @('commit', '-m', "Version $Version")
+git diff --cached --quiet
+if ($LASTEXITCODE -ne 0) { Run git @('commit', '-m', "Version $Version") }  # rien si déjà à ce numéro
 Run git @('tag', '-a', $tag, '-m', "Capture Lite $Version")
 Run git @('push', 'origin', 'main', $tag)
 
