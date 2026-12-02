@@ -14,11 +14,26 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::Sender;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 pub const SEG_SECS: u64 = 2;
+
+/// Sans nouveau segment pendant ce délai, l'image est figée : un segment ne se
+/// coupe que sur une image clé (une par seconde), donc si la vidéo s'arrête
+/// sans message reconnu, seul le son continue et le segment grossit sans fin.
+/// Filet de sécurité : la perte d'accès à l'écran est d'habitude repérée tout
+/// de suite dans le journal de FFmpeg (voir `VIDEO_LOST_MARKERS`).
+const STALL_AFTER: Duration = Duration::from_secs(8);
+/// Messages de FFmpeg qui signalent que la vidéo s'est arrêtée. `887a0026`
+/// est DXGI_ERROR_ACCESS_LOST : Windows retire l'accès à l'écran quand un jeu
+/// en plein écran exclusif change de mode (alt-tab, écran de chargement, UAC…).
+/// `ddagrab` ne sait pas reprendre seul : il faut relancer FFmpeg.
+const VIDEO_LOST_MARKERS: [&str; 2] = ["AcquireNextFrame failed", "Error during demuxing"];
+/// Relances rapprochées au-delà desquelles on prévient l'utilisateur.
+const RESTART_STORM: usize = 6;
 
 pub type Shared = Arc<Mutex<Recorder>>;
 
@@ -75,6 +90,14 @@ pub struct Recorder {
     stdin: Option<ChildStdin>,
     log: Arc<Mutex<VecDeque<String>>>,
     tx: Sender<AppEvent>,
+    /// Dernier segment vu et moment où il est apparu (détection d'image figée).
+    seg_progress: Option<(Option<u64>, Instant)>,
+    /// Relances récentes après une image figée.
+    stall_restarts: VecDeque<Instant>,
+    /// Levé par le lecteur du journal de FFmpeg quand la vidéo s'arrête.
+    video_lost: Arc<AtomicBool>,
+    /// Dernier avertissement « relances en boucle » (une fois par 5 min).
+    storm_warned: Option<Instant>,
 }
 
 impl Recorder {
@@ -94,6 +117,10 @@ impl Recorder {
             stdin: None,
             log: Arc::new(Mutex::new(VecDeque::new())),
             tx,
+            seg_progress: None,
+            stall_restarts: VecDeque::new(),
+            video_lost: Arc::new(AtomicBool::new(false)),
+            storm_warned: None,
         }))
     }
 
@@ -128,6 +155,7 @@ impl Recorder {
         self.buffer_started = None;
         self.encoder_in_use = None;
         self.audio_labels.clear();
+        self.seg_progress = None;
         for a in self.audio.drain(..) {
             a.stop();
         }
@@ -244,15 +272,46 @@ fn segments_since(start: u64) -> Vec<PathBuf> {
     list_segments(&paths::get().segments).into_iter().filter(|(i, _)| *i >= start).map(|(_, p)| p).collect()
 }
 
-fn build_args(s: &Settings, enc: &str, seg_dir: &Path, audio: &[AudioSource]) -> Vec<String> {
+/// Réglages vidéo réellement appliqués.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VideoParams {
+    pub height: u32,
+    pub fps: u32,
+    pub kbps: u32,
+    /// Chemin 100 % GPU (résolution native), voir `ffmpeg::gpu_direct`.
+    pub gpu: bool,
+}
+
+/// En capture GPU la vidéo garde la hauteur de l'écran : le débit du preset
+/// est augmenté pour une qualité comparable (∝ hauteur^1,25, plafonné).
+pub fn video_params(s: &Settings, enc: &str, screen: Option<(u32, u32)>) -> VideoParams {
     let (h, fps, kbps) = s.preset.params(s);
+    match screen {
+        Some((_, native)) if ffmpeg::gpu_direct(s.capture == CaptureMethod::Dda, enc) => {
+            let ratio = (native as f64 / h as f64).max(1.0).powf(1.25);
+            let kbps = ((kbps as f64 * ratio / 100.0).round() * 100.0).min(60_000.0) as u32;
+            VideoParams { height: native, fps, kbps: kbps.max(1000), gpu: true }
+        }
+        _ => VideoParams { height: h, fps, kbps, gpu: false },
+    }
+}
+
+fn build_args(s: &Settings, enc: &str, v: VideoParams, seg_dir: &Path, audio: &[AudioSource], first_seg: u64) -> Vec<String> {
+    let VideoParams { height: h, fps, kbps, gpu } = v;
     let pix = ffmpeg::pix_fmt(enc);
     let mut a: Vec<String> = ["-hide_banner", "-loglevel", "warning", "-y"].map(String::from).to_vec();
     let vf = match s.capture {
         CaptureMethod::Dda => {
             a.extend(["-f".into(), "lavfi".into(), "-i".into()]);
             a.push(format!("ddagrab=output_idx={}:framerate={fps}:draw_mouse=1", s.monitor));
-            format!("hwdownload,format=bgra,scale=-2:{h}:flags=bicubic,format={pix}")
+            if gpu {
+                // NVENC convertit lui-même le RGB en YUV (plage limitée) : sans ces
+                // étiquettes, le fichier se dit « plage complète » et l'image sort
+                // délavée dans les lecteurs.
+                "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=iec61966-2-1".into()
+            } else {
+                format!("hwdownload,format=bgra,scale=-2:{h}:flags=bicubic,format={pix}")
+            }
         }
         CaptureMethod::Gdi => {
             a.extend(["-f", "gdigrab", "-framerate"].map(String::from));
@@ -302,11 +361,50 @@ fn build_args(s: &Settings, enc: &str, seg_dir: &Path, audio: &[AudioSource]) ->
         ]
         .map(String::from),
     );
+    // Après une relance, la numérotation continue : les segments d'avant restent
+    // utilisables et l'enregistrement en cours ne voit pas de coupure. Les
+    // timestamps repartent de zéro, ce que `ffmpeg::concat` recolle (le démuxeur
+    // MPEG-TS corrige lui-même les discontinuités).
+    a.extend(["-segment_start_number".to_string(), first_seg.to_string()]);
     a.push(seg_dir.join("seg_%06d.ts").to_string_lossy().into_owned());
     a
 }
 
+/// Journal FFmpeg sur disque, remis à zéro quand il dépasse 1 Mo.
+fn open_capture_log(enc: &str, s: &Settings, v: VideoParams) -> Option<std::fs::File> {
+    let path = &paths::get().capture_log;
+    let big = std::fs::metadata(path).map(|m| m.len() > 1_000_000).unwrap_or(false);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true);
+    if big { opts.write(true).truncate(true) } else { opts.append(true) };
+    let mut f = opts.open(path).ok()?;
+    let VideoParams { height: h, fps, kbps, gpu } = v;
+    let _ = writeln!(
+        f,
+        "--- {} capture {:?}{} {h}p {fps} i/s {kbps} kbps, encodeur {enc}",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+        s.capture,
+        if gpu { " GPU" } else { "" }
+    );
+    Some(f)
+}
+
+fn log_line(sh: &Shared, msg: &str) {
+    let log = sh.lock().unwrap().log.clone();
+    log.lock().unwrap().push_back(msg.to_string());
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&paths::get().capture_log) {
+        let _ = writeln!(f, "{} [Capture Lite] {msg}", chrono::Local::now().format("%H:%M:%S"));
+    }
+}
+
 pub fn start_buffer(sh: &Shared) -> Result<(), String> {
+    start_capture(sh, false)
+}
+
+/// `resume` : relance après une perte de l'image. Les segments existants sont
+/// gardés et la numérotation continue, pour qu'un enregistrement ou un replay
+/// en cours couvre la relance sans être coupé.
+fn start_capture(sh: &Shared, resume: bool) -> Result<(), String> {
     let (settings, ff) = {
         let r = sh.lock().unwrap();
         if r.child.is_some() {
@@ -317,6 +415,12 @@ pub fn start_buffer(sh: &Shared) -> Result<(), String> {
     let ff = ff.ok_or("FFmpeg introuvable. Indique son chemin dans Réglages › Avancé.")?;
     // Détection potentiellement lente : hors verrou.
     let enc = ffmpeg::resolve_encoder(&ff, &settings.encoder);
+    let screen = if ffmpeg::gpu_direct(settings.capture == CaptureMethod::Dda, &enc) {
+        ffmpeg::screen_size(&ff, settings.monitor)
+    } else {
+        None
+    };
+    let video = video_params(&settings, &enc, screen);
 
     // Sources audio (créent les tubes que FFmpeg va ouvrir).
     let mut sources = Vec::new();
@@ -350,21 +454,39 @@ pub fn start_buffer(sh: &Shared) -> Result<(), String> {
         return Ok(());
     }
     let seg_dir = paths::get().segments.clone();
-    for (_, p) in list_segments(&seg_dir) {
-        let _ = std::fs::remove_file(p);
-    }
+    let existing = list_segments(&seg_dir);
+    let first_seg = match existing.last() {
+        Some(&(last, _)) if resume => last + 1,
+        _ => {
+            for (_, p) in existing {
+                let _ = std::fs::remove_file(p);
+            }
+            0
+        }
+    };
     let mut cmd = ffmpeg::command(&ff);
-    cmd.args(build_args(&settings, &enc, &seg_dir, &sources))
+    cmd.args(build_args(&settings, &enc, video, &seg_dir, &sources, first_seg))
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn().map_err(|e| format!("Impossible de lancer FFmpeg : {e}"))?;
     ffmpeg::bind_to_app_lifetime(&child);
     r.log.lock().unwrap().clear();
+    // Drapeau propre à ce processus : le lecteur d'un FFmpeg arrêté ne doit pas
+    // déclencher la relance du suivant.
+    let lost = Arc::new(AtomicBool::new(false));
+    r.video_lost = lost.clone();
     if let Some(stderr) = child.stderr.take() {
         let log = r.log.clone();
+        let mut file = open_capture_log(&enc, &settings, video);
         thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if let Some(f) = file.as_mut() {
+                    let _ = writeln!(f, "{} {line}", chrono::Local::now().format("%H:%M:%S"));
+                }
+                if VIDEO_LOST_MARKERS.iter().any(|m| line.contains(m)) {
+                    lost.store(true, Ordering::Relaxed);
+                }
                 let mut l = log.lock().unwrap();
                 l.push_back(line);
                 if l.len() > 50 {
@@ -382,6 +504,27 @@ pub fn start_buffer(sh: &Shared) -> Result<(), String> {
     Ok(())
 }
 
+/// Demande à FFmpeg de finir proprement (« q »), puis le tue au bout de 5 s.
+fn quit_ffmpeg(child: Option<Child>, stdin: Option<ChildStdin>) {
+    let Some(mut child) = child else { return };
+    if let Some(mut s) = stdin {
+        let _ = s.write_all(b"q");
+        let _ = s.flush();
+    }
+    let t = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if t.elapsed() < Duration::from_secs(5) => thread::sleep(Duration::from_millis(100)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+}
+
 /// Arrête la capture. Un enregistrement en cours est finalisé (le handle
 /// retourné permet d'attendre sa fin, utile à la fermeture).
 pub fn stop_buffer(sh: &Shared) -> Option<JoinHandle<()>> {
@@ -389,24 +532,7 @@ pub fn stop_buffer(sh: &Shared) -> Option<JoinHandle<()>> {
         let mut r = sh.lock().unwrap();
         (r.child.take(), r.stdin.take(), r.recording.take())
     };
-    if let Some(mut child) = child {
-        if let Some(mut s) = stdin {
-            let _ = s.write_all(b"q");
-            let _ = s.flush();
-        }
-        let t = Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break,
-                Ok(None) if t.elapsed() < Duration::from_secs(5) => thread::sleep(Duration::from_millis(100)),
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break;
-                }
-            }
-        }
-    }
+    quit_ffmpeg(child, stdin);
     let mut r = sh.lock().unwrap();
     // Le job doit connaître la présence d'audio avant qu'on libère les sources.
     let handle = session.and_then(|sess| match r.start_job(segments_since(sess.start_idx), "recording", sess.created_ms, sess.game) {
@@ -525,7 +651,25 @@ pub fn housekeeping(sh: &Shared) {
         return;
     }
     let segs = list_segments(&paths::get().segments);
-    if let Some(&(newest, _)) = segs.last() {
+    let newest = segs.last().map(|s| s.0);
+    let stalled = match r.seg_progress {
+        Some((seen, since)) if seen == newest => since.elapsed() > STALL_AFTER,
+        _ => {
+            r.seg_progress = Some((newest, Instant::now()));
+            false
+        }
+    };
+    // `swap` : une seule relance par perte signalée.
+    let lost = r.video_lost.swap(false, Ordering::Relaxed);
+    if lost || stalled {
+        r.seg_progress = Some((newest, Instant::now())); // une seule relance à la fois
+        drop(guard);
+        let sh = sh.clone();
+        let why = if lost { "accès à l'écran perdu" } else { "image figée" };
+        thread::spawn(move || recover_capture(&sh, why));
+        return;
+    }
+    if let Some(newest) = newest {
         let keep = (r.settings.replay_secs as u64).div_ceil(SEG_SECS) + 3;
         let mut min_keep = newest.saturating_sub(keep);
         if let Some(sess) = &r.recording {
@@ -536,6 +680,54 @@ pub fn housekeeping(sh: &Shared) {
                 let _ = std::fs::remove_file(p);
             }
         }
+    }
+}
+
+/// La vidéo s'est arrêtée alors que FFmpeg tourne (accès à l'écran perdu,
+/// typiquement un alt-tab hors d'un jeu en plein écran) : on relance FFmpeg en
+/// continuant la numérotation des segments. L'enregistrement en cours n'est ni
+/// finalisé ni coupé : il couvre les deux processus, avec un trou d'une seconde
+/// environ pendant la relance.
+fn recover_capture(sh: &Shared, why: &str) {
+    let (child, stdin, had_recording, storm) = {
+        let mut r = sh.lock().unwrap();
+        let now = Instant::now();
+        r.stall_restarts.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+        r.stall_restarts.push_back(now);
+        let storm = r.stall_restarts.len() >= RESTART_STORM
+            && r.storm_warned.is_none_or(|t| t.elapsed() > Duration::from_secs(300));
+        if storm {
+            r.storm_warned = Some(now);
+        }
+        (r.child.take(), r.stdin.take(), r.recording.is_some(), storm)
+    };
+    if child.is_none() {
+        return; // capture arrêtée entre-temps
+    }
+    log_line(sh, &format!("{why} : capture relancée"));
+    quit_ffmpeg(child, stdin);
+    // Laisse le changement de mode d'affichage se terminer (alt-tab).
+    thread::sleep(Duration::from_millis(500));
+    {
+        let mut r = sh.lock().unwrap();
+        if r.child.is_some() {
+            return; // relancée ailleurs entre-temps
+        }
+        let ended = had_recording && r.recording.is_none();
+        r.clear_capture();
+        if ended {
+            return; // l'enregistrement a été arrêté pendant la relance
+        }
+    }
+    let res = start_capture(sh, true);
+    let r = sh.lock().unwrap();
+    match res {
+        Err(e) => r.send(AppEvent::Error(e)),
+        Ok(()) if storm => r.send(AppEvent::Error(
+            "La capture perd l'accès à l'écran en boucle. Passe le jeu en « plein écran fenêtré » (borderless) si possible."
+                .into(),
+        )),
+        Ok(()) => {}
     }
 }
 

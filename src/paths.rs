@@ -7,6 +7,8 @@ pub struct Paths {
     /// Segments du replay buffer (même volume que `jobs` pour les liens physiques).
     pub segments: PathBuf,
     pub jobs: PathBuf,
+    /// Journal de FFmpeg pendant la capture (diagnostic).
+    pub capture_log: PathBuf,
 }
 
 static PATHS: OnceLock<Paths> = OnceLock::new();
@@ -20,6 +22,7 @@ pub fn get() -> &'static Paths {
             thumbs: data.join("thumbnails"),
             segments: local.join("segments"),
             jobs: local.join("jobs"),
+            capture_log: local.join("capture.log"),
         };
         for d in [&data, &p.thumbs, &p.segments, &p.jobs] {
             let _ = std::fs::create_dir_all(d);
