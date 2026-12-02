@@ -17,6 +17,7 @@ mod theme;
 mod titles;
 mod updater;
 mod util;
+mod window;
 mod youtube;
 
 use eframe::egui;

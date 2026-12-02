@@ -22,6 +22,7 @@ Enregistrement automatique des parties, capture 100 % GPU, bibliothèque de vid�
 | | |
 | --- | --- |
 | **Enregistrement automatique** | Démarre au lancement d'une partie et s'arrête à la fin : League of Legends, VALORANT, Counter-Strike 2, Fortnite, Rocket League, Apex Legends (au choix dans les réglages). |
+| **En arrière-plan** | Fermer la fenêtre la range dans la zone de notification : l'app continue d'enregistrer les parties. Pendant une partie, la fenêtre se cache, puis revient à la fin sur la vidéo enregistrée. |
 | **Enregistrement manuel** | **F9** (raccourci global, fonctionne en jeu) pour démarrer ou arrêter. |
 | **Capture 100 % GPU** | Avec une carte NVIDIA, les images de l'écran vont directement de la Desktop Duplication à NVENC, sans passer par le processeur. |
 | **Résistant à l'alt-tab** | Quand Windows retire l'accès à l'écran (jeu en plein écran exclusif, écran de chargement, UAC), la capture repart en une seconde dans la même vidéo. |
@@ -50,12 +51,14 @@ FFmpeg est fourni avec l'installeur. Le binaire n'est pas signé : Windows Smart
 | --- | --- |
 | Démarrer / arrêter un enregistrement | **F9** (modifiable dans Réglages › Raccourcis) |
 | Enregistrer une partie | Automatique dès que le jeu est détecté |
+| Rouvrir la fenêtre | Clic sur l'icône Capture Lite dans la zone de notification |
+| Quitter vraiment | Clic droit sur l'icône › Quitter |
 | Lecture / pause | Espace |
 | Avancer / reculer de 5 s | → / ← |
 | Plein écran | F ou double-clic |
 | Créer un clip | Bouton ciseaux dans le lecteur, puis bornes jaunes sur la timeline |
 
-Les vidéos sont enregistrées par défaut dans `Vidéos\Capture Lite`.
+Les vidéos sont enregistrées par défaut dans `Vidéos\Capture Lite`. Ces deux comportements se désactivent dans Réglages › Général : « Fermer réduit dans la zone de notification » et « Cacher pendant les parties ».
 
 ### Qualité
 
@@ -94,6 +97,7 @@ src/
 ├── player.rs      lecteur vidéo intégré
 ├── db.rs          base SQLite (vidéos, favoris, corbeille, clips, réglages)
 ├── updater.rs     mises à jour via les GitHub Releases
+├── window.rs      icône de la zone de notification, fenêtre cachée / réaffichée
 └── youtube.rs     OAuth et envoi YouTube
 installer/         installeur / désinstalleur autonome (app + FFmpeg compressés dedans)
 scripts/           script de publication d'une version

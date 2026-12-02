@@ -111,6 +111,10 @@ pub struct Settings {
     pub yt_refresh_token: String,
     pub yt_channel: String,
     pub launch_at_startup: bool,
+    /// Fermer la fenêtre la cache dans la zone de notification.
+    pub close_to_tray: bool,
+    /// Cacher la fenêtre pendant une partie, la réafficher sur la vidéo à la fin.
+    pub hide_during_games: bool,
     /// Recherche automatique des mises à jour (GitHub Releases).
     pub auto_update: bool,
 }
@@ -157,6 +161,8 @@ impl Default for Settings {
             yt_refresh_token: String::new(),
             yt_channel: String::new(),
             launch_at_startup: true,
+            close_to_tray: true,
+            hide_during_games: true,
             auto_update: true,
         }
     }

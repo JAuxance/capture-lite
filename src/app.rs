@@ -8,7 +8,7 @@ use crate::settings::*;
 use crate::theme::{self, ic, icf, p, Kind};
 use crate::stats_link::{self, Site};
 use crate::updater::{self, State as UpdateState};
-use crate::{audio, ffmpeg, paths, titles, util};
+use crate::{audio, ffmpeg, paths, titles, util, window};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, FontFamily, FontId, Layout, Margin, Rect, RichText, Rounding, Sense,
     Stroke, TextureHandle, TextureId, Ui,
@@ -126,6 +126,7 @@ pub struct App {
     // Mises à jour
     update: updater::Handle,
     update_launched: bool,
+    tray: Option<window::Tray>,
 }
 
 struct YtDialog {
@@ -181,8 +182,14 @@ impl App {
             yt_connect: None,
             update: updater::new_handle(),
             update_launched: false,
+            tray: None,
             shared,
         };
+        window::init(cc);
+        match window::create_tray(app.shared.clone()) {
+            Ok(t) => app.tray = Some(t),
+            Err(e) => app.toast(format!("Icône de la zone de notification indisponible : {e}"), true),
+        }
         {
             let sh = app.shared.clone();
             updater::spawn_auto(&app.update, &app.ctx, move || sh.lock().unwrap().settings.auto_update);
@@ -204,7 +211,11 @@ impl App {
             util::set_autostart(true);
         }
         if std::env::args().any(|a| a == "--minimized") {
-            app.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            if app.settings.close_to_tray && app.tray.is_some() {
+                window::hide(); // démarrage de Windows : directement en arrière-plan
+            } else {
+                app.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
         }
         app
     }
@@ -596,10 +607,15 @@ impl App {
     fn process_events(&mut self) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
-                AppEvent::VideoSaved { uuid, kind } => {
+                AppEvent::VideoSaved { uuid, kind, open } => {
                     self.thumbs.remove(&uuid);
                     self.reload();
                     self.toast(format!("{} enregistré dans la bibliothèque", util::kind_label(&kind)), false);
+                    if open && self.player.is_none() {
+                        if let Some(v) = self.videos.iter().find(|v| v.uuid == uuid).cloned() {
+                            self.open_player(v);
+                        }
+                    }
                 }
                 AppEvent::ThumbReady(uuid) => {
                     self.thumbs.remove(&uuid);
@@ -607,6 +623,7 @@ impl App {
                 AppEvent::LibraryChanged => self.reload(),
                 AppEvent::Error(e) => self.toast(e, true),
                 AppEvent::Info(i) => self.toast(i, false),
+                AppEvent::GameStarted => self.close_player(),
             }
         }
     }
@@ -1436,7 +1453,7 @@ impl App {
         std::thread::spawn(move || {
             let out = util::unique_path(&dir, "Clip", "mp4");
             match ffmpeg::trim(&job.ffmpeg, &src, start, end, &out) {
-                Ok(()) => recorder::finish_video(&job, &out, "clip", util::now_ms(), game.as_deref(), Some((&uuid, start, end)), None),
+                Ok(()) => recorder::finish_video(&job, &out, "clip", util::now_ms(), game.as_deref(), Some((&uuid, start, end)), None, false),
                 Err(e) => job.send(AppEvent::Error(format!("Échec du clip : {e}"))),
             }
         });
@@ -1477,6 +1494,12 @@ impl App {
                     });
                     g.row("Lancer au démarrage de Windows", None, |ui| {
                         theme::toggle(ui, &mut d.launch_at_startup);
+                    });
+                    g.row("Fermer réduit dans la zone de notification", Some("Quitter depuis le menu de l'icône"), |ui| {
+                        theme::toggle(ui, &mut d.close_to_tray);
+                    });
+                    g.row("Cacher pendant les parties", Some("Réaffichée sur la vidéo à la fin"), |ui| {
+                        theme::toggle(ui, &mut d.hide_during_games);
                     });
                     let folder = util::truncate(&d.output_dir.to_string_lossy(), 34);
                     g.row("Dossier des vidéos", Some(&folder), |ui| {
@@ -2003,6 +2026,16 @@ fn empty_state(ui: &mut Ui, icon: &str, title: &str, sub: &str) {
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Fermer = passer en arrière-plan ; « Quitter » (menu de l'icône) ferme vraiment.
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.settings.close_to_tray
+            && self.tray.is_some()
+            && !window::quitting()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.close_player();
+            window::hide();
+        }
         self.process_events();
         self.poll_uploads();
         self.handle_hotkey_capture(ctx);

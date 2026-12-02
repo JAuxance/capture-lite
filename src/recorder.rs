@@ -7,7 +7,7 @@
 
 use crate::audio::{self, AudioSource};
 use crate::db::{Db, NewVideo};
-use crate::{ffmpeg, games, paths, settings::*, util};
+use crate::{ffmpeg, games, paths, settings::*, util, window};
 use eframe::egui;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
@@ -43,11 +43,14 @@ pub enum Action {
 }
 
 pub enum AppEvent {
-    VideoSaved { uuid: String, kind: String },
+    /// `open` : ouvrir la vidéo dans le lecteur (fin d'une partie).
+    VideoSaved { uuid: String, kind: String, open: bool },
     ThumbReady(String),
     LibraryChanged,
     Error(String),
     Info(String),
+    /// Une partie commence et la fenêtre va être cachée : arrêter la lecture.
+    GameStarted,
 }
 
 pub struct RecordingSession {
@@ -169,6 +172,7 @@ impl Recorder {
         kind: &'static str,
         created_ms: f64,
         game: Option<String>,
+        reveal: bool,
     ) -> Result<JoinHandle<()>, String> {
         let job = self.job_ctx().ok_or("FFmpeg introuvable")?;
         let job_dir = paths::get().jobs.join(uuid::Uuid::new_v4().to_string());
@@ -199,9 +203,14 @@ impl Recorder {
             let out = util::unique_path(&out_dir, &prefix, "mp4");
             let res = ffmpeg::concat(&job.ffmpeg, &linked, &out, has_audio);
             let _ = std::fs::remove_dir_all(&job_dir);
+            // Fin de partie : la fenêtre cachée pendant le jeu revient sur la vidéo.
+            let reveal = reveal && window::take_hidden_for_game() && !window::quitting();
             match res {
-                Ok(()) => finish_video(&job, &out, kind, created_ms, game.as_deref(), None, Some(end_ms)),
+                Ok(()) => finish_video(&job, &out, kind, created_ms, game.as_deref(), None, Some(end_ms), reveal),
                 Err(e) => job.send(AppEvent::Error(format!("Échec de la sauvegarde : {e}"))),
+            }
+            if reveal {
+                window::show();
             }
         }))
     }
@@ -225,6 +234,7 @@ pub fn finish_video(
     game: Option<&str>,
     clip_of: Option<(&str, f64, f64)>,
     end_ms: Option<f64>,
+    open: bool,
 ) {
     let duration = ffmpeg::probe(&job.ffmpeg, out).map(|p| p.duration).unwrap_or(0.0);
     let size = std::fs::metadata(out).map(|m| m.len() as i64).unwrap_or(0);
@@ -243,7 +253,7 @@ pub fn finish_video(
     });
     match res {
         Ok(deleted) => {
-            job.send(AppEvent::VideoSaved { uuid, kind: kind.to_string() });
+            job.send(AppEvent::VideoSaved { uuid, kind: kind.to_string(), open });
             if deleted > 0 {
                 job.send(AppEvent::Info(format!("{deleted} ancienne(s) vidéo(s) supprimée(s) automatiquement")));
             }
@@ -535,7 +545,9 @@ pub fn stop_buffer(sh: &Shared) -> Option<JoinHandle<()>> {
     quit_ffmpeg(child, stdin);
     let mut r = sh.lock().unwrap();
     // Le job doit connaître la présence d'audio avant qu'on libère les sources.
-    let handle = session.and_then(|sess| match r.start_job(segments_since(sess.start_idx), "recording", sess.created_ms, sess.game) {
+    // Réaffichage seulement si la partie est finie (pas sur un F9 en plein jeu).
+    let game_over = r.current_game.is_none();
+    let handle = session.and_then(|sess| match r.start_job(segments_since(sess.start_idx), "recording", sess.created_ms, sess.game, sess.auto && game_over) {
         Ok(h) => Some(h),
         Err(e) => {
             r.send(AppEvent::Error(e));
@@ -619,6 +631,13 @@ pub fn game_tick(sh: &Shared) {
     sh.lock().unwrap().current_game = detected.clone();
     match detected {
         Some(game) => {
+            if settings.hide_during_games && window::is_visible() {
+                sh.lock().unwrap().send(AppEvent::GameStarted);
+                thread::sleep(Duration::from_millis(300)); // le temps de couper le lecteur
+            }
+            if settings.hide_during_games {
+                window::hide_for_game();
+            }
             if let Err(e) = begin_recording(sh, Some(game), true) {
                 sh.lock().unwrap().send(AppEvent::Error(e));
             }
@@ -626,7 +645,12 @@ pub fn game_tick(sh: &Shared) {
         None if auto_rec => {
             let _ = end_recording(sh);
         }
-        None => {}
+        // Enregistrement arrêté pendant la partie : on réaffiche quand même.
+        None => {
+            if window::take_hidden_for_game() {
+                window::show();
+            }
+        }
     }
 }
 
@@ -645,7 +669,7 @@ pub fn housekeeping(sh: &Shared) {
         };
         r.send(AppEvent::Error(format!("La capture s'est arrêtée ({status}).\n{tail}{hint}")));
         if let Some(sess) = r.recording.take() {
-            let _ = r.start_job(segments_since(sess.start_idx), "recording", sess.created_ms, sess.game);
+            let _ = r.start_job(segments_since(sess.start_idx), "recording", sess.created_ms, sess.game, false);
         }
         r.clear_capture();
         return;
