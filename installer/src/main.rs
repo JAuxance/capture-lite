@@ -202,6 +202,16 @@ fn main() -> eframe::Result<()> {
     let me = std::env::current_exe().ok();
     let uninstall_mode = std::env::args().any(|a| a == "--uninstall")
         || me.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_lowercase().contains("uninstall")).unwrap_or(false);
+    // Mise à jour lancée par l'app : installation sans fenêtre, raccourci Bureau
+    // conservé seulement s'il existait, puis relance de Capture Lite.
+    if !uninstall_mode && std::env::args().any(|a| a == "--update") {
+        let st: Shared = Arc::new(Mutex::new(Phase::Welcome));
+        let desktop = desktop_lnk().is_some_and(|l| l.exists());
+        let r = install(&st, &None, desktop);
+        // Relance même en cas d'échec : l'ancienne version reste en place.
+        let _ = Command::new(install_dir().join("CaptureLite.exe")).current_dir(install_dir()).spawn();
+        std::process::exit(if r.is_ok() { 0 } else { 1 });
+    }
     // Mode silencieux : CaptureLite-Setup.exe --silent  (ou uninstall.exe --uninstall --silent)
     if std::env::args().any(|a| a == "--silent") {
         let st: Shared = Arc::new(Mutex::new(Phase::Welcome));

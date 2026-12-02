@@ -7,6 +7,7 @@ use crate::recorder::{self, Action, AppEvent, Shared};
 use crate::settings::*;
 use crate::theme::{self, ic, icf, p, Kind};
 use crate::stats_link::{self, Site};
+use crate::updater::{self, State as UpdateState};
 use crate::{audio, ffmpeg, paths, titles, util};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, FontFamily, FontId, Layout, Margin, Rect, RichText, Rounding, Sense,
@@ -122,6 +123,9 @@ pub struct App {
     uploads: HashMap<String, Arc<Mutex<Upload>>>,
     yt_dialog: Option<YtDialog>,
     yt_connect: Option<Arc<Mutex<Option<Result<(String, String), String>>>>>,
+    // Mises à jour
+    update: updater::Handle,
+    update_launched: bool,
 }
 
 struct YtDialog {
@@ -175,8 +179,14 @@ impl App {
             uploads: HashMap::new(),
             yt_dialog: None,
             yt_connect: None,
+            update: updater::new_handle(),
+            update_launched: false,
             shared,
         };
+        {
+            let sh = app.shared.clone();
+            updater::spawn_auto(&app.update, &app.ctx, move || sh.lock().unwrap().settings.auto_update);
+        }
         match Hotkeys::new(app.shared.clone()) {
             Ok(mut hk) => {
                 for e in hk.apply(&app.settings) {
@@ -716,7 +726,14 @@ impl App {
                 }
 
                 // ---- Bas : état de la capture + Réglages
-                let bottom_h = 104.0;
+                let update = self.update.lock().unwrap().clone();
+                let update_label = match &update {
+                    UpdateState::Available(r) => Some(format!("Mise à jour {}", r.version)),
+                    UpdateState::Downloading(_, p) => Some(format!("Téléchargement… {:.0} %", p * 100.0)),
+                    UpdateState::Ready(..) => Some("Mise à jour prête".to_string()),
+                    _ => None,
+                };
+                let bottom_h = if update_label.is_some() { 136.0 } else { 104.0 };
                 ui.add_space((ui.available_height() - bottom_h).max(8.0));
                 theme::separator_h(ui, ui.cursor().top(), ui.min_rect().left() + 6.0..=ui.min_rect().right() - 6.0);
                 ui.add_space(10.0);
@@ -742,6 +759,11 @@ impl App {
                     ui.label(RichText::new(line2).size(11.5).color(if st.recording.is_some() { c.red } else { c.text2 }));
                 });
                 ui.add_space(8.0);
+                if let Some(label) = update_label {
+                    if side_item(ui, ic::ARROW_CIRCLE_UP, &label, None, false).clicked() {
+                        self.open_settings();
+                    }
+                }
                 if side_item(ui, ic::GEAR, "Réglages", None, self.view == View::Settings).clicked() {
                     self.open_settings();
                 }
@@ -917,7 +939,7 @@ impl App {
         if v.favorite {
             painter.text(trect.right_top() + vec2(-8.0, 7.0), Align2::RIGHT_TOP, icf::STAR, FontId::new(15.0, theme::fill_family()), Color32::WHITE);
         }
-        // K/D/A façon Insights
+        // K/D/A de la partie
         if let Some((k, d, a)) = self.kda(v) {
             let txt = format!("{k} / {d} / {a}");
             let galley = painter.layout_no_wrap(txt, FontId::new(11.5, theme::bold_family()), Color32::WHITE);
@@ -1434,6 +1456,9 @@ impl App {
         let mut pick_folder = false;
         let mut yt_start = false;
         let yt_busy = self.yt_connect.is_some();
+        let update_state = self.update.lock().unwrap().clone();
+        let recording = self.shared.lock().unwrap().recording.is_some();
+        let mut update_action: Option<bool> = None; // Some(true) : installer, Some(false) : rechercher
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let width = ui.available_width().min(640.0);
@@ -1461,13 +1486,19 @@ impl App {
                     });
                 });
 
-                let (h, fps, kbps) = d.preset.params(d);
-                let foot = format!(
-                    "{h}p · {fps} i/s · {:.1} Mb/s — environ {:.1} Go par heure",
-                    kbps as f64 / 1000.0,
-                    d.estimate_gb_per_hour()
+                let enc = ffmpeg::resolved_encoder_cached(&d.encoder).unwrap_or_default();
+                let v = recorder::video_params(d, &enc, ffmpeg::cached_screen_size(d.monitor));
+                let mut foot = format!(
+                    "{}p · {} i/s · {:.1} Mb/s — environ {:.1} Go par heure",
+                    v.height,
+                    v.fps,
+                    v.kbps as f64 / 1000.0,
+                    d.estimate_gb_per_hour_at(v.kbps)
                 )
                 .replace('.', ",") + ".";
+                if v.gpu {
+                    foot.push_str(" Capture 100 % GPU : résolution native de l'écran.");
+                }
                 theme::group(ui, "Vidéo", Some(&foot), width, |g| {
                     g.row("Qualité", None, |ui| {
                         egui::ComboBox::from_id_salt("preset").selected_text(d.preset.label()).show_ui(ui, |ui| {
@@ -1658,6 +1689,44 @@ impl App {
                     }
                 });
 
+                let up_foot = format!("Version installée : {}. Les mises à jour viennent de github.com/{}.", updater::VERSION, updater::REPO);
+                theme::group(ui, "Mises à jour", Some(&up_foot), width, |g| {
+                    g.row("Rechercher automatiquement", None, |ui| {
+                        theme::toggle(ui, &mut d.auto_update);
+                    });
+                    let (label, sub): (String, Option<String>) = match &update_state {
+                        UpdateState::Idle => ("Aucune recherche effectuée".into(), None),
+                        UpdateState::Checking => ("Recherche en cours…".into(), None),
+                        UpdateState::UpToDate => ("Capture Lite est à jour".into(), None),
+                        UpdateState::Available(r) => (format!("Version {} disponible", r.version), notes_line(&r.notes)),
+                        UpdateState::Downloading(r, p) => (format!("Téléchargement de la version {}", r.version), Some(format!("{:.0} %", p * 100.0))),
+                        UpdateState::Ready(r, _) if recording => (
+                            format!("Version {} prête", r.version),
+                            Some("S'installera à la fin de l'enregistrement".into()),
+                        ),
+                        UpdateState::Ready(r, _) => (format!("Installation de la version {}…", r.version), None),
+                        UpdateState::Failed(e) => ("Échec de la mise à jour".into(), Some(util::truncate(e, 70))),
+                    };
+                    g.row(&label, sub.as_deref(), |ui| match &update_state {
+                        UpdateState::Checking | UpdateState::Downloading(..) | UpdateState::Ready(..) => {
+                            ui.add(egui::Spinner::new().size(14.0));
+                        }
+                        UpdateState::Available(r) => {
+                            if theme::button(ui, Kind::Primary, Some(ic::DOWNLOAD_SIMPLE), "Installer").clicked() {
+                                update_action = Some(true);
+                            }
+                            if !r.page.is_empty() && theme::button(ui, Kind::Plain, None, "Notes").clicked() {
+                                util::open_url(&r.page);
+                            }
+                        }
+                        _ => {
+                            if theme::button(ui, Kind::Secondary, None, "Rechercher").clicked() {
+                                update_action = Some(false);
+                            }
+                        }
+                    });
+                });
+
                 let found = match &ffmpeg_found {
                     Some(p) => format!("Utilisé : {}", p.to_string_lossy()),
                     None => "FFmpeg introuvable".to_string(),
@@ -1670,6 +1739,11 @@ impl App {
             });
         });
 
+        match update_action {
+            Some(true) => updater::download_async(&self.update, &self.ctx),
+            Some(false) => updater::check_async(&self.update, &self.ctx, true),
+            None => {}
+        }
         if yt_start {
             let slot = Arc::new(Mutex::new(None));
             self.yt_connect = Some(slot.clone());
@@ -1784,6 +1858,32 @@ impl App {
         }
     }
 
+    /// Installeur prêt : on attend la fin d'un enregistrement, on finalise la
+    /// capture, puis on lance l'installeur et on ferme l'app.
+    fn maybe_install_update(&mut self, ctx: &egui::Context) {
+        if self.update_launched {
+            return;
+        }
+        let path = match &*self.update.lock().unwrap() {
+            UpdateState::Ready(_, p) => p.clone(),
+            _ => return,
+        };
+        if self.shared.lock().unwrap().recording.is_some() {
+            return;
+        }
+        self.update_launched = true;
+        self.player = None;
+        recorder::shutdown(&self.shared);
+        match updater::launch_installer(&path) {
+            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(e) => {
+                *self.update.lock().unwrap() = UpdateState::Failed(e.clone());
+                self.update_launched = false;
+                self.toast(e, true);
+            }
+        }
+    }
+
     // ================================================================ Notifications
 
     fn toasts_ui(&mut self, ctx: &egui::Context) {
@@ -1823,6 +1923,15 @@ impl App {
 }
 
 // ==================================================================== Helpers
+
+/// Première ligne utile des notes de version (sans titres Markdown).
+fn notes_line(notes: &str) -> Option<String> {
+    notes
+        .lines()
+        .map(|l| l.trim().trim_start_matches(['#', '-', '*', ' ']).trim())
+        .find(|l| !l.is_empty())
+        .map(|l| util::truncate(l, 70))
+}
 
 fn fit(area: Rect, aspect: f32) -> Rect {
     let (mut w, mut h) = (area.width(), area.width() / aspect);
@@ -1901,6 +2010,7 @@ impl eframe::App for App {
             self.apply_settings();
         }
         self.maybe_restart();
+        self.maybe_install_update(ctx);
 
         let fullscreen_player = self.view == View::Player && self.fullscreen;
         if !fullscreen_player {

@@ -15,6 +15,7 @@ mod settings;
 mod stats_link;
 mod theme;
 mod titles;
+mod updater;
 mod util;
 mod youtube;
 
