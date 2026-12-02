@@ -1,5 +1,5 @@
-//! Sous-ensemble du schéma SQLite d'origine (video, video_favorited_at,
-//! video_recycled_at, video_clip, setting) + colonne `game`.
+//! Base SQLite locale : vidéos (video, video_favorited_at, video_recycled_at,
+//! video_clip), réglages (setting) et colonne `game`.
 
 use crate::settings::Settings;
 use rusqlite::{params, Connection, OptionalExtension};

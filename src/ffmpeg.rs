@@ -65,7 +65,7 @@ fn works(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Ordre : chemin choisi, à côté de l'exécutable, PATH, FFmpeg fourni avec Insights Capture.
+/// Ordre : chemin choisi, à côté de l'exécutable, puis PATH.
 pub fn find_ffmpeg(custom: &str) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if !custom.trim().is_empty() {
@@ -78,11 +78,6 @@ pub fn find_ffmpeg(custom: &str) -> Option<PathBuf> {
         }
     }
     candidates.push(PathBuf::from("ffmpeg"));
-    if let Some(local) = dirs::data_local_dir() {
-        candidates.push(local.join(
-            r"Programs\Insights Capture V3\resources\app.asar.unpacked\resources\ffmpeg\bin\ffmpeg.exe",
-        ));
-    }
     candidates.into_iter().find(|p| works(p))
 }
 
@@ -125,7 +120,7 @@ pub fn pix_fmt(encoder: &str) -> &'static str {
 }
 
 pub fn encoder_opts(encoder: &str) -> Vec<&'static str> {
-    // Inspiré du « Tier 2 » de la politique de qualité d'origine.
+    // Réglages équilibrés qualité / charge pour un enregistrement en jeu.
     match encoder {
         "h264_nvenc" => vec!["-preset", "p4", "-tune", "hq", "-rc", "cbr"],
         "h264_amf" => vec!["-quality", "balanced", "-rc", "cbr"],
@@ -162,6 +157,51 @@ pub fn resolve_encoder(ffmpeg: &Path, choice: &str) -> String {
         return choice.to_string();
     }
     detect_encoders(ffmpeg).first().cloned().unwrap_or_else(|| "libx264".into())
+}
+
+/// Encodeur choisi, sans lancer de détection (pour l'affichage).
+pub fn resolved_encoder_cached(choice: &str) -> Option<String> {
+    if choice != "auto" && !choice.is_empty() {
+        return Some(choice.to_string());
+    }
+    cached_encoders().and_then(|l| l.first().cloned())
+}
+
+/// Capture 100 % GPU : les textures de `ddagrab` vont directement à NVENC, sans
+/// recopie vers le processeur ni mise à l'échelle (la vidéo est donc en
+/// résolution native). `scale_d3d11` ne fonctionne pas sur ces textures avec le
+/// FFmpeg fourni, d'où l'absence de redimensionnement. AMF accepte aussi le
+/// D3D11 mais n'a pas été vérifié : il garde le chemin par le processeur.
+pub fn gpu_direct(capture_dda: bool, encoder: &str) -> bool {
+    capture_dda && encoder == "h264_nvenc"
+}
+
+static SCREENS: OnceLock<std::sync::Mutex<std::collections::HashMap<u32, (u32, u32)>>> = OnceLock::new();
+
+/// Taille native de l'écran `output_idx` telle que la voit `ddagrab` (mise en cache).
+pub fn screen_size(ffmpeg: &Path, monitor: u32) -> Option<(u32, u32)> {
+    let cache = SCREENS.get_or_init(Default::default);
+    if let Some(s) = cache.lock().unwrap().get(&monitor) {
+        return Some(*s);
+    }
+    let mut c = command(ffmpeg);
+    c.args(["-hide_banner", "-f", "lavfi", "-i"])
+        .arg(format!("ddagrab=output_idx={monitor}:framerate=5"))
+        .args(["-frames:v", "1", "-f", "null", "-"]);
+    let out = c.stdout(Stdio::null()).stderr(Stdio::piped()).output().ok()?;
+    let s = String::from_utf8_lossy(&out.stderr);
+    let line = s.lines().find(|l| l.contains(" Video: "))?;
+    let size = line.split([',', ' ', '(', ')']).find_map(|tok| {
+        let (w, h) = tok.split_once('x')?;
+        let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
+        (w > 0 && h > 0).then_some((w, h)) // écarte « 0x1234… »
+    })?;
+    cache.lock().unwrap().insert(monitor, size);
+    Some(size)
+}
+
+pub fn cached_screen_size(monitor: u32) -> Option<(u32, u32)> {
+    SCREENS.get()?.lock().unwrap().get(&monitor).copied()
 }
 
 // ---------- Analyse ----------
