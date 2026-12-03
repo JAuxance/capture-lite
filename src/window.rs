@@ -2,11 +2,14 @@
 //!
 //! Fermer la fenêtre la cache (l'app continue en arrière-plan, comme Discord) ;
 //! « Quitter » dans le menu de l'icône ferme vraiment. Pendant une partie, la
-//! fenêtre est cachée puis réaffichée sur la vidéo à la fin.
+//! fenêtre est cachée puis réaffichée à la fin.
 //!
 //! Tout passe par Win32 sur le HWND : quand la fenêtre est cachée, egui ne
 //! dessine plus et `update` n'est plus appelé, il ne peut donc pas la réafficher
 //! lui-même. `ShowWindowAsync` fonctionne depuis n'importe quel thread.
+//!
+//! En fin de partie, la fenêtre revient réduite (bouton qui clignote dans la
+//! barre des tâches) plutôt qu'au premier plan.
 
 use crate::recorder::{self, Action, Shared};
 use eframe::egui;
@@ -37,6 +40,26 @@ mod win {
             SetForegroundWindow(h);
         }
     }
+    /// Réduite dans la barre des tâches, sans prendre le focus, et le bouton
+    /// clignote jusqu'à ce que l'utilisateur ouvre la fenêtre.
+    pub fn show_minimized_flashing(h: isize) {
+        let h = h as HWND;
+        unsafe {
+            ShowWindowAsync(h, SW_SHOWMINNOACTIVE);
+        }
+        // Le bouton de la barre des tâches doit exister avant de clignoter.
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let info = FLASHWINFO {
+            cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+            hwnd: h,
+            dwFlags: FLASHW_TRAY | FLASHW_TIMERNOFG,
+            uCount: 0,
+            dwTimeout: 0,
+        };
+        unsafe {
+            FlashWindowEx(&info);
+        }
+    }
     pub fn hide(h: isize) {
         unsafe {
             ShowWindowAsync(h as HWND, SW_HIDE);
@@ -55,6 +78,7 @@ mod win {
 #[cfg(not(windows))]
 mod win {
     pub fn show(_: isize) {}
+    pub fn show_minimized_flashing(_: isize) {}
     pub fn hide(_: isize) {}
     pub fn close(_: isize) {}
     pub fn visible(_: isize) -> bool {
@@ -81,6 +105,18 @@ pub fn show() {
     HIDDEN_FOR_GAME.store(false, Ordering::Relaxed);
     if let Some(h) = hwnd() {
         win::show(h);
+    }
+    if let Some(c) = CTX.get() {
+        c.request_repaint();
+    }
+}
+
+/// Fin de partie : la fenêtre revient réduite et son bouton clignote dans la
+/// barre des tâches, sans passer devant le client du jeu.
+pub fn show_in_taskbar() {
+    HIDDEN_FOR_GAME.store(false, Ordering::Relaxed);
+    if let Some(h) = hwnd() {
+        win::show_minimized_flashing(h);
     }
     if let Some(c) = CTX.get() {
         c.request_repaint();
