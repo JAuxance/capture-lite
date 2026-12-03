@@ -203,14 +203,15 @@ impl Recorder {
             let out = util::unique_path(&out_dir, &prefix, "mp4");
             let res = ffmpeg::concat(&job.ffmpeg, &linked, &out, has_audio);
             let _ = std::fs::remove_dir_all(&job_dir);
-            // Fin de partie : la fenêtre cachée pendant le jeu revient sur la vidéo.
+            // Fin de partie : la fenêtre cachée pendant le jeu revient réduite dans
+            // la barre des tâches, sans ouvrir la vidéo ni passer au premier plan.
             let reveal = reveal && window::take_hidden_for_game() && !window::quitting();
             match res {
-                Ok(()) => finish_video(&job, &out, kind, created_ms, game.as_deref(), None, Some(end_ms), reveal),
+                Ok(()) => finish_video(&job, &out, kind, created_ms, game.as_deref(), None, Some(end_ms), false),
                 Err(e) => job.send(AppEvent::Error(format!("Échec de la sauvegarde : {e}"))),
             }
             if reveal {
-                window::show();
+                window::show_in_taskbar();
             }
         }))
     }
@@ -648,7 +649,7 @@ pub fn game_tick(sh: &Shared) {
         // Enregistrement arrêté pendant la partie : on réaffiche quand même.
         None => {
             if window::take_hidden_for_game() {
-                window::show();
+                window::show_in_taskbar();
             }
         }
     }
