@@ -23,7 +23,7 @@ Ordre proposé : du plus utile au moins utile pour une review.
 
 Compatibilité : les nouvelles formes arrivent comme de nouvelles variantes de `Shape`. Un joueur en V1 refuse une forme inconnue (« Message illisible »), et le coach lui affiche « mets Capture Lite à jour ». Rien d'autre à prévoir.
 
-## Étape suivante : regarder ensemble en direct
+## Regarder ensemble en direct (livré en 1.5.0)
 
 But : le coach et le joueur regardent la même vidéo en même temps pendant un appel vocal (Discord), et chacun voit les gestes de l'autre.
 
@@ -35,7 +35,7 @@ But : le coach et le joueur regardent la même vidéo en même temps pendant un 
 
 **Technique :**
 
-- **Canal.** Nouveau flux QUIC long, ouvert par le coach : `Request::Live`. Des messages courts y circulent dans les deux sens : `Open{uuid}`, `Play{at}`, `Pause{at}`, `Seek{at}`, `Pointer{x,y}` (20 par seconde au maximum), `Shape{...}`.
+- **Canal (tel que livré).** Coach → joueur : une requête `Request::Live { m }` par message. Joueur → coach : un flux QUIC unidirectionnel par message. Messages `LiveMsg` : `Start`, `Accepted`, `Refused`, `State { seq, at, paused, hb }` (au plus ~8 par seconde, rappel du coach toutes les 2 s en lecture), `Pointer { seq, p, laser }` (20 par seconde au maximum), `Annot` / `Unannot` (dessins du joueur), `Stop`. Les numéros `seq` écartent les messages arrivés dans le désordre.
 - **Relation à iroh.** La connexion existe déjà, rien à changer côté iroh.
 - **Horloge.** Celui qui agit envoie la position ; l'autre se recale si l'écart dépasse 0,3 s. Pas d'horloge partagée.
 - **Côté joueur.** Le joueur lit son fichier en local ; le coach lit à travers le proxy. Le coach peut donc charger plus lentement : la lecture démarre quand les deux ont signalé « prêt ».

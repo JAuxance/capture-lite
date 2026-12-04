@@ -2,7 +2,7 @@
 //! cache et proxy de lecture.
 
 use super::proxy::{Fetch, Proxy};
-use super::{decode, encode, parse_code, runtime, split_frame, CoachEvent, HelloReply, Library, Notify, Request, ALPN, DECISION_TIMEOUT, MAX_LIST};
+use super::{decode, encode, parse_code, runtime, split_frame, CoachEvent, HelloReply, Library, LiveMsg, Notify, Request, ALPN, DECISION_TIMEOUT, MAX_LIST};
 use crate::db::{Db, GameEvent, VideoRow};
 use crate::paths;
 use crate::recorder::AppEvent;
@@ -124,6 +124,66 @@ impl Session {
                 me.notify.app(AppEvent::Error(annotation_error(&e)));
             }
         });
+    }
+
+    /// Propose au joueur de regarder `uuid` ensemble. La réponse arrive en
+    /// `CoachEvent::Live { m: Accepted | Refused }`.
+    pub fn live_start(self: &Arc<Self>, uuid: &str) {
+        let me = self.clone();
+        let Some(conn) = self.conn.lock().unwrap().clone() else {
+            return me.live_event(LiveMsg::Refused { why: "Pas connecté au joueur".into() });
+        };
+        let req = Request::Live { m: LiveMsg::Start { uuid: uuid.to_string() } };
+        runtime().spawn(async move {
+            let reply = tokio::time::timeout(DECISION_TIMEOUT + Duration::from_secs(15), request(&conn, &req, 1024)).await;
+            let m = match reply {
+                Ok(Ok(b)) => decode::<LiveMsg>(&b).unwrap_or(LiveMsg::Refused { why: "Réponse illisible".into() }),
+                Ok(Err(e)) if e.starts_with("Message illisible") => {
+                    LiveMsg::Refused { why: "Le joueur doit mettre Capture Lite à jour (1.5.0) pour regarder ensemble".into() }
+                }
+                Ok(Err(e)) => LiveMsg::Refused { why: e },
+                Err(_) => LiveMsg::Refused { why: String::new() },
+            };
+            me.live_event(m);
+        });
+    }
+
+    /// Message de visionnage ensemble au joueur (sans attendre).
+    pub fn live(&self, m: LiveMsg) {
+        let Some(conn) = self.conn.lock().unwrap().clone() else { return };
+        runtime().spawn(async move {
+            let _ = request(&conn, &Request::Live { m }, 1024).await;
+        });
+    }
+
+    fn live_event(&self, m: LiveMsg) {
+        self.notify.send(CoachEvent::Live { from: self.id.clone(), m });
+    }
+
+    /// Messages du joueur pendant un visionnage ensemble (flux unidirectionnels).
+    async fn live_inbox(self: Arc<Self>, conn: Connection) {
+        while let Ok(mut recv) = conn.accept_uni().await {
+            let me = self.clone();
+            tokio::spawn(async move {
+                let Ok(bytes) = recv.read_to_end(64 * 1024).await else { return };
+                let Ok(m) = decode::<LiveMsg>(&bytes) else { return };
+                // Les annotations du joueur rejoignent la bibliothèque en cache.
+                match &m {
+                    LiveMsg::Annot { a } => {
+                        if crate::annotate::validate(a).is_err() {
+                            return;
+                        }
+                        let mut lib = me.library.lock().unwrap();
+                        if !lib.annotations.iter().any(|x| x.id == a.id) {
+                            lib.annotations.push(a.clone());
+                        }
+                    }
+                    LiveMsg::Unannot { id } => me.library.lock().unwrap().annotations.retain(|x| x.id != *id),
+                    _ => {}
+                }
+                me.live_event(m);
+            });
+        }
     }
 
     pub fn unannotate(self: &Arc<Self>, id: &str) {
@@ -279,6 +339,7 @@ fn connect_on(
                         Err(e) => return me.set(Status::Failed(format!("Lecteur local indisponible : {e}"))),
                     }
                     me.set(Status::Connected);
+                    runtime().spawn(me.clone().live_inbox(conn.clone()));
                     if let Err(e) = me.load_library().await {
                         me.notify.app(AppEvent::Error(format!("Bibliothèque du joueur : {e}")));
                     }
@@ -313,6 +374,14 @@ mod tests {
             assert!(Instant::now() < end, "délai dépassé : {what}");
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    /// Prochain message de visionnage ensemble qui vérifie `want`.
+    fn next_live(rx: &std::sync::mpsc::Receiver<AppEvent>, what: &str, want: impl Fn(&LiveMsg) -> bool) -> (String, LiveMsg) {
+        wait(what, 20, || match rx.try_recv() {
+            Ok(AppEvent::Coach(CoachEvent::Live { from, m })) if want(&m) => Some((from, m)),
+            _ => None,
+        })
     }
 
     fn url2_of(s: &Session) -> String {
@@ -370,7 +439,7 @@ mod tests {
         let coach_ep = runtime()
             .block_on(iroh::Endpoint::builder(iroh::endpoint::presets::N0).secret_key(iroh::SecretKey::generate()).alpns(vec![ALPN.to_vec()]).bind())
             .unwrap();
-        let (ctx, _crx) = std::sync::mpsc::channel();
+        let (ctx, crx) = std::sync::mpsc::channel();
         let ep = coach_ep.clone();
         let t0 = Instant::now();
         let s = connect_on(move || Ok(ep), player, "Coach".into(), Notify(ctx.clone())).unwrap();
@@ -469,6 +538,51 @@ mod tests {
         assert!(r.map(|b| b.is_empty()).unwrap_or(true), "lecture refusée en partie");
         super::super::host::set_in_game(false);
         assert_eq!(http_range(&url2_of(&s2), n - 100, n - 1), bytes[(n - 100) as usize..]);
+
+        // Regarder ensemble : proposition, acceptation, messages dans les deux sens.
+        let player_id = super::super::id_string(&player);
+        s2.live_start("vid-1");
+        let (lid, lname, luuid) = wait("proposition", 20, || match rx.try_recv() {
+            Ok(AppEvent::Coach(CoachEvent::LiveRequest { id, name, uuid })) => Some((id, name, uuid)),
+            _ => None,
+        });
+        assert_eq!((lid.as_str(), lname.as_str(), luuid.as_str()), (coach_id.as_str(), "Coach", "vid-1"));
+        super::super::host::live_answer(&lid, true);
+        let (from, _) = next_live(&crx, "acceptation", |m| *m == LiveMsg::Accepted);
+        assert_eq!(from, player_id);
+        let t = Instant::now();
+        let state = LiveMsg::State { seq: 1, uuid: "vid-1".into(), at: 42.5, paused: false, hb: false };
+        s2.live(state.clone());
+        let (from, got) = next_live(&rx, "état chez le joueur", |m| matches!(m, LiveMsg::State { .. }));
+        eprintln!("coach → joueur en {:?}", t.elapsed());
+        assert_eq!((from.as_str(), got), (coach_id.as_str(), state));
+        let t = Instant::now();
+        let ptr = LiveMsg::Pointer { seq: 1, p: Some([0.25, 0.75]), laser: true };
+        super::super::host::live_send(ptr.clone());
+        let (_, got) = next_live(&crx, "pointeur chez le coach", |m| matches!(m, LiveMsg::Pointer { .. }));
+        eprintln!("joueur → coach en {:?}", t.elapsed());
+        assert_eq!(got, ptr);
+        // Dessin du joueur : ajouté à la bibliothèque du coach.
+        let mut mine = ann("p-1", "vid-1");
+        mine.shape = crate::annotate::Shape::Text { c: 1, p: [0.5, 0.5], s: "Ward ici".into() };
+        super::super::host::live_send(LiveMsg::Annot { a: mine.clone() });
+        next_live(&crx, "dessin du joueur", |m| matches!(m, LiveMsg::Annot { .. }));
+        assert!(s2.annotations("vid-1").iter().any(|a| a.id == "p-1"));
+        // Le coach quitte : le joueur est prévenu et n'envoie plus rien.
+        s2.live(LiveMsg::Stop);
+        next_live(&rx, "fin chez le joueur", |m| *m == LiveMsg::Stop);
+        assert!(super::super::host::live_peer_for_test().is_none());
+        // Refus, puis vidéo inconnue.
+        s2.live_start("vid-1");
+        let lid = wait("2e proposition", 20, || match rx.try_recv() {
+            Ok(AppEvent::Coach(CoachEvent::LiveRequest { id, .. })) => Some(id),
+            _ => None,
+        });
+        super::super::host::live_answer(&lid, false);
+        next_live(&crx, "refus", |m| matches!(m, LiveMsg::Refused { .. }));
+        s2.live_start("inconnue");
+        let (_, m) = next_live(&crx, "vidéo inconnue", |m| matches!(m, LiveMsg::Refused { .. }));
+        assert_eq!(m, LiveMsg::Refused { why: "Vidéo inconnue".into() });
 
         // Accès retiré : le coach perd la connexion.
         let _ = Db::open(&p.db).unwrap().revoke_coach(&id);

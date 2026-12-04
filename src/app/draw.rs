@@ -30,6 +30,12 @@ const TOOLS: [(Tool, &str, &str); 8] = [
 /// Durée de vie d'un point du pointeur laser.
 const LASER_LIFE: Duration = Duration::from_millis(900);
 
+impl Drawing {
+    pub(super) fn is_laser(&self) -> bool {
+        self.tool == Tool::Laser
+    }
+}
+
 pub(super) struct Drawing {
     tool: Tool,
     color: u8,
@@ -130,6 +136,7 @@ impl App {
                 return;
             }
             self.ann.annotated.insert(v.uuid.clone());
+            self.live_annotated(&a);
         }
         self.ann.list.push(a);
     }
@@ -142,6 +149,7 @@ impl App {
                 }
             } else {
                 let _ = self.db.delete_annotation(id);
+                self.live_unannotated(&v.uuid, id);
             }
         }
         self.ann.list.retain(|a| !ids.contains(&a.id));

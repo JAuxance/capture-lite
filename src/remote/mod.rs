@@ -47,6 +47,33 @@ pub enum Request {
     Annotate { a: crate::annotate::Annotation },
     /// Le coach retire une de ses annotations.
     Unannotate { id: String },
+    /// Visionnage ensemble (1.5.0) : message du coach au joueur.
+    Live { m: LiveMsg },
+}
+
+/// Messages du visionnage ensemble. Coach → joueur : une requête `Live` par
+/// message. Joueur → coach : un flux unidirectionnel par message. Les flux
+/// pouvant arriver dans le désordre, l'état et le pointeur portent un numéro.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "t")]
+pub enum LiveMsg {
+    /// Coach → joueur : propose de regarder `uuid` ensemble.
+    Start { uuid: String },
+    /// Réponses du joueur à `Start`.
+    Accepted,
+    Refused {
+        #[serde(default)]
+        why: String,
+    },
+    /// Lecture : position, pause. `hb` : simple rappel périodique (pas une action).
+    State { seq: u64, uuid: String, at: f64, paused: bool, hb: bool },
+    /// Pointeur sur l'image (coordonnées relatives), `None` quand il en sort.
+    Pointer { seq: u64, p: Option<[f32; 2]>, laser: bool },
+    /// Joueur → coach : annotation ajoutée ou retirée chez le joueur.
+    Annot { a: crate::annotate::Annotation },
+    Unannot { id: String },
+    /// Fin du visionnage ensemble.
+    Stop,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -81,6 +108,10 @@ pub enum CoachEvent {
     RemoteChanged,
     /// Côté joueur : un coach a ajouté (`by`) ou retiré une annotation.
     AnnotationsChanged { video: String, by: Option<String> },
+    /// Côté joueur : un coach propose de regarder une vidéo ensemble.
+    LiveRequest { id: String, name: String, uuid: String },
+    /// Visionnage ensemble : message de l'autre (`from` = son identité).
+    Live { from: String, m: LiveMsg },
 }
 
 /// Envoie un événement à l'interface et la redessine.
@@ -255,6 +286,9 @@ mod tests {
             Request::Thumb { uuid: "u".into() },
             Request::Read { uuid: "u".into(), offset: 42, len: 1024 },
             Request::Unannotate { id: "a".into() },
+            Request::Live { m: LiveMsg::State { seq: 3, uuid: "u".into(), at: 12.5, paused: true, hb: false } },
+            Request::Live { m: LiveMsg::Pointer { seq: 4, p: Some([0.5, 0.25]), laser: true } },
+            Request::Live { m: LiveMsg::Refused { why: String::new() } },
         ] {
             assert_eq!(decode::<Request>(&encode(&r)).unwrap(), r);
         }

@@ -138,6 +138,9 @@ pub struct App {
     coach: coach::CoachUi,
     // Annotations du lecteur
     ann: draw::AnnUi,
+    /// Regarder ensemble : visionnage en cours et propositions reçues (id, nom, vidéo).
+    live: Option<live::Live>,
+    live_requests: Vec<(String, String, String)>,
 }
 
 struct YtDialog {
@@ -150,6 +153,7 @@ struct YtDialog {
 const SIDEBAR_W: f32 = 236.0;
 
 mod coach;
+mod live;
 mod draw;
 
 impl App {
@@ -200,6 +204,8 @@ impl App {
             tray: None,
             coach: coach::CoachUi::default(),
             ann: draw::AnnUi::default(),
+            live: None,
+            live_requests: Vec::new(),
             shared,
         };
         window::init(cc);
@@ -1055,6 +1061,9 @@ impl App {
             self.toast("FFmpeg introuvable".into(), true);
             return;
         };
+        if self.live.as_ref().is_some_and(|l| l.uuid != v.uuid) {
+            self.live_stop();
+        }
         match Player::open(&ff, std::path::Path::new(&v.path), &v.uuid) {
             Ok(pl) => {
                 self.player = Some(pl);
@@ -1076,6 +1085,7 @@ impl App {
             self.fullscreen = false;
             self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
+        self.live_stop();
         self.player = None;
         self.player_video = None;
         self.trim = None;
@@ -1166,6 +1176,7 @@ impl App {
                 egui::Image::new((t, vr.size())).paint_at(ui, vr);
             }
             self.annotation_layer(ui, vr, &mut pl, &v, false);
+            self.live_frame(ui, vr, &pl, &v);
             if resp.double_clicked() {
                 self.set_fullscreen(false);
             } else if resp.clicked() {
@@ -1199,7 +1210,7 @@ impl App {
                         if theme::icon_button(ui, ic::PENCIL_SIMPLE_LINE, self.ann.drawing.is_some(), "Annoter : le joueur verra tes dessins (D)").clicked() {
                             toggle_draw = true;
                         }
-                        ui.label(theme::secondary("Lecture seule", 12.0));
+                        self.live_toolbar(ui, &v);
                     } else if v.recycled() {
                         let label = if self.confirm_delete { "Confirmer la suppression" } else { "Supprimer" };
                         if theme::button(ui, Kind::Destructive, None, label).clicked() {
@@ -1220,6 +1231,7 @@ impl App {
                         if theme::icon_button(ui, ic::PENCIL_SIMPLE_LINE, self.ann.drawing.is_some(), "Annoter (D)").clicked() {
                             toggle_draw = true;
                         }
+                        self.live_toolbar(ui, &v);
                         if theme::icon_button(ui, ic::TRASH, false, "Mettre à la corbeille").clicked() {
                             let _ = self.db.set_recycled(&v.uuid, true);
                             self.reload();
@@ -1280,6 +1292,7 @@ impl App {
                 ui.painter().text(vr.center() + vec2(2.0, 0.0), Align2::CENTER_CENTER, icf::PLAY, FontId::new(24.0, theme::fill_family()), Color32::WHITE);
             }
             self.annotation_layer(ui, vr, &mut pl, &v, true);
+            self.live_frame(ui, vr, &pl, &v);
             self.drawing_bar(ui, vr, &mut pl, &v);
             if drawing {
                 // Le clic sert à dessiner.
