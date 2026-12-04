@@ -49,6 +49,8 @@ pub enum Request {
     Unannotate { id: String },
     /// Visionnage ensemble (1.5.0) : message du coach au joueur.
     Live { m: LiveMsg },
+    /// Le coach marque son analyse de la vidéo comme terminée, ou l'inverse (1.5.2).
+    Review { uuid: String, done: bool },
 }
 
 /// Messages du visionnage ensemble. Coach → joueur : une requête `Live` par
@@ -96,6 +98,9 @@ pub struct Library {
     /// Absent chez un joueur en 1.3.0 ; formes inconnues ignorées.
     #[serde(default, deserialize_with = "crate::annotate::lenient_list")]
     pub annotations: Vec<crate::annotate::Annotation>,
+    /// Analyses terminées par ce coach (absent avant la 1.5.2).
+    #[serde(default)]
+    pub reviews: Vec<crate::db::Review>,
 }
 
 /// Événements envoyés à l'interface.
@@ -111,6 +116,8 @@ pub enum CoachEvent {
     RemoteChanged,
     /// Côté joueur : un coach a ajouté (`by`) ou retiré une annotation.
     AnnotationsChanged { video: String, by: Option<String> },
+    /// Côté joueur : un coach a marqué (ou démarqué) son analyse comme terminée.
+    ReviewChanged { video: String, by: String, done: bool },
     /// Côté joueur : un coach propose de regarder une vidéo ensemble.
     LiveRequest { id: String, name: String, uuid: String },
     /// Visionnage ensemble : message de l'autre (`from` = son identité).
@@ -292,6 +299,7 @@ mod tests {
             Request::Live { m: LiveMsg::State { seq: 3, uuid: "u".into(), at: 12.5, paused: true, hb: false } },
             Request::Live { m: LiveMsg::Pointer { seq: 4, p: Some([0.5, 0.25]), laser: true } },
             Request::Live { m: LiveMsg::Refused { why: String::new() } },
+            Request::Review { uuid: "u".into(), done: true },
         ] {
             assert_eq!(decode::<Request>(&encode(&r)).unwrap(), r);
         }

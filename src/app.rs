@@ -138,6 +138,8 @@ pub struct App {
     coach: coach::CoachUi,
     // Annotations du lecteur
     ann: draw::AnnUi,
+    /// Analyses terminées par les coachs (côté joueur).
+    reviews: Vec<crate::db::Review>,
     /// Regarder ensemble : visionnage en cours et propositions reçues (id, nom, vidéo).
     live: Option<live::Live>,
     live_requests: Vec<(String, String, String)>,
@@ -164,6 +166,7 @@ impl App {
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
             videos: db.list(),
+            reviews: db.reviews(),
             db,
             hotkeys: None,
             draft: settings.clone(),
@@ -618,6 +621,7 @@ impl App {
         host::library_changed();
         self.videos = self.db.list();
         self.events = self.db.all_events();
+        self.reviews = self.db.reviews();
         self.yt_urls = self.db.youtube_urls();
         self.ann.annotated = self.db.annotated_videos();
         if let Some(pv) = &self.player_video {
@@ -799,7 +803,8 @@ impl App {
                     UpdateState::Ready(..) => Some("Mise à jour prête".to_string()),
                     _ => None,
                 };
-                let bottom_h = if update_label.is_some() { 136.0 } else { 104.0 };
+                let coach_line = if self.coach_watched() { 24.0 } else { 0.0 };
+                let bottom_h = if update_label.is_some() { 136.0 } else { 104.0 } + coach_line;
                 ui.add_space((ui.available_height() - bottom_h).max(8.0));
                 theme::separator_h(ui, ui.cursor().top(), ui.min_rect().left() + 6.0..=ui.min_rect().right() - 6.0);
                 ui.add_space(10.0);
@@ -824,6 +829,7 @@ impl App {
                     ui.add_space(24.0);
                     ui.label(RichText::new(line2).size(11.5).color(if st.recording.is_some() { c.red } else { c.text2 }));
                 });
+                self.coach_status(ui);
                 ui.add_space(8.0);
                 if let Some(label) = update_label {
                     if side_item(ui, ic::ARROW_CIRCLE_UP, &label, None, false).clicked() {
@@ -1022,6 +1028,28 @@ impl App {
         if v.favorite {
             painter.text(trect.right_top() + vec2(-8.0, 7.0), Align2::RIGHT_TOP, icf::STAR, FontId::new(15.0, theme::fill_family()), Color32::WHITE);
         }
+        // Analyse terminée par un coach : pastille verte, avec un point tant
+        // que le joueur n'a pas ouvert la vidéo.
+        let review = if is_remote(v) {
+            self.coach.remote.as_ref().filter(|s| s.reviewed(&v.uuid)).map(|_| ("Analysée".to_string(), true))
+        } else {
+            self.reviews.iter().find(|r| r.video == v.uuid).map(|r| (format!("Analysée · {}", util::truncate(&r.coach_name, 14)), r.seen))
+        };
+        if let Some((label, seen)) = review {
+            let font = FontId::new(11.5, theme::bold_family());
+            let galley = painter.layout_no_wrap(format!("{} {label}", icf::CHECK_CIRCLE), font, Color32::WHITE);
+            let extra = if seen { 0.0 } else { 12.0 };
+            let x = if v.favorite { 30.0 } else { 8.0 };
+            let chip = Rect::from_min_size(
+                pos2(trect.right() - x - galley.size().x - 16.0 - extra, trect.top() + 8.0),
+                galley.size() + vec2(16.0 + extra, 6.0),
+            );
+            painter.rect_filled(chip, Rounding::same(chip.height() / 2.0), Color32::from_rgb(0x1F, 0x9D, 0x48));
+            painter.galley(chip.min + vec2(8.0, 3.0), galley, Color32::WHITE);
+            if !seen {
+                painter.circle_filled(pos2(chip.right() - 10.0, chip.center().y), 3.5, Color32::WHITE);
+            }
+        }
         // K/D/A de la partie
         if let Some((k, d, a)) = self.kda(v) {
             let txt = format!("{k} / {d} / {a}");
@@ -1068,6 +1096,10 @@ impl App {
         }
         match Player::open(&ff, std::path::Path::new(&v.path), &v.uuid) {
             Ok(pl) => {
+                if !is_remote(&v) && self.reviews.iter().any(|r| r.video == v.uuid && !r.seen) {
+                    let _ = self.db.mark_reviews_seen(&v.uuid);
+                    self.reviews = self.db.reviews();
+                }
                 self.player = Some(pl);
                 self.player_video = Some(v);
                 self.ann.drawing = None;
@@ -1209,6 +1241,17 @@ impl App {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if is_remote(&v) {
+                        // Case cochée par le coach : le joueur voit « Analysée » sur la vidéo.
+                        if let Some(s) = self.coach.remote.clone() {
+                            let done = s.reviewed(&v.uuid);
+                            let (kind, icon) = if done { (Kind::Primary, icf::CHECK_SQUARE) } else { (Kind::Secondary, ic::SQUARE) };
+                            if theme::button(ui, kind, Some(icon), "Analyse terminée")
+                                .on_hover_text("Coche quand tu as fini : le joueur voit « Analysée » sur la vidéo")
+                                .clicked()
+                            {
+                                s.set_reviewed(&v.uuid, !done);
+                            }
+                        }
                         if theme::icon_button(ui, ic::PENCIL_SIMPLE_LINE, self.ann.drawing.is_some(), "Annoter : le joueur verra tes dessins (D)").clicked() {
                             toggle_draw = true;
                         }
@@ -2035,7 +2078,7 @@ impl App {
         if old.appearance != new.appearance {
             theme::apply(&self.ctx, Self::wants_dark(&new));
         }
-        if old.coach_enabled != new.coach_enabled || old.display_name != new.display_name {
+        if old.coach_enabled != new.coach_enabled || old.display_name != new.display_name || old.coach_pause_in_game != new.coach_pause_in_game {
             self.coach_configure();
         }
         if new.capture_changed(&old) {

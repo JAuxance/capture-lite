@@ -213,8 +213,6 @@ dependencies = [
  "dirs",
  "eframe",
  "flate2",
- "raw-window-handle",
- "windows-sys 0.59.0",
 ]
 
 [[package]]

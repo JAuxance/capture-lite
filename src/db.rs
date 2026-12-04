@@ -10,6 +10,18 @@ pub struct Db {
     conn: Connection,
 }
 
+/// Analyse d'une vidéo marquée terminée par un coach.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Review {
+    pub video: String,
+    pub coach_id: String,
+    pub coach_name: String,
+    pub done_ms: f64,
+    /// Côté joueur : déjà vue (vidéo ouverte depuis).
+    #[serde(default)]
+    pub seen: bool,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct VideoRow {
     pub uuid: String,
@@ -116,6 +128,14 @@ CREATE TABLE IF NOT EXISTS annotation (
     shape TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS annotation_video ON annotation(video_uuid);
+CREATE TABLE IF NOT EXISTS coach_review (
+    video_uuid TEXT NOT NULL,
+    coach_id TEXT NOT NULL,
+    coach_name TEXT NOT NULL,
+    done_ms REAL NOT NULL,
+    seen INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (video_uuid, coach_id)
+);
 CREATE TABLE IF NOT EXISTS coach_peer_alias (
     id TEXT NOT NULL PRIMARY KEY,
     alias TEXT NOT NULL
@@ -342,6 +362,36 @@ impl Db {
         Some(video)
     }
 
+    /// Analyses terminées par les coachs, la plus récente d'abord.
+    pub fn reviews(&self) -> Vec<Review> {
+        let Ok(mut st) = self.conn.prepare("SELECT video_uuid, coach_id, coach_name, done_ms, seen FROM coach_review ORDER BY done_ms DESC") else {
+            return vec![];
+        };
+        st.query_map([], |r| {
+            Ok(Review { video: r.get(0)?, coach_id: r.get(1)?, coach_name: r.get(2)?, done_ms: r.get(3)?, seen: r.get::<_, i64>(4)? != 0 })
+        })
+        .map(|r| r.flatten().collect())
+        .unwrap_or_default()
+    }
+
+    /// Le coach marque (ou démarque) son analyse d'une vidéo comme terminée.
+    pub fn set_review(&self, video: &str, coach_id: &str, coach_name: &str, done: bool) -> rusqlite::Result<()> {
+        if done {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO coach_review(video_uuid, coach_id, coach_name, done_ms, seen) VALUES(?1, ?2, ?3, ?4, 0)",
+                params![video, coach_id, coach_name, now_ms()],
+            )?;
+        } else {
+            self.conn.execute("DELETE FROM coach_review WHERE video_uuid = ?1 AND coach_id = ?2", params![video, coach_id])?;
+        }
+        Ok(())
+    }
+
+    /// Le joueur a ouvert la vidéo : ses analyses ne sont plus « nouvelles ».
+    pub fn mark_reviews_seen(&self, video: &str) -> rusqlite::Result<usize> {
+        self.conn.execute("UPDATE coach_review SET seen = 1 WHERE video_uuid = ?1 AND seen = 0", params![video])
+    }
+
     /// Joueurs déjà suivis (côté coach), le plus récent d'abord : (id, nom).
     pub fn coach_peers(&self) -> Vec<(String, String)> {
         self.pairs(
@@ -421,6 +471,7 @@ impl Db {
             )?;
         }
         self.conn.execute("DELETE FROM annotation WHERE video_uuid = ?1", params![v.uuid])?;
+        self.conn.execute("DELETE FROM coach_review WHERE video_uuid = ?1", params![v.uuid])?;
         self.conn.execute("DELETE FROM video WHERE uuid = ?1", params![v.uuid])?;
         Ok(())
     }

@@ -28,6 +28,8 @@ struct Host {
     enabled: AtomicBool,
     /// Une partie est en cours : la lecture des vidéos est suspendue.
     in_game: AtomicBool,
+    /// Le joueur a choisi de suspendre la lecture pendant ses parties.
+    pause_in_game: AtomicBool,
     notify: Mutex<Option<Notify>>,
     name: Mutex<String>,
     /// Par coach : (n° de connexion, …). Le numéro évite qu'une ancienne
@@ -92,6 +94,17 @@ pub const IN_GAME: &str = "Le joueur est en partie : lecture en pause jusqu'à l
 
 pub fn set_in_game(on: bool) {
     host().in_game.store(on, Ordering::Relaxed);
+}
+
+/// Réglage du joueur : suspendre la lecture pendant ses parties (désactivé par
+/// défaut, la lecture coûte très peu au jeu).
+pub fn set_pause_in_game(on: bool) {
+    host().pause_in_game.store(on, Ordering::Relaxed);
+}
+
+fn reads_paused() -> bool {
+    let h = host();
+    h.in_game.load(Ordering::Relaxed) && h.pause_in_game.load(Ordering::Relaxed)
 }
 
 /// Réponse du joueur à une proposition de visionnage ensemble.
@@ -255,6 +268,8 @@ async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
             if !peer.new_shapes.load(Ordering::Relaxed) {
                 lib.annotations.retain(|a| a.shape.is_v1());
             }
+            // Chaque coach ne voit que ses propres analyses.
+            lib.reviews.retain(|r| r.coach_id == peer.id);
             ok_frame(&encode(&lib))
         }
         Request::Thumb { uuid } => match file_of(peer, &uuid) {
@@ -264,7 +279,7 @@ async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
             },
             None => err_frame("Vidéo inconnue"),
         },
-        Request::Read { .. } if host().in_game.load(Ordering::Relaxed) => err_frame(IN_GAME),
+        Request::Read { .. } if reads_paused() => err_frame(IN_GAME),
         Request::Read { uuid, offset, len } => match file_of(peer, &uuid) {
             Some(path) => {
                 let len = (len as u64).min(BLOCK) as usize;
@@ -307,6 +322,21 @@ async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
             ok_frame(b"")
         }
         Request::Live { m } => live(peer, m).await,
+        Request::Review { uuid, done } => {
+            if file_of(peer, &uuid).is_none() {
+                return err_frame("Vidéo inconnue");
+            }
+            let name = host().sessions.lock().unwrap().get(&peer.id).map(|(_, n, _)| n.clone()).unwrap_or_else(|| "Coach".into());
+            let (id, video, n2) = (peer.id.clone(), uuid.clone(), name.clone());
+            let saved = tokio::task::spawn_blocking(move || Db::open(&paths::get().db).and_then(|db| db.set_review(&video, &id, &n2, done))).await;
+            match saved {
+                Ok(Ok(())) => {
+                    notify(CoachEvent::ReviewChanged { video: uuid, by: name, done });
+                    ok_frame(b"")
+                }
+                _ => err_frame("Enregistrement impossible chez le joueur"),
+            }
+        }
     }
 }
 
@@ -436,7 +466,8 @@ pub fn library() -> Library {
     let events: Vec<GameEvent> = db.all_events().into_iter().filter(|e| ranges.iter().any(|(a, b)| e.ts >= *a && e.ts <= *b)).collect();
     let served: std::collections::HashSet<&str> = videos.iter().map(|v| v.uuid.as_str()).collect();
     let annotations = db.all_annotations().into_iter().filter(|a| served.contains(a.video.as_str())).collect();
-    Library { videos, events, annotations }
+    let reviews = db.reviews().into_iter().filter(|r| served.contains(r.video.as_str())).collect();
+    Library { videos, events, annotations, reviews }
 }
 
 /// Chemin d'une vidéo servie (uuid connu, hors corbeille), mis en cache par connexion.

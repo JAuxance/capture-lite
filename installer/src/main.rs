@@ -229,7 +229,6 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
             .with_inner_size(ui::WINDOW)
-            .with_decorations(false)
             .with_resizable(false)
             .with_maximize_button(false)
             .with_icon(icon),

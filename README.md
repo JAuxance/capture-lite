@@ -109,6 +109,10 @@ Le coach regarde les vidéos stockées sur le PC du joueur, en lecture seule, sa
 
 Les dessins restent attachés à leur instant : ils réapparaissent pendant ~2,5 s quand la lecture passe dessus, et un repère sur la timeline permet d'y revenir pile. Les dessins d'un coach sont enregistrés sur le PC du joueur, qui les voit dans son propre lecteur. Le joueur peut effacer n'importe quelle annotation ; le coach n'efface que les siennes.
 
+**Analyse terminée.** Dans le lecteur d'une vidéo du joueur, le coach coche **Analyse terminée** quand il a fini. Le joueur voit une pastille verte « Analysée · *coach* » sur la miniature (avec un point tant qu'il ne l'a pas ouverte) et une notification. Le coach peut décocher.
+
+**Pendant une partie.** Le coach peut continuer à regarder : le joueur lit seulement des fichiers sur le disque et les envoie, ce qui coûte très peu au jeu. Seul le débit montant est utilisé (environ 19 Mb/s en 1440p). Avec une petite connexion, **Mettre en pause pendant mes parties** (Réglages › Coaching) suspend la lecture le temps de la partie.
+
 **Regarder ensemble.** Pendant un appel (Discord…), le coach ouvre une vidéo du joueur et clique sur **Regarder ensemble**. Le joueur reçoit la proposition ; s'il accepte, la vidéo s'ouvre chez lui et les deux voient la même image en même temps :
 
 - chacun peut mettre en pause, se déplacer ou avancer image par image, l'autre suit en moins d'une seconde ;
