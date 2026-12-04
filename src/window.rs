@@ -73,6 +73,9 @@ mod win {
     pub fn visible(h: isize) -> bool {
         unsafe { IsWindowVisible(h as HWND) != 0 }
     }
+    pub fn minimized(h: isize) -> bool {
+        unsafe { IsIconic(h as HWND) != 0 }
+    }
 }
 
 #[cfg(not(windows))]
@@ -83,6 +86,9 @@ mod win {
     pub fn close(_: isize) {}
     pub fn visible(_: isize) -> bool {
         true
+    }
+    pub fn minimized(_: isize) -> bool {
+        false
     }
 }
 
@@ -138,6 +144,11 @@ pub fn hide() {
 
 pub fn is_visible() -> bool {
     hwnd().map(win::visible).unwrap_or(true)
+}
+
+/// Fenêtre affichée à l'écran (ni cachée, ni réduite).
+pub fn on_screen() -> bool {
+    hwnd().map(|h| win::visible(h) && !win::minimized(h)).unwrap_or(true)
 }
 
 /// Ferme vraiment l'app (finalise un enregistrement via `on_exit`).

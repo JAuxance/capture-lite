@@ -22,6 +22,8 @@ pub(super) struct CoachUi {
     pub(super) code: String,
     /// Fenêtre « Suivre un joueur » : code saisi et erreur éventuelle.
     add: Option<(String, Option<String>)>,
+    /// Fenêtre « Renommer » : (id du joueur, nom saisi).
+    rename: Option<(String, String)>,
     confirm_reset: bool,
 }
 
@@ -58,11 +60,6 @@ pub(super) fn settings_group(ui: &mut Ui, d: &mut Settings, info: &SettingsInfo,
         g.row("Autoriser un coach à voir mes vidéos", Some("Tu acceptes chaque nouveau coach"), |ui| {
             theme::toggle(ui, &mut d.coach_enabled);
         });
-        if d.coach_enabled {
-            g.row("Le coach peut dessiner sur mes vidéos", Some("Flèches, cercles et traits, visibles dans ton lecteur"), |ui| {
-                theme::toggle(ui, &mut d.coach_annotations);
-            });
-        }
         g.row("Nom affiché", None, |ui| {
             ui.add(egui::TextEdit::singleline(&mut d.display_name).hint_text("Ton pseudo").desired_width(180.0).char_limit(40));
         });
@@ -137,9 +134,14 @@ impl App {
 
     pub(super) fn coll_title(&self) -> String {
         match (&self.coll, &self.coach.remote) {
-            (Coll::Remote, Some(s)) => s.name.lock().unwrap().clone(),
+            (Coll::Remote, Some(s)) => self.peer_name(&s.id).unwrap_or_else(|| s.name.lock().unwrap().clone()),
             (c, _) => c.title(),
         }
+    }
+
+    /// Nom affiché d'un joueur suivi (celui choisi par le coach s'il y en a un).
+    fn peer_name(&self, id: &str) -> Option<String> {
+        self.coach.peers.iter().find(|(i, _)| i == id).map(|(_, n)| n.clone())
     }
 
     fn my_name(&self) -> String {
@@ -159,7 +161,7 @@ impl App {
     }
 
     pub(super) fn coach_configure(&mut self) {
-        host::configure(self.notify(), self.settings.coach_enabled, self.settings.coach_annotations, &self.my_name());
+        host::configure(self.notify(), self.settings.coach_enabled, &self.my_name());
     }
 
     pub(super) fn coach_event(&mut self, ev: CoachEvent) {
@@ -216,7 +218,8 @@ impl App {
             self.close_player();
         }
         if self.coll != Coll::Remote || self.view != View::Library {
-            self.toast(format!("{} : {}", s.name.lock().unwrap(), status.label()), true);
+            let name = self.peer_name(&s.id).unwrap_or_else(|| s.name.lock().unwrap().clone());
+            self.toast(format!("{name} : {}", status.label()), true);
         }
     }
 
@@ -311,6 +314,7 @@ impl App {
         let current = self.coach.remote.as_ref().map(|s| s.id.clone());
         let mut forget = None;
         let mut open = None;
+        let mut rename = None;
         for (id, name) in self.coach.peers.clone() {
             let sel = self.view != View::Settings && self.coll == Coll::Remote && current.as_deref() == Some(id.as_str());
             let resp = side_item(ui, ic::USER, &name, None, sel);
@@ -318,6 +322,10 @@ impl App {
                 open = Some(id.clone());
             }
             resp.context_menu(|ui| {
+                if ui.button("Renommer…").clicked() {
+                    rename = Some((id.clone(), name.clone()));
+                    ui.close_menu();
+                }
                 if ui.button("Oublier ce joueur").clicked() {
                     forget = Some(id.clone());
                     ui.close_menu();
@@ -331,6 +339,9 @@ impl App {
             if let Err(e) = self.follow(&id) {
                 self.toast(e, true);
             }
+        }
+        if rename.is_some() {
+            self.coach.rename = rename;
         }
         if let Some(id) = forget {
             if current.as_deref() == Some(id.as_str()) {
@@ -455,6 +466,48 @@ impl App {
             if let Some(d) = decision {
                 host::decide(&id, d);
                 self.coach.requests.retain(|(i, _)| *i != id);
+            }
+            return;
+        }
+
+        if let Some((id, mut text)) = self.coach.rename.take() {
+            let c = p();
+            let (mut keep, mut save) = (true, false);
+            sheet(ctx, "coach-rename", 380.0, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(ic::PENCIL_SIMPLE).size(20.0).color(c.accent));
+                    ui.label(theme::bold("Renommer le joueur", 16.0));
+                });
+                ui.add_space(6.0);
+                ui.label(theme::secondary("Visible seulement chez toi. Vide : son propre pseudo.", 12.0));
+                ui.add_space(12.0);
+                let edit = ui.add(egui::TextEdit::singleline(&mut text).desired_width(f32::INFINITY).char_limit(40).margin(vec2(8.0, 6.0)));
+                if ui.memory(|m| m.focused().is_none()) {
+                    edit.request_focus();
+                }
+                if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    save = true;
+                }
+                ui.add_space(16.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::button(ui, Kind::Primary, None, "Enregistrer").clicked() {
+                        save = true;
+                    }
+                    if theme::button(ui, Kind::Secondary, None, "Annuler").clicked() {
+                        keep = false;
+                    }
+                });
+            });
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                keep = false;
+            }
+            if save {
+                if let Err(e) = self.db.rename_peer(&id, &text) {
+                    self.toast(format!("Renommage impossible : {e}"), true);
+                }
+                self.coach.peers = self.db.coach_peers();
+            } else if keep {
+                self.coach.rename = Some((id, text));
             }
             return;
         }

@@ -73,8 +73,18 @@ pub struct JobCtx {
     pub settings: Settings,
 }
 
+/// Les messages d'état (« détecté », « finalisation… ») n'ont de sens que sur
+/// le moment : fenêtre cachée ou réduite (en partie), ils ne sont pas gardés,
+/// sinon ils s'affichent tous d'un coup au retour.
+fn worth_sending(ev: &AppEvent) -> bool {
+    !matches!(ev, AppEvent::Info(_)) || window::on_screen()
+}
+
 impl JobCtx {
     pub fn send(&self, ev: AppEvent) {
+        if !worth_sending(&ev) {
+            return;
+        }
         let _ = self.tx.send(ev);
         if let Some(c) = &self.ctx {
             c.request_repaint();
@@ -149,6 +159,9 @@ impl Recorder {
     }
 
     fn send(&self, ev: AppEvent) {
+        if !worth_sending(&ev) {
+            return;
+        }
         let _ = self.tx.send(ev);
         if let Some(c) = &self.ctx {
             c.request_repaint();
@@ -638,6 +651,8 @@ pub fn game_tick(sh: &Shared) {
         return;
     }
     sh.lock().unwrap().current_game = detected.clone();
+    // En partie, le coach ne lit plus de vidéo : upload et disque restent au jeu.
+    crate::remote::host::set_in_game(detected.is_some());
     match detected {
         Some(game) => {
             if settings.hide_during_games && window::is_visible() {

@@ -26,8 +26,8 @@ pub enum Decision {
 #[derive(Default)]
 struct Host {
     enabled: AtomicBool,
-    /// Les coachs peuvent dessiner sur les vidéos.
-    annotate: AtomicBool,
+    /// Une partie est en cours : la lecture des vidéos est suspendue.
+    in_game: AtomicBool,
     notify: Mutex<Option<Notify>>,
     name: Mutex<String>,
     /// Par coach : (n° de connexion, …). Le numéro évite qu'une ancienne
@@ -49,9 +49,8 @@ fn notify(ev: CoachEvent) {
 
 /// Réglages venant de l'app : canal d'événements, activation, nom affiché.
 /// Désactiver coupe les sessions en cours.
-pub fn configure(n: Notify, enabled: bool, annotate: bool, name: &str) {
+pub fn configure(n: Notify, enabled: bool, name: &str) {
     let h = host();
-    h.annotate.store(annotate, Ordering::Relaxed);
     *h.notify.lock().unwrap() = Some(n);
     *h.name.lock().unwrap() = name.to_string();
     let was = h.enabled.swap(enabled, Ordering::Relaxed);
@@ -79,6 +78,13 @@ fn notify_error(e: &str) {
     if let Some(n) = host().notify.lock().unwrap().as_ref() {
         n.app(crate::recorder::AppEvent::Error(e.to_string()));
     }
+}
+
+/// Message renvoyé au coach pendant une partie du joueur.
+pub const IN_GAME: &str = "Le joueur est en partie : lecture en pause jusqu'à la fin";
+
+pub fn set_in_game(on: bool) {
+    host().in_game.store(on, Ordering::Relaxed);
 }
 
 /// Réponse du joueur à une demande.
@@ -196,6 +202,7 @@ async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
             },
             None => err_frame("Vidéo inconnue"),
         },
+        Request::Read { .. } if host().in_game.load(Ordering::Relaxed) => err_frame(IN_GAME),
         Request::Read { uuid, offset, len } => match file_of(peer, &uuid) {
             Some(path) => {
                 let len = (len as u64).min(BLOCK) as usize;
@@ -207,9 +214,6 @@ async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
             None => err_frame("Vidéo inconnue"),
         },
         Request::Annotate { mut a } => {
-            if !host().annotate.load(Ordering::Relaxed) {
-                return err_frame("Le joueur n'accepte pas les annotations");
-            }
             if file_of(peer, &a.video).is_none() {
                 return err_frame("Vidéo inconnue");
             }

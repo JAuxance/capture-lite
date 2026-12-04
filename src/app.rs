@@ -593,6 +593,11 @@ impl App {
     }
 
     fn toast(&mut self, text: String, error: bool) {
+        // Même message déjà affiché : on le prolonge au lieu d'en empiler un autre.
+        if let Some(t) = self.toasts.iter_mut().find(|t| t.text == text) {
+            t.at = Instant::now();
+            return;
+        }
         self.toasts.push(Toast { text, error, at: Instant::now() });
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
@@ -626,11 +631,18 @@ impl App {
                 AppEvent::VideoSaved { uuid, kind, open } => {
                     self.thumbs.remove(&uuid);
                     self.reload();
-                    self.toast(format!("{} enregistré dans la bibliothèque", util::kind_label(&kind)), false);
-                    if open && self.player.is_none() {
-                        if let Some(v) = self.videos.iter().find(|v| v.uuid == uuid).cloned() {
-                            self.open_player(v);
-                        }
+                    // Fin de partie : la vidéo s'ouvre, le message serait redondant.
+                    let opened = open
+                        && self.player.is_none()
+                        && match self.videos.iter().find(|v| v.uuid == uuid).cloned() {
+                            Some(v) => {
+                                self.open_player(v);
+                                self.player.is_some()
+                            }
+                            None => false,
+                        };
+                    if !opened {
+                        self.toast(format!("{} enregistré dans la bibliothèque", util::kind_label(&kind)), false);
                     }
                 }
                 AppEvent::ThumbReady(uuid) => {
@@ -1953,7 +1965,7 @@ impl App {
         if old.appearance != new.appearance {
             theme::apply(&self.ctx, Self::wants_dark(&new));
         }
-        if old.coach_enabled != new.coach_enabled || old.display_name != new.display_name || old.coach_annotations != new.coach_annotations {
+        if old.coach_enabled != new.coach_enabled || old.display_name != new.display_name {
             self.coach_configure();
         }
         if new.capture_changed(&old) {
@@ -2148,6 +2160,18 @@ impl eframe::App for App {
             window::hide();
         }
         self.process_events();
+        // Réduite : rien à dessiner. Le lecteur se met en pause et l'interface
+        // ne se réveille que pour les événements (ressources laissées au jeu).
+        if ctx.input(|i| i.viewport().minimized == Some(true)) {
+            if let Some(pl) = self.player.as_mut() {
+                pl.set_paused(true);
+            }
+            self.poll_uploads();
+            self.maybe_restart();
+            self.maybe_install_update(ctx);
+            ctx.request_repaint_after(Duration::from_secs(2));
+            return;
+        }
         self.poll_uploads();
         self.handle_hotkey_capture(ctx);
         if self.draft != self.settings && self.view == View::Settings {
