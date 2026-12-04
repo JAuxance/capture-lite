@@ -52,6 +52,8 @@ pub struct Session {
     proxy: Mutex<Option<Proxy>>,
     sizes: Arc<Mutex<HashMap<String, u64>>>,
     closing: AtomicBool,
+    /// Prévenu que le joueur est en partie (une fois, jusqu'à la reprise).
+    in_game_warned: Arc<AtomicBool>,
     notify: Notify,
 }
 
@@ -214,6 +216,7 @@ fn connect_on(
         proxy: Mutex::new(None),
         sizes: Arc::new(Mutex::new(HashMap::new())),
         closing: AtomicBool::new(false),
+        in_game_warned: Arc::new(AtomicBool::new(false)),
         notify,
     });
     let me = s.clone();
@@ -255,10 +258,21 @@ fn connect_on(
                     let (id, n) = (me.id.clone(), name);
                     let _ = tokio::task::spawn_blocking(move || Db::open(&paths::get().db).and_then(|db| db.remember_peer(&id, &n))).await;
                     let fetch_conn = conn.clone();
+                    let (warned, n) = (me.in_game_warned.clone(), me.notify.clone());
                     let fetch: Fetch = Arc::new(move |uuid: &str, offset: u64, len: u32| {
                         let req = Request::Read { uuid: uuid.to_string(), offset, len };
                         let c = fetch_conn.clone();
-                        runtime().block_on(async move { request(&c, &req, len as usize + 16).await })
+                        let r = runtime().block_on(async move { request(&c, &req, len as usize + 16).await });
+                        match &r {
+                            Err(e) if e == super::host::IN_GAME => {
+                                if !warned.swap(true, Ordering::Relaxed) {
+                                    n.app(AppEvent::Error(e.clone()));
+                                }
+                            }
+                            Ok(_) => warned.store(false, Ordering::Relaxed),
+                            Err(_) => {}
+                        }
+                        r
                     });
                     match Proxy::start(fetch, me.sizes.clone()) {
                         Ok(p) => *me.proxy.lock().unwrap() = Some(p),
@@ -301,6 +315,10 @@ mod tests {
         }
     }
 
+    fn url2_of(s: &Session) -> String {
+        s.rows()[0].path.clone()
+    }
+
     fn http_range(url: &str, a: u64, b: u64) -> Vec<u8> {
         let rest = url.strip_prefix("http://").unwrap();
         let (addr, path) = rest.split_once('/').unwrap();
@@ -340,7 +358,7 @@ mod tests {
 
         // Joueur : endpoint global, mode Coach activé.
         let (tx, rx) = std::sync::mpsc::channel();
-        super::super::host::configure(Notify(tx), true, true, "Joueur");
+        super::super::host::configure(Notify(tx), true, "Joueur");
         let player_code = super::super::my_code();
         let player = parse_code(&player_code).unwrap();
         let player_ep = wait("endpoint joueur", 30, || super::super::ENDPOINT.lock().unwrap().clone());
@@ -436,18 +454,21 @@ mod tests {
         // Vidéo inconnue : refusée, et retirée de l'affichage du coach.
         s2.annotate(ann("a-2", "inconnue"));
         wait("refus", 10, || s2.annotations("inconnue").is_empty().then_some(()));
-        // La bibliothèque rechargée contient l'annotation.
+        // La bibliothèque rechargée contient l'annotation (copie locale vidée
+        // d'abord, pour attendre vraiment la réponse du joueur).
+        s2.library.lock().unwrap().annotations.clear();
         s2.refresh();
         wait("liste", 10, || (s2.annotations("vid-1").len() == 1).then_some(()));
         // Retrait par le coach.
         s2.unannotate("a-1");
         wait("annotation retirée", 10, || Db::open(&p.db).unwrap().annotations_of("vid-1").is_empty().then_some(()));
-        // Annotations désactivées par le joueur.
-        let (tx2, _rx2) = std::sync::mpsc::channel();
-        super::super::host::configure(Notify(tx2), true, false, "Joueur");
-        s2.annotate(ann("a-3", "vid-1"));
-        wait("refus si désactivé", 10, || s2.annotations("vid-1").is_empty().then_some(()));
-        assert!(Db::open(&p.db).unwrap().annotations_of("vid-1").is_empty());
+        // En partie : lecture suspendue, annotations toujours possibles.
+        super::super::host::set_in_game(true);
+        let n = bytes.len() as u64;
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| http_range(&url2_of(&s2), 0, 99)));
+        assert!(r.map(|b| b.is_empty()).unwrap_or(true), "lecture refusée en partie");
+        super::super::host::set_in_game(false);
+        assert_eq!(http_range(&url2_of(&s2), n - 100, n - 1), bytes[(n - 100) as usize..]);
 
         // Accès retiré : le coach perd la connexion.
         let _ = Db::open(&p.db).unwrap().revoke_coach(&id);

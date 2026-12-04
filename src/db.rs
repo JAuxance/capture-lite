@@ -116,6 +116,10 @@ CREATE TABLE IF NOT EXISTS annotation (
     shape TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS annotation_video ON annotation(video_uuid);
+CREATE TABLE IF NOT EXISTS coach_peer_alias (
+    id TEXT NOT NULL PRIMARY KEY,
+    alias TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS coach_peer (
     id TEXT NOT NULL PRIMARY KEY,
     name TEXT NOT NULL,
@@ -340,7 +344,9 @@ impl Db {
 
     /// Joueurs déjà suivis (côté coach), le plus récent d'abord : (id, nom).
     pub fn coach_peers(&self) -> Vec<(String, String)> {
-        self.pairs("SELECT id, name FROM coach_peer ORDER BY last_ms DESC")
+        self.pairs(
+            "SELECT p.id, COALESCE(a.alias, p.name) FROM coach_peer p LEFT JOIN coach_peer_alias a ON a.id = p.id ORDER BY p.last_ms DESC",
+        )
     }
 
     pub fn remember_peer(&self, id: &str, name: &str) -> rusqlite::Result<()> {
@@ -351,7 +357,19 @@ impl Db {
         Ok(())
     }
 
+    /// Nom choisi par le coach pour ce joueur ; vide = nom donné par le joueur.
+    pub fn rename_peer(&self, id: &str, alias: &str) -> rusqlite::Result<()> {
+        let alias = alias.trim();
+        if alias.is_empty() {
+            self.conn.execute("DELETE FROM coach_peer_alias WHERE id = ?1", params![id])?;
+        } else {
+            self.conn.execute("INSERT OR REPLACE INTO coach_peer_alias(id, alias) VALUES(?1, ?2)", params![id, alias])?;
+        }
+        Ok(())
+    }
+
     pub fn forget_peer(&self, id: &str) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM coach_peer_alias WHERE id = ?1", params![id])?;
         self.conn.execute("DELETE FROM coach_peer WHERE id = ?1", params![id])?;
         Ok(())
     }
@@ -452,5 +470,28 @@ impl Db {
             let _ = self.delete_forever(v, true);
         }
         n
+    }
+}
+
+#[cfg(test)]
+mod peer_tests {
+    use super::*;
+
+    #[test]
+    fn renamed_peer_keeps_its_alias_after_reconnecting() {
+        let path = std::env::temp_dir().join(format!("cl-db-{}.sqlite3", std::process::id()));
+        let db = Db::open(&path).unwrap();
+        db.remember_peer("p1", "Pseudo").unwrap();
+        db.rename_peer("p1", "  Max (top)  ").unwrap();
+        db.remember_peer("p1", "Pseudo2").unwrap(); // reconnexion : le joueur a changé de pseudo
+        assert_eq!(db.coach_peers(), vec![("p1".to_string(), "Max (top)".to_string())]);
+        db.rename_peer("p1", "").unwrap();
+        assert_eq!(db.coach_peers(), vec![("p1".to_string(), "Pseudo2".to_string())]);
+        db.rename_peer("p1", "X").unwrap();
+        db.forget_peer("p1").unwrap();
+        db.remember_peer("p1", "Pseudo").unwrap();
+        assert_eq!(db.coach_peers()[0].1, "Pseudo");
+        drop(db);
+        let _ = std::fs::remove_file(path);
     }
 }

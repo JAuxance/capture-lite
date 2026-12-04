@@ -107,7 +107,7 @@ Le coach regarde les vidéos stockées sur le PC du joueur, en lecture seule, sa
 - **couleurs** : rouge, vert, jaune, blanc ;
 - **Ctrl+Z** annule, **Suppr** efface le moment affiché, **Échap** ou **D** quitte.
 
-Les dessins restent attachés à leur instant : ils réapparaissent pendant ~2,5 s quand la lecture passe dessus, et un repère sur la timeline permet d'y revenir pile. Les dessins d'un coach sont enregistrés sur le PC du joueur, qui les voit dans son propre lecteur. Le joueur peut l'interdire (Réglages › Coaching) et effacer n'importe quelle annotation ; le coach n'efface que les siennes.
+Les dessins restent attachés à leur instant : ils réapparaissent pendant ~2,5 s quand la lecture passe dessus, et un repère sur la timeline permet d'y revenir pile. Les dessins d'un coach sont enregistrés sur le PC du joueur, qui les voit dans son propre lecteur. Le joueur peut effacer n'importe quelle annotation ; le coach n'efface que les siennes.
 
 **Conditions.**
 
