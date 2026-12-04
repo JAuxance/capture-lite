@@ -32,7 +32,7 @@ Enregistrement automatique des parties, capture 100 % GPU, bibliothèque de vid�
 | **Bibliothèque** | Filtres par type et par jeu, recherche, favoris, renommage, corbeille. |
 | **Lecteur intégré** | Lecture avec son, plein écran, saut vers chaque moment fort. Sauts en ~0,2 s, aperçu instantané en glissant sur la timeline, image par image (`,` `.`), ← → 5 s, Maj + ← → 1 s. |
 | **Clips** | Découpe début/fin sans ré-encodage. |
-| **Annotations** | Flèches, cercles, traits libres et pointeur laser dessinés sur la vidéo, rattachés à l'instant et repérés sur la timeline. |
+| **Annotations** | Flèches, lignes, rectangles, triangles, cercles, traits libres, texte et pointeur laser dessinés sur la vidéo, rattachés à l'instant et repérés sur la timeline. |
 | **Publication YouTube** | Envoi en arrière-plan depuis le lecteur, avec titre, description et visibilité. |
 | **Ménage automatique** | Limite d'espace, âge maximum, vidage de la corbeille. Les favoris ne sont jamais supprimés. |
 | **Mode Coach** | Un coach regarde les vidéos d'un joueur depuis son propre Capture Lite, à distance et sans rien télécharger. Le joueur donne un code et accepte chaque nouveau coach. |
@@ -103,7 +103,7 @@ Le coach regarde les vidéos stockées sur le PC du joueur, en lecture seule, sa
 
 **Annotations.** Dans le lecteur, **D** (ou le crayon) met la vidéo en pause et ouvre la barre de dessin :
 
-- **outils** : flèche (1), cercle (2), trait libre (3), pointeur laser (4), qui ne laisse pas de trace ;
+- **outils** : flèche (1), ligne (2), rectangle (3), triangle (4), cercle (5), trait libre (6), texte (7 : clique où écrire, Entrée pour valider) et pointeur laser (8), qui ne laisse pas de trace ;
 - **couleurs** : rouge, vert, jaune, blanc ;
 - **Ctrl+Z** annule, **Suppr** efface le moment affiché, **Échap** ou **D** quitte.
 

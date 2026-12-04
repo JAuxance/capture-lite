@@ -7,16 +7,24 @@ use crate::annotate::{self, Annotation, Shape};
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Tool {
     Arrow,
+    Line,
+    Rect,
+    Triangle,
     Circle,
     Pen,
+    Text,
     Laser,
 }
 
-const TOOLS: [(Tool, &str, &str); 4] = [
+const TOOLS: [(Tool, &str, &str); 8] = [
     (Tool::Arrow, ic::ARROW_UP_RIGHT, "Flèche (1)"),
-    (Tool::Circle, ic::CIRCLE, "Cercle (2)"),
-    (Tool::Pen, ic::SCRIBBLE, "Trait libre (3)"),
-    (Tool::Laser, ic::CURSOR_CLICK, "Pointeur laser, ne laisse pas de trace (4)"),
+    (Tool::Line, ic::LINE_SEGMENT, "Ligne (2)"),
+    (Tool::Rect, ic::RECTANGLE, "Rectangle (3)"),
+    (Tool::Triangle, ic::TRIANGLE, "Triangle (4)"),
+    (Tool::Circle, ic::CIRCLE, "Cercle (5)"),
+    (Tool::Pen, ic::SCRIBBLE, "Trait libre (6)"),
+    (Tool::Text, ic::TEXT_T, "Texte : clique où écrire, Entrée pour valider (7)"),
+    (Tool::Laser, ic::CURSOR_CLICK, "Pointeur laser, ne laisse pas de trace (8)"),
 ];
 
 /// Durée de vie d'un point du pointeur laser.
@@ -26,6 +34,8 @@ pub(super) struct Drawing {
     tool: Tool,
     color: u8,
     current: Option<Shape>,
+    /// Texte en cours de saisie : position, contenu, focus à donner.
+    text: Option<([f32; 2], String, bool)>,
     laser: Vec<([f32; 2], Instant)>,
 }
 
@@ -44,6 +54,12 @@ impl Default for AnnUi {
     fn default() -> Self {
         Self { list: vec![], drawing: None, annotated: HashSet::new(), notified: HashSet::new(), last: (Tool::Arrow, 0) }
     }
+}
+
+/// Retire le texte en cours de saisie et le renvoie s'il n'est pas vide.
+fn take_text(d: &mut Drawing) -> Option<Shape> {
+    let (p, s, _) = d.text.take()?;
+    Some(Shape::Text { c: d.color, p, s: annotate::clean_text(&s) }).filter(annotate::is_meaningful)
 }
 
 /// Position affichée par le lecteur (image figée en pause).
@@ -78,8 +94,11 @@ impl App {
     }
 
     pub(super) fn toggle_drawing(&mut self, pl: &mut Player, v: &VideoRow) {
-        if let Some(d) = self.ann.drawing.take() {
+        if let Some(mut d) = self.ann.drawing.take() {
             self.ann.last = (d.tool, d.color);
+            if let Some(shape) = take_text(&mut d) {
+                self.commit(v, shown_pos(pl), shape);
+            }
             return;
         }
         if !self.can_annotate(v) {
@@ -88,7 +107,7 @@ impl App {
         self.trim = None;
         pl.set_paused(true);
         let (tool, color) = self.ann.last;
-        self.ann.drawing = Some(Drawing { tool, color, current: None, laser: vec![] });
+        self.ann.drawing = Some(Drawing { tool, color, current: None, text: None, laser: vec![] });
     }
 
     fn commit(&mut self, v: &VideoRow, t: f64, shape: Shape) {
@@ -152,7 +171,8 @@ impl App {
     /// Raccourcis du mode dessin. Renvoie `true` si Échap a été utilisé.
     pub(super) fn drawing_keys(&mut self, ui: &Ui, pl: &mut Player, v: &VideoRow) -> bool {
         let (d, esc, undo, del, num) = ui.input(|i| {
-            let num = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4].iter().position(|k| i.key_pressed(*k));
+            let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8];
+            let num = keys.iter().position(|k| i.key_pressed(*k));
             (
                 i.key_pressed(egui::Key::D) && !i.modifiers.any(),
                 i.key_pressed(egui::Key::Escape),
@@ -170,6 +190,7 @@ impl App {
         }
         if let (Some(n), Some(dr)) = (num, self.ann.drawing.as_mut()) {
             dr.tool = TOOLS[n].0;
+            dr.text = None;
         }
         if undo {
             self.undo(v);
@@ -198,12 +219,21 @@ impl App {
         if !interactive {
             return;
         }
-        let resp = ui.interact(vr, ui.id().with("annotate"), Sense::drag());
+        let resp = ui.interact(vr, ui.id().with("annotate"), Sense::click_and_drag());
         let hover = resp.hover_pos();
         let point = resp.interact_pointer_pos().map(|p| annotate::to_rel(vr, p));
         let origin = ui.input(|i| i.pointer.press_origin()).map(|p| annotate::to_rel(vr, p));
         let mut done: Option<Shape> = None;
         match dr.tool {
+            Tool::Text => {
+                if resp.clicked() {
+                    // Un clic ailleurs valide le texte en cours et en commence un autre.
+                    done = take_text(dr);
+                    if let Some(p) = point {
+                        dr.text = Some((p, String::new(), true));
+                    }
+                }
+            }
             Tool::Laser => {
                 if let Some(p) = point.filter(|_| resp.dragged() || resp.drag_started()) {
                     dr.laser.push((p, Instant::now()));
@@ -216,6 +246,9 @@ impl App {
                     dr.current = Some(match tool {
                         Tool::Pen => Shape::Pen { c, p: vec![start] },
                         Tool::Circle => Shape::Circle { c, a: start, b: start },
+                        Tool::Rect => Shape::Rect { c, a: start, b: start },
+                        Tool::Triangle => Shape::Triangle { c, a: start, b: start },
+                        Tool::Line => Shape::Line { c, a: start, b: start },
                         _ => Shape::Arrow { c, a: start, b: start },
                     });
                 }
@@ -227,7 +260,8 @@ impl App {
                                 pts.push(p);
                             }
                         }
-                        Shape::Arrow { b, .. } | Shape::Circle { b, .. } => *b = p,
+                        Shape::Arrow { b, .. } | Shape::Circle { b, .. } | Shape::Rect { b, .. } | Shape::Triangle { b, .. } | Shape::Line { b, .. } => *b = p,
+                        Shape::Text { .. } => {}
                     }
                 }
                 if resp.drag_stopped() {
@@ -238,6 +272,39 @@ impl App {
         // Aperçu du tracé en cours et traînée du laser.
         if let Some(cur) = &dr.current {
             annotate::paint(&painter, vr, cur, 1.0);
+        }
+        if dr.tool == Tool::Text {
+            if let Some((p, s, focus)) = dr.text.as_mut() {
+                let color = annotate::COLORS[dr.color as usize].1;
+                // Le texte est dessiné comme l'annotation finale ; le champ de
+                // saisie, transparent, est posé exactement dessus (curseur).
+                let shown = if s.is_empty() { " ".to_string() } else { s.clone() };
+                annotate::paint(&painter, vr, &Shape::Text { c: dr.color, p: *p, s: shown.clone() }, 1.0);
+                let (g, top_left) = annotate::text_galley(&painter, vr, *p, &shown, color);
+                let size = annotate::text_size(vr);
+                let field = Rect::from_min_size(top_left, vec2(g.size().x + size, g.size().y));
+                let id = ui.id().with("annotation-text");
+                let edit = egui::TextEdit::singleline(s)
+                    .id(id)
+                    .font(FontId::new(size, theme::bold_family()))
+                    .text_color(Color32::TRANSPARENT)
+                    .frame(false)
+                    .margin(egui::Margin::ZERO)
+                    .char_limit(annotate::MAX_TEXT)
+                    .desired_width(field.width());
+                let r = ui.put(field, edit);
+                if *focus {
+                    r.request_focus();
+                    *focus = false;
+                }
+                if r.lost_focus() {
+                    let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    let text = take_text(dr);
+                    if !cancel {
+                        done = done.or(text);
+                    }
+                }
+            }
         }
         dr.laser.retain(|(_, t)| t.elapsed() < LASER_LIFE);
         if !dr.laser.is_empty() {
@@ -256,7 +323,8 @@ impl App {
             ui.ctx().request_repaint();
         }
         if hover.is_some() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
+            let icon = if dr.tool == Tool::Text { egui::CursorIcon::Text } else { egui::CursorIcon::Crosshair };
+            ui.ctx().set_cursor_icon(icon);
         }
         if let Some(shape) = done {
             self.commit(v, pos, shape);
@@ -267,15 +335,22 @@ impl App {
     pub(super) fn drawing_bar(&mut self, ui: &mut Ui, vr: Rect, pl: &mut Player, v: &VideoRow) {
         let Some(dr) = self.ann.drawing.as_ref() else { return };
         let (tool, color) = (dr.tool, dr.color);
-        let size = vec2(392.0, 40.0);
+        // Largeur calculée sur le contenu : 10 carrés de 30, le bouton Terminé
+        // (66), 10 espacements de 4, 3 séparations (6 + 6 + 4), marges 2 × 8.
+        const SQUARE: f32 = 30.0;
+        const DONE_W: f32 = 66.0;
+        const GAP: f32 = 4.0;
+        let squares = (TOOLS.len() + annotate::COLORS.len() + 2) as f32;
+        let width = squares * SQUARE + DONE_W + squares * GAP + 16.0 + 16.0;
+        let size = vec2(width, 40.0);
         let bar = Rect::from_min_size(pos2(vr.center().x - size.x / 2.0, vr.top() + 10.0), size);
         ui.painter().rect_filled(bar, Rounding::same(12.0), Color32::from_black_alpha(185));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(8.0, 4.0))).layout(Layout::left_to_right(Align::Center)));
         let ui = &mut child;
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = GAP;
         let (mut new_tool, mut new_color, mut undo, mut clear, mut close) = (None, None, false, false, false);
         let square = |ui: &mut Ui, on: bool| {
-            let (r, resp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+            let (r, resp) = ui.allocate_exact_size(vec2(SQUARE, SQUARE), Sense::click());
             if on {
                 ui.painter().rect_filled(r, Rounding::same(8.0), Color32::from_white_alpha(46));
             } else if resp.hovered() {
@@ -314,19 +389,24 @@ impl App {
             clear = true;
         }
         ui.add_space(4.0);
-        let (r, resp) = ui.allocate_exact_size(vec2(66.0, 28.0), Sense::click());
+        let (r, resp) = ui.allocate_exact_size(vec2(DONE_W, 28.0), Sense::click());
         ui.painter().rect_filled(r, Rounding::same(8.0), if resp.hovered() { Color32::from_white_alpha(60) } else { Color32::from_white_alpha(36) });
         ui.painter().text(r.center(), Align2::CENTER_CENTER, "Terminé", FontId::new(12.5, theme::bold_family()), Color32::WHITE);
         if resp.on_hover_text("Quitter le mode dessin (D ou Échap)").clicked() {
             close = true;
         }
+        let mut pending = None;
         if let Some(dr) = self.ann.drawing.as_mut() {
             if let Some(t) = new_tool {
                 dr.tool = t;
+                pending = take_text(dr);
             }
             if let Some(c) = new_color {
                 dr.color = c;
             }
+        }
+        if let Some(shape) = pending {
+            self.commit(v, shown_pos(pl), shape);
         }
         if undo {
             self.undo(v);

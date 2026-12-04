@@ -1,4 +1,5 @@
-//! Annotations dessinées sur une vidéo (flèche, cercle, trait libre).
+//! Annotations dessinées sur une vidéo (flèche, ligne, rectangle, triangle,
+//! cercle, trait libre, texte).
 //!
 //! Les coordonnées sont relatives à l'image (0..1) : une annotation reste à sa
 //! place quelle que soit la taille du lecteur. Chaque annotation est rattachée
@@ -22,6 +23,8 @@ pub const MIN_STEP: f32 = 0.003;
 /// Fenêtre d'affichage autour de l'instant annoté (secondes).
 pub const SHOW_BEFORE: f64 = 0.3;
 pub const SHOW_AFTER: f64 = 2.5;
+/// Longueur maximale d'un texte (caractères).
+pub const MAX_TEXT: usize = 120;
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "k")]
@@ -30,6 +33,15 @@ pub enum Shape {
     Arrow { c: u8, a: [f32; 2], b: [f32; 2] },
     /// Ellipse inscrite dans le rectangle de coins `a` et `b`.
     Circle { c: u8, a: [f32; 2], b: [f32; 2] },
+    /// Depuis la 1.4.2.
+    Line { c: u8, a: [f32; 2], b: [f32; 2] },
+    /// Rectangle de coins `a` et `b`. Depuis la 1.4.2.
+    Rect { c: u8, a: [f32; 2], b: [f32; 2] },
+    /// Triangle (sommet en haut au milieu) inscrit dans le rectangle de coins
+    /// `a` et `b`. Depuis la 1.4.2.
+    Triangle { c: u8, a: [f32; 2], b: [f32; 2] },
+    /// Texte dont le bord gauche est centré sur `p`. Depuis la 1.4.2.
+    Text { c: u8, p: [f32; 2], s: String },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -55,9 +67,34 @@ impl Annotation {
 impl Shape {
     pub fn color(&self) -> u8 {
         match self {
-            Shape::Pen { c, .. } | Shape::Arrow { c, .. } | Shape::Circle { c, .. } => *c,
+            Shape::Pen { c, .. }
+            | Shape::Arrow { c, .. }
+            | Shape::Circle { c, .. }
+            | Shape::Line { c, .. }
+            | Shape::Rect { c, .. }
+            | Shape::Triangle { c, .. }
+            | Shape::Text { c, .. } => *c,
         }
     }
+
+    /// Forme connue des versions 1.4.0 et 1.4.1 (qui refusent les autres).
+    pub fn is_v1(&self) -> bool {
+        matches!(self, Shape::Pen { .. } | Shape::Arrow { .. } | Shape::Circle { .. })
+    }
+}
+
+/// Liste d'annotations reçue d'un autre PC : celles qu'on ne comprend pas
+/// (formes d'une version plus récente) sont ignorées au lieu de tout refuser.
+pub fn lenient_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Annotation>, D::Error> {
+    let raw: Vec<serde_json::Value> = Deserialize::deserialize(d)?;
+    Ok(raw.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
+}
+
+/// Texte accepté : non vide, borné, sans caractères de contrôle.
+pub fn clean_text(s: &str) -> String {
+    // Sans contrôle ni caractères d'inversion du sens d'écriture.
+    let bidi = |c: &char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+    s.chars().filter(|c| !c.is_control() && !bidi(c)).take(MAX_TEXT).collect::<String>().trim().to_string()
 }
 
 fn ok_point(p: &[f32; 2]) -> bool {
@@ -77,7 +114,10 @@ pub fn validate(a: &Annotation) -> Result<(), &'static str> {
     }
     let ok = match &a.shape {
         Shape::Pen { p, .. } => (2..=MAX_POINTS).contains(&p.len()) && p.iter().all(ok_point),
-        Shape::Arrow { a, b, .. } | Shape::Circle { a, b, .. } => ok_point(a) && ok_point(b),
+        Shape::Arrow { a, b, .. } | Shape::Circle { a, b, .. } | Shape::Line { a, b, .. } | Shape::Rect { a, b, .. } | Shape::Triangle { a, b, .. } => {
+            ok_point(a) && ok_point(b)
+        }
+        Shape::Text { p, s, .. } => ok_point(p) && !s.is_empty() && *s == clean_text(s),
     };
     if ok { Ok(()) } else { Err("Forme invalide") }
 }
@@ -125,6 +165,18 @@ fn arrow_shapes(from: Pos2, to: Pos2, w: f32, color: Color32) -> Vec<EShape> {
     ]
 }
 
+/// Taille du texte, proportionnelle à la taille de l'image.
+pub fn text_size(r: Rect) -> f32 {
+    (r.height() / 22.0).clamp(12.0, 56.0)
+}
+
+/// Texte mis en page (police, couleur) et coin haut-gauche de son cadre.
+pub fn text_galley(painter: &Painter, r: Rect, p: [f32; 2], s: &str, color: Color32) -> (std::sync::Arc<egui::Galley>, Pos2) {
+    let g = painter.layout_no_wrap(s.to_string(), egui::FontId::new(text_size(r), crate::theme::bold_family()), color);
+    let at = to_screen(r, p);
+    (g.clone(), pos2(at.x, at.y - g.size().y / 2.0))
+}
+
 /// Dessine une forme sur l'image `r`, avec une ombre pour rester lisible sur
 /// n'importe quel fond. `alpha` : 0..1.
 pub fn paint(painter: &Painter, r: Rect, shape: &Shape, alpha: f32) {
@@ -132,6 +184,15 @@ pub fn paint(painter: &Painter, r: Rect, shape: &Shape, alpha: f32) {
     let color = COLORS.get(shape.color() as usize).map(|c| c.1).unwrap_or(Color32::WHITE).gamma_multiply(alpha);
     let shadow = Color32::from_black_alpha((110.0 * alpha) as u8);
     let off = egui::vec2(0.0, w * 0.35);
+    if let Shape::Text { p, s, .. } = shape {
+        // Fond sombre arrondi : lisible sur n'importe quelle image.
+        let (g, top_left) = text_galley(painter, r, *p, s, color);
+        let pad = egui::vec2(text_size(r) * 0.35, text_size(r) * 0.15);
+        let bg = Rect::from_min_size(top_left, g.size()).expand2(pad);
+        painter.rect_filled(bg, text_size(r) * 0.3, Color32::from_black_alpha((170.0 * alpha) as u8));
+        painter.galley(top_left, g, color);
+        return;
+    }
     let layers = [(shadow, off, w + 1.5), (color, egui::Vec2::ZERO, w)];
     for (col, o, sw) in layers {
         match shape {
@@ -148,6 +209,19 @@ pub fn paint(painter: &Painter, r: Rect, shape: &Shape, alpha: f32) {
                     painter.add(s);
                 }
             }
+            Shape::Line { a, b, .. } => {
+                painter.line_segment([to_screen(r, *a) + o, to_screen(r, *b) + o], Stroke::new(sw, col));
+            }
+            Shape::Rect { a, b, .. } => {
+                let rect = Rect::from_two_pos(to_screen(r, *a), to_screen(r, *b)).translate(o);
+                painter.rect_stroke(rect, sw * 0.6, Stroke::new(sw, col));
+            }
+            Shape::Triangle { a, b, .. } => {
+                let rect = Rect::from_two_pos(to_screen(r, *a), to_screen(r, *b)).translate(o);
+                let pts = vec![rect.center_top(), rect.right_bottom(), rect.left_bottom()];
+                painter.add(EShape::closed_line(pts, Stroke::new(sw, col)));
+            }
+            Shape::Text { .. } => {}
         }
     }
 }
@@ -157,8 +231,9 @@ pub fn is_meaningful(shape: &Shape) -> bool {
     let dist = |a: &[f32; 2], b: &[f32; 2]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
     match shape {
         Shape::Pen { p, .. } => p.len() >= 2,
-        Shape::Arrow { a, b, .. } => dist(a, b) > 0.015,
-        Shape::Circle { a, b, .. } => (a[0] - b[0]).abs() > 0.008 && (a[1] - b[1]).abs() > 0.008,
+        Shape::Arrow { a, b, .. } | Shape::Line { a, b, .. } => dist(a, b) > 0.015,
+        Shape::Circle { a, b, .. } | Shape::Rect { a, b, .. } | Shape::Triangle { a, b, .. } => (a[0] - b[0]).abs() > 0.008 && (a[1] - b[1]).abs() > 0.008,
+        Shape::Text { s, .. } => !clean_text(s).is_empty(),
     }
 }
 
@@ -181,6 +256,27 @@ mod tests {
         assert!(validate(&a).is_ok());
         a.id = "../x".into();
         assert!(validate(&a).is_err());
+        assert!(validate(&ann(Shape::Rect { c: 0, a: [0.1, 0.1], b: [0.5, 0.5] })).is_ok());
+        assert!(validate(&ann(Shape::Line { c: 0, a: [0.1, 0.1], b: [2.0, 0.5] })).is_err());
+        assert!(validate(&ann(Shape::Text { c: 0, p: [0.5, 0.5], s: "Ward ici".into() })).is_ok());
+        assert!(validate(&ann(Shape::Text { c: 0, p: [0.5, 0.5], s: String::new() })).is_err());
+        assert!(validate(&ann(Shape::Text { c: 0, p: [0.5, 0.5], s: "a\u{202e}b\n".into() })).is_err());
+        assert!(validate(&ann(Shape::Text { c: 0, p: [0.5, 0.5], s: "x".repeat(MAX_TEXT + 1) })).is_err());
+    }
+
+    #[test]
+    fn unknown_shapes_are_skipped_not_fatal() {
+        #[derive(Deserialize)]
+        struct L {
+            #[serde(deserialize_with = "lenient_list")]
+            a: Vec<Annotation>,
+        }
+        let ok = serde_json::to_value(ann(Shape::Text { c: 0, p: [0.5, 0.5], s: "hi".into() })).unwrap();
+        let mut future = ok.clone();
+        future["shape"]["k"] = "Hexagon".into();
+        let l: L = serde_json::from_value(serde_json::json!({ "a": [ok, future] })).unwrap();
+        assert_eq!(l.a.len(), 1);
+        assert!(!l.a[0].shape.is_v1());
     }
 
     #[test]
