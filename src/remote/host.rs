@@ -135,6 +135,8 @@ struct Peer {
     n: u64,
     conn: Connection,
     accepted: AtomicBool,
+    /// Le coach comprend les formes ajoutées en 1.4.2 (texte, rectangle, ligne).
+    new_shapes: AtomicBool,
     files: Mutex<HashMap<String, PathBuf>>,
 }
 
@@ -145,6 +147,7 @@ async fn serve(conn: Connection) {
         n: NEXT.fetch_add(1, Ordering::Relaxed),
         conn: conn.clone(),
         accepted: AtomicBool::new(false),
+        new_shapes: AtomicBool::new(false),
         files: Mutex::new(HashMap::new()),
     });
     loop {
@@ -189,10 +192,17 @@ fn remove_if<V>(map: &Mutex<HashMap<String, V>>, id: &str, mine: impl Fn(&V) -> 
 
 async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
     match req {
-        Request::Hello { name, .. } => ok_frame(&encode(&hello(peer, clean_name(&name)).await)),
+        Request::Hello { name, version } => {
+            peer.new_shapes.store(at_least(&version, [1, 4, 2]), Ordering::Relaxed);
+            ok_frame(&encode(&hello(peer, clean_name(&name)).await))
+        }
         _ if !peer.accepted.load(Ordering::Relaxed) => err_frame("Accès non autorisé"),
         Request::List => {
-            let lib = tokio::task::spawn_blocking(library).await.unwrap_or_default();
+            let mut lib = tokio::task::spawn_blocking(library).await.unwrap_or_default();
+            // Une 1.4.0/1.4.1 refuserait toute la liste à cause d'une forme inconnue.
+            if !peer.new_shapes.load(Ordering::Relaxed) {
+                lib.annotations.retain(|a| a.shape.is_v1());
+            }
             ok_frame(&encode(&lib))
         }
         Request::Thumb { uuid } => match file_of(peer, &uuid) {
@@ -300,6 +310,15 @@ async fn hello(peer: &Arc<Peer>, name: String) -> HelloReply {
     }
 }
 
+/// Version `a.b.c` au moins égale à `min`.
+fn at_least(version: &str, min: [u32; 3]) -> bool {
+    let mut v = [0u32; 3];
+    for (slot, part) in v.iter_mut().zip(version.trim().split('.')) {
+        *slot = part.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0);
+    }
+    v >= min
+}
+
 /// Vidéos hors corbeille, sans chemin local, et les événements de jeu qui les
 /// concernent (deux heures avant leur début pour retrouver le champion).
 pub fn library() -> Library {
@@ -347,6 +366,15 @@ fn read_at(path: &std::path::Path, offset: u64, len: usize) -> std::io::Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn versions() {
+        assert!(at_least("1.4.2", [1, 4, 2]));
+        assert!(at_least("1.10.0", [1, 4, 2]));
+        assert!(at_least("2.0", [1, 4, 2]));
+        assert!(!at_least("1.4.1", [1, 4, 2]));
+        assert!(!at_least("", [1, 4, 2]));
+    }
 
     #[test]
     fn reads_ranges_and_end_of_file() {

@@ -63,8 +63,8 @@ pub enum HelloReply {
 pub struct Library {
     pub videos: Vec<VideoRow>,
     pub events: Vec<GameEvent>,
-    /// Absent chez un joueur en 1.3.0.
-    #[serde(default)]
+    /// Absent chez un joueur en 1.3.0 ; formes inconnues ignorées.
+    #[serde(default, deserialize_with = "crate::annotate::lenient_list")]
     pub annotations: Vec<crate::annotate::Annotation>,
 }
 

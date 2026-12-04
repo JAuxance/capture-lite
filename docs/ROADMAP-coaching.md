@@ -1,6 +1,6 @@
 # Coaching : suite après les annotations (V1)
 
-V1 (livrée) : flèche, cercle, trait libre, pointeur laser, 4 couleurs, annuler / effacer, dessins rattachés à l'instant, repères sur la timeline, envoi chez le joueur en mode Coach.
+V1 (livrée) : flèche, ligne, rectangle, triangle, cercle, trait libre, texte sur l'image (1.4.2), pointeur laser, 4 couleurs, annuler / effacer, dessins rattachés à l'instant, repères sur la timeline, envoi chez le joueur en mode Coach.
 
 ## V2 : commenter, pas seulement dessiner
 
@@ -10,9 +10,7 @@ Ordre proposé : du plus utile au moins utile pour une review.
    - Un commentaire écrit à un instant (« 14:32 — pas de vision avant d'avancer »), avec un repère sur la timeline et une liste dans le lecteur pour sauter d'une note à l'autre.
    - Côté joueur : un compteur « 3 nouvelles notes du coach » sur la miniature et un état lu / non lu.
    - Technique : nouvelle forme `Note { text }` (texte limité à 500 caractères, vérifié comme les autres formes), qui passe par le même `Annotate`. Aucun nouveau message réseau.
-2. **Texte sur l'image**
-   - Une étiquette courte posée à un endroit de l'image.
-   - Technique : `Shape::Text { c, at, text }` et un champ de saisie flottant dans le lecteur.
+2. ~~**Texte sur l'image**~~ : livré en 1.4.2 (`Shape::Text`).
 3. **Surligneur**
    - Trait large semi-transparent, pour entourer une zone de la minimap ou une lane.
    - Technique : `Shape::Pen` avec une épaisseur, ou une variante dédiée.
