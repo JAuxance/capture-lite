@@ -119,6 +119,8 @@ pub struct App {
     // Réglages
     outputs: Vec<String>,
     inputs: Vec<String>,
+    /// Applis qui font du son (réglage « Applis enregistrées »).
+    sound_apps: Vec<crate::appsound::SoundApp>,
     capturing_hotkey: Option<usize>,
     restart_at: Option<Instant>,
     ffmpeg_dirty: bool,
@@ -184,6 +186,7 @@ impl App {
             confirm_delete: false,
             outputs: Vec::new(),
             inputs: Vec::new(),
+            sound_apps: Vec::new(),
             capturing_hotkey: None,
             restart_at: None,
             ffmpeg_dirty: false,
@@ -836,6 +839,7 @@ impl App {
         self.draft = self.settings.clone();
         self.outputs = audio::list_outputs();
         self.inputs = audio::list_inputs();
+        self.sound_apps = crate::appsound::apps_with_sound();
         self.view = View::Settings;
     }
 
@@ -1606,7 +1610,7 @@ impl App {
             let pad = ((ui.available_width() - width) / 2.0).max(24.0);
             egui::Frame::none().inner_margin(Margin { left: pad, right: pad, top: 22.0, bottom: 40.0 }).show(ui, |ui| {
                 ui.set_width(width);
-                let Self { draft: d, outputs, inputs, capturing_hotkey, .. } = self;
+                let Self { draft: d, outputs, inputs, sound_apps, capturing_hotkey, .. } = self;
 
                 theme::group(ui, "Général", None, width, |g| {
                     g.row("Apparence", None, |ui| {
@@ -1722,6 +1726,45 @@ impl App {
                         }
                     },
                 );
+
+                if d.system_audio {
+                    let mut refresh = false;
+                    // Applis qui font du son, plus celles déjà coupées mais fermées.
+                    let mut apps = sound_apps.clone();
+                    for exe in &d.muted_apps {
+                        if !apps.iter().any(|a| &a.exe == exe) {
+                            apps.push(crate::appsound::SoundApp { exe: exe.clone(), name: crate::appsound::display_name(exe) });
+                        }
+                    }
+                    theme::group(
+                        ui,
+                        "Applis enregistrées",
+                        Some("Le son des applis désactivées n'est pas enregistré, tu les entends toujours. Une appli apparaît ici après avoir joué du son."),
+                        width,
+                        |g| {
+                            for app in &apps {
+                                g.row(&app.name, None, |ui| {
+                                    let mut on = !d.muted_apps.contains(&app.exe);
+                                    if theme::toggle(ui, &mut on).changed() {
+                                        if on {
+                                            d.muted_apps.retain(|x| x != &app.exe);
+                                        } else {
+                                            d.muted_apps.push(app.exe.clone());
+                                        }
+                                    }
+                                });
+                            }
+                            g.row(if apps.is_empty() { "Aucune appli ne fait de son" } else { "" }, None, |ui| {
+                                if theme::button(ui, Kind::Secondary, Some(ic::ARROW_CLOCKWISE), "Actualiser").clicked() {
+                                    refresh = true;
+                                }
+                            });
+                        },
+                    );
+                    if refresh {
+                        *sound_apps = crate::appsound::apps_with_sound();
+                    }
+                }
 
                 theme::group(
                     ui,

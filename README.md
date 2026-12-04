@@ -26,7 +26,7 @@ Enregistrement automatique des parties, capture 100 % GPU, bibliothèque de vid�
 | **Enregistrement manuel** | **F9** (raccourci global, fonctionne en jeu) pour démarrer ou arrêter. |
 | **Capture 100 % GPU** | Avec une carte NVIDIA, les images de l'écran vont directement de la Desktop Duplication à NVENC, sans passer par le processeur. |
 | **Résistant à l'alt-tab** | Quand Windows retire l'accès à l'écran (jeu en plein écran exclusif, écran de chargement, UAC), la capture repart en une seconde dans la même vidéo. |
-| **Son** | Son du système (loopback WASAPI) et micro, avec choix des périphériques, volumes et réduction de bruit, mixés dans la vidéo. |
+| **Son** | Son du système (loopback WASAPI) et micro, avec choix des périphériques, volumes et réduction de bruit, mixés dans la vidéo. Le son de certaines applis (Spotify, Discord…) peut être exclu de l'enregistrement, sans les couper chez toi (Windows 10 2004+). |
 | **Moments forts LoL** | Kills, morts, assists, multikills, dragons, barons… lus en direct via l'API locale du jeu, affichés sur la timeline et en K/D/A sur les miniatures. |
 | **Titres automatiques** | Champion, K/D/A, meilleur multikill et résultat de la partie. |
 | **Bibliothèque** | Filtres par type et par jeu, recherche, favoris, renommage, corbeille. |
@@ -134,6 +134,7 @@ src/
 ├── recorder.rs    moteur de capture : processus FFmpeg, segments, enregistrements, relances
 ├── ffmpeg.rs      détection de FFmpeg et des encodeurs, assemblage, découpe, miniatures
 ├── audio.rs       capture WASAPI (cpal) vers des tubes nommés lus par FFmpeg
+├── appsound.rs    son par appli (process loopback WASAPI) pour exclure des applis
 ├── games.rs       détection des jeux par nom de processus
 ├── lol.rs         événements de partie (Live Client Data API, 127.0.0.1:2999)
 ├── titles.rs      titres automatiques
