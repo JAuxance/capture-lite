@@ -19,7 +19,7 @@ pub(super) struct CoachUi {
     allowed: Vec<(String, String)>,
     /// Joueurs déjà suivis (historique).
     peers: Vec<(String, String)>,
-    code: String,
+    pub(super) code: String,
     /// Fenêtre « Suivre un joueur » : code saisi et erreur éventuelle.
     add: Option<(String, Option<String>)>,
     confirm_reset: bool,
@@ -27,7 +27,7 @@ pub(super) struct CoachUi {
 
 /// Ce que la section Réglages affiche.
 pub(super) struct SettingsInfo {
-    code: String,
+    pub(super) code: String,
     sessions: Vec<(String, String)>,
     allowed: Vec<(String, String)>,
     confirm_reset: bool,
@@ -58,6 +58,11 @@ pub(super) fn settings_group(ui: &mut Ui, d: &mut Settings, info: &SettingsInfo,
         g.row("Autoriser un coach à voir mes vidéos", Some("Tu acceptes chaque nouveau coach"), |ui| {
             theme::toggle(ui, &mut d.coach_enabled);
         });
+        if d.coach_enabled {
+            g.row("Le coach peut dessiner sur mes vidéos", Some("Flèches, cercles et traits, visibles dans ton lecteur"), |ui| {
+                theme::toggle(ui, &mut d.coach_annotations);
+            });
+        }
         g.row("Nom affiché", None, |ui| {
             ui.add(egui::TextEdit::singleline(&mut d.display_name).hint_text("Ton pseudo").desired_width(180.0).char_limit(40));
         });
@@ -154,7 +159,7 @@ impl App {
     }
 
     pub(super) fn coach_configure(&mut self) {
-        host::configure(self.notify(), self.settings.coach_enabled, &self.my_name());
+        host::configure(self.notify(), self.settings.coach_enabled, self.settings.coach_annotations, &self.my_name());
     }
 
     pub(super) fn coach_event(&mut self, ev: CoachEvent) {
@@ -175,6 +180,19 @@ impl App {
                 self.coach.allowed = self.db.coaches_allowed();
             }
             CoachEvent::RemoteChanged => self.remote_changed(),
+            CoachEvent::AnnotationsChanged { video, by } => {
+                self.ann.annotated = self.db.annotated_videos();
+                if self.player_video.as_ref().is_some_and(|v| v.uuid == video && !is_remote(v)) {
+                    self.load_annotations();
+                }
+                // Une seule notification par vidéo et par session.
+                if let Some(name) = by {
+                    if self.ann.notified.insert(video.clone()) {
+                        let title = self.videos.iter().find(|v| v.uuid == video).map(|v| self.title_of(v)).unwrap_or_default();
+                        self.toast(format!("{name} annote « {title} »"), false);
+                    }
+                }
+            }
         }
     }
 
@@ -184,6 +202,9 @@ impl App {
         self.coach.videos = s.rows();
         self.coach.events = s.events();
         self.coach.peers = self.db.coach_peers();
+        if self.player_video.as_ref().is_some_and(is_remote) {
+            self.load_annotations();
+        }
         if self.coach.last_status.as_ref() == Some(&status) {
             return;
         }

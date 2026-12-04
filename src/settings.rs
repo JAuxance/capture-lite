@@ -121,6 +121,8 @@ pub struct Settings {
     pub coach_enabled: bool,
     /// Nom montré à l'autre personne (coach ou joueur).
     pub display_name: String,
+    /// Mode Coach : le coach peut dessiner sur les vidéos (annotations).
+    pub coach_annotations: bool,
 }
 
 impl Default for Settings {
@@ -170,6 +172,7 @@ impl Default for Settings {
             auto_update: true,
             coach_enabled: false,
             display_name: std::env::var("USERNAME").unwrap_or_default(),
+            coach_annotations: true,
         }
     }
 }

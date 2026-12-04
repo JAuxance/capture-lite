@@ -106,6 +106,16 @@ CREATE TABLE IF NOT EXISTS coach_allowed (
     name TEXT NOT NULL,
     added_ms REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS annotation (
+    id TEXT NOT NULL PRIMARY KEY,
+    video_uuid TEXT NOT NULL,
+    t REAL NOT NULL,
+    author TEXT NOT NULL,
+    author_id TEXT NOT NULL,
+    created_ms REAL NOT NULL,
+    shape TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS annotation_video ON annotation(video_uuid);
 CREATE TABLE IF NOT EXISTS coach_peer (
     id TEXT NOT NULL PRIMARY KEY,
     name TEXT NOT NULL,
@@ -257,6 +267,77 @@ impl Db {
         Ok(())
     }
 
+    // ------------------------------------------------------------ Annotations
+
+    fn annotations_where(&self, sql_where: &str, p: &[&dyn rusqlite::ToSql]) -> Vec<crate::annotate::Annotation> {
+        let sql = format!("SELECT id, video_uuid, t, author, author_id, created_ms, shape FROM annotation {sql_where} ORDER BY created_ms");
+        let Ok(mut st) = self.conn.prepare(&sql) else { return vec![] };
+        st.query_map(p, |r| {
+            let shape: String = r.get(6)?;
+            Ok((
+                crate::annotate::Annotation {
+                    id: r.get(0)?,
+                    video: r.get(1)?,
+                    t: r.get(2)?,
+                    author: r.get(3)?,
+                    author_id: r.get(4)?,
+                    created_ms: r.get(5)?,
+                    shape: crate::annotate::Shape::Pen { c: 0, p: vec![] },
+                },
+                shape,
+            ))
+        })
+        .map(|rows| {
+            rows.flatten()
+                .filter_map(|(mut a, s)| {
+                    a.shape = serde_json::from_str(&s).ok()?;
+                    Some(a)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    pub fn annotations_of(&self, video: &str) -> Vec<crate::annotate::Annotation> {
+        self.annotations_where("WHERE video_uuid = ?1", &[&video])
+    }
+
+    pub fn all_annotations(&self) -> Vec<crate::annotate::Annotation> {
+        self.annotations_where("", &[])
+    }
+
+    /// Vidéos qui ont au moins une annotation.
+    pub fn annotated_videos(&self) -> std::collections::HashSet<String> {
+        let Ok(mut st) = self.conn.prepare("SELECT DISTINCT video_uuid FROM annotation") else { return Default::default() };
+        st.query_map([], |r| r.get::<_, String>(0)).map(|r| r.flatten().collect()).unwrap_or_default()
+    }
+
+    /// Ajoute une annotation ; un identifiant déjà pris est ignoré.
+    pub fn add_annotation(&self, a: &crate::annotate::Annotation) -> rusqlite::Result<()> {
+        let shape = serde_json::to_string(&a.shape).unwrap_or_default();
+        self.conn.execute(
+            "INSERT OR IGNORE INTO annotation(id, video_uuid, t, author, author_id, created_ms, shape) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![a.id, a.video, a.t, a.author, a.author_id, a.created_ms, shape],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_annotation(&self, id: &str) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM annotation WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// Supprime une annotation de cet auteur ; renvoie l'uuid de sa vidéo.
+    pub fn delete_annotation_by(&self, id: &str, author_id: &str) -> Option<String> {
+        let video: String = self
+            .conn
+            .query_row("SELECT video_uuid FROM annotation WHERE id = ?1 AND author_id = ?2", params![id, author_id], |r| r.get(0))
+            .optional()
+            .ok()??;
+        self.conn.execute("DELETE FROM annotation WHERE id = ?1", params![id]).ok()?;
+        Some(video)
+    }
+
     /// Joueurs déjà suivis (côté coach), le plus récent d'abord : (id, nom).
     pub fn coach_peers(&self) -> Vec<(String, String)> {
         self.pairs("SELECT id, name FROM coach_peer ORDER BY last_ms DESC")
@@ -321,6 +402,7 @@ impl Db {
                 params![v.uuid, v.path, now_ms()],
             )?;
         }
+        self.conn.execute("DELETE FROM annotation WHERE video_uuid = ?1", params![v.uuid])?;
         self.conn.execute("DELETE FROM video WHERE uuid = ?1", params![v.uuid])?;
         Ok(())
     }

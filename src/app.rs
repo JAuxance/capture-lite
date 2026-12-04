@@ -134,6 +134,8 @@ pub struct App {
     tray: Option<window::Tray>,
     // Mode Coach
     coach: coach::CoachUi,
+    // Annotations du lecteur
+    ann: draw::AnnUi,
 }
 
 struct YtDialog {
@@ -146,6 +148,7 @@ struct YtDialog {
 const SIDEBAR_W: f32 = 236.0;
 
 mod coach;
+mod draw;
 
 impl App {
     pub fn new(cc: &eframe::CreationContext, db: Db, shared: Shared, rx: Receiver<AppEvent>, settings: Settings) -> Self {
@@ -193,6 +196,7 @@ impl App {
             update_launched: false,
             tray: None,
             coach: coach::CoachUi::default(),
+            ann: draw::AnnUi::default(),
             shared,
         };
         window::init(cc);
@@ -599,6 +603,7 @@ impl App {
         self.videos = self.db.list();
         self.events = self.db.all_events();
         self.yt_urls = self.db.youtube_urls();
+        self.ann.annotated = self.db.annotated_videos();
         if let Some(pv) = &self.player_video {
             if let Some(v) = self.videos.iter().find(|v| v.uuid == pv.uuid) {
                 self.player_video = Some(v.clone());
@@ -975,6 +980,14 @@ impl App {
             _ => ic::SCISSORS,
         };
         painter.text(trect.left_bottom() + vec2(9.0, -8.0), Align2::LEFT_BOTTOM, kind_icon, FontId::proportional(14.0), Color32::WHITE);
+        let annotated = if is_remote(v) {
+            self.coach.remote.as_ref().is_some_and(|s| !s.annotations(&v.uuid).is_empty())
+        } else {
+            self.ann.annotated.contains(&v.uuid)
+        };
+        if annotated {
+            painter.text(trect.left_bottom() + vec2(30.0, -8.0), Align2::LEFT_BOTTOM, ic::PENCIL_SIMPLE_LINE, FontId::proportional(14.0), Color32::WHITE);
+        }
         painter.text(
             trect.right_bottom() + vec2(-9.0, -8.0),
             Align2::RIGHT_BOTTOM,
@@ -1030,6 +1043,8 @@ impl App {
             Ok(pl) => {
                 self.player = Some(pl);
                 self.player_video = Some(v);
+                self.ann.drawing = None;
+                self.load_annotations();
                 self.view = View::Player;
                 self.trim = None;
                 self.rename = None;
@@ -1048,6 +1063,8 @@ impl App {
         self.player = None;
         self.player_video = None;
         self.trim = None;
+        self.ann.drawing = None;
+        self.ann.list.clear();
         if self.view == View::Player {
             self.view = View::Library;
         }
@@ -1073,6 +1090,10 @@ impl App {
 
         // Clavier
         let typing = ui.ctx().wants_keyboard_input() || self.yt_dialog.is_some();
+        let mut esc_used = false;
+        if !typing && !self.fullscreen {
+            esc_used = self.drawing_keys(ui, &mut pl, &v);
+        }
         if !typing {
             let (space, left, right, f, esc) = ui.input(|i| {
                 (
@@ -1095,7 +1116,7 @@ impl App {
             if f {
                 self.set_fullscreen(!self.fullscreen);
             }
-            if esc {
+            if esc && !esc_used {
                 if self.fullscreen {
                     self.set_fullscreen(false);
                 } else if self.trim.is_some() {
@@ -1117,6 +1138,7 @@ impl App {
             if let Some(t) = pl.texture() {
                 egui::Image::new((t, vr.size())).paint_at(ui, vr);
             }
+            self.annotation_layer(ui, vr, &mut pl, &v, false);
             if resp.double_clicked() {
                 self.set_fullscreen(false);
             } else if resp.clicked() {
@@ -1139,6 +1161,7 @@ impl App {
 
         // Barre d'outils
         let c = p();
+        let mut toggle_draw = false;
         Self::toolbar_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
                 if theme::button(ui, Kind::Plain, Some(ic::CARET_LEFT), &self.coll_title()).clicked() {
@@ -1146,6 +1169,9 @@ impl App {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if is_remote(&v) {
+                        if theme::icon_button(ui, ic::PENCIL_SIMPLE_LINE, self.ann.drawing.is_some(), "Annoter : le joueur verra tes dessins (D)").clicked() {
+                            toggle_draw = true;
+                        }
                         ui.label(theme::secondary("Lecture seule", 12.0));
                     } else if v.recycled() {
                         let label = if self.confirm_delete { "Confirmer la suppression" } else { "Supprimer" };
@@ -1164,6 +1190,9 @@ impl App {
                             self.reload();
                         }
                     } else {
+                        if theme::icon_button(ui, ic::PENCIL_SIMPLE_LINE, self.ann.drawing.is_some(), "Annoter (D)").clicked() {
+                            toggle_draw = true;
+                        }
                         if theme::icon_button(ui, ic::TRASH, false, "Mettre à la corbeille").clicked() {
                             let _ = self.db.set_recycled(&v.uuid, true);
                             self.reload();
@@ -1202,6 +1231,9 @@ impl App {
                 });
             });
         });
+        if toggle_draw {
+            self.toggle_drawing(&mut pl, &v);
+        }
         let r = ui.max_rect();
         theme::separator_h(ui, ui.cursor().top(), r.left()..=r.right());
 
@@ -1215,11 +1247,16 @@ impl App {
             if let Some(t) = pl.texture() {
                 egui::Image::new((t, vr.size())).rounding(Rounding::same(10.0)).paint_at(ui, vr);
             }
-            if pl.paused && !pl.ended {
+            let drawing = self.ann.drawing.is_some();
+            if pl.paused && !pl.ended && !drawing {
                 ui.painter().circle_filled(vr.center(), 30.0, Color32::from_black_alpha(140));
                 ui.painter().text(vr.center() + vec2(2.0, 0.0), Align2::CENTER_CENTER, icf::PLAY, FontId::new(24.0, theme::fill_family()), Color32::WHITE);
             }
-            if resp.double_clicked() {
+            self.annotation_layer(ui, vr, &mut pl, &v, true);
+            self.drawing_bar(ui, vr, &mut pl, &v);
+            if drawing {
+                // Le clic sert à dessiner.
+            } else if resp.double_clicked() {
                 self.set_fullscreen(true);
             } else if resp.clicked() {
                 pl.toggle_pause();
@@ -1394,6 +1431,17 @@ impl App {
                 painter.circle_stroke(center, radius, Stroke::new(1.0_f32, if overlay { Color32::from_black_alpha(160) } else { c.bg }));
             }
         }
+        // Moments annotés : petits repères au-dessus de la barre.
+        let marks = self.annotation_marks();
+        let mark_near = |t: f64| resp.hover_pos().is_some_and(|h| (event_x(t) - h.x).abs() <= 6.0);
+        for (t, _) in &marks {
+            let x = event_x(*t);
+            let big = mark_near(*t);
+            let h = if big { 7.0 } else { 5.0 };
+            let tip = pos2(x, track.top() - 2.0);
+            let col = if overlay { Color32::WHITE } else { c.text };
+            painter.add(egui::Shape::convex_polygon(vec![tip, pos2(x + h * 0.7, tip.y - h), pos2(x - h * 0.7, tip.y - h)], col, Stroke::NONE));
+        }
         let knob = pos2(track.left() + track.width() * frac, track.center().y);
         let active = resp.hovered() || resp.dragged();
         if active {
@@ -1410,7 +1458,14 @@ impl App {
                 }
             }
             if resp.clicked() {
-                pl.seek(t);
+                // Clic sur un repère d'annotation : arrêt pile sur l'instant annoté.
+                match marks.iter().find(|(mt, _)| (event_x(*mt) - px.x).abs() <= 6.0) {
+                    Some((mt, _)) => {
+                        pl.seek(*mt);
+                        pl.set_paused(true);
+                    }
+                    None => pl.seek(t),
+                }
                 self.scrub = None;
             }
         }
@@ -1422,8 +1477,20 @@ impl App {
         if let Some(hp) = resp.hover_pos() {
             let t = ((hp.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64 * dur;
             let near: Vec<&(f64, GameEvent)> = evs.iter().filter(|(et, _)| (event_x(*et) - hp.x).abs() <= 7.0).collect();
+            let near_marks: Vec<&(f64, String)> = marks.iter().filter(|(mt, _)| (event_x(*mt) - hp.x).abs() <= 6.0).collect();
             resp.on_hover_ui_at_pointer(|ui| {
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                for (mt, who) in &near_marks {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(RichText::new(ic::PENCIL_SIMPLE_LINE).size(13.0).color(c.text));
+                        ui.label(RichText::new(format!("Annotation · {who}")).size(12.0).color(c.text));
+                        ui.label(RichText::new(util::fmt_dur(*mt)).monospace().size(11.0).color(c.text2));
+                    });
+                }
+                if near.is_empty() && !near_marks.is_empty() {
+                    return;
+                }
                 if near.is_empty() {
                     ui.label(util::fmt_dur(t));
                     return;
@@ -1886,7 +1953,7 @@ impl App {
         if old.appearance != new.appearance {
             theme::apply(&self.ctx, Self::wants_dark(&new));
         }
-        if old.coach_enabled != new.coach_enabled || old.display_name != new.display_name {
+        if old.coach_enabled != new.coach_enabled || old.display_name != new.display_name || old.coach_annotations != new.coach_annotations {
             self.coach_configure();
         }
         if new.capture_changed(&old) {

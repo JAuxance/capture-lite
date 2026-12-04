@@ -26,6 +26,8 @@ pub enum Decision {
 #[derive(Default)]
 struct Host {
     enabled: AtomicBool,
+    /// Les coachs peuvent dessiner sur les vidéos.
+    annotate: AtomicBool,
     notify: Mutex<Option<Notify>>,
     name: Mutex<String>,
     /// Par coach : (n° de connexion, …). Le numéro évite qu'une ancienne
@@ -47,8 +49,9 @@ fn notify(ev: CoachEvent) {
 
 /// Réglages venant de l'app : canal d'événements, activation, nom affiché.
 /// Désactiver coupe les sessions en cours.
-pub fn configure(n: Notify, enabled: bool, name: &str) {
+pub fn configure(n: Notify, enabled: bool, annotate: bool, name: &str) {
     let h = host();
+    h.annotate.store(annotate, Ordering::Relaxed);
     *h.notify.lock().unwrap() = Some(n);
     *h.name.lock().unwrap() = name.to_string();
     let was = h.enabled.swap(enabled, Ordering::Relaxed);
@@ -203,6 +206,40 @@ async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
             }
             None => err_frame("Vidéo inconnue"),
         },
+        Request::Annotate { mut a } => {
+            if !host().annotate.load(Ordering::Relaxed) {
+                return err_frame("Le joueur n'accepte pas les annotations");
+            }
+            if file_of(peer, &a.video).is_none() {
+                return err_frame("Vidéo inconnue");
+            }
+            if let Err(e) = crate::annotate::validate(&a) {
+                return err_frame(e);
+            }
+            // L'auteur est celui de la connexion, jamais celui annoncé.
+            let name = host().sessions.lock().unwrap().get(&peer.id).map(|(_, n, _)| n.clone()).unwrap_or_else(|| "Coach".into());
+            a.author_id = peer.id.clone();
+            a.author = name.clone();
+            a.created_ms = crate::db::now_ms();
+            let video = a.video.clone();
+            let saved = tokio::task::spawn_blocking(move || Db::open(&paths::get().db).and_then(|db| db.add_annotation(&a)).is_ok()).await;
+            if !matches!(saved, Ok(true)) {
+                return err_frame("Annotation non enregistrée");
+            }
+            notify(CoachEvent::AnnotationsChanged { video, by: Some(name) });
+            ok_frame(b"")
+        }
+        Request::Unannotate { id } => {
+            let author = peer.id.clone();
+            let video = tokio::task::spawn_blocking(move || Db::open(&paths::get().db).ok().and_then(|db| db.delete_annotation_by(&id, &author)))
+                .await
+                .ok()
+                .flatten();
+            if let Some(video) = video {
+                notify(CoachEvent::AnnotationsChanged { video, by: None });
+            }
+            ok_frame(b"")
+        }
     }
 }
 
@@ -278,7 +315,9 @@ pub fn library() -> Library {
         .filter_map(|v| v.start_ms.map(|s| (s - 2.0 * 3_600_000.0, s + v.duration * 1000.0)))
         .collect();
     let events: Vec<GameEvent> = db.all_events().into_iter().filter(|e| ranges.iter().any(|(a, b)| e.ts >= *a && e.ts <= *b)).collect();
-    Library { videos, events }
+    let served: std::collections::HashSet<&str> = videos.iter().map(|v| v.uuid.as_str()).collect();
+    let annotations = db.all_annotations().into_iter().filter(|a| served.contains(a.video.as_str())).collect();
+    Library { videos, events, annotations }
 }
 
 /// Chemin d'une vidéo servie (uuid connu, hors corbeille), mis en cache par connexion.
