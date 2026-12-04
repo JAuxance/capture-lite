@@ -41,7 +41,10 @@ But : le coach et le joueur regardent la même vidéo en même temps pendant un 
 - **Relation à iroh.** La connexion existe déjà, rien à changer côté iroh.
 - **Horloge.** Celui qui agit envoie la position ; l'autre se recale si l'écart dépasse 0,3 s. Pas d'horloge partagée.
 - **Côté joueur.** Le joueur lit son fichier en local ; le coach lit à travers le proxy. Le coach peut donc charger plus lentement : la lecture démarre quand les deux ont signalé « prêt ».
-- **Qui pilote.** Un seul pilote à la fois, le coach par défaut, avec un bouton « Prendre la main ».
+- **Qui pilote.** Les deux pilotent en même temps, sans demande ni bouton « Prendre la main » : le joueur peut mettre en pause, avancer ou dessiner quand il veut.
+  - **Conflits.** Le coach a toujours la priorité. Si les deux agissent presque en même temps (moins de 1 s d'écart), l'action du coach l'emporte et celle du joueur est annulée chez les deux.
+  - **Règle technique.** Chaque action porte son auteur et un numéro croissant. Une action du joueur qui arrive juste après une action du coach est ignorée.
+  - **Dessins et laser.** Pas de conflit : ils s'additionnent.
 - **Interface.**
   - Bouton « Regarder ensemble » sur une vidéo distante, puis demande chez le joueur avec Accepter / Refuser.
   - Bandeau « En direct avec X » et curseur de l'autre affiché avec son nom.
