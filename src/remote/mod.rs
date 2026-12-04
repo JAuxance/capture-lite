@@ -1,0 +1,259 @@
+//! Mode Coach : un coach regarde, depuis son Capture Lite, les vidéos stockées
+//! sur le PC d'un joueur, sans téléchargement ni serveur de stockage.
+//!
+//! Connexion pair à pair avec iroh (QUIC chiffré, identités ed25519, traversée
+//! des NAT, relais publics de n0 en dernier recours). Le joueur est joignable
+//! par son code (sa clé publique) ; il doit accepter chaque nouveau coach.
+//!
+//! Protocole (ALPN `capture-lite/coach/1`) : un flux bidirectionnel par requête.
+//! Le client écrit une `Request` en JSON puis ferme son côté ; le serveur répond
+//! par un octet d'état (0 = succès, 1 = erreur + message) suivi de la charge
+//! utile (JSON ou octets bruts).
+//!
+//! - `host`   : côté joueur, sert la bibliothèque en lecture seule.
+//! - `client` : côté coach, se connecte, liste, met les miniatures en cache.
+//! - `proxy`  : côté coach, serveur HTTP local qui traduit les requêtes `Range`
+//!   du lecteur (FFmpeg) en lectures distantes, avec un cache de blocs.
+
+pub mod client;
+pub mod host;
+pub mod proxy;
+
+use crate::db::{GameEvent, VideoRow};
+use crate::recorder::AppEvent;
+use iroh::endpoint::presets;
+use iroh::{Endpoint, EndpointId, SecretKey};
+use serde::{Deserialize, Serialize};
+use std::sync::mpsc::Sender;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+pub const ALPN: &[u8] = b"capture-lite/coach/1";
+/// Taille maximale d'une lecture (et des blocs du cache côté coach).
+pub const BLOCK: u64 = 1 << 20;
+const MAX_REQUEST: usize = 64 * 1024;
+const MAX_LIST: usize = 64 * 1024 * 1024;
+/// Délai laissé au joueur pour accepter une demande.
+pub const DECISION_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "t")]
+pub enum Request {
+    Hello { name: String, version: String },
+    List,
+    Thumb { uuid: String },
+    Read { uuid: String, offset: u64, len: u32 },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(tag = "t")]
+pub enum HelloReply {
+    Accepted { name: String },
+    Refused,
+    NoAnswer,
+}
+
+/// Bibliothèque envoyée au coach : vidéos (sans chemin local) et événements de
+/// jeu utiles à leurs titres et moments forts.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct Library {
+    pub videos: Vec<VideoRow>,
+    pub events: Vec<GameEvent>,
+}
+
+/// Événements envoyés à l'interface.
+#[derive(Debug, Clone)]
+pub enum CoachEvent {
+    /// Côté joueur : un coach inconnu demande l'accès.
+    Request { id: String, name: String },
+    /// Côté joueur : la demande n'attend plus de réponse (expirée, coach parti).
+    RequestClosed { id: String },
+    /// Côté joueur : un coach s'est connecté ou déconnecté.
+    SessionsChanged,
+    /// Côté coach : l'état de la connexion au joueur a changé.
+    RemoteChanged,
+}
+
+/// Envoie un événement à l'interface et la redessine.
+#[derive(Clone)]
+pub struct Notify(pub Sender<AppEvent>);
+
+impl Notify {
+    pub fn send(&self, ev: CoachEvent) {
+        let _ = self.0.send(AppEvent::Coach(ev));
+        crate::window::repaint();
+    }
+    pub fn app(&self, ev: AppEvent) {
+        let _ = self.0.send(ev);
+        crate::window::repaint();
+    }
+}
+
+// ---------------------------------------------------------------- Runtime + identité
+
+pub fn runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("coach-net")
+            .enable_all()
+            .build()
+            .expect("runtime réseau")
+    })
+}
+
+/// Identité du PC, gardée en mémoire : un seul thread la crée au premier usage
+/// (sinon le code affiché et l'endpoint pourraient avoir deux clés différentes).
+static KEY: Mutex<Option<SecretKey>> = Mutex::new(None);
+
+fn load_or_create_key() -> SecretKey {
+    let mut slot = KEY.lock().unwrap();
+    if let Some(k) = slot.as_ref() {
+        return k.clone();
+    }
+    let path = &crate::paths::get().identity;
+    let key = std::fs::read(path)
+        .ok()
+        .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+        .map(|arr| SecretKey::from_bytes(&arr))
+        .unwrap_or_else(|| {
+            let k = SecretKey::generate();
+            let _ = std::fs::write(path, k.to_bytes());
+            k
+        });
+    *slot = Some(key.clone());
+    key
+}
+
+static ENDPOINT: Mutex<Option<Endpoint>> = Mutex::new(None);
+
+/// Endpoint réseau de l'app (créé au premier besoin). À appeler hors du runtime.
+pub fn endpoint() -> Result<Endpoint, String> {
+    let mut slot = ENDPOINT.lock().unwrap();
+    if let Some(ep) = slot.as_ref() {
+        return Ok(ep.clone());
+    }
+    let key = load_or_create_key();
+    let ep = runtime()
+        .block_on(Endpoint::builder(presets::N0).secret_key(key).alpns(vec![ALPN.to_vec()]).bind())
+        .map_err(|e| format!("Réseau indisponible : {e}"))?;
+    runtime().spawn(host::accept_loop(ep.clone()));
+    *slot = Some(ep.clone());
+    Ok(ep)
+}
+
+/// Code à donner au coach (identité publique, en base32).
+pub fn my_code() -> String {
+    encode_code(&load_or_create_key().public())
+}
+
+/// Nouvelle identité : l'ancien code et les autorisations ne valent plus.
+pub fn reset_identity() {
+    let old = ENDPOINT.lock().unwrap().take();
+    if let Some(ep) = old {
+        runtime().block_on(ep.close());
+    }
+    let _ = std::fs::remove_file(&crate::paths::get().identity);
+    KEY.lock().unwrap().take();
+    let _ = load_or_create_key();
+}
+
+const B32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+
+/// Clé publique → 52 caractères base32 (RFC 4648, minuscules, sans remplissage).
+pub fn encode_code(id: &EndpointId) -> String {
+    let mut out = String::with_capacity(52);
+    let (mut buf, mut bits) = (0u32, 0u32);
+    for &b in id.as_bytes() {
+        buf = (buf << 8) | b as u32;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            out.push(B32[((buf >> bits) & 31) as usize] as char);
+        }
+    }
+    if bits > 0 {
+        out.push(B32[((buf << (5 - bits)) & 31) as usize] as char);
+    }
+    out
+}
+
+/// Code collé par l'utilisateur → identité (espaces, tirets et casse tolérés).
+pub fn parse_code(code: &str) -> Option<EndpointId> {
+    let clean: String = code.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
+    clean.parse::<EndpointId>().ok()
+}
+
+pub fn id_string(id: &EndpointId) -> String {
+    encode_code(id)
+}
+
+// ---------------------------------------------------------------- Encodage
+
+pub(crate) fn encode<T: Serialize>(v: &T) -> Vec<u8> {
+    serde_json::to_vec(v).unwrap_or_default()
+}
+
+pub(crate) fn decode<T: for<'a> Deserialize<'a>>(b: &[u8]) -> Result<T, String> {
+    serde_json::from_slice(b).map_err(|e| format!("Message illisible : {e}"))
+}
+
+/// Réponse : octet d'état puis charge utile.
+pub(crate) fn ok_frame(payload: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(payload.len() + 1);
+    v.push(0);
+    v.extend_from_slice(payload);
+    v
+}
+
+pub(crate) fn err_frame(msg: &str) -> Vec<u8> {
+    let mut v = vec![1];
+    v.extend_from_slice(msg.as_bytes());
+    v
+}
+
+pub(crate) fn split_frame(mut v: Vec<u8>) -> Result<Vec<u8>, String> {
+    match v.first() {
+        Some(0) => {
+            v.remove(0);
+            Ok(v)
+        }
+        Some(1) => Err(String::from_utf8_lossy(&v[1..]).into_owned()),
+        _ => Err("Réponse vide".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_round_trip() {
+        let id = SecretKey::generate().public();
+        let code = encode_code(&id);
+        assert_eq!(code.len(), 52);
+        assert_eq!(parse_code(&code), Some(id));
+        assert_eq!(parse_code(&format!("  {}  ", code.to_uppercase())), Some(id));
+        assert_eq!(parse_code("pas un code"), None);
+    }
+
+    #[test]
+    fn requests_round_trip() {
+        for r in [
+            Request::Hello { name: "Coach".into(), version: "1.3.0".into() },
+            Request::List,
+            Request::Thumb { uuid: "u".into() },
+            Request::Read { uuid: "u".into(), offset: 42, len: 1024 },
+        ] {
+            assert_eq!(decode::<Request>(&encode(&r)).unwrap(), r);
+        }
+    }
+
+    #[test]
+    fn frames() {
+        assert_eq!(split_frame(ok_frame(b"abc")).unwrap(), b"abc");
+        assert_eq!(split_frame(err_frame("non")).unwrap_err(), "non");
+        assert!(split_frame(vec![]).is_err());
+    }
+}

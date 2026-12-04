@@ -8,6 +8,7 @@ use crate::settings::*;
 use crate::theme::{self, ic, icf, p, Kind};
 use crate::stats_link::{self, Site};
 use crate::updater::{self, State as UpdateState};
+use crate::remote::{self, client, host};
 use crate::{audio, ffmpeg, paths, titles, util, window};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, FontFamily, FontId, Layout, Margin, Rect, RichText, Rounding, Sense,
@@ -27,6 +28,8 @@ enum Coll {
     Favorites,
     Trash,
     Game(String),
+    /// Bibliothèque du joueur suivi (mode Coach).
+    Remote,
 }
 
 impl Coll {
@@ -39,6 +42,7 @@ impl Coll {
             Coll::Favorites => "Favoris".into(),
             Coll::Trash => "Supprimés récemment".into(),
             Coll::Game(g) => g.clone(),
+            Coll::Remote => "Joueur".into(),
         }
     }
 
@@ -52,6 +56,7 @@ impl Coll {
             Coll::Clips => v.kind == "clip",
             Coll::Favorites => v.favorite,
             Coll::Game(g) => v.game.as_deref() == Some(g.as_str()),
+            Coll::Remote => true,
         }
     }
 }
@@ -127,6 +132,8 @@ pub struct App {
     update: updater::Handle,
     update_launched: bool,
     tray: Option<window::Tray>,
+    // Mode Coach
+    coach: coach::CoachUi,
 }
 
 struct YtDialog {
@@ -137,6 +144,8 @@ struct YtDialog {
 }
 
 const SIDEBAR_W: f32 = 236.0;
+
+mod coach;
 
 impl App {
     pub fn new(cc: &eframe::CreationContext, db: Db, shared: Shared, rx: Receiver<AppEvent>, settings: Settings) -> Self {
@@ -183,6 +192,7 @@ impl App {
             update: updater::new_handle(),
             update_launched: false,
             tray: None,
+            coach: coach::CoachUi::default(),
             shared,
         };
         window::init(cc);
@@ -207,6 +217,7 @@ impl App {
             app.toast("FFmpeg introuvable : indique son chemin dans Réglages › Avancé.".into(), true);
         }
         app.reload();
+        app.coach_init();
         if app.settings.launch_at_startup {
             util::set_autostart(true);
         }
@@ -224,7 +235,7 @@ impl App {
     fn video_events(&self, v: &VideoRow) -> Vec<(f64, GameEvent)> {
         let Some(start) = v.start_ms else { return vec![] };
         let end = start + v.duration * 1000.0;
-        self.events
+        self.events_for(v)
             .iter()
             .filter(|e| !titles::is_meta(&e.kind) && e.ts >= start && e.ts <= end)
             .map(|e| (((e.ts - start) / 1000.0).max(0.0), e.clone()))
@@ -242,8 +253,8 @@ impl App {
             let end = start + v.duration * 1000.0;
             // Un clip peut commencer après l'annonce du champion : on remonte dans la partie.
             let earliest = start - 2.0 * 3_600_000.0;
-            champion = self.events.iter().rev().find(|e| e.kind == titles::KIND_CHAMPION && e.ts <= end && e.ts >= earliest).map(|e| e.label.as_str());
-            result = self.events.iter().find(|e| e.kind == titles::KIND_RESULT && e.ts >= start && e.ts <= end).map(|e| e.label.as_str());
+            champion = self.events_for(v).iter().rev().find(|e| e.kind == titles::KIND_CHAMPION && e.ts <= end && e.ts >= earliest).map(|e| e.label.as_str());
+            result = self.events_for(v).iter().find(|e| e.kind == titles::KIND_RESULT && e.ts >= start && e.ts <= end).map(|e| e.label.as_str());
         }
         let events: Vec<GameEvent> = self.video_events(v).into_iter().map(|(_, e)| e).collect();
         titles::auto_title(util::kind_label(&v.kind), v.kind == "recording", v.game.as_deref(), champion, result, &events, &util::fmt_date_long(v.created_ms))
@@ -619,11 +630,13 @@ impl App {
                 }
                 AppEvent::ThumbReady(uuid) => {
                     self.thumbs.remove(&uuid);
+                    self.thumbs.remove(&format!("r:{uuid}"));
                 }
                 AppEvent::LibraryChanged => self.reload(),
                 AppEvent::Error(e) => self.toast(e, true),
                 AppEvent::Info(i) => self.toast(i, false),
                 AppEvent::GameStarted => self.close_player(),
+                AppEvent::Coach(ev) => self.coach_event(ev),
             }
         }
     }
@@ -631,16 +644,22 @@ impl App {
     // ================================================================ Miniatures
 
     fn thumb(&mut self, v: &VideoRow) -> Option<TextureId> {
-        if let Some(t) = self.thumbs.get(&v.uuid) {
+        let remote = is_remote(v);
+        let key = if remote { format!("r:{}", v.uuid) } else { v.uuid.clone() };
+        if let Some(t) = self.thumbs.get(&key) {
             return t.as_ref().map(|t| t.id());
         }
-        let path = paths::get().thumbs.join(format!("{}.jpg", v.uuid));
+        // Vidéo d'un joueur : miniature reçue avec sa bibliothèque, jamais générée ici.
+        let path = match (&self.coach.remote, remote) {
+            (Some(s), true) => s.thumb_dir().join(format!("{}.jpg", v.uuid)),
+            _ => paths::get().thumbs.join(format!("{}.jpg", v.uuid)),
+        };
         let tex = image::open(&path).ok().map(|img| {
             let img = img.to_rgba8();
             let size = [img.width() as usize, img.height() as usize];
-            self.ctx.load_texture(&v.uuid, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), egui::TextureOptions::LINEAR)
+            self.ctx.load_texture(&key, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), egui::TextureOptions::LINEAR)
         });
-        if tex.is_none() && self.thumb_requested.insert(v.uuid.clone()) {
+        if tex.is_none() && !remote && self.thumb_requested.insert(v.uuid.clone()) {
             if let Some(job) = self.shared.lock().unwrap().job_ctx() {
                 let (uuid, src, dur) = (v.uuid.clone(), PathBuf::from(&v.path), v.duration);
                 std::thread::spawn(move || {
@@ -651,7 +670,7 @@ impl App {
             }
         }
         let id = tex.as_ref().map(|t| t.id());
-        self.thumbs.insert(v.uuid.clone(), tex);
+        self.thumbs.insert(key, tex);
         id
     }
 
@@ -742,6 +761,8 @@ impl App {
                     }
                 }
 
+                self.coach_sidebar(ui);
+
                 // ---- Bas : état de la capture + Réglages
                 let update = self.update.lock().unwrap().clone();
                 let update_label = match &update {
@@ -805,7 +826,8 @@ impl App {
 
     fn filtered(&self) -> Vec<VideoRow> {
         let q = self.search.trim().to_lowercase();
-        self.videos
+        let source = if self.coll == Coll::Remote { &self.coach.videos } else { &self.videos };
+        source
             .iter()
             .filter(|v| self.coll.matches(v))
             .filter(|v| {
@@ -824,10 +846,13 @@ impl App {
     fn library(&mut self, ui: &mut Ui) {
         let c = p();
         let rows = self.filtered();
+        if self.coll == Coll::Remote {
+            return self.remote_library(ui, rows);
+        }
         let st = self.status();
         Self::toolbar_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(theme::bold(self.coll.title(), 20.0));
+                ui.label(theme::bold(self.coll_title(), 20.0));
                 ui.add_space(6.0);
                 self.stats_button(ui);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -872,6 +897,11 @@ impl App {
             return;
         }
 
+        self.grid(ui, &rows);
+        let _ = c;
+    }
+
+    fn grid(&mut self, ui: &mut Ui, rows: &[VideoRow]) {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::none().inner_margin(Margin { left: 28.0, right: 28.0, top: 18.0, bottom: 28.0 }).show(ui, |ui| {
                 let gap = 18.0;
@@ -907,7 +937,6 @@ impl App {
                 }
             });
         });
-        let _ = c;
     }
 
     fn tile(&mut self, ui: &mut Ui, v: &VideoRow, w: f32) -> egui::Response {
@@ -989,7 +1018,7 @@ impl App {
     // ================================================================ Lecteur
 
     fn open_player(&mut self, v: VideoRow) {
-        if !std::path::Path::new(&v.path).exists() {
+        if !is_remote(&v) && !std::path::Path::new(&v.path).exists() {
             self.toast("Fichier introuvable sur le disque".into(), true);
             return;
         }
@@ -1112,11 +1141,13 @@ impl App {
         let c = p();
         Self::toolbar_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                if theme::button(ui, Kind::Plain, Some(ic::CARET_LEFT), &self.coll.title()).clicked() {
+                if theme::button(ui, Kind::Plain, Some(ic::CARET_LEFT), &self.coll_title()).clicked() {
                     close = true;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if v.recycled() {
+                    if is_remote(&v) {
+                        ui.label(theme::secondary("Lecture seule", 12.0));
+                    } else if v.recycled() {
                         let label = if self.confirm_delete { "Confirmer la suppression" } else { "Supprimer" };
                         if theme::button(ui, Kind::Destructive, None, label).clicked() {
                             if self.confirm_delete {
@@ -1225,7 +1256,7 @@ impl App {
                 } else {
                     let title = self.title_of(&v);
                     ui.label(theme::bold(title.clone(), 17.0));
-                    if theme::icon_button(ui, ic::PENCIL_SIMPLE, false, "Renommer").clicked() {
+                    if !is_remote(&v) && theme::icon_button(ui, ic::PENCIL_SIMPLE, false, "Renommer").clicked() {
                         self.rename = Some(title);
                     }
                 }
@@ -1476,6 +1507,8 @@ impl App {
         let update_state = self.update.lock().unwrap().clone();
         let recording = self.shared.lock().unwrap().recording.is_some();
         let mut update_action: Option<bool> = None; // Some(true) : installer, Some(false) : rechercher
+        let coach_info = self.coach_settings_info();
+        let mut coach_actions = Vec::new();
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             let width = ui.available_width().min(640.0);
@@ -1754,6 +1787,8 @@ impl App {
                     Some(p) => format!("Utilisé : {}", p.to_string_lossy()),
                     None => "FFmpeg introuvable".to_string(),
                 };
+                coach_actions = coach::settings_group(ui, d, &coach_info, width);
+
                 theme::group(ui, "Avancé", Some(&found), width, |g| {
                     g.row("Chemin de FFmpeg", None, |ui| {
                         ui.add(egui::TextEdit::singleline(&mut d.ffmpeg_path).hint_text("automatique").desired_width(260.0));
@@ -1762,6 +1797,7 @@ impl App {
             });
         });
 
+        self.coach_apply(coach_actions);
         match update_action {
             Some(true) => updater::download_async(&self.update, &self.ctx),
             Some(false) => updater::check_async(&self.update, &self.ctx, true),
@@ -1849,6 +1885,9 @@ impl App {
         }
         if old.appearance != new.appearance {
             theme::apply(&self.ctx, Self::wants_dark(&new));
+        }
+        if old.coach_enabled != new.coach_enabled || old.display_name != new.display_name {
+            self.coach_configure();
         }
         if new.capture_changed(&old) {
             if old.ffmpeg_path != new.ffmpeg_path {
@@ -1948,6 +1987,11 @@ impl App {
 // ==================================================================== Helpers
 
 /// Première ligne utile des notes de version (sans titres Markdown).
+/// Vidéo d'un joueur suivi en mode Coach (servie par le proxy local).
+fn is_remote(v: &VideoRow) -> bool {
+    v.path.starts_with("http://")
+}
+
 fn notes_line(notes: &str) -> Option<String> {
     notes
         .lines()
@@ -2063,6 +2107,7 @@ impl eframe::App for App {
         });
         self.yt_dialog_ui(ctx);
         self.stats_dialog_ui(ctx);
+        self.coach_dialogs_ui(ctx);
         self.toasts_ui(ctx);
         ctx.request_repaint_after(Duration::from_millis(500));
     }

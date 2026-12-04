@@ -42,6 +42,7 @@ pub enum Action {
     ToggleRecord,
 }
 
+#[derive(Debug)]
 pub enum AppEvent {
     /// `open` : ouvrir la vidéo dans le lecteur (fin d'une partie).
     VideoSaved { uuid: String, kind: String, open: bool },
@@ -51,6 +52,8 @@ pub enum AppEvent {
     Info(String),
     /// Une partie commence et la fenêtre va être cachée : arrêter la lecture.
     GameStarted,
+    /// Mode Coach : changement d'état (demande, session, bibliothèque distante).
+    Coach(crate::remote::CoachEvent),
 }
 
 pub struct RecordingSession {
@@ -129,6 +132,11 @@ impl Recorder {
 
     pub fn is_running(&self) -> bool {
         self.child.is_some()
+    }
+
+    /// Canal des événements de l'app (pour les modules en arrière-plan).
+    pub fn events_tx(&self) -> Sender<AppEvent> {
+        self.tx.clone()
     }
 
     pub fn job_ctx(&self) -> Option<JobCtx> {

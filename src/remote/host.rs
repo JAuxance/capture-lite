@@ -1,0 +1,326 @@
+//! Côté joueur : accepte les coachs et sert la bibliothèque en lecture seule.
+//!
+//! Seuls les fichiers des vidéos de la base (hors corbeille) sont servis, par
+//! leur uuid : un coach ne peut jamais demander un chemin. Toute requête autre
+//! que `Hello` exige une session acceptée sur cette connexion.
+
+use super::{decode, encode, err_frame, id_string, ok_frame, CoachEvent, HelloReply, Library, Notify, Request, BLOCK, DECISION_TIMEOUT, MAX_REQUEST};
+use crate::db::{Db, GameEvent, VideoRow};
+use crate::paths;
+use iroh::endpoint::Connection;
+use iroh::Endpoint;
+use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use tokio::sync::oneshot;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Decision {
+    Refuse,
+    Once,
+    Always,
+}
+
+#[derive(Default)]
+struct Host {
+    enabled: AtomicBool,
+    notify: Mutex<Option<Notify>>,
+    name: Mutex<String>,
+    /// Par coach : (n° de connexion, …). Le numéro évite qu'une ancienne
+    /// connexion qui se termine efface la nouvelle du même coach.
+    pending: Mutex<HashMap<String, (u64, oneshot::Sender<Decision>)>>,
+    sessions: Mutex<HashMap<String, (u64, String, Connection)>>,
+}
+
+fn host() -> &'static Host {
+    static H: OnceLock<Host> = OnceLock::new();
+    H.get_or_init(Host::default)
+}
+
+fn notify(ev: CoachEvent) {
+    if let Some(n) = host().notify.lock().unwrap().as_ref() {
+        n.send(ev);
+    }
+}
+
+/// Réglages venant de l'app : canal d'événements, activation, nom affiché.
+/// Désactiver coupe les sessions en cours.
+pub fn configure(n: Notify, enabled: bool, name: &str) {
+    let h = host();
+    *h.notify.lock().unwrap() = Some(n);
+    *h.name.lock().unwrap() = name.to_string();
+    let was = h.enabled.swap(enabled, Ordering::Relaxed);
+    if enabled && !was {
+        // L'endpoint publie l'adresse du joueur : il doit exister pour être joignable.
+        std::thread::spawn(|| {
+            if let Err(e) = super::endpoint() {
+                notify_error(&e);
+            }
+        });
+    }
+    if !enabled {
+        for (_, (_, _, conn)) in h.sessions.lock().unwrap().drain() {
+            conn.close(1u32.into(), b"disabled");
+        }
+        for (id, (_, tx)) in h.pending.lock().unwrap().drain() {
+            let _ = tx.send(Decision::Refuse);
+            notify(CoachEvent::RequestClosed { id });
+        }
+        notify(CoachEvent::SessionsChanged);
+    }
+}
+
+fn notify_error(e: &str) {
+    if let Some(n) = host().notify.lock().unwrap().as_ref() {
+        n.app(crate::recorder::AppEvent::Error(e.to_string()));
+    }
+}
+
+/// Réponse du joueur à une demande.
+pub fn decide(id: &str, d: Decision) {
+    if let Some((_, tx)) = host().pending.lock().unwrap().remove(id) {
+        let _ = tx.send(d);
+    }
+}
+
+/// Coachs connectés : (id, nom).
+pub fn sessions() -> Vec<(String, String)> {
+    let mut v: Vec<_> = host().sessions.lock().unwrap().iter().map(|(id, (_, n, _))| (id.clone(), n.clone())).collect();
+    v.sort();
+    v
+}
+
+pub fn disconnect(id: &str) {
+    if let Some((_, _, conn)) = host().sessions.lock().unwrap().remove(id) {
+        conn.close(2u32.into(), b"bye");
+    }
+    notify(CoachEvent::SessionsChanged);
+}
+
+pub fn disconnect_all() {
+    let ids: Vec<String> = host().sessions.lock().unwrap().keys().cloned().collect();
+    for id in ids {
+        disconnect(&id);
+    }
+}
+
+pub(super) async fn accept_loop(ep: Endpoint) {
+    while let Some(incoming) = ep.accept().await {
+        tokio::spawn(async move {
+            let Ok(conn) = incoming.await else { return };
+            if !host().enabled.load(Ordering::Relaxed) {
+                conn.close(1u32.into(), b"disabled");
+                return;
+            }
+            serve(conn).await;
+        });
+    }
+}
+
+/// État d'une connexion de coach.
+struct Peer {
+    id: String,
+    /// Numéro unique de la connexion.
+    n: u64,
+    conn: Connection,
+    accepted: AtomicBool,
+    files: Mutex<HashMap<String, PathBuf>>,
+}
+
+async fn serve(conn: Connection) {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let peer = Arc::new(Peer {
+        id: id_string(&conn.remote_id()),
+        n: NEXT.fetch_add(1, Ordering::Relaxed),
+        conn: conn.clone(),
+        accepted: AtomicBool::new(false),
+        files: Mutex::new(HashMap::new()),
+    });
+    loop {
+        tokio::select! {
+            s = conn.accept_bi() => {
+                let Ok((mut send, mut recv)) = s else { break };
+                let peer = peer.clone();
+                tokio::spawn(async move {
+                    let reply = match recv.read_to_end(MAX_REQUEST).await {
+                        Ok(bytes) => match decode::<Request>(&bytes) {
+                            Ok(req) => handle(&peer, req).await,
+                            Err(e) => err_frame(&e),
+                        },
+                        Err(_) => return,
+                    };
+                    let _ = send.write_all(&reply).await;
+                    let _ = send.finish();
+                });
+            }
+            _ = conn.closed() => break,
+        }
+    }
+    // Connexion terminée : session et demande éventuelles retirées.
+    let removed = remove_if(&host().sessions, &peer.id, |(n, ..)| *n == peer.n);
+    if remove_if(&host().pending, &peer.id, |(n, _)| *n == peer.n) {
+        notify(CoachEvent::RequestClosed { id: peer.id.clone() });
+    }
+    if removed {
+        notify(CoachEvent::SessionsChanged);
+    }
+}
+
+/// Retire `id` seulement si l'entrée appartient bien à cette connexion.
+fn remove_if<V>(map: &Mutex<HashMap<String, V>>, id: &str, mine: impl Fn(&V) -> bool) -> bool {
+    let mut m = map.lock().unwrap();
+    if m.get(id).is_some_and(mine) {
+        m.remove(id);
+        return true;
+    }
+    false
+}
+
+async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
+    match req {
+        Request::Hello { name, .. } => ok_frame(&encode(&hello(peer, clean_name(&name)).await)),
+        _ if !peer.accepted.load(Ordering::Relaxed) => err_frame("Accès non autorisé"),
+        Request::List => {
+            let lib = tokio::task::spawn_blocking(library).await.unwrap_or_default();
+            ok_frame(&encode(&lib))
+        }
+        Request::Thumb { uuid } => match file_of(peer, &uuid) {
+            Some(_) => match tokio::fs::read(paths::get().thumbs.join(format!("{uuid}.jpg"))).await {
+                Ok(b) => ok_frame(&b),
+                Err(_) => err_frame("Pas de miniature"),
+            },
+            None => err_frame("Vidéo inconnue"),
+        },
+        Request::Read { uuid, offset, len } => match file_of(peer, &uuid) {
+            Some(path) => {
+                let len = (len as u64).min(BLOCK) as usize;
+                match tokio::task::spawn_blocking(move || read_at(&path, offset, len)).await {
+                    Ok(Ok(b)) => ok_frame(&b),
+                    _ => err_frame("Lecture impossible"),
+                }
+            }
+            None => err_frame("Vidéo inconnue"),
+        },
+    }
+}
+
+fn clean_name(s: &str) -> String {
+    let n: String = s.chars().filter(|c| !c.is_control()).take(40).collect();
+    if n.trim().is_empty() { "Coach".into() } else { n.trim().to_string() }
+}
+
+async fn hello(peer: &Arc<Peer>, name: String) -> HelloReply {
+    let me = host().name.lock().unwrap().clone();
+    let id = peer.id.clone();
+    let known = {
+        let id = id.clone();
+        tokio::task::spawn_blocking(move || Db::open(&paths::get().db).map(|db| db.coaches_allowed().iter().any(|(i, _)| *i == id)).unwrap_or(false))
+            .await
+            .unwrap_or(false)
+    };
+    let decision = if known {
+        Decision::Once
+    } else {
+        let (tx, rx) = oneshot::channel();
+        host().pending.lock().unwrap().insert(id.clone(), (peer.n, tx));
+        notify(CoachEvent::Request { id: id.clone(), name: name.clone() });
+        match tokio::time::timeout(DECISION_TIMEOUT, rx).await {
+            Ok(Ok(d)) => d,
+            _ => {
+                remove_if(&host().pending, &id, |(n, _)| *n == peer.n);
+                notify(CoachEvent::RequestClosed { id: id.clone() });
+                return HelloReply::NoAnswer;
+            }
+        }
+    };
+    match decision {
+        Decision::Refuse => {
+            let conn = peer.conn.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                conn.close(3u32.into(), b"refused");
+            });
+            HelloReply::Refused
+        }
+        d => {
+            if d == Decision::Always {
+                let (id, name) = (id.clone(), name.clone());
+                let _ = tokio::task::spawn_blocking(move || Db::open(&paths::get().db).and_then(|db| db.allow_coach(&id, &name))).await;
+            }
+            peer.accepted.store(true, Ordering::Relaxed);
+            if let Some((_, _, old)) = host().sessions.lock().unwrap().insert(id, (peer.n, name, peer.conn.clone())) {
+                old.close(2u32.into(), b"replaced");
+            }
+            notify(CoachEvent::SessionsChanged);
+            HelloReply::Accepted { name: me }
+        }
+    }
+}
+
+/// Vidéos hors corbeille, sans chemin local, et les événements de jeu qui les
+/// concernent (deux heures avant leur début pour retrouver le champion).
+pub fn library() -> Library {
+    let Ok(db) = Db::open(&paths::get().db) else { return Library::default() };
+    let videos: Vec<VideoRow> = db
+        .list()
+        .into_iter()
+        .filter(|v| !v.recycled())
+        .map(|mut v| {
+            v.path = String::new();
+            v.favorite = false;
+            v
+        })
+        .collect();
+    let ranges: Vec<(f64, f64)> = videos
+        .iter()
+        .filter_map(|v| v.start_ms.map(|s| (s - 2.0 * 3_600_000.0, s + v.duration * 1000.0)))
+        .collect();
+    let events: Vec<GameEvent> = db.all_events().into_iter().filter(|e| ranges.iter().any(|(a, b)| e.ts >= *a && e.ts <= *b)).collect();
+    Library { videos, events }
+}
+
+/// Chemin d'une vidéo servie (uuid connu, hors corbeille), mis en cache par connexion.
+fn file_of(peer: &Peer, uuid: &str) -> Option<PathBuf> {
+    if let Some(p) = peer.files.lock().unwrap().get(uuid) {
+        return Some(p.clone());
+    }
+    let db = Db::open(&paths::get().db).ok()?;
+    let v = db.list().into_iter().find(|v| v.uuid == uuid && !v.recycled())?;
+    let p = PathBuf::from(v.path);
+    peer.files.lock().unwrap().insert(uuid.to_string(), p.clone());
+    Some(p)
+}
+
+fn read_at(path: &std::path::Path, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+    let mut f = std::fs::File::open(path)?;
+    f.seek(SeekFrom::Start(offset))?;
+    let mut buf = Vec::with_capacity(len);
+    f.take(len as u64).read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_ranges_and_end_of_file() {
+        let dir = std::env::temp_dir().join(format!("cl-host-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("v.bin");
+        std::fs::write(&f, (0u8..=255).collect::<Vec<_>>()).unwrap();
+        assert_eq!(read_at(&f, 10, 4).unwrap(), vec![10, 11, 12, 13]);
+        assert_eq!(read_at(&f, 254, 10).unwrap(), vec![254, 255]);
+        assert!(read_at(&f, 300, 10).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn names_are_cleaned() {
+        assert_eq!(clean_name("  Max\u{0}\n  "), "Max");
+        assert_eq!(clean_name(""), "Coach");
+        assert_eq!(clean_name(&"x".repeat(100)).len(), 40);
+    }
+}

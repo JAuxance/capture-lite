@@ -10,7 +10,7 @@ pub struct Db {
     conn: Connection,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct VideoRow {
     pub uuid: String,
     pub kind: String,
@@ -53,7 +53,7 @@ pub struct NewVideo<'a> {
     pub start_ms: Option<f64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct GameEvent {
     pub ts: f64,
     pub kind: String,
@@ -101,6 +101,16 @@ CREATE TABLE IF NOT EXISTS game_event (
     UNIQUE(ts, kind, label)
 );
 CREATE INDEX IF NOT EXISTS game_event_ts ON game_event(ts);
+CREATE TABLE IF NOT EXISTS coach_allowed (
+    id TEXT NOT NULL PRIMARY KEY,
+    name TEXT NOT NULL,
+    added_ms REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS coach_peer (
+    id TEXT NOT NULL PRIMARY KEY,
+    name TEXT NOT NULL,
+    last_ms REAL NOT NULL
+);
 CREATE TABLE IF NOT EXISTS video_youtube (
     video_uuid TEXT NOT NULL PRIMARY KEY REFERENCES video(uuid) ON DELETE CASCADE,
     url TEXT NOT NULL
@@ -220,6 +230,54 @@ impl Db {
         stmt.query_map([], |r| Ok(GameEvent { ts: r.get(0)?, kind: r.get(1)?, label: r.get(2)? }))
             .map(|it| it.filter_map(Result::ok).collect())
             .unwrap_or_default()
+    }
+
+    // ---------- Mode Coach ----------
+
+    /// Coachs autorisés sans confirmation (côté joueur) : (id, nom).
+    pub fn coaches_allowed(&self) -> Vec<(String, String)> {
+        self.pairs("SELECT id, name FROM coach_allowed ORDER BY added_ms DESC")
+    }
+
+    pub fn allow_coach(&self, id: &str, name: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO coach_allowed(id, name, added_ms) VALUES(?1, ?2, ?3)",
+            params![id, name, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn revoke_coach(&self, id: &str) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM coach_allowed WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn revoke_all_coaches(&self) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM coach_allowed", [])?;
+        Ok(())
+    }
+
+    /// Joueurs déjà suivis (côté coach), le plus récent d'abord : (id, nom).
+    pub fn coach_peers(&self) -> Vec<(String, String)> {
+        self.pairs("SELECT id, name FROM coach_peer ORDER BY last_ms DESC")
+    }
+
+    pub fn remember_peer(&self, id: &str, name: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO coach_peer(id, name, last_ms) VALUES(?1, ?2, ?3)",
+            params![id, name, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn forget_peer(&self, id: &str) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM coach_peer WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    fn pairs(&self, sql: &str) -> Vec<(String, String)> {
+        let Ok(mut stmt) = self.conn.prepare(sql) else { return vec![] };
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.filter_map(Result::ok).collect()).unwrap_or_default()
     }
 
     pub fn rename(&self, uuid: &str, name: &str) -> rusqlite::Result<()> {
