@@ -38,6 +38,9 @@ struct Host {
     live_pending: Mutex<HashMap<String, (u64, oneshot::Sender<bool>)>>,
     /// Visionnage ensemble en cours : (coach, n° de connexion, connexion).
     live: Mutex<Option<(String, u64, Connection)>>,
+    /// Version de la bibliothèque : change à chaque modification, ce qui vide
+    /// les chemins mémorisés par les connexions.
+    library_gen: AtomicU64,
 }
 
 fn host() -> &'static Host {
@@ -170,7 +173,8 @@ struct Peer {
     accepted: AtomicBool,
     /// Le coach comprend les formes ajoutées en 1.4.2 (texte, rectangle, ligne).
     new_shapes: AtomicBool,
-    files: Mutex<HashMap<String, PathBuf>>,
+    /// Chemins des vidéos déjà servies, valables pour une version de la bibliothèque.
+    files: Mutex<(u64, HashMap<String, PathBuf>)>,
 }
 
 async fn serve(conn: Connection) {
@@ -181,7 +185,7 @@ async fn serve(conn: Connection) {
         conn: conn.clone(),
         accepted: AtomicBool::new(false),
         new_shapes: AtomicBool::new(false),
-        files: Mutex::new(HashMap::new()),
+        files: Mutex::new((0, HashMap::new())),
     });
     loop {
         tokio::select! {
@@ -436,15 +440,54 @@ pub fn library() -> Library {
 }
 
 /// Chemin d'une vidéo servie (uuid connu, hors corbeille), mis en cache par connexion.
+/// Fichier d'une vidéo servie (hors corbeille). Les chemins sont mémorisés
+/// jusqu'à la prochaine modification de la bibliothèque : une vidéo mise à la
+/// corbeille n'est plus lisible, même si le coach l'avait déjà ouverte.
 fn file_of(peer: &Peer, uuid: &str) -> Option<PathBuf> {
-    if let Some(p) = peer.files.lock().unwrap().get(uuid) {
-        return Some(p.clone());
+    let gen = host().library_gen.load(Ordering::SeqCst);
+    {
+        let mut f = peer.files.lock().unwrap();
+        if f.0 != gen {
+            *f = (gen, HashMap::new());
+        }
+        if let Some(p) = f.1.get(uuid) {
+            return Some(p.clone());
+        }
     }
     let db = Db::open(&paths::get().db).ok()?;
     let v = db.list().into_iter().find(|v| v.uuid == uuid && !v.recycled())?;
     let p = PathBuf::from(v.path);
-    peer.files.lock().unwrap().insert(uuid.to_string(), p.clone());
+    let mut f = peer.files.lock().unwrap();
+    if f.0 == gen {
+        f.1.insert(uuid.to_string(), p.clone());
+    }
     Some(p)
+}
+
+/// La bibliothèque a changé : les coachs connectés la rechargent, et plus
+/// aucune lecture ne passe par un chemin mémorisé avant.
+pub fn library_changed() {
+    let h = host();
+    h.library_gen.fetch_add(1, Ordering::SeqCst);
+    let conns: Vec<Connection> = h.sessions.lock().unwrap().values().map(|(_, _, c)| c.clone()).collect();
+    if conns.is_empty() {
+        return;
+    }
+    let msg = encode(&LiveMsg::LibraryChanged);
+    super::runtime().spawn(async move {
+        for conn in conns {
+            let msg = msg.clone();
+            tokio::spawn(async move {
+                // Un coach en 1.4 n'accepte pas ces flux : on n'insiste pas.
+                let send = async {
+                    let mut s = conn.open_uni().await.ok()?;
+                    s.write_all(&msg).await.ok()?;
+                    s.finish().ok()
+                };
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(10), send).await;
+            });
+        }
+    });
 }
 
 fn read_at(path: &std::path::Path, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
