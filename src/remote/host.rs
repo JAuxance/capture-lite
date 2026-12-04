@@ -4,7 +4,7 @@
 //! leur uuid : un coach ne peut jamais demander un chemin. Toute requête autre
 //! que `Hello` exige une session acceptée sur cette connexion.
 
-use super::{decode, encode, err_frame, id_string, ok_frame, CoachEvent, HelloReply, Library, Notify, Request, BLOCK, DECISION_TIMEOUT, MAX_REQUEST};
+use super::{decode, encode, err_frame, id_string, ok_frame, CoachEvent, HelloReply, Library, LiveMsg, Notify, Request, BLOCK, DECISION_TIMEOUT, MAX_REQUEST};
 use crate::db::{Db, GameEvent, VideoRow};
 use crate::paths;
 use iroh::endpoint::Connection;
@@ -34,6 +34,10 @@ struct Host {
     /// connexion qui se termine efface la nouvelle du même coach.
     pending: Mutex<HashMap<String, (u64, oneshot::Sender<Decision>)>>,
     sessions: Mutex<HashMap<String, (u64, String, Connection)>>,
+    /// Demandes de visionnage ensemble en attente (coach → (n° de connexion, réponse)).
+    live_pending: Mutex<HashMap<String, (u64, oneshot::Sender<bool>)>>,
+    /// Visionnage ensemble en cours : (coach, n° de connexion, connexion).
+    live: Mutex<Option<(String, u64, Connection)>>,
 }
 
 fn host() -> &'static Host {
@@ -85,6 +89,35 @@ pub const IN_GAME: &str = "Le joueur est en partie : lecture en pause jusqu'à l
 
 pub fn set_in_game(on: bool) {
     host().in_game.store(on, Ordering::Relaxed);
+}
+
+/// Réponse du joueur à une proposition de visionnage ensemble.
+pub fn live_answer(id: &str, yes: bool) {
+    if let Some((_, tx)) = host().live_pending.lock().unwrap().remove(id) {
+        let _ = tx.send(yes);
+    }
+}
+
+/// Envoie un message au coach du visionnage en cours (sans attendre).
+pub fn live_send(m: LiveMsg) {
+    let Some((_, _, conn)) = host().live.lock().unwrap().clone() else { return };
+    super::runtime().spawn(async move {
+        if let Ok(mut s) = conn.open_uni().await {
+            let _ = s.write_all(&encode(&m)).await;
+            let _ = s.finish();
+        }
+    });
+}
+
+#[cfg(test)]
+pub fn live_peer_for_test() -> Option<String> {
+    host().live.lock().unwrap().as_ref().map(|(id, ..)| id.clone())
+}
+
+/// Termine le visionnage ensemble (prévient le coach).
+pub fn live_stop() {
+    live_send(LiveMsg::Stop);
+    host().live.lock().unwrap().take();
 }
 
 /// Réponse du joueur à une demande.
@@ -170,7 +203,22 @@ async fn serve(conn: Connection) {
             _ = conn.closed() => break,
         }
     }
-    // Connexion terminée : session et demande éventuelles retirées.
+    // Connexion terminée : session, demandes et visionnage éventuels retirés.
+    let live_ended = {
+        let mut l = host().live.lock().unwrap();
+        if l.as_ref().is_some_and(|(id, n, _)| *id == peer.id && *n == peer.n) {
+            l.take();
+            true
+        } else {
+            false
+        }
+    };
+    if live_ended {
+        notify(CoachEvent::Live { from: peer.id.clone(), m: LiveMsg::Stop });
+    }
+    if remove_if(&host().live_pending, &peer.id, |(n, _)| *n == peer.n) {
+        notify(CoachEvent::RequestClosed { id: peer.id.clone() });
+    }
     let removed = remove_if(&host().sessions, &peer.id, |(n, ..)| *n == peer.n);
     if remove_if(&host().pending, &peer.id, |(n, _)| *n == peer.n) {
         notify(CoachEvent::RequestClosed { id: peer.id.clone() });
@@ -254,6 +302,50 @@ async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
             }
             ok_frame(b"")
         }
+        Request::Live { m } => live(peer, m).await,
+    }
+}
+
+/// Visionnage ensemble, côté joueur.
+async fn live(peer: &Arc<Peer>, m: LiveMsg) -> Vec<u8> {
+    let h = host();
+    match m {
+        LiveMsg::Start { uuid } => {
+            if h.in_game.load(Ordering::Relaxed) {
+                return err_frame(IN_GAME);
+            }
+            if file_of(peer, &uuid).is_none() {
+                return err_frame("Vidéo inconnue");
+            }
+            let name = h.sessions.lock().unwrap().get(&peer.id).map(|(_, n, _)| n.clone()).unwrap_or_else(|| "Coach".into());
+            let (tx, rx) = oneshot::channel();
+            h.live_pending.lock().unwrap().insert(peer.id.clone(), (peer.n, tx));
+            notify(CoachEvent::LiveRequest { id: peer.id.clone(), name, uuid });
+            let yes = matches!(tokio::time::timeout(DECISION_TIMEOUT, rx).await, Ok(Ok(true)));
+            if remove_if(&h.live_pending, &peer.id, |(n, _)| *n == peer.n) {
+                notify(CoachEvent::RequestClosed { id: peer.id.clone() });
+            }
+            let reply = if yes {
+                *h.live.lock().unwrap() = Some((peer.id.clone(), peer.n, peer.conn.clone()));
+                LiveMsg::Accepted
+            } else {
+                LiveMsg::Refused { why: String::new() }
+            };
+            ok_frame(&encode(&reply))
+        }
+        LiveMsg::State { .. } | LiveMsg::Pointer { .. } | LiveMsg::Stop => {
+            let mine = h.live.lock().unwrap().as_ref().is_some_and(|(id, n, _)| *id == peer.id && *n == peer.n);
+            if !mine {
+                return err_frame("Pas de visionnage en cours");
+            }
+            if m == LiveMsg::Stop {
+                h.live.lock().unwrap().take();
+            }
+            notify(CoachEvent::Live { from: peer.id.clone(), m });
+            ok_frame(b"")
+        }
+        // Le coach annote par `Annotate` ; le reste ne vient que du joueur.
+        _ => err_frame("Message inattendu"),
     }
 }
 

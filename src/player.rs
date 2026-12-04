@@ -106,6 +106,8 @@ pub struct Player {
     pub ended: bool,
     /// Saut demandé, pas encore lancé : (position, demandé à, aperçu seul).
     seek_due: Option<(f64, Instant, bool)>,
+    /// Compteur des sauts et pauses (visionnage ensemble : repère les actions).
+    pub actions: u64,
     last_seek: Instant,
     /// Image d'aperçu (glissement sur la timeline) : l'horloge ne tourne pas.
     previewing: bool,
@@ -181,6 +183,7 @@ impl Player {
             shown: 0.0,
             ended: false,
             seek_due: None,
+            actions: 0,
             last_seek: Instant::now() - SEEK_BURST,
             previewing: false,
             wait_audio: false,
@@ -220,6 +223,11 @@ impl Player {
     fn apply_volume(&self) {
         let v = if self.muted { 0.0 } else { self.vol };
         self.volume.store(v.to_bits(), Ordering::Relaxed);
+    }
+
+    /// En attente d'images (chargement après un saut ou réseau lent).
+    pub fn is_buffering(&self) -> bool {
+        self.buffering || self.seek_due.is_some()
     }
 
     pub fn position(&self) -> f64 {
@@ -264,6 +272,7 @@ impl Player {
 
     fn request(&mut self, t: f64, preview: bool) {
         let t = t.clamp(0.0, (self.info.duration - 0.05).max(0.0));
+        self.actions += 1;
         self.stop_decoders();
         self.ended = false;
         self.clock_base = t;
@@ -336,6 +345,7 @@ impl Player {
         if paused == self.paused {
             return;
         }
+        self.actions += 1;
         self.paused = paused;
         if paused {
             self.clock_base = self.position();

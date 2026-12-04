@@ -35,7 +35,7 @@ Enregistrement automatique des parties, capture 100 % GPU, bibliothèque de vid�
 | **Annotations** | Flèches, lignes, rectangles, triangles, cercles, traits libres, texte et pointeur laser dessinés sur la vidéo, rattachés à l'instant et repérés sur la timeline. |
 | **Publication YouTube** | Envoi en arrière-plan depuis le lecteur, avec titre, description et visibilité. |
 | **Ménage automatique** | Limite d'espace, âge maximum, vidage de la corbeille. Les favoris ne sont jamais supprimés. |
-| **Mode Coach** | Un coach regarde les vidéos d'un joueur depuis son propre Capture Lite, à distance et sans rien télécharger. Le joueur donne un code et accepte chaque nouveau coach. |
+| **Mode Coach** | Un coach regarde les vidéos d'un joueur depuis son propre Capture Lite, à distance et sans rien télécharger. Le joueur donne un code et accepte chaque nouveau coach. **Regarder ensemble** synchronise lecture, curseurs et dessins en direct. |
 | **Mises à jour** | Recherche automatique des nouvelles versions et installation en un clic. |
 
 ## Installation
@@ -108,6 +108,14 @@ Le coach regarde les vidéos stockées sur le PC du joueur, en lecture seule, sa
 - **Ctrl+Z** annule, **Suppr** efface le moment affiché, **Échap** ou **D** quitte.
 
 Les dessins restent attachés à leur instant : ils réapparaissent pendant ~2,5 s quand la lecture passe dessus, et un repère sur la timeline permet d'y revenir pile. Les dessins d'un coach sont enregistrés sur le PC du joueur, qui les voit dans son propre lecteur. Le joueur peut effacer n'importe quelle annotation ; le coach n'efface que les siennes.
+
+**Regarder ensemble.** Pendant un appel (Discord…), le coach ouvre une vidéo du joueur et clique sur **Regarder ensemble**. Le joueur reçoit la proposition ; s'il accepte, la vidéo s'ouvre chez lui et les deux voient la même image en même temps :
+
+- chacun peut mettre en pause, se déplacer ou avancer image par image, l'autre suit en moins d'une seconde ;
+- le curseur de l'autre s'affiche avec son nom, son pointeur laser aussi ;
+- les dessins de chacun apparaissent tout de suite chez l'autre ;
+- si les deux agissent au même moment, le coach garde la main ;
+- **Quitter**, dans la barre du lecteur, arrête pour les deux. Les deux doivent être en 1.5.0 ou plus.
 
 **Conditions.**
 

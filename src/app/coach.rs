@@ -102,7 +102,7 @@ pub(super) fn settings_group(ui: &mut Ui, d: &mut Settings, info: &SettingsInfo,
 }
 
 /// Fenêtre modale centrée sur un voile (même style que le lien de stats).
-fn sheet(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut Ui)) {
+pub(super) fn sheet(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut Ui)) {
     let c = p();
     egui::Area::new(egui::Id::new((id, "veil"))).order(egui::Order::Foreground).fixed_pos(pos2(0.0, 0.0)).show(ctx, |ui| {
         let r = ctx.screen_rect();
@@ -176,19 +176,28 @@ impl App {
                     window::show();
                 }
             }
-            CoachEvent::RequestClosed { id } => self.coach.requests.retain(|(i, _)| *i != id),
+            CoachEvent::RequestClosed { id } => {
+                self.coach.requests.retain(|(i, _)| *i != id);
+                self.live_request_closed(&id);
+            }
+            CoachEvent::LiveRequest { id, name, uuid } => self.live_request(id, name, uuid),
+            CoachEvent::Live { from, m } => self.live_event(from, m),
             CoachEvent::SessionsChanged => {
                 self.coach.sessions = host::sessions();
                 self.coach.allowed = self.db.coaches_allowed();
             }
-            CoachEvent::RemoteChanged => self.remote_changed(),
+            CoachEvent::RemoteChanged => {
+                self.remote_changed();
+                self.live_check_link();
+            }
             CoachEvent::AnnotationsChanged { video, by } => {
                 self.ann.annotated = self.db.annotated_videos();
                 if self.player_video.as_ref().is_some_and(|v| v.uuid == video && !is_remote(v)) {
                     self.load_annotations();
                 }
                 // Une seule notification par vidéo et par session.
-                if let Some(name) = by {
+                let watching = self.live.as_ref().is_some_and(|l| l.uuid == video);
+                if let Some(name) = by.filter(|_| !watching) {
                     if self.ann.notified.insert(video.clone()) {
                         let title = self.videos.iter().find(|v| v.uuid == video).map(|v| self.title_of(v)).unwrap_or_default();
                         self.toast(format!("{name} annote « {title} »"), false);
@@ -435,6 +444,9 @@ impl App {
     // ---------------------------------------------------------------- Fenêtres
 
     pub(super) fn coach_dialogs_ui(&mut self, ctx: &egui::Context) {
+        if self.live_dialog_ui(ctx) {
+            return;
+        }
         if let Some((id, name)) = self.coach.requests.first().cloned() {
             let c = p();
             let mut decision = None;
