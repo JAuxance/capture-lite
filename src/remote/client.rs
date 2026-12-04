@@ -1,0 +1,383 @@
+//! Côté coach : connexion à un joueur, bibliothèque distante, miniatures en
+//! cache et proxy de lecture.
+
+use super::proxy::{Fetch, Proxy};
+use super::{decode, encode, parse_code, runtime, split_frame, CoachEvent, HelloReply, Library, Notify, Request, ALPN, DECISION_TIMEOUT, MAX_LIST};
+use crate::db::{Db, GameEvent, VideoRow};
+use crate::paths;
+use crate::recorder::AppEvent;
+use iroh::endpoint::Connection;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Connecting,
+    /// Connecté, en attente de l'acceptation du joueur.
+    Waiting,
+    Connected,
+    Refused,
+    NoAnswer,
+    Failed(String),
+    /// La connexion s'est coupée (joueur parti, accès retiré).
+    Lost,
+}
+
+impl Status {
+    pub fn label(&self) -> String {
+        match self {
+            Status::Connecting => "Connexion…".into(),
+            Status::Waiting => "En attente de l'acceptation du joueur…".into(),
+            Status::Connected => "Connecté".into(),
+            Status::Refused => "Le joueur a refusé l'accès".into(),
+            Status::NoAnswer => "Pas de réponse du joueur".into(),
+            Status::Failed(e) => e.clone(),
+            Status::Lost => "Connexion perdue".into(),
+        }
+    }
+    pub fn busy(&self) -> bool {
+        matches!(self, Status::Connecting | Status::Waiting)
+    }
+}
+
+pub struct Session {
+    pub id: String,
+    pub name: Mutex<String>,
+    pub status: Mutex<Status>,
+    library: Mutex<Library>,
+    conn: Mutex<Option<Connection>>,
+    proxy: Mutex<Option<Proxy>>,
+    sizes: Arc<Mutex<HashMap<String, u64>>>,
+    closing: AtomicBool,
+    notify: Notify,
+}
+
+async fn request(conn: &Connection, req: &Request, limit: usize) -> Result<Vec<u8>, String> {
+    let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+    send.write_all(&encode(req)).await.map_err(|e| e.to_string())?;
+    send.finish().map_err(|e| e.to_string())?;
+    let bytes = recv.read_to_end(limit).await.map_err(|e| e.to_string())?;
+    split_frame(bytes)
+}
+
+impl Session {
+    pub fn status(&self) -> Status {
+        self.status.lock().unwrap().clone()
+    }
+
+    fn set(&self, s: Status) {
+        *self.status.lock().unwrap() = s;
+        self.notify.send(CoachEvent::RemoteChanged);
+    }
+
+    /// Dossier des miniatures de ce joueur.
+    pub fn thumb_dir(&self) -> PathBuf {
+        paths::get().remote_cache.join(&self.id[..16.min(self.id.len())])
+    }
+
+    /// Vidéos du joueur, prêtes pour le lecteur (chemin = URL du proxy local).
+    pub fn rows(&self) -> Vec<VideoRow> {
+        let proxy = self.proxy.lock().unwrap();
+        let Some(p) = proxy.as_ref() else { return vec![] };
+        self.library
+            .lock()
+            .unwrap()
+            .videos
+            .iter()
+            .map(|v| VideoRow { path: p.url(&v.uuid), ..v.clone() })
+            .collect()
+    }
+
+    pub fn events(&self) -> Vec<GameEvent> {
+        self.library.lock().unwrap().events.clone()
+    }
+
+    pub fn disconnect(&self) {
+        self.closing.store(true, Ordering::Relaxed);
+        if let Some(c) = self.conn.lock().unwrap().take() {
+            c.close(0u32.into(), b"bye");
+        }
+        self.proxy.lock().unwrap().take();
+        let _ = std::fs::remove_dir_all(self.thumb_dir());
+    }
+
+    /// Recharge la liste des vidéos du joueur.
+    pub fn refresh(self: &Arc<Self>) {
+        let me = self.clone();
+        runtime().spawn(async move {
+            if let Err(e) = me.load_library().await {
+                me.notify.app(AppEvent::Error(format!("Bibliothèque du joueur : {e}")));
+            }
+        });
+    }
+
+    async fn load_library(self: &Arc<Self>) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap().clone().ok_or("Non connecté")?;
+        let lib: Library = decode(&request(&conn, &Request::List, MAX_LIST).await?)?;
+        {
+            let mut sizes = self.sizes.lock().unwrap();
+            sizes.clear();
+            sizes.extend(lib.videos.iter().map(|v| (v.uuid.clone(), v.size.max(0) as u64)));
+        }
+        let uuids: Vec<String> = lib.videos.iter().map(|v| v.uuid.clone()).collect();
+        *self.library.lock().unwrap() = lib;
+        self.notify.send(CoachEvent::RemoteChanged);
+        // Miniatures : en cache local, une à la fois (elles sont petites).
+        let dir = self.thumb_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        for uuid in uuids {
+            let path = dir.join(format!("{uuid}.jpg"));
+            if path.exists() {
+                continue;
+            }
+            if let Ok(bytes) = request(&conn, &Request::Thumb { uuid: uuid.clone() }, 4 << 20).await {
+                if std::fs::write(&path, bytes).is_ok() {
+                    self.notify.app(AppEvent::ThumbReady(uuid));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Se connecte au joueur dont on a collé le code. Le résultat arrive par
+/// `CoachEvent::RemoteChanged` (voir `Session::status`).
+pub fn connect(code: &str, my_name: String, notify: Notify) -> Result<Arc<Session>, String> {
+    let peer = parse_code(code).ok_or("Code invalide")?;
+    if super::id_string(&peer) == super::my_code() {
+        return Err("C'est ton propre code".into());
+    }
+    connect_on(super::endpoint, peer, my_name, notify)
+}
+
+/// `endpoint` : endpoint local à utiliser (appelé hors du runtime).
+fn connect_on(
+    endpoint: impl FnOnce() -> Result<iroh::Endpoint, String> + Send + 'static,
+    peer: iroh::EndpointId,
+    my_name: String,
+    notify: Notify,
+) -> Result<Arc<Session>, String> {
+    let id = super::id_string(&peer);
+    let known_name = Db::open(&paths::get().db)
+        .ok()
+        .and_then(|db| db.coach_peers().into_iter().find(|(i, _)| *i == id).map(|(_, n)| n))
+        .unwrap_or_else(|| "Joueur".into());
+    let s = Arc::new(Session {
+        id,
+        name: Mutex::new(known_name),
+        status: Mutex::new(Status::Connecting),
+        library: Mutex::new(Library::default()),
+        conn: Mutex::new(None),
+        proxy: Mutex::new(None),
+        sizes: Arc::new(Mutex::new(HashMap::new())),
+        closing: AtomicBool::new(false),
+        notify,
+    });
+    let me = s.clone();
+    std::thread::spawn(move || {
+        let ep = match endpoint() {
+            Ok(ep) => ep,
+            Err(e) => return me.set(Status::Failed(e)),
+        };
+        runtime().spawn(async move {
+            // L'adresse du joueur peut ne pas être encore publiée (il vient
+            // d'ouvrir Capture Lite) : on réessaie pendant 30 s.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+            let conn = loop {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                match tokio::time::timeout(left, ep.connect(peer, ALPN)).await {
+                    Ok(Ok(c)) => break c,
+                    Ok(Err(_)) if tokio::time::Instant::now() + Duration::from_secs(2) < deadline && !me.closing.load(Ordering::Relaxed) => {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    _ => return me.set(Status::Failed("Joueur injoignable : Capture Lite fermé, mode Coach désactivé ou réseau bloqué".into())),
+                }
+            };
+            if me.closing.load(Ordering::Relaxed) {
+                conn.close(0u32.into(), b"bye");
+                return;
+            }
+            *me.conn.lock().unwrap() = Some(conn.clone());
+            me.set(Status::Waiting);
+            let hello = Request::Hello { name: my_name, version: crate::updater::VERSION.into() };
+            let reply = tokio::time::timeout(DECISION_TIMEOUT + Duration::from_secs(15), request(&conn, &hello, 64 * 1024)).await;
+            let reply = match reply {
+                Ok(Ok(b)) => decode::<HelloReply>(&b),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Ok(HelloReply::NoAnswer),
+            };
+            match reply {
+                Ok(HelloReply::Accepted { name }) => {
+                    *me.name.lock().unwrap() = name.clone();
+                    let (id, n) = (me.id.clone(), name);
+                    let _ = tokio::task::spawn_blocking(move || Db::open(&paths::get().db).and_then(|db| db.remember_peer(&id, &n))).await;
+                    let fetch_conn = conn.clone();
+                    let fetch: Fetch = Arc::new(move |uuid: &str, offset: u64, len: u32| {
+                        let req = Request::Read { uuid: uuid.to_string(), offset, len };
+                        let c = fetch_conn.clone();
+                        runtime().block_on(async move { request(&c, &req, len as usize + 16).await })
+                    });
+                    match Proxy::start(fetch, me.sizes.clone()) {
+                        Ok(p) => *me.proxy.lock().unwrap() = Some(p),
+                        Err(e) => return me.set(Status::Failed(format!("Lecteur local indisponible : {e}"))),
+                    }
+                    me.set(Status::Connected);
+                    if let Err(e) = me.load_library().await {
+                        me.notify.app(AppEvent::Error(format!("Bibliothèque du joueur : {e}")));
+                    }
+                }
+                Ok(HelloReply::Refused) => me.set(Status::Refused),
+                Ok(HelloReply::NoAnswer) => me.set(Status::NoAnswer),
+                Err(e) => me.set(Status::Failed(format!("Connexion refusée : {e}"))),
+            }
+            conn.closed().await;
+            if !me.closing.load(Ordering::Relaxed) && me.status() == Status::Connected {
+                me.proxy.lock().unwrap().take();
+                me.set(Status::Lost);
+            }
+        });
+    });
+    Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::NewVideo;
+    use std::io::{Read, Write};
+    use std::time::Instant;
+
+    fn wait<T>(what: &str, secs: u64, mut f: impl FnMut() -> Option<T>) -> T {
+        let end = Instant::now() + Duration::from_secs(secs);
+        loop {
+            if let Some(v) = f() {
+                return v;
+            }
+            assert!(Instant::now() < end, "délai dépassé : {what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    fn http_range(url: &str, a: u64, b: u64) -> Vec<u8> {
+        let rest = url.strip_prefix("http://").unwrap();
+        let (addr, path) = rest.split_once('/').unwrap();
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        write!(s, "GET /{path} HTTP/1.1\r\nHost: {addr}\r\nRange: bytes={a}-{b}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut out = Vec::new();
+        s.read_to_end(&mut out).unwrap();
+        let split = out.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        out[split + 4..].to_vec()
+    }
+
+    /// Joueur et coach dans le même processus, vraie connexion iroh.
+    /// `CL_TEST_VIDEO` : MP4 à servir ; `CL_FFMPEG` : ffmpeg.exe pour la vérification.
+    #[test]
+    #[ignore = "réseau + fichiers de test"]
+    fn coach_watches_a_player_video() {
+        let dir = std::env::temp_dir().join(format!("cl-e2e-{}", std::process::id()));
+        std::env::set_var("CAPTURE_LITE_DATA", &dir);
+        let p = paths::get();
+        let src = PathBuf::from(std::env::var("CL_TEST_VIDEO").expect("CL_TEST_VIDEO"));
+        let video = dir.join("v.mp4");
+        std::fs::copy(&src, &video).unwrap();
+        let bytes = std::fs::read(&video).unwrap();
+        let db = Db::open(&p.db).unwrap();
+        db.insert_video(&NewVideo {
+            uuid: "vid-1",
+            kind: "recording",
+            created_ms: crate::db::now_ms(),
+            duration: 1.0,
+            path: &video.to_string_lossy(),
+            size: bytes.len() as i64,
+            game: Some("Test"),
+            clip_of: None,
+            start_ms: None,
+        })
+        .unwrap();
+
+        // Joueur : endpoint global, mode Coach activé.
+        let (tx, rx) = std::sync::mpsc::channel();
+        super::super::host::configure(Notify(tx), true, "Joueur");
+        let player_code = super::super::my_code();
+        let player = parse_code(&player_code).unwrap();
+        let player_ep = wait("endpoint joueur", 30, || super::super::ENDPOINT.lock().unwrap().clone());
+        runtime().block_on(async { tokio::time::timeout(Duration::from_secs(20), player_ep.online()).await }).expect("joueur en ligne");
+        std::thread::sleep(Duration::from_secs(3)); // publication de l'adresse
+        assert_eq!(player_ep.id(), player, "le code doit être celui de l'endpoint");
+
+        // Coach : autre identité.
+        let coach_ep = runtime()
+            .block_on(iroh::Endpoint::builder(iroh::endpoint::presets::N0).secret_key(iroh::SecretKey::generate()).alpns(vec![ALPN.to_vec()]).bind())
+            .unwrap();
+        let (ctx, _crx) = std::sync::mpsc::channel();
+        let ep = coach_ep.clone();
+        let t0 = Instant::now();
+        let s = connect_on(move || Ok(ep), player, "Coach".into(), Notify(ctx.clone())).unwrap();
+
+        // Le joueur reçoit la demande et accepte toujours.
+        let id = wait("demande", 60, || match rx.try_recv() {
+            Ok(AppEvent::Coach(CoachEvent::Request { id, name })) => {
+                assert_eq!(name, "Coach");
+                Some(id)
+            }
+            Ok(other) => {
+                eprintln!("joueur : {other:?}");
+                None
+            }
+            Err(_) => {
+                eprintln!("coach : {:?}", s.status());
+                std::thread::sleep(Duration::from_millis(900));
+                None
+            }
+        });
+        eprintln!("demande reçue en {:?}", t0.elapsed());
+        super::super::host::decide(&id, super::super::host::Decision::Always);
+        wait("connexion", 30, || (s.status() == Status::Connected).then_some(()));
+        let rows = wait("bibliothèque", 30, || Some(s.rows()).filter(|r| !r.is_empty()));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(s.name.lock().unwrap().as_str(), "Joueur");
+        let url = rows[0].path.clone();
+        assert!(url.starts_with("http://127.0.0.1:"));
+
+        // Octets identiques, au milieu et à la fin du fichier.
+        let n = bytes.len() as u64;
+        let mid = n / 2;
+        assert_eq!(http_range(&url, mid, mid + 99_999), bytes[mid as usize..(mid + 100_000) as usize]);
+        assert_eq!(http_range(&url, n - 1000, n - 1), bytes[(n - 1000) as usize..]);
+
+        // FFmpeg lit la vidéo à travers le proxy comme un fichier local.
+        if let Ok(ff) = std::env::var("CL_FFMPEG") {
+            let ff = PathBuf::from(ff);
+            let local = crate::ffmpeg::probe(&ff, &video).unwrap();
+            let t = Instant::now();
+            let remote = crate::ffmpeg::probe(&ff, std::path::Path::new(&url)).expect("probe distant");
+            eprintln!("probe distant en {:?}", t.elapsed());
+            assert_eq!((remote.width, remote.height), (local.width, local.height));
+            assert!((remote.duration - local.duration).abs() < 0.05);
+            let st = std::process::Command::new(&ff)
+                .args(["-hide_banner", "-loglevel", "error", "-ss", "0.5", "-i", &url, "-frames:v", "1", "-f", "null", "-"])
+                .status()
+                .unwrap();
+            assert!(st.success(), "décodage distant après déplacement");
+        }
+
+        // Toujours accepté : reconnexion sans nouvelle demande.
+        s.disconnect();
+        assert!(Db::open(&p.db).unwrap().coaches_allowed().iter().any(|(i, _)| *i == id));
+        assert!(Db::open(&p.db).unwrap().coach_peers().iter().any(|(i, n)| *i == super::super::id_string(&player) && n == "Joueur"));
+        let ep = coach_ep.clone();
+        let s2 = connect_on(move || Ok(ep), player, "Coach".into(), Notify(ctx)).unwrap();
+        wait("reconnexion", 30, || (s2.status() == Status::Connected).then_some(()));
+        assert!(!rx.try_iter().any(|e| matches!(e, AppEvent::Coach(CoachEvent::Request { .. }))));
+
+        // Accès retiré : le coach perd la connexion.
+        let _ = Db::open(&p.db).unwrap().revoke_coach(&id);
+        super::super::host::disconnect(&id);
+        wait("coupure", 30, || (s2.status() == Status::Lost).then_some(()));
+        s2.disconnect();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

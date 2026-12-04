@@ -11,6 +11,7 @@ mod lol;
 mod paths;
 mod player;
 mod recorder;
+mod remote;
 mod settings;
 mod stats_link;
 mod theme;

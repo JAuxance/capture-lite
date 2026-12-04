@@ -101,6 +101,13 @@ pub fn init(cc: &eframe::CreationContext) {
     let _ = CTX.set(cc.egui_ctx.clone());
 }
 
+/// Redessine la fenêtre (après un événement venu d'un autre thread).
+pub fn repaint() {
+    if let Some(c) = CTX.get() {
+        c.request_repaint();
+    }
+}
+
 pub fn show() {
     HIDDEN_FOR_GAME.store(false, Ordering::Relaxed);
     if let Some(h) = hwnd() {
@@ -150,6 +157,11 @@ pub fn quitting() -> bool {
 pub fn hide_for_game() {
     HIDDEN_FOR_GAME.store(true, Ordering::Relaxed);
     hide();
+}
+
+/// Fenêtre cachée pour une partie en cours.
+pub fn hidden_for_game() -> bool {
+    HIDDEN_FOR_GAME.load(Ordering::Relaxed)
 }
 
 /// La partie est finie : `true` si la fenêtre avait été cachée pour elle (le

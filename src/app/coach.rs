@@ -1,0 +1,487 @@
+//! Interface du mode Coach : réglages, demandes d'accès (joueur) et
+//! bibliothèque d'un joueur suivi (coach).
+
+use super::*;
+use crate::remote::client::Status as Link;
+use crate::remote::host::Decision;
+use crate::remote::CoachEvent;
+
+#[derive(Default)]
+pub(super) struct CoachUi {
+    /// Côté coach : joueur suivi.
+    pub(super) remote: Option<Arc<client::Session>>,
+    pub(super) videos: Vec<VideoRow>,
+    pub(super) events: Vec<GameEvent>,
+    last_status: Option<Link>,
+    /// Côté joueur : demandes en attente (id, nom) et coachs connectés.
+    requests: Vec<(String, String)>,
+    sessions: Vec<(String, String)>,
+    allowed: Vec<(String, String)>,
+    /// Joueurs déjà suivis (historique).
+    peers: Vec<(String, String)>,
+    code: String,
+    /// Fenêtre « Suivre un joueur » : code saisi et erreur éventuelle.
+    add: Option<(String, Option<String>)>,
+    confirm_reset: bool,
+}
+
+/// Ce que la section Réglages affiche.
+pub(super) struct SettingsInfo {
+    code: String,
+    sessions: Vec<(String, String)>,
+    allowed: Vec<(String, String)>,
+    confirm_reset: bool,
+}
+
+pub(super) enum Action {
+    Copy,
+    AskReset,
+    Reset,
+    CancelReset,
+    Disconnect(String),
+    Revoke(String),
+}
+
+fn short_code(code: &str) -> String {
+    if code.len() > 16 {
+        format!("{}…{}", &code[..8], &code[code.len() - 6..])
+    } else {
+        code.to_string()
+    }
+}
+
+/// Section « Coaching » des réglages. Les actions sont appliquées après coup.
+pub(super) fn settings_group(ui: &mut Ui, d: &mut Settings, info: &SettingsInfo, width: f32) -> Vec<Action> {
+    let mut out = Vec::new();
+    let footer = "Le coach regarde tes vidéos depuis son Capture Lite, en lecture seule, sans les télécharger. Ton PC doit rester allumé avec Capture Lite ouvert.";
+    theme::group(ui, "Coaching", Some(footer), width, |g| {
+        g.row("Autoriser un coach à voir mes vidéos", Some("Tu acceptes chaque nouveau coach"), |ui| {
+            theme::toggle(ui, &mut d.coach_enabled);
+        });
+        g.row("Nom affiché", None, |ui| {
+            ui.add(egui::TextEdit::singleline(&mut d.display_name).hint_text("Ton pseudo").desired_width(180.0).char_limit(40));
+        });
+        if d.coach_enabled {
+            let sub = short_code(&info.code);
+            g.row("Mon code", Some(&sub), |ui| {
+                if info.confirm_reset {
+                    if theme::button(ui, Kind::Destructive, None, "Confirmer").clicked() {
+                        out.push(Action::Reset);
+                    }
+                    if theme::button(ui, Kind::Secondary, None, "Annuler").clicked() {
+                        out.push(Action::CancelReset);
+                    }
+                } else {
+                    if theme::button(ui, Kind::Secondary, None, "Changer").on_hover_text("Nouveau code : l'ancien et les coachs autorisés ne marchent plus").clicked() {
+                        out.push(Action::AskReset);
+                    }
+                    if theme::button(ui, Kind::Primary, Some(ic::COPY), "Copier").clicked() {
+                        out.push(Action::Copy);
+                    }
+                }
+            });
+        }
+        for (id, name) in &info.sessions {
+            g.row(name, Some("Regarde tes vidéos"), |ui| {
+                if theme::button(ui, Kind::Destructive, None, "Déconnecter").clicked() {
+                    out.push(Action::Disconnect(id.clone()));
+                }
+            });
+        }
+        for (id, name) in &info.allowed {
+            g.row(name, Some("Toujours accepté"), |ui| {
+                if theme::button(ui, Kind::Secondary, None, "Retirer").clicked() {
+                    out.push(Action::Revoke(id.clone()));
+                }
+            });
+        }
+    });
+    out
+}
+
+/// Fenêtre modale centrée sur un voile (même style que le lien de stats).
+fn sheet(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut Ui)) {
+    let c = p();
+    egui::Area::new(egui::Id::new((id, "veil"))).order(egui::Order::Foreground).fixed_pos(pos2(0.0, 0.0)).show(ctx, |ui| {
+        let r = ctx.screen_rect();
+        ui.painter().rect_filled(r, Rounding::ZERO, Color32::from_black_alpha(110));
+        ui.allocate_rect(r, Sense::click());
+    });
+    egui::Area::new(egui::Id::new((id, "sheet"))).order(egui::Order::Tooltip).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+        egui::Frame::none()
+            .fill(if theme::is_dark() { Color32::from_rgb(0x2C, 0x2C, 0x2E) } else { Color32::WHITE })
+            .rounding(Rounding::same(14.0))
+            .stroke(Stroke::new(0.5_f32, c.separator))
+            .shadow(egui::epaint::Shadow { offset: vec2(0.0, 12.0), blur: 40.0, spread: 0.0, color: c.shadow })
+            .inner_margin(Margin::same(20.0))
+            .show(ui, |ui| {
+                ui.set_width(width);
+                add(ui);
+            });
+    });
+}
+
+impl App {
+    pub(super) fn events_for(&self, v: &VideoRow) -> &[GameEvent] {
+        if is_remote(v) {
+            &self.coach.events
+        } else {
+            &self.events
+        }
+    }
+
+    pub(super) fn coll_title(&self) -> String {
+        match (&self.coll, &self.coach.remote) {
+            (Coll::Remote, Some(s)) => s.name.lock().unwrap().clone(),
+            (c, _) => c.title(),
+        }
+    }
+
+    fn my_name(&self) -> String {
+        let n = self.settings.display_name.trim();
+        if n.is_empty() { "Capture Lite".into() } else { n.to_string() }
+    }
+
+    fn notify(&self) -> remote::Notify {
+        remote::Notify(self.shared.lock().unwrap().events_tx())
+    }
+
+    pub(super) fn coach_init(&mut self) {
+        self.coach.peers = self.db.coach_peers();
+        self.coach.allowed = self.db.coaches_allowed();
+        self.coach.code = remote::my_code();
+        self.coach_configure();
+    }
+
+    pub(super) fn coach_configure(&mut self) {
+        host::configure(self.notify(), self.settings.coach_enabled, &self.my_name());
+    }
+
+    pub(super) fn coach_event(&mut self, ev: CoachEvent) {
+        match ev {
+            CoachEvent::Request { id, name } => {
+                if !self.coach.requests.iter().any(|(i, _)| *i == id) {
+                    self.coach.requests.push((id, name));
+                }
+                // Fenêtre en arrière-plan : on la montre, sauf pendant une partie
+                // (la demande attend alors la fin de la partie ou expire).
+                if !window::is_visible() && !window::hidden_for_game() {
+                    window::show();
+                }
+            }
+            CoachEvent::RequestClosed { id } => self.coach.requests.retain(|(i, _)| *i != id),
+            CoachEvent::SessionsChanged => {
+                self.coach.sessions = host::sessions();
+                self.coach.allowed = self.db.coaches_allowed();
+            }
+            CoachEvent::RemoteChanged => self.remote_changed(),
+        }
+    }
+
+    fn remote_changed(&mut self) {
+        let Some(s) = self.coach.remote.clone() else { return };
+        let status = s.status();
+        self.coach.videos = s.rows();
+        self.coach.events = s.events();
+        self.coach.peers = self.db.coach_peers();
+        if self.coach.last_status.as_ref() == Some(&status) {
+            return;
+        }
+        self.coach.last_status = Some(status.clone());
+        if matches!(status, Link::Connected | Link::Connecting | Link::Waiting) {
+            return;
+        }
+        if self.player_video.as_ref().is_some_and(is_remote) {
+            self.close_player();
+        }
+        if self.coll != Coll::Remote || self.view != View::Library {
+            self.toast(format!("{} : {}", s.name.lock().unwrap(), status.label()), true);
+        }
+    }
+
+    /// Suit le joueur dont on a le code (ou se reconnecte à lui).
+    fn follow(&mut self, code: &str) -> Result<(), String> {
+        let id = remote::parse_code(code).map(|k| remote::id_string(&k)).ok_or("Code invalide")?;
+        if let Some(s) = &self.coach.remote {
+            if s.id == id && !matches!(s.status(), Link::Lost | Link::Failed(_) | Link::Refused | Link::NoAnswer) {
+                self.go_collection(Coll::Remote);
+                return Ok(());
+            }
+        }
+        let s = client::connect(code, self.my_name(), self.notify())?;
+        self.drop_remote();
+        self.coach.remote = Some(s);
+        self.search.clear();
+        self.go_collection(Coll::Remote);
+        Ok(())
+    }
+
+    fn drop_remote(&mut self) {
+        if let Some(s) = self.coach.remote.take() {
+            s.disconnect();
+        }
+        if self.player_video.as_ref().is_some_and(is_remote) {
+            self.close_player();
+        }
+        self.coach.videos.clear();
+        self.coach.events.clear();
+        self.coach.last_status = None;
+        self.thumbs.retain(|k, _| !k.starts_with("r:"));
+    }
+
+    fn stop_following(&mut self) {
+        self.drop_remote();
+        self.go_collection(Coll::All);
+    }
+
+    pub(super) fn coach_settings_info(&self) -> SettingsInfo {
+        SettingsInfo {
+            code: self.coach.code.clone(),
+            sessions: self.coach.sessions.clone(),
+            allowed: self.coach.allowed.clone(),
+            confirm_reset: self.coach.confirm_reset,
+        }
+    }
+
+    pub(super) fn coach_apply(&mut self, actions: Vec<Action>) {
+        for a in actions {
+            match a {
+                Action::Copy => {
+                    self.ctx.copy_text(self.coach.code.clone());
+                    self.toast("Code copié : envoie-le à ton coach".into(), false);
+                }
+                Action::AskReset => self.coach.confirm_reset = true,
+                Action::CancelReset => self.coach.confirm_reset = false,
+                Action::Reset => {
+                    self.coach.confirm_reset = false;
+                    host::disconnect_all();
+                    let _ = self.db.revoke_all_coaches();
+                    remote::reset_identity();
+                    self.coach.code = remote::my_code();
+                    self.coach.allowed.clear();
+                    if self.settings.coach_enabled {
+                        // Nouvelle identité : l'endpoint repart avec elle.
+                        std::thread::spawn(|| {
+                            let _ = remote::endpoint();
+                        });
+                    }
+                    self.toast("Nouveau code créé. L'ancien ne fonctionne plus.".into(), false);
+                }
+                Action::Disconnect(id) => host::disconnect(&id),
+                Action::Revoke(id) => {
+                    let _ = self.db.revoke_coach(&id);
+                    host::disconnect(&id);
+                    self.coach.allowed = self.db.coaches_allowed();
+                }
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- Barre latérale
+
+    pub(super) fn coach_sidebar(&mut self, ui: &mut Ui) {
+        ui.add_space(12.0);
+        side_header(ui, "Coaching");
+        for (_, name) in self.coach.sessions.clone() {
+            if side_item(ui, ic::EYE, &format!("{name} regarde"), None, false).on_hover_text("Un coach regarde tes vidéos").clicked() {
+                self.open_settings();
+            }
+        }
+        let current = self.coach.remote.as_ref().map(|s| s.id.clone());
+        let mut forget = None;
+        let mut open = None;
+        for (id, name) in self.coach.peers.clone() {
+            let sel = self.view != View::Settings && self.coll == Coll::Remote && current.as_deref() == Some(id.as_str());
+            let resp = side_item(ui, ic::USER, &name, None, sel);
+            if resp.clicked() {
+                open = Some(id.clone());
+            }
+            resp.context_menu(|ui| {
+                if ui.button("Oublier ce joueur").clicked() {
+                    forget = Some(id.clone());
+                    ui.close_menu();
+                }
+            });
+        }
+        if side_item(ui, ic::PLUS, "Suivre un joueur", None, false).clicked() {
+            self.coach.add = Some((String::new(), None));
+        }
+        if let Some(id) = open {
+            if let Err(e) = self.follow(&id) {
+                self.toast(e, true);
+            }
+        }
+        if let Some(id) = forget {
+            if current.as_deref() == Some(id.as_str()) {
+                self.stop_following();
+            }
+            let _ = self.db.forget_peer(&id);
+            self.coach.peers = self.db.coach_peers();
+        }
+    }
+
+    // ---------------------------------------------------------------- Bibliothèque du joueur
+
+    pub(super) fn remote_library(&mut self, ui: &mut Ui, rows: Vec<VideoRow>) {
+        let c = p();
+        let Some(s) = self.coach.remote.clone() else {
+            self.go_collection(Coll::All);
+            return;
+        };
+        let status = s.status();
+        let (mut disconnect, mut refresh, mut retry) = (false, false, false);
+        Self::toolbar_frame().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(theme::bold(self.coll_title(), 20.0));
+                ui.add_space(8.0);
+                let dot = match status {
+                    Link::Connected => c.green,
+                    _ if status.busy() => c.text3,
+                    _ => c.red,
+                };
+                let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+                ui.painter().circle_filled(r.center(), 4.0, dot);
+                ui.label(theme::secondary(status.label(), 12.0));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::button(ui, Kind::Secondary, None, "Déconnecter").clicked() {
+                        disconnect = true;
+                    }
+                    if status == Link::Connected {
+                        if theme::icon_button(ui, ic::ARROW_CLOCKWISE, false, "Actualiser la liste").clicked() {
+                            refresh = true;
+                        }
+                        ui.add_space(4.0);
+                        theme::search_field(ui, &mut self.search, 200.0);
+                    } else if !status.busy() && theme::button(ui, Kind::Primary, None, "Réessayer").clicked() {
+                        retry = true;
+                    }
+                });
+            });
+        });
+        let r = ui.max_rect();
+        theme::separator_h(ui, ui.cursor().top(), r.left()..=r.right());
+
+        if disconnect {
+            self.stop_following();
+            return;
+        }
+        if refresh {
+            s.refresh();
+        }
+        if retry {
+            let id = s.id.clone();
+            if let Err(e) = self.follow(&id) {
+                self.toast(e, true);
+            }
+            return;
+        }
+        match status {
+            Link::Connecting | Link::Waiting => {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(ui.available_height() * 0.35);
+                    ui.add(egui::Spinner::new().size(22.0));
+                    ui.add_space(10.0);
+                    ui.label(theme::bold(status.label(), 15.0));
+                    if status == Link::Waiting {
+                        ui.add_space(4.0);
+                        ui.label(theme::secondary("Le joueur doit accepter la demande sur son PC.", 12.0));
+                    }
+                });
+            }
+            Link::Connected if rows.is_empty() => {
+                if self.search.is_empty() {
+                    empty_state(ui, ic::FILM_STRIP, "Aucune vidéo", "Ce joueur n'a pas encore de vidéo.");
+                } else {
+                    empty_state(ui, ic::MAGNIFYING_GLASS, "Aucun résultat", "Essaie un autre nom.");
+                }
+            }
+            Link::Connected => self.grid(ui, &rows),
+            _ => empty_state(ui, ic::WIFI_SLASH, &status.label(), "Le joueur doit avoir Capture Lite ouvert et le mode Coach activé."),
+        }
+    }
+
+    // ---------------------------------------------------------------- Fenêtres
+
+    pub(super) fn coach_dialogs_ui(&mut self, ctx: &egui::Context) {
+        if let Some((id, name)) = self.coach.requests.first().cloned() {
+            let c = p();
+            let mut decision = None;
+            sheet(ctx, "coach-request", 400.0, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(ic::EYE).size(20.0).color(c.accent));
+                    ui.label(theme::bold(format!("{name} veut voir tes vidéos"), 16.0));
+                });
+                ui.add_space(6.0);
+                ui.label(theme::secondary("Il pourra les regarder depuis son PC, sans les modifier ni les télécharger.", 12.0));
+                ui.add_space(4.0);
+                ui.label(theme::secondary(format!("Identifiant : {}", short_code(&id)), 11.0));
+                ui.add_space(16.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::button(ui, Kind::Primary, None, "Toujours accepter").clicked() {
+                        decision = Some(Decision::Always);
+                    }
+                    if theme::button(ui, Kind::Secondary, None, "Cette fois").clicked() {
+                        decision = Some(Decision::Once);
+                    }
+                    if theme::button(ui, Kind::Destructive, None, "Refuser").clicked() {
+                        decision = Some(Decision::Refuse);
+                    }
+                });
+            });
+            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                decision = Some(Decision::Refuse);
+            }
+            if let Some(d) = decision {
+                host::decide(&id, d);
+                self.coach.requests.retain(|(i, _)| *i != id);
+            }
+            return;
+        }
+
+        let Some((mut text, error)) = self.coach.add.take() else { return };
+        let c = p();
+        let (mut keep, mut go) = (true, false);
+        sheet(ctx, "coach-add", 420.0, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(ic::USER_PLUS).size(20.0).color(c.accent));
+                ui.label(theme::bold("Suivre un joueur", 16.0));
+            });
+            ui.add_space(6.0);
+            ui.label(theme::secondary("Colle le code du joueur (Réglages › Coaching sur son PC).", 12.0));
+            ui.add_space(12.0);
+            let edit = ui.add(egui::TextEdit::singleline(&mut text).hint_text("Code du joueur").desired_width(f32::INFINITY).margin(vec2(8.0, 6.0)));
+            if !edit.has_focus() && text.is_empty() {
+                edit.request_focus();
+            }
+            if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                go = true;
+            }
+            if let Some(e) = &error {
+                ui.add_space(8.0);
+                ui.label(RichText::new(e).size(12.0).color(c.red));
+            }
+            ui.add_space(16.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_enabled_ui(!text.trim().is_empty(), |ui| {
+                    if theme::button(ui, Kind::Primary, None, "Se connecter").clicked() {
+                        go = true;
+                    }
+                });
+                if theme::button(ui, Kind::Secondary, None, "Annuler").clicked() {
+                    keep = false;
+                }
+            });
+        });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            keep = false;
+        }
+        if go && !text.trim().is_empty() {
+            match self.follow(&text) {
+                Ok(()) => {}
+                Err(e) => self.coach.add = Some((text, Some(e))),
+            }
+        } else if keep {
+            self.coach.add = Some((text, error));
+        }
+    }
+}

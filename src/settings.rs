@@ -117,6 +117,10 @@ pub struct Settings {
     pub hide_during_games: bool,
     /// Recherche automatique des mises à jour (GitHub Releases).
     pub auto_update: bool,
+    /// Mode Coach : un coach autorisé peut regarder les vidéos à distance.
+    pub coach_enabled: bool,
+    /// Nom montré à l'autre personne (coach ou joueur).
+    pub display_name: String,
 }
 
 impl Default for Settings {
@@ -164,6 +168,8 @@ impl Default for Settings {
             close_to_tray: true,
             hide_during_games: true,
             auto_update: true,
+            coach_enabled: false,
+            display_name: std::env::var("USERNAME").unwrap_or_default(),
         }
     }
 }
