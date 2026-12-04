@@ -30,7 +30,7 @@ Enregistrement automatique des parties, capture 100 % GPU, bibliothèque de vid�
 | **Moments forts LoL** | Kills, morts, assists, multikills, dragons, barons… lus en direct via l'API locale du jeu, affichés sur la timeline et en K/D/A sur les miniatures. |
 | **Titres automatiques** | Champion, K/D/A, meilleur multikill et résultat de la partie. |
 | **Bibliothèque** | Filtres par type et par jeu, recherche, favoris, renommage, corbeille. |
-| **Lecteur intégré** | Lecture avec son, plein écran, raccourcis clavier, saut vers chaque moment fort. |
+| **Lecteur intégré** | Lecture avec son, plein écran, saut vers chaque moment fort. Sauts en ~0,2 s, aperçu instantané en glissant sur la timeline, image par image (`,` `.`), ← → 5 s, Maj + ← → 1 s. |
 | **Clips** | Découpe début/fin sans ré-encodage. |
 | **Annotations** | Flèches, cercles, traits libres et pointeur laser dessinés sur la vidéo, rattachés à l'instant et repérés sur la timeline. |
 | **Publication YouTube** | Envoi en arrière-plan depuis le lecteur, avec titre, description et visibilité. |

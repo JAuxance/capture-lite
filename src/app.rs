@@ -1107,23 +1107,34 @@ impl App {
             esc_used = self.drawing_keys(ui, &mut pl, &v);
         }
         if !typing {
-            let (space, left, right, f, esc) = ui.input(|i| {
+            let (space, left, right, f, esc, shift, prev_frame, next_frame) = ui.input(|i| {
                 (
                     i.key_pressed(egui::Key::Space),
                     i.key_pressed(egui::Key::ArrowLeft),
                     i.key_pressed(egui::Key::ArrowRight),
                     i.key_pressed(egui::Key::F),
                     i.key_pressed(egui::Key::Escape),
+                    i.modifiers.shift,
+                    i.key_pressed(egui::Key::Comma),
+                    i.key_pressed(egui::Key::Period),
                 )
             });
             if space {
                 pl.toggle_pause();
             }
+            // ← → : 5 s ; Maj + ← → : 1 s ; , . : image par image.
+            let jump = if shift { 1.0 } else { 5.0 };
             if left {
-                pl.seek(pl.position() - 5.0);
+                pl.seek(pl.position() - jump);
             }
             if right {
-                pl.seek(pl.position() + 5.0);
+                pl.seek(pl.position() + jump);
+            }
+            if prev_frame {
+                pl.step(-1);
+            }
+            if next_frame {
+                pl.step(1);
             }
             if f {
                 self.set_fullscreen(!self.fullscreen);
@@ -1395,8 +1406,8 @@ impl App {
                             TrimHandle::Start => a = t.min(b - 1.0).max(0.0),
                             TrimHandle::End => b = t.max(a + 1.0).min(dur),
                         }
-                        if self.last_seek.elapsed() > Duration::from_millis(120) {
-                            pl.seek(if handle == TrimHandle::Start { a } else { b });
+                        if self.last_seek.elapsed() > Duration::from_millis(40) {
+                            pl.preview(if handle == TrimHandle::Start { a } else { b });
                             self.last_seek = Instant::now();
                         }
                     }
@@ -1463,9 +1474,10 @@ impl App {
         if let Some(px) = resp.interact_pointer_pos() {
             let t = ((px.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64 * dur;
             if resp.dragged() || resp.drag_started() {
+                // Glissement : aperçu instantané (image clé), saut exact au relâcher.
                 self.scrub = Some(t);
-                if self.last_seek.elapsed() > Duration::from_millis(150) {
-                    pl.seek(t);
+                if self.last_seek.elapsed() > Duration::from_millis(40) {
+                    pl.preview(t);
                     self.last_seek = Instant::now();
                 }
             }
