@@ -179,6 +179,7 @@ impl Session {
                         }
                     }
                     LiveMsg::Unannot { id } => me.library.lock().unwrap().annotations.retain(|x| x.id != *id),
+                    LiveMsg::LibraryChanged => return me.refresh(),
                     _ => {}
                 }
                 me.live_event(m);
@@ -583,6 +584,19 @@ mod tests {
         s2.live_start("inconnue");
         let (_, m) = next_live(&crx, "vidéo inconnue", |m| matches!(m, LiveMsg::Refused { .. }));
         assert_eq!(m, LiveMsg::Refused { why: "Vidéo inconnue".into() });
+
+        // Vidéo mise à la corbeille : elle disparaît chez le coach et n'est
+        // plus lisible, même par un chemin déjà mémorisé ; restaurée, elle revient.
+        let url = url2_of(&s2);
+        let mid = n / 2;
+        Db::open(&p.db).unwrap().set_recycled("vid-1", true).unwrap();
+        super::super::host::library_changed();
+        wait("liste du coach sans la vidéo", 10, || s2.rows().is_empty().then_some(()));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| http_range(&url, mid, mid + 99)));
+        assert!(r.map(|b| b.is_empty()).unwrap_or(true), "vidéo supprimée encore lisible");
+        Db::open(&p.db).unwrap().set_recycled("vid-1", false).unwrap();
+        super::super::host::library_changed();
+        wait("liste du coach avec la vidéo", 10, || (s2.rows().len() == 1).then_some(()));
 
         // Accès retiré : le coach perd la connexion.
         let _ = Db::open(&p.db).unwrap().revoke_coach(&id);

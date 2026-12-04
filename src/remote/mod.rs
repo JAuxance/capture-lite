@@ -74,6 +74,9 @@ pub enum LiveMsg {
     Unannot { id: String },
     /// Fin du visionnage ensemble.
     Stop,
+    /// Joueur → coach (1.5.1) : la bibliothèque a changé (vidéo supprimée,
+    /// restaurée, ajoutée, renommée), à recharger.
+    LibraryChanged,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

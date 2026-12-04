@@ -214,7 +214,15 @@ impl App {
         self.coach.events = s.events();
         self.coach.peers = self.db.coach_peers();
         if self.player_video.as_ref().is_some_and(is_remote) {
-            self.load_annotations();
+            // Vidéo mise à la corbeille par le joueur : on ne la montre plus.
+            let gone = status == Link::Connected
+                && self.player_video.as_ref().is_some_and(|v| !self.coach.videos.iter().any(|r| r.uuid == v.uuid));
+            if gone {
+                self.close_player();
+                self.toast("Le joueur a retiré cette vidéo".into(), false);
+            } else {
+                self.load_annotations();
+            }
         }
         if self.coach.last_status.as_ref() == Some(&status) {
             return;

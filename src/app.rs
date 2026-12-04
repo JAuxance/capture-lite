@@ -614,6 +614,8 @@ impl App {
     }
 
     fn reload(&mut self) {
+        // Les coachs connectés voient tout de suite le changement (corbeille…).
+        host::library_changed();
         self.videos = self.db.list();
         self.events = self.db.all_events();
         self.yt_urls = self.db.youtube_urls();
