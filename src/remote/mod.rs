@@ -43,6 +43,10 @@ pub enum Request {
     List,
     Thumb { uuid: String },
     Read { uuid: String, offset: u64, len: u32 },
+    /// Le coach dessine sur une vidéo du joueur (seule écriture autorisée).
+    Annotate { a: crate::annotate::Annotation },
+    /// Le coach retire une de ses annotations.
+    Unannotate { id: String },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -59,6 +63,9 @@ pub enum HelloReply {
 pub struct Library {
     pub videos: Vec<VideoRow>,
     pub events: Vec<GameEvent>,
+    /// Absent chez un joueur en 1.3.0.
+    #[serde(default)]
+    pub annotations: Vec<crate::annotate::Annotation>,
 }
 
 /// Événements envoyés à l'interface.
@@ -72,6 +79,8 @@ pub enum CoachEvent {
     SessionsChanged,
     /// Côté coach : l'état de la connexion au joueur a changé.
     RemoteChanged,
+    /// Côté joueur : un coach a ajouté (`by`) ou retiré une annotation.
+    AnnotationsChanged { video: String, by: Option<String> },
 }
 
 /// Envoie un événement à l'interface et la redessine.
@@ -245,6 +254,7 @@ mod tests {
             Request::List,
             Request::Thumb { uuid: "u".into() },
             Request::Read { uuid: "u".into(), offset: 42, len: 1024 },
+            Request::Unannotate { id: "a".into() },
         ] {
             assert_eq!(decode::<Request>(&encode(&r)).unwrap(), r);
         }

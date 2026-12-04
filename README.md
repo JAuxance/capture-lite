@@ -32,6 +32,7 @@ Enregistrement automatique des parties, capture 100 % GPU, bibliothèque de vid�
 | **Bibliothèque** | Filtres par type et par jeu, recherche, favoris, renommage, corbeille. |
 | **Lecteur intégré** | Lecture avec son, plein écran, raccourcis clavier, saut vers chaque moment fort. |
 | **Clips** | Découpe début/fin sans ré-encodage. |
+| **Annotations** | Flèches, cercles, traits libres et pointeur laser dessinés sur la vidéo, rattachés à l'instant et repérés sur la timeline. |
 | **Publication YouTube** | Envoi en arrière-plan depuis le lecteur, avec titre, description et visibilité. |
 | **Ménage automatique** | Limite d'espace, âge maximum, vidage de la corbeille. Les favoris ne sont jamais supprimés. |
 | **Mode Coach** | Un coach regarde les vidéos d'un joueur depuis son propre Capture Lite, à distance et sans rien télécharger. Le joueur donne un code et accepte chaque nouveau coach. |
@@ -100,6 +101,14 @@ Le coach regarde les vidéos stockées sur le PC du joueur, en lecture seule, sa
 2. Une fois le joueur d'accord, sa bibliothèque s'affiche (miniatures, titres, K/D/A, moments forts) et les vidéos se lisent comme en local, avec déplacement dans la timeline.
 3. Le joueur reste dans la barre latérale pour se reconnecter en un clic. Clic droit, puis **Oublier**, pour le retirer.
 
+**Annotations.** Dans le lecteur, **D** (ou le crayon) met la vidéo en pause et ouvre la barre de dessin :
+
+- **outils** : flèche (1), cercle (2), trait libre (3), pointeur laser (4), qui ne laisse pas de trace ;
+- **couleurs** : rouge, vert, jaune, blanc ;
+- **Ctrl+Z** annule, **Suppr** efface le moment affiché, **Échap** ou **D** quitte.
+
+Les dessins restent attachés à leur instant : ils réapparaissent pendant ~2,5 s quand la lecture passe dessus, et un repère sur la timeline permet d'y revenir pile. Les dessins d'un coach sont enregistrés sur le PC du joueur, qui les voit dans son propre lecteur. Le joueur peut l'interdire (Réglages › Coaching) et effacer n'importe quelle annotation ; le coach n'efface que les siennes.
+
 **Conditions.**
 
 - Le PC du joueur doit être allumé, avec Capture Lite ouvert (la zone de notification suffit).
@@ -109,7 +118,7 @@ Le coach regarde les vidéos stockées sur le PC du joueur, en lecture seule, sa
 **Fonctionnement.**
 
 - **Connexion** : pair à pair avec [iroh](https://iroh.computer) (QUIC chiffré, identités ed25519, traversée des box). Si la connexion directe échoue, elle passe par les relais publics de n0. Le code du joueur est sa clé publique, et la clé privée reste dans `%APPDATA%\CaptureLite\identity.key`.
-- **Ce que le coach peut demander** : la liste des vidéos hors corbeille (sans chemins locaux), leurs miniatures et des plages d'octets de ces vidéos, désignées par leur identifiant. Jamais un chemin de fichier, et rien en écriture.
+- **Ce que le coach peut demander** : la liste des vidéos hors corbeille (sans chemins locaux), leurs miniatures et des plages d'octets de ces vidéos, désignées par leur identifiant. Jamais un chemin de fichier. La seule écriture possible est l'ajout ou le retrait de ses propres annotations : formes vérifiées, auteur fixé par le joueur d'après l'identité de la connexion.
 - **Lecture côté coach** : un petit serveur HTTP local (`127.0.0.1`, jeton aléatoire) traduit les requêtes `Range` du lecteur FFmpeg en lectures chez le joueur, par blocs de 1 Mio gardés en mémoire avec préchargement.
 - **Cache** : seules les miniatures sont écrites sur le disque du coach, dans `%LOCALAPPDATA%\CaptureLite\remote`, et sont effacées à la déconnexion.
 
@@ -120,6 +129,8 @@ src/
 ├── main.rs        démarrage, tâches de fond (surveillance, détection des jeux, ménage)
 ├── app.rs         interface egui : bibliothèque, lecteur, réglages
 ├── app/coach.rs   interface du mode Coach
+├── app/draw.rs    outils d'annotation du lecteur
+├── annotate.rs    formes, validation et dessin des annotations
 ├── recorder.rs    moteur de capture : processus FFmpeg, segments, enregistrements, relances
 ├── ffmpeg.rs      détection de FFmpeg et des encodeurs, assemblage, découpe, miniatures
 ├── audio.rs       capture WASAPI (cpal) vers des tubes nommés lus par FFmpeg

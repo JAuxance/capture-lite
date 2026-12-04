@@ -55,6 +55,15 @@ pub struct Session {
     notify: Notify,
 }
 
+/// Un joueur en 1.3.0 ne comprend pas les annotations.
+fn annotation_error(e: &str) -> String {
+    if e.starts_with("Message illisible") {
+        "Le joueur doit mettre Capture Lite à jour pour recevoir les annotations".into()
+    } else {
+        format!("Annotation non envoyée : {e}")
+    }
+}
+
 async fn request(conn: &Connection, req: &Request, limit: usize) -> Result<Vec<u8>, String> {
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
     send.write_all(&encode(req)).await.map_err(|e| e.to_string())?;
@@ -93,6 +102,37 @@ impl Session {
 
     pub fn events(&self) -> Vec<GameEvent> {
         self.library.lock().unwrap().events.clone()
+    }
+
+    /// Annotations d'une vidéo du joueur.
+    pub fn annotations(&self, video: &str) -> Vec<crate::annotate::Annotation> {
+        self.library.lock().unwrap().annotations.iter().filter(|a| a.video == video).cloned().collect()
+    }
+
+    /// Envoie une annotation au joueur (affichée tout de suite, retirée si refusée).
+    pub fn annotate(self: &Arc<Self>, a: crate::annotate::Annotation) {
+        self.library.lock().unwrap().annotations.push(a.clone());
+        let Some(conn) = self.conn.lock().unwrap().clone() else { return };
+        let me = self.clone();
+        runtime().spawn(async move {
+            let id = a.id.clone();
+            if let Err(e) = request(&conn, &Request::Annotate { a }, 1024).await {
+                me.library.lock().unwrap().annotations.retain(|x| x.id != id);
+                me.notify.send(CoachEvent::RemoteChanged);
+                me.notify.app(AppEvent::Error(annotation_error(&e)));
+            }
+        });
+    }
+
+    pub fn unannotate(self: &Arc<Self>, id: &str) {
+        self.library.lock().unwrap().annotations.retain(|x| x.id != id);
+        let Some(conn) = self.conn.lock().unwrap().clone() else { return };
+        let (me, id) = (self.clone(), id.to_string());
+        runtime().spawn(async move {
+            if let Err(e) = request(&conn, &Request::Unannotate { id }, 1024).await {
+                me.notify.app(AppEvent::Error(annotation_error(&e)));
+            }
+        });
     }
 
     pub fn disconnect(&self) {
@@ -300,7 +340,7 @@ mod tests {
 
         // Joueur : endpoint global, mode Coach activé.
         let (tx, rx) = std::sync::mpsc::channel();
-        super::super::host::configure(Notify(tx), true, "Joueur");
+        super::super::host::configure(Notify(tx), true, true, "Joueur");
         let player_code = super::super::my_code();
         let player = parse_code(&player_code).unwrap();
         let player_ep = wait("endpoint joueur", 30, || super::super::ENDPOINT.lock().unwrap().clone());
@@ -372,6 +412,42 @@ mod tests {
         let s2 = connect_on(move || Ok(ep), player, "Coach".into(), Notify(ctx)).unwrap();
         wait("reconnexion", 30, || (s2.status() == Status::Connected).then_some(()));
         assert!(!rx.try_iter().any(|e| matches!(e, AppEvent::Coach(CoachEvent::Request { .. }))));
+
+        // Annotations : enregistrées chez le joueur, au nom de la connexion.
+        let coach_id = super::super::id_string(&coach_ep.id());
+        let shape = crate::annotate::Shape::Arrow { c: 0, a: [0.1, 0.2], b: [0.6, 0.7] };
+        let ann = |id: &str, video: &str| crate::annotate::Annotation {
+            id: id.into(),
+            video: video.into(),
+            t: 0.5,
+            author: "Faux nom".into(),
+            author_id: "faux".into(),
+            created_ms: 0.0,
+            shape: shape.clone(),
+        };
+        s2.annotate(ann("a-1", "vid-1"));
+        let saved = wait("annotation enregistrée", 15, || Db::open(&p.db).unwrap().annotations_of("vid-1").into_iter().next());
+        assert_eq!((saved.author_id.as_str(), saved.author.as_str(), &saved.shape), (coach_id.as_str(), "Coach", &shape));
+        let got = wait("événement annotation", 10, || match rx.try_recv() {
+            Ok(AppEvent::Coach(CoachEvent::AnnotationsChanged { video, by })) => Some((video, by)),
+            _ => None,
+        });
+        assert_eq!(got, ("vid-1".to_string(), Some("Coach".to_string())));
+        // Vidéo inconnue : refusée, et retirée de l'affichage du coach.
+        s2.annotate(ann("a-2", "inconnue"));
+        wait("refus", 10, || s2.annotations("inconnue").is_empty().then_some(()));
+        // La bibliothèque rechargée contient l'annotation.
+        s2.refresh();
+        wait("liste", 10, || (s2.annotations("vid-1").len() == 1).then_some(()));
+        // Retrait par le coach.
+        s2.unannotate("a-1");
+        wait("annotation retirée", 10, || Db::open(&p.db).unwrap().annotations_of("vid-1").is_empty().then_some(()));
+        // Annotations désactivées par le joueur.
+        let (tx2, _rx2) = std::sync::mpsc::channel();
+        super::super::host::configure(Notify(tx2), true, false, "Joueur");
+        s2.annotate(ann("a-3", "vid-1"));
+        wait("refus si désactivé", 10, || s2.annotations("vid-1").is_empty().then_some(()));
+        assert!(Db::open(&p.db).unwrap().annotations_of("vid-1").is_empty());
 
         // Accès retiré : le coach perd la connexion.
         let _ = Db::open(&p.db).unwrap().revoke_coach(&id);
