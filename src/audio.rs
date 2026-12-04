@@ -13,7 +13,7 @@ use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-type Ring = Arc<Mutex<VecDeque<f32>>>;
+use crate::appsound::{Ring, Rings};
 
 pub fn list_outputs() -> Vec<String> {
     cpal::default_host()
@@ -145,13 +145,37 @@ impl AudioSource {
                 }
             };
             let _ = tx.send(Ok((rate, ch)));
-            writer_loop(handle, &ring, rate, ch as usize, &stop2);
+            writer_loop(handle, &Arc::new(Mutex::new(vec![ring])), rate, ch as usize, &stop2);
             drop(stream);
         });
         let (rate, channels) = rx
             .recv_timeout(Duration::from_secs(5))
             .map_err(|_| "le périphérique audio ne répond pas".to_string())??;
         Ok(Self { pipe, rate, channels, volume, filter: String::new(), stop })
+    }
+
+    /// Son du système sans les applis `muted` (exécutables en minuscules).
+    /// Échoue si Windows ne propose pas la capture par appli (avant 10 2004).
+    pub fn start_apps(muted: &[String], volume: f32) -> Result<Self, String> {
+        let pipe = format!(
+            r"\\.\pipe\capturelite-{}-apps-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let stop = Arc::new(AtomicBool::new(false));
+        let rings: Rings = Arc::new(Mutex::new(Vec::new()));
+        crate::appsound::start(muted.to_vec(), rings.clone(), stop.clone())?;
+        let handle = match create_pipe(&pipe) {
+            Ok(h) => h,
+            Err(e) => {
+                stop.store(true, Ordering::SeqCst);
+                return Err(e);
+            }
+        };
+        let stop2 = stop.clone();
+        let (rate, ch) = (crate::appsound::RATE, crate::appsound::CHANNELS);
+        std::thread::spawn(move || writer_loop(handle, &rings, rate, ch as usize, &stop2));
+        Ok(Self { pipe, rate, channels: ch, volume, filter: String::new(), stop })
     }
 
     pub fn ffmpeg_input_args(&self) -> Vec<String> {
@@ -195,6 +219,9 @@ impl Drop for AudioSource {
 
 #[cfg(windows)]
 struct PipeHandle(windows_sys::Win32::Foundation::HANDLE);
+// Un handle de tube s'utilise depuis n'importe quel thread.
+#[cfg(windows)]
+unsafe impl Send for PipeHandle {}
 
 #[cfg(windows)]
 fn create_pipe(name: &str) -> Result<PipeHandle, String> {
@@ -212,7 +239,7 @@ fn create_pipe(name: &str) -> Result<PipeHandle, String> {
 }
 
 #[cfg(windows)]
-fn writer_loop(h: PipeHandle, ring: &Ring, rate: u32, ch: usize, stop: &AtomicBool) {
+fn writer_loop(h: PipeHandle, rings: &Rings, rate: u32, ch: usize, stop: &AtomicBool) {
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_PIPE_CONNECTED};
     use windows_sys::Win32::System::Pipes::ConnectNamedPipe;
@@ -222,12 +249,13 @@ fn writer_loop(h: PipeHandle, ring: &Ring, rate: u32, ch: usize, stop: &AtomicBo
         return;
     }
     let mut file = unsafe { std::fs::File::from_raw_handle(h.0 as _) };
-    ring.lock().unwrap().clear();
+    clear(rings);
     let connected = Instant::now();
     let mut t0 = Instant::now();
     let mut written: u64 = 0;
     let mut synced = false;
     let mut buf: Vec<u8> = Vec::with_capacity(1 << 16);
+    let mut mix: Vec<f32> = Vec::with_capacity(1 << 14);
     let backlog = (rate as usize * ch) * 8 / 100; // 80 ms max de retard
     while !stop.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(10));
@@ -237,20 +265,22 @@ fn writer_loop(h: PipeHandle, ring: &Ring, rate: u32, ch: usize, stop: &AtomicBo
         }
         let frames = (target - written) as usize;
         let need = frames * ch;
-        buf.clear();
-        {
+        mix.clear();
+        mix.resize(need, 0.0);
+        for ring in rings.lock().unwrap().iter() {
             let mut r = ring.lock().unwrap();
             if r.len() > need + backlog {
                 let extra = (r.len() - need - backlog / 2) / ch * ch;
                 r.drain(..extra);
             }
             let take = need.min(r.len() / ch * ch);
-            for s in r.drain(..take) {
-                buf.extend_from_slice(&s.to_le_bytes());
+            for (m, s) in mix.iter_mut().zip(r.drain(..take)) {
+                *m += s;
             }
-            for _ in take..need {
-                buf.extend_from_slice(&0f32.to_le_bytes());
-            }
+        }
+        buf.clear();
+        for s in &mix {
+            buf.extend_from_slice(&s.to_le_bytes());
         }
         let w0 = Instant::now();
         if file.write_all(&buf).is_err() {
@@ -266,8 +296,14 @@ fn writer_loop(h: PipeHandle, ring: &Ring, rate: u32, ch: usize, stop: &AtomicBo
             synced = true;
             t0 = Instant::now();
             written = 0;
-            ring.lock().unwrap().clear();
+            clear(rings);
         }
+    }
+}
+
+fn clear(rings: &Rings) {
+    for r in rings.lock().unwrap().iter() {
+        r.lock().unwrap().clear();
     }
 }
 
@@ -278,7 +314,7 @@ fn create_pipe(_: &str) -> Result<PipeHandle, String> {
     Err("Windows uniquement".into())
 }
 #[cfg(not(windows))]
-fn writer_loop(_: PipeHandle, _: &Ring, _: u32, _: usize, _: &AtomicBool) {}
+fn writer_loop(_: PipeHandle, _: &Rings, _: u32, _: usize, _: &AtomicBool) {}
 
 /// Filtre FFmpeg qui mixe les sources audio (entrées 1..=n) en une piste stéréo 48 kHz.
 pub fn mix_filter(sources: &[AudioSource]) -> String {
@@ -312,5 +348,85 @@ pub fn denoise_filter(level: u8) -> String {
         1 => "highpass=f=80,afftdn=nr=8:nf=-45:tn=1".into(),
         2 => "highpass=f=90,afftdn=nr=14:nf=-40:tn=1,agate=threshold=0.008:ratio=3:attack=5:release=250".into(),
         _ => "highpass=f=100,afftdn=nr=24:nf=-35:tn=1,agate=threshold=0.015:ratio=6:attack=3:release=200".into(),
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    /// Puissance de la fréquence `f` (Goertzel) dans un signal mono.
+    fn tone_power(x: &[f32], rate: f32, f: f32) -> f32 {
+        let w = 2.0 * std::f32::consts::PI * f / rate;
+        let (mut s1, mut s2) = (0.0f32, 0.0f32);
+        for &v in x {
+            let s = v + 2.0 * w.cos() * s1 - s2;
+            s2 = s1;
+            s1 = s;
+        }
+        (s1 * s1 + s2 * s2 - 2.0 * w.cos() * s1 * s2) / x.len() as f32
+    }
+
+    /// Lit 1,5 s du tube et renvoie la puissance du La 440 (canal gauche),
+    /// en ignorant la première demi-seconde.
+    fn record_440(src: &AudioSource) -> f32 {
+        let mut f = std::fs::File::open(&src.pipe).unwrap();
+        let n = src.rate as usize * src.channels as usize * 3 / 2;
+        let mut bytes = vec![0u8; n * 4];
+        f.read_exact(&mut bytes).unwrap();
+        let left: Vec<f32> = bytes
+            .chunks_exact(4)
+            .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+            .step_by(src.channels as usize)
+            .skip(src.rate as usize / 2)
+            .collect();
+        tone_power(&left, src.rate as f32, 440.0)
+    }
+
+    /// Joue un La 440 dans ce processus, l'enregistre par appli, puis vérifie
+    /// qu'il disparaît quand on coupe ce processus.
+    /// `cargo test --release per_app -- --ignored --nocapture` (Windows 10 2004+).
+    #[test]
+    #[ignore]
+    fn per_app_capture_mutes_the_chosen_app() {
+        let dev = cpal::default_host().default_output_device().expect("sortie audio");
+        let cfg = dev.default_output_config().unwrap();
+        let (rate, ch) = (cfg.sample_rate().0 as f32, cfg.channels() as usize);
+        let mut t = 0f32;
+        let stream = dev
+            .build_output_stream(
+                &cfg.config(),
+                move |d: &mut [f32], _: &cpal::OutputCallbackInfo| {
+                    for fr in d.chunks_mut(ch) {
+                        let v = (t * 440.0 * 2.0 * std::f32::consts::PI / rate).sin() * 0.05;
+                        fr.fill(v);
+                        t += 1.0;
+                    }
+                },
+                |e| eprintln!("{e}"),
+                None,
+            )
+            .unwrap();
+        stream.play().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+
+        let me = std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().to_lowercase();
+        let apps = crate::appsound::apps_with_sound();
+        println!("applis : {:?}", apps.iter().map(|a| &a.name).collect::<Vec<_>>());
+        assert!(apps.iter().any(|a| a.exe == me), "{me} absent des applis");
+
+        let t0 = Instant::now();
+        let with = AudioSource::start_apps(&[], 1.0).unwrap();
+        println!("démarrage : {:?}", t0.elapsed());
+        let p_with = record_440(&with);
+        drop(with);
+
+        let without = AudioSource::start_apps(&[me.clone()], 1.0).unwrap();
+        let p_without = record_440(&without);
+        drop(without);
+        println!("puissance 440 Hz : enregistré {p_with:.2e}, coupé {p_without:.2e}");
+        assert!(p_with > 1e-4, "le son de l'appli n'est pas capturé");
+        assert!(p_without < p_with / 100.0, "le son de l'appli coupée est encore là");
     }
 }

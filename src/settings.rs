@@ -82,6 +82,8 @@ pub struct Settings {
     pub system_audio: bool,
     pub system_device: String,
     pub system_volume: f32,
+    /// Applis dont le son n'est pas enregistré (exécutables en minuscules).
+    pub muted_apps: Vec<String>,
     pub mic: bool,
     pub mic_device: String,
     pub mic_volume: f32,
@@ -142,6 +144,7 @@ impl Default for Settings {
             system_audio: true,
             system_device: String::new(),
             system_volume: 1.0,
+            muted_apps: Vec::new(),
             mic: false,
             mic_device: String::new(),
             mic_volume: 1.0,
@@ -184,6 +187,7 @@ impl Settings {
             || self.system_audio != o.system_audio
             || self.system_device != o.system_device
             || (self.system_volume - o.system_volume).abs() > 0.001
+            || self.muted_apps != o.muted_apps
             || self.mic != o.mic
             || self.mic_device != o.mic_device
             || (self.mic_volume - o.mic_volume).abs() > 0.001

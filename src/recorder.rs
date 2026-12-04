@@ -459,7 +459,22 @@ fn start_capture(sh: &Shared, resume: bool) -> Result<(), String> {
     let mut labels = Vec::new();
     let mut warnings = Vec::new();
     if settings.system_audio {
-        match AudioSource::start(true, &settings.system_device, settings.system_volume) {
+        let per_app = if settings.muted_apps.is_empty() {
+            None
+        } else {
+            match AudioSource::start_apps(&settings.muted_apps, settings.system_volume) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    warnings.push(format!("Impossible de couper le son de certaines applis (Windows 10 2004 ou plus récent requis) : {e}"));
+                    None
+                }
+            }
+        };
+        let system = match per_app {
+            Some(s) => Ok(s),
+            None => AudioSource::start(true, &settings.system_device, settings.system_volume),
+        };
+        match system {
             Ok(s) => {
                 sources.push(s);
                 labels.push("Son du système");
