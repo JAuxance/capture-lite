@@ -1,26 +1,45 @@
 //! Côté coach : serveur HTTP local (127.0.0.1, jeton aléatoire) que le lecteur
 //! FFmpeg lit comme un fichier distant. Chaque requête `Range` est découpée en
-//! blocs de 1 Mio lus chez le joueur, gardés en mémoire (LRU) : les deux FFmpeg
-//! du lecteur (image et son) lisent ainsi les mêmes octets une seule fois.
-//! Les blocs suivants sont préchargés pour une lecture fluide.
+//! blocs de 512 Kio lus chez le joueur, gardés en mémoire (LRU) : les deux
+//! FFmpeg du lecteur (image et son) lisent ainsi les mêmes octets une seule fois.
+//! Petits blocs = première image rapide après un saut ; les blocs suivants sont
+//! préchargés en parallèle (~6 Mio, quelques secondes de vidéo) pour la fluidité.
 
-use super::BLOCK;
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 /// Lecture distante : (uuid, position, longueur) → octets.
 pub type Fetch = Arc<dyn Fn(&str, u64, u32) -> Result<Vec<u8>, String> + Send + Sync>;
 
-const CACHE_BLOCKS: usize = 192;
-const READ_AHEAD: u64 = 4;
+/// Taille d'un bloc (le joueur accepte jusqu'à `super::BLOCK`).
+pub const BLOCK: u64 = 256 * 1024;
+const CACHE_BLOCKS: usize = 768;
+/// Préchargement devant la position lue (~6 Mio, quelques secondes de vidéo).
+const READ_AHEAD: u64 = 24;
+/// Téléchargements de préchargement simultanés. Peu nombreux : le bloc dont
+/// le lecteur a besoin tout de suite ne doit pas partager le débit avec eux.
+const PREFETCH_WORKERS: usize = 2;
 
 type Slot = Arc<Mutex<Option<Arc<Vec<u8>>>>>;
+
+/// Zone à précharger : vidéo, prochain bloc, fin (exclue), taille du fichier.
+#[derive(Default)]
+struct Want {
+    uuid: String,
+    next: u64,
+    until: u64,
+}
 
 struct Cache {
     fetch: Fetch,
     slots: Mutex<HashMap<(String, u64), Slot>>,
     order: Mutex<VecDeque<(String, u64)>>,
+    want: Mutex<Want>,
+    wake: Condvar,
+    closed: AtomicBool,
 }
 
 impl Cache {
@@ -41,33 +60,64 @@ impl Cache {
         s
     }
 
-    /// Bloc `idx` de la vidéo (un seul téléchargement même si plusieurs lecteurs le demandent).
-    fn block(self: &Arc<Self>, uuid: &str, idx: u64, size: u64, read_ahead: bool) -> Result<Arc<Vec<u8>>, String> {
+    fn cached(&self, uuid: &str, idx: u64) -> bool {
+        self.slots.lock().unwrap().get(&(uuid.to_string(), idx)).is_some_and(|s| s.try_lock().map(|g| g.is_some()).unwrap_or(true))
+    }
+
+    /// Bloc `idx` (un seul téléchargement même si plusieurs lecteurs le demandent).
+    fn load(&self, uuid: &str, idx: u64) -> Result<Arc<Vec<u8>>, String> {
         let slot = self.slot(&(uuid.to_string(), idx));
-        let data = {
-            let mut g = slot.lock().unwrap();
-            match g.as_ref() {
-                Some(d) => d.clone(),
-                None => {
-                    let d = Arc::new((self.fetch)(uuid, idx * BLOCK, BLOCK as u32)?);
-                    *g = Some(d.clone());
-                    d
-                }
-            }
-        };
-        if read_ahead {
-            let last = size.saturating_sub(1) / BLOCK;
-            for n in idx + 1..=(idx + READ_AHEAD).min(last) {
-                let ready = self.slots.lock().unwrap().get(&(uuid.to_string(), n)).is_some();
-                if !ready {
-                    let (me, uuid) = (self.clone(), uuid.to_string());
-                    std::thread::spawn(move || {
-                        let _ = me.block(&uuid, n, size, false);
-                    });
-                }
-            }
+        let mut g = slot.lock().unwrap();
+        if let Some(d) = g.as_ref() {
+            return Ok(d.clone());
         }
-        Ok(data)
+        let d = Arc::new((self.fetch)(uuid, idx * BLOCK, BLOCK as u32)?);
+        *g = Some(d.clone());
+        Ok(d)
+    }
+
+    /// Lecture demandée par le lecteur : prioritaire, puis préchargement à la suite.
+    fn block(&self, uuid: &str, idx: u64, size: u64) -> Result<Arc<Vec<u8>>, String> {
+        let last = size.saturating_sub(1) / BLOCK;
+        {
+            let mut w = self.want.lock().unwrap();
+            let until = (idx + 1 + READ_AHEAD).min(last + 1);
+            let jumped = w.uuid != uuid || idx > w.until || idx + READ_AHEAD + 1 < w.next;
+            if jumped {
+                // Saut : le préchargement repart de la nouvelle position.
+                *w = Want { uuid: uuid.to_string(), next: idx + 1, until };
+            } else {
+                // Lecture continue : la zone avance avec le lecteur.
+                w.next = w.next.max(idx + 1);
+                w.until = w.until.max(until);
+            }
+            self.wake.notify_all();
+        }
+        self.load(uuid, idx)
+    }
+
+    /// Travailleur de préchargement : blocs suivants, dans l'ordre.
+    fn prefetch_loop(self: Arc<Self>) {
+        loop {
+            let job = {
+                let mut w = self.want.lock().unwrap();
+                loop {
+                    if self.closed.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    while w.next < w.until && self.cached(&w.uuid, w.next) {
+                        w.next += 1;
+                    }
+                    if w.next < w.until {
+                        let j = (w.uuid.clone(), w.next);
+                        w.next += 1;
+                        break j;
+                    }
+                    w = self.wake.wait_timeout(w, Duration::from_millis(500)).unwrap().0;
+                }
+            };
+            let _ = self.load(&job.0, job.1);
+        }
     }
 }
 
@@ -86,7 +136,7 @@ impl Read for BlockReader {
             return Ok(0);
         }
         let idx = self.pos / BLOCK;
-        let data = self.cache.block(&self.uuid, idx, self.size, true).map_err(std::io::Error::other)?;
+        let data = self.cache.block(&self.uuid, idx, self.size).map_err(std::io::Error::other)?;
         let off = (self.pos - idx * BLOCK) as usize;
         if off >= data.len() {
             return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "fichier distant plus court"));
@@ -100,11 +150,14 @@ impl Read for BlockReader {
 
 pub struct Proxy {
     server: Arc<tiny_http::Server>,
+    cache: Arc<Cache>,
     pub base: String,
 }
 
 impl Drop for Proxy {
     fn drop(&mut self) {
+        self.cache.closed.store(true, Ordering::Relaxed);
+        self.cache.wake.notify_all();
         self.server.unblock();
     }
 }
@@ -115,16 +168,28 @@ impl Proxy {
         let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").map_err(|e| e.to_string())?);
         let port = server.server_addr().to_ip().map(|a| a.port()).ok_or("Port local indisponible")?;
         let token = uuid::Uuid::new_v4().simple().to_string();
-        let cache = Arc::new(Cache { fetch, slots: Mutex::new(HashMap::new()), order: Mutex::new(VecDeque::new()) });
+        let cache = Arc::new(Cache {
+            fetch,
+            slots: Mutex::new(HashMap::new()),
+            order: Mutex::new(VecDeque::new()),
+            want: Mutex::new(Want::default()),
+            wake: Condvar::new(),
+            closed: AtomicBool::new(false),
+        });
+        for _ in 0..PREFETCH_WORKERS {
+            let c = cache.clone();
+            std::thread::spawn(move || c.prefetch_loop());
+        }
         let srv = server.clone();
+        let cache_srv = cache.clone();
         let tok = token.clone();
         std::thread::spawn(move || {
             for req in srv.incoming_requests() {
-                let (cache, sizes, tok) = (cache.clone(), sizes.clone(), tok.clone());
+                let (cache, sizes, tok) = (cache_srv.clone(), sizes.clone(), tok.clone());
                 std::thread::spawn(move || respond(req, &cache, &sizes, &tok));
             }
         });
-        Ok(Self { server, base: format!("http://127.0.0.1:{port}/{token}") })
+        Ok(Self { server, cache, base: format!("http://127.0.0.1:{port}/{token}") })
     }
 
     pub fn url(&self, uuid: &str) -> String {
@@ -250,7 +315,8 @@ mod tests {
         let before = calls.load(Ordering::SeqCst);
         let _ = get(&p.base, &path, Some("bytes=0-"));
         assert_eq!(calls.load(Ordering::SeqCst), before);
-        assert!(before <= 4, "{before} lectures pour 4 blocs");
+        let blocks = (size as u64).div_ceil(BLOCK) as usize;
+        assert!(before <= blocks, "{before} lectures pour {blocks} blocs");
 
         assert_eq!(get(&p.base, "/mauvais-jeton/v/abc.mp4", None).0, 404);
         assert_eq!(get(&p.base, &path, Some(&format!("bytes={size}-"))).0, 416);
