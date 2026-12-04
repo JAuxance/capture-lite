@@ -121,6 +121,8 @@ pub struct Settings {
     pub auto_update: bool,
     /// Mode Coach : un coach autorisé peut regarder les vidéos à distance.
     pub coach_enabled: bool,
+    /// Suspendre la lecture des coachs pendant mes parties.
+    pub coach_pause_in_game: bool,
     /// Nom montré à l'autre personne (coach ou joueur).
     pub display_name: String,
 }
@@ -172,6 +174,7 @@ impl Default for Settings {
             hide_during_games: true,
             auto_update: true,
             coach_enabled: false,
+            coach_pause_in_game: false,
             display_name: std::env::var("USERNAME").unwrap_or_default(),
         }
     }

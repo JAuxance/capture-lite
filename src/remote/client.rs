@@ -126,6 +126,43 @@ impl Session {
         });
     }
 
+    /// Ce coach a marqué son analyse de cette vidéo comme terminée.
+    pub fn reviewed(&self, uuid: &str) -> bool {
+        self.library.lock().unwrap().reviews.iter().any(|r| r.video == uuid)
+    }
+
+    /// Marque l'analyse comme terminée (ou non) chez le joueur : affiché tout
+    /// de suite, annulé si le joueur refuse.
+    pub fn set_reviewed(self: &Arc<Self>, uuid: &str, done: bool) {
+        {
+            let mut lib = self.library.lock().unwrap();
+            lib.reviews.retain(|r| r.video != uuid);
+            if done {
+                lib.reviews.push(crate::db::Review {
+                    video: uuid.to_string(),
+                    coach_id: super::my_code(),
+                    coach_name: String::new(),
+                    done_ms: crate::db::now_ms(),
+                    seen: false,
+                });
+            }
+        }
+        let Some(conn) = self.conn.lock().unwrap().clone() else { return };
+        let (me, uuid) = (self.clone(), uuid.to_string());
+        runtime().spawn(async move {
+            if let Err(e) = request(&conn, &Request::Review { uuid: uuid.clone(), done }, 1024).await {
+                me.library.lock().unwrap().reviews.retain(|r| r.video != uuid);
+                me.notify.send(CoachEvent::RemoteChanged);
+                let msg = if e.starts_with("Message illisible") {
+                    "Le joueur doit mettre Capture Lite à jour (1.5.2) pour recevoir ton analyse".to_string()
+                } else {
+                    format!("Analyse non envoyée : {e}")
+                };
+                me.notify.app(AppEvent::Error(msg));
+            }
+        });
+    }
+
     /// Propose au joueur de regarder `uuid` ensemble. La réponse arrive en
     /// `CoachEvent::Live { m: Accepted | Refused }`.
     pub fn live_start(self: &Arc<Self>, uuid: &str) {
@@ -532,13 +569,35 @@ mod tests {
         // Retrait par le coach.
         s2.unannotate("a-1");
         wait("annotation retirée", 10, || Db::open(&p.db).unwrap().annotations_of("vid-1").is_empty().then_some(()));
-        // En partie : lecture suspendue, annotations toujours possibles.
-        super::super::host::set_in_game(true);
+        // En partie : lecture possible par défaut ; suspendue seulement si le
+        // joueur l'a choisi.
         let n = bytes.len() as u64;
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| http_range(&url2_of(&s2), 0, 99)));
-        assert!(r.map(|b| b.is_empty()).unwrap_or(true), "lecture refusée en partie");
+        super::super::host::set_in_game(true);
+        super::super::host::set_pause_in_game(true);
+        let q = n / 4;
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| http_range(&url2_of(&s2), q, q + 99)));
+        assert!(r.map(|b| b.is_empty()).unwrap_or(true), "lecture refusée en partie si le joueur l'a choisi");
+        super::super::host::set_pause_in_game(false);
+        // Toujours en partie, réglage par défaut : la lecture passe.
+        assert_eq!(http_range(&url2_of(&s2), n - 100, n - 1), bytes[(n - 100) as usize..]);
         super::super::host::set_in_game(false);
         assert_eq!(http_range(&url2_of(&s2), n - 100, n - 1), bytes[(n - 100) as usize..]);
+
+        // Analyse terminée : enregistrée chez le joueur au nom du coach,
+        // retrouvée après rechargement, puis décochée.
+        s2.set_reviewed("vid-1", true);
+        let r = wait("analyse enregistrée", 15, || Db::open(&p.db).unwrap().reviews().into_iter().next());
+        assert_eq!((r.video.as_str(), r.coach_id.as_str(), r.coach_name.as_str(), r.seen), ("vid-1", coach_id.as_str(), "Coach", false));
+        let got = wait("événement analyse", 10, || match rx.try_recv() {
+            Ok(AppEvent::Coach(CoachEvent::ReviewChanged { video, by, done })) => Some((video, by, done)),
+            _ => None,
+        });
+        assert_eq!(got, ("vid-1".to_string(), "Coach".to_string(), true));
+        s2.library.lock().unwrap().reviews.clear();
+        s2.refresh();
+        wait("analyse dans la liste", 10, || s2.reviewed("vid-1").then_some(()));
+        s2.set_reviewed("vid-1", false);
+        wait("analyse décochée", 10, || Db::open(&p.db).unwrap().reviews().is_empty().then_some(()));
 
         // Regarder ensemble : proposition, acceptation, messages dans les deux sens.
         let player_id = super::super::id_string(&player);

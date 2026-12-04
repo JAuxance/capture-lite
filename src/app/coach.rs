@@ -64,6 +64,9 @@ pub(super) fn settings_group(ui: &mut Ui, d: &mut Settings, info: &SettingsInfo,
             ui.add(egui::TextEdit::singleline(&mut d.display_name).hint_text("Ton pseudo").desired_width(180.0).char_limit(40));
         });
         if d.coach_enabled {
+            g.row("Mettre en pause pendant mes parties", Some("La lecture du coach coûte très peu au jeu, mais utilise ton débit montant"), |ui| {
+                theme::toggle(ui, &mut d.coach_pause_in_game);
+            });
             let sub = short_code(&info.code);
             g.row("Mon code", Some(&sub), |ui| {
                 if info.confirm_reset {
@@ -162,6 +165,7 @@ impl App {
 
     pub(super) fn coach_configure(&mut self) {
         host::configure(self.notify(), self.settings.coach_enabled, &self.my_name());
+        host::set_pause_in_game(self.settings.coach_pause_in_game);
     }
 
     pub(super) fn coach_event(&mut self, ev: CoachEvent) {
@@ -179,6 +183,13 @@ impl App {
             CoachEvent::RequestClosed { id } => {
                 self.coach.requests.retain(|(i, _)| *i != id);
                 self.live_request_closed(&id);
+            }
+            CoachEvent::ReviewChanged { video, by, done } => {
+                self.reviews = self.db.reviews();
+                if done {
+                    let title = self.videos.iter().find(|v| v.uuid == video).map(|v| self.title_of(v)).unwrap_or_default();
+                    self.toast(format!("{by} a terminé l'analyse de « {title} »"), false);
+                }
             }
             CoachEvent::LiveRequest { id, name, uuid } => self.live_request(id, name, uuid),
             CoachEvent::Live { from, m } => self.live_event(from, m),
@@ -322,12 +333,7 @@ impl App {
 
     pub(super) fn coach_sidebar(&mut self, ui: &mut Ui) {
         ui.add_space(12.0);
-        side_header(ui, "Coaching");
-        for (_, name) in self.coach.sessions.clone() {
-            if side_item(ui, ic::EYE, &format!("{name} regarde"), None, false).on_hover_text("Un coach regarde tes vidéos").clicked() {
-                self.open_settings();
-            }
-        }
+        side_header(ui, "Joueurs suivis");
         let current = self.coach.remote.as_ref().map(|s| s.id.clone());
         let mut forget = None;
         let mut open = None;
@@ -366,6 +372,40 @@ impl App {
             }
             let _ = self.db.forget_peer(&id);
             self.coach.peers = self.db.coach_peers();
+        }
+    }
+
+    pub(super) fn coach_watched(&self) -> bool {
+        !self.coach.sessions.is_empty()
+    }
+
+    /// Bas de la barre latérale : les coachs connectés à tes vidéos, comme un
+    /// état (au même titre que la capture), pas comme une collection.
+    pub(super) fn coach_status(&mut self, ui: &mut Ui) {
+        let c = p();
+        let names: Vec<String> = self.coach.sessions.iter().map(|(_, n)| n.clone()).collect();
+        if names.is_empty() {
+            return;
+        }
+        let watching_live = self.live.as_ref().filter(|l| !l.waiting && l.role == live::Role::Player).map(|l| l.with.clone());
+        let text = match (&watching_live, names.len()) {
+            (Some(n), _) => format!("En direct avec {n}"),
+            (None, 1) => format!("{} voit tes vidéos", names[0]),
+            (None, k) => format!("{k} coachs voient tes vidéos"),
+        };
+        ui.add_space(6.0);
+        let resp = ui
+            .horizontal(|ui| {
+                ui.add_space(8.0);
+                ui.label(RichText::new(icf::EYE).size(12.0).color(if watching_live.is_some() { c.red } else { c.accent }));
+                ui.label(RichText::new(util::truncate(&text, 30)).size(11.5).color(c.text2));
+            })
+            .response
+            .interact(Sense::click())
+            .on_hover_text(format!("{}\nClique pour gérer l'accès", names.join(", ")))
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if resp.clicked() {
+            self.open_settings();
         }
     }
 
