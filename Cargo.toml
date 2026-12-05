@@ -1,6 +1,6 @@
 [package]
 name = "capture-lite"
-version = "1.5.2"
+version = "1.5.3"
 edition = "2021"
 description = "Enregistreur de parties minimaliste : enregistrement auto, bibliothèque, clips, YouTube."
 
