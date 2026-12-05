@@ -4,8 +4,11 @@
 //!    de l'app.
 //! 2. `download` télécharge l'installeur (`CaptureLite-Setup.exe`) et vérifie son
 //!    empreinte SHA-256 publiée dans la même release (`…exe.sha256`).
-//! 3. L'app finalise la capture, lance l'installeur en mode `--update` (silencieux,
-//!    relance l'app à la fin) puis se ferme.
+//! 3. Hors partie et hors enregistrement, l'app finalise la capture, lance
+//!    l'installeur en mode `--update` puis se ferme. L'installeur affiche une
+//!    petite fenêtre « Mise à jour de Capture Lite » et relance l'app à la fin.
+//!    Si la fenêtre de l'app est à l'écran, un compte à rebours prévient avant
+//!    (« Plus tard » repousse de 2 h).
 //!
 //! Seuls les fichiers servis par les releases de ce dépôt sont acceptés.
 
@@ -13,8 +16,9 @@ use eframe::egui;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const REPO: &str = "JAuxance/capture-lite";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -198,6 +202,11 @@ pub fn launch_installer(setup: &Path) -> Result<(), String> {
 
 /// Vérifie en arrière-plan (sans toucher à un téléchargement en cours).
 pub fn check_async(h: &Handle, ctx: &egui::Context, manual: bool) {
+    let (h, ctx) = (h.clone(), ctx.clone());
+    std::thread::spawn(move || check_blocking(&h, &ctx, manual));
+}
+
+fn check_blocking(h: &Handle, ctx: &egui::Context, manual: bool) {
     {
         let mut s = h.lock().unwrap();
         if matches!(*s, State::Checking | State::Downloading(..) | State::Ready(..)) {
@@ -207,57 +216,109 @@ pub fn check_async(h: &Handle, ctx: &egui::Context, manual: bool) {
             *s = State::Checking;
         }
     }
-    let (h, ctx) = (h.clone(), ctx.clone());
-    std::thread::spawn(move || {
-        let next = match check() {
-            Ok(Some(r)) => State::Available(r),
-            Ok(None) => State::UpToDate,
-            // Vérification automatique : pas d'erreur affichée pour un réseau absent.
-            Err(_) if !manual => return,
-            Err(e) => State::Failed(e),
-        };
-        let mut s = h.lock().unwrap();
-        if !matches!(*s, State::Downloading(..) | State::Ready(..)) {
-            *s = next;
-        }
-        ctx.request_repaint();
-    });
+    let next = match check() {
+        Ok(Some(r)) => State::Available(r),
+        Ok(None) => State::UpToDate,
+        // Vérification automatique : pas d'erreur affichée pour un réseau absent.
+        Err(_) if !manual => return,
+        Err(e) => State::Failed(e),
+    };
+    let mut s = h.lock().unwrap();
+    if !matches!(*s, State::Downloading(..) | State::Ready(..)) {
+        *s = next;
+    }
+    ctx.request_repaint();
 }
 
 pub fn download_async(h: &Handle, ctx: &egui::Context) {
-    let rel = match &*h.lock().unwrap() {
-        State::Available(r) => r.clone(),
-        _ => return,
-    };
-    set(h, State::Downloading(rel.clone(), 0.0), ctx);
     let (h, ctx) = (h.clone(), ctx.clone());
-    std::thread::spawn(move || {
-        let mut last = 0.0;
-        let res = download(&rel, |p| {
-            if p - last >= 0.01 || p >= 1.0 {
-                last = p;
-                set(&h, State::Downloading(rel.clone(), p), &ctx);
-            }
-        });
-        match res {
-            Ok(path) => set(&h, State::Ready(rel, path), &ctx),
-            Err(e) => set(&h, State::Failed(e), &ctx),
-        }
-    });
+    std::thread::spawn(move || download_blocking(&h, &ctx));
 }
 
-/// Vérification automatique périodique (si activée dans les réglages).
+/// Télécharge la version disponible (sans effet dans un autre état).
+fn download_blocking(h: &Handle, ctx: &egui::Context) {
+    let rel = {
+        let mut s = h.lock().unwrap();
+        let rel = match &*s {
+            State::Available(r) => r.clone(),
+            _ => return,
+        };
+        *s = State::Downloading(rel.clone(), 0.0);
+        rel
+    };
+    ctx.request_repaint();
+    let mut last = 0.0;
+    let res = download(&rel, |p| {
+        if p - last >= 0.01 || p >= 1.0 {
+            last = p;
+            set(h, State::Downloading(rel.clone(), p), ctx);
+        }
+    });
+    match res {
+        Ok(path) => set(h, State::Ready(rel, path), ctx),
+        Err(e) => set(h, State::Failed(e), ctx),
+    }
+}
+
+/// Mises à jour automatiques (si activées dans les réglages) : recherche au
+/// démarrage puis toutes les 6 h, et téléchargement dès qu'une version sort.
+/// L'installation attend la fin des parties (voir `app::install_watch`).
 pub fn spawn_auto(h: &Handle, ctx: &egui::Context, enabled: impl Fn() -> bool + Send + 'static) {
     let (h, ctx) = (h.clone(), ctx.clone());
     std::thread::spawn(move || {
         std::thread::sleep(STARTUP_DELAY);
         loop {
             if enabled() {
-                check_async(&h, &ctx, false);
+                check_blocking(&h, &ctx, false);
+                if enabled() {
+                    download_blocking(&h, &ctx);
+                }
             }
             std::thread::sleep(RECHECK);
         }
     });
+}
+
+// ---- Installation
+
+static MANUAL: AtomicBool = AtomicBool::new(false);
+static LAUNCHED: AtomicBool = AtomicBool::new(false);
+static POSTPONED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// L'utilisateur a demandé l'installation : pas de compte à rebours.
+pub fn set_manual() {
+    MANUAL.store(true, Ordering::Relaxed);
+    *POSTPONED.lock().unwrap() = None;
+}
+
+pub fn is_manual() -> bool {
+    MANUAL.load(Ordering::Relaxed)
+}
+
+/// « Plus tard » : pas d'installation automatique pendant `d`.
+pub fn postpone(d: Duration) {
+    *POSTPONED.lock().unwrap() = Some(Instant::now() + d);
+}
+
+pub fn postponed() -> bool {
+    POSTPONED.lock().unwrap().is_some_and(|t| Instant::now() < t)
+}
+
+/// Installeur prêt à être lancé.
+pub fn ready(h: &Handle) -> Option<(Release, PathBuf)> {
+    match &*h.lock().unwrap() {
+        State::Ready(r, p) => Some((r.clone(), p.clone())),
+        _ => None,
+    }
+}
+
+/// Un seul lancement de l'installeur, quel que soit le thread qui le déclenche.
+pub fn claim_launch() -> bool {
+    !LAUNCHED.swap(true, Ordering::SeqCst)
+}
+
+pub fn release_launch() {
+    LAUNCHED.store(false, Ordering::SeqCst);
 }
 
 #[cfg(test)]

@@ -202,9 +202,28 @@ fn main() -> eframe::Result<()> {
     let me = std::env::current_exe().ok();
     let uninstall_mode = std::env::args().any(|a| a == "--uninstall")
         || me.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_lowercase().contains("uninstall")).unwrap_or(false);
-    // Mise à jour lancée par l'app : installation sans fenêtre, raccourci Bureau
-    // conservé seulement s'il existait, puis relance de Capture Lite.
+    // Mise à jour lancée par l'app : petite fenêtre « Mise à jour de Capture
+    // Lite » (le joueur sait pourquoi l'app a disparu), raccourci Bureau conservé
+    // seulement s'il existait, puis relance de Capture Lite.
     if !uninstall_mode && std::env::args().any(|a| a == "--update") {
+        let n = 64;
+        let icon = egui::IconData { rgba: icon_px::icon_rgba(n), width: n as u32, height: n as u32 };
+        let title = "Mise à jour de Capture Lite";
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title(title)
+                .with_inner_size(ui::WINDOW)
+                .with_resizable(false)
+                .with_maximize_button(false)
+                .with_minimize_button(false)
+                .with_icon(icon),
+            centered: true,
+            ..Default::default()
+        };
+        if eframe::run_native(title, options, Box::new(|cc| Ok(Box::new(Setup::new_update(cc))))).is_ok() {
+            std::process::exit(0);
+        }
+        // Pas de fenêtre possible : installation silencieuse comme avant.
         let st: Shared = Arc::new(Mutex::new(Phase::Welcome));
         let desktop = desktop_lnk().is_some_and(|l| l.exists());
         let r = install(&st, &None, desktop);

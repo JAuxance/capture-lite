@@ -119,6 +119,8 @@ pub struct Settings {
     pub hide_during_games: bool,
     /// Recherche automatique des mises à jour (GitHub Releases).
     pub auto_update: bool,
+    /// Dernière version lancée (message « mis à jour » au démarrage suivant).
+    pub last_version: String,
     /// Mode Coach : un coach autorisé peut regarder les vidéos à distance.
     pub coach_enabled: bool,
     /// Suspendre la lecture des coachs pendant mes parties.
@@ -173,6 +175,7 @@ impl Default for Settings {
             close_to_tray: true,
             hide_during_games: true,
             auto_update: true,
+            last_version: String::new(),
             coach_enabled: false,
             coach_pause_in_game: false,
             display_name: std::env::var("USERNAME").unwrap_or_default(),

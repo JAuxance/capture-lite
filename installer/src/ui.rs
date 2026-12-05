@@ -2,12 +2,12 @@
 //! native, fond clair, cases à cocher, barre de progression, boutons en bas
 //! à droite).
 
-use crate::{icon_px, install, install_dir, set, uninstall, Phase, Shared, VERSION};
+use crate::{desktop_lnk, icon_px, install, install_dir, set, uninstall, Phase, Shared, VERSION};
 use eframe::egui::{self, vec2, Color32, FontId, Layout, Margin, RichText, Rounding, Stroke};
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const WINDOW: [f32; 2] = [480.0, 330.0];
 
@@ -79,6 +79,9 @@ pub struct Setup {
     wipe: bool,
     icon: egui::TextureHandle,
     preview: bool,
+    /// Mise à jour lancée par l'app : démarre seule, relance l'app, se ferme.
+    update_mode: bool,
+    done_at: Option<Instant>,
 }
 
 impl Setup {
@@ -92,14 +95,24 @@ impl Setup {
         let (mut phase, mut preview) = (Phase::Welcome, false);
         if cfg!(feature = "preview") {
             preview = true;
-            match std::env::var("CL_PREVIEW").as_deref() {
-                Ok("working") => phase = Phase::Working(0.62, "Copie de ffmpeg.exe…".into()),
-                Ok("done") => phase = Phase::Done,
-                Ok("failed") => phase = Phase::Failed("Impossible d'écrire dans le dossier d'installation.".into()),
+            let pv = std::env::var("CL_PREVIEW").unwrap_or_default();
+            match pv.trim_start_matches("update-") {
+                "working" => phase = Phase::Working(0.62, "Copie de ffmpeg.exe…".into()),
+                "done" => phase = Phase::Done,
+                "failed" => phase = Phase::Failed("Impossible d'écrire dans le dossier d'installation.".into()),
                 _ => {}
             }
         }
-        Self { uninstall_mode, phase: Arc::new(Mutex::new(phase)), desktop: true, launch: true, opened: false, wipe: false, icon, preview }
+        let update_mode = preview && std::env::var("CL_PREVIEW").is_ok_and(|v| v.starts_with("update-"));
+        Self { uninstall_mode, phase: Arc::new(Mutex::new(phase)), desktop: true, launch: true, opened: false, wipe: false, icon, preview, update_mode, done_at: None }
+    }
+
+    pub fn new_update(cc: &eframe::CreationContext) -> Self {
+        let mut s = Self::new(cc, false);
+        s.update_mode = true;
+        s.desktop = desktop_lnk().is_some_and(|l| l.exists());
+        s.start(&cc.egui_ctx);
+        s
     }
 
     fn start(&self, ctx: &egui::Context) {
@@ -132,6 +145,25 @@ impl eframe::App for Setup {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         let close = || ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        if self.update_mode {
+            match &phase {
+                // Relance aussi après un échec : l'ancienne version reste en place.
+                Phase::Done | Phase::Failed(_) if !self.opened => {
+                    self.opened = true;
+                    self.open_app();
+                    if matches!(phase, Phase::Done) {
+                        self.done_at = Some(Instant::now());
+                    }
+                }
+                _ => {}
+            }
+            if let Some(t) = self.done_at {
+                if t.elapsed() >= Duration::from_millis(2500) {
+                    close();
+                }
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
+        }
 
         // ---- Bas : boutons
         egui::TopBottomPanel::bottom("buttons")
@@ -147,11 +179,19 @@ impl eframe::App for Setup {
                             self.start(ctx);
                         }
                     }
+                    Phase::Working(..) if self.update_mode => {
+                        ui.add_space(30.0);
+                    }
                     Phase::Working(..) => {
                         ui.add_enabled(false, egui::Button::new(RichText::new("Annuler").size(13.0)).min_size(vec2(96.0, 30.0)));
                     }
                     Phase::Done => {
                         if button(ui, "Terminer", true).clicked() {
+                            close();
+                        }
+                    }
+                    Phase::Failed(_) if self.update_mode => {
+                        if button(ui, "Fermer", true).clicked() {
                             close();
                         }
                     }
@@ -175,7 +215,13 @@ impl eframe::App for Setup {
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.add_space(2.0);
-                        let title = if self.uninstall_mode { "Désinstallation de Capture Lite" } else { "Installation de Capture Lite" };
+                        let title = if self.update_mode {
+                            "Mise à jour de Capture Lite"
+                        } else if self.uninstall_mode {
+                            "Désinstallation de Capture Lite"
+                        } else {
+                            "Installation de Capture Lite"
+                        };
                         ui.label(bold(title, 16.0));
                         ui.label(RichText::new(format!("Version {VERSION}")).size(12.0).color(TEXT2));
                     });
@@ -199,13 +245,26 @@ impl eframe::App for Setup {
                     ui.checkbox(&mut self.launch, text("Lancer Capture Lite à la fin"));
                 }
                 Phase::Working(f, step) => {
-                    let label = if self.uninstall_mode { "Désinstallation en cours…" } else { "Installation en cours…" };
+                    let label = if self.update_mode {
+                        "Capture Lite s'est fermé pour installer sa mise à jour."
+                    } else if self.uninstall_mode {
+                        "Désinstallation en cours…"
+                    } else {
+                        "Installation en cours…"
+                    };
                     ui.label(text(label));
+                    if self.update_mode {
+                        ui.label(RichText::new("Il se rouvre tout seul dans quelques secondes.").size(12.5).color(TEXT2));
+                    }
                     ui.add_space(6.0);
                     ui.add(egui::ProgressBar::new(*f).desired_height(14.0).fill(BLUE));
                     ui.add_space(4.0);
                     ui.label(RichText::new(step).size(12.5).color(TEXT2));
                     ctx.request_repaint_after(Duration::from_millis(50));
+                }
+                Phase::Done if self.update_mode => {
+                    ui.label(text(format!("Capture Lite est à jour (version {VERSION}).")));
+                    ui.label(RichText::new("Réouverture de Capture Lite…").size(12.5).color(TEXT2));
                 }
                 Phase::Done => {
                     let msg = if self.uninstall_mode { "Capture Lite a été désinstallé." } else { "Capture Lite est installé." };
@@ -217,6 +276,11 @@ impl eframe::App for Setup {
                             self.open_app();
                         }
                     }
+                }
+                Phase::Failed(e) if self.update_mode => {
+                    ui.label(RichText::new("La mise à jour a échoué.").size(13.0).color(RED));
+                    ui.label(RichText::new(e).size(12.5).color(TEXT2));
+                    ui.label(RichText::new("Capture Lite a été rouvert dans sa version précédente.").size(12.5).color(TEXT2));
                 }
                 Phase::Failed(e) => {
                     ui.label(RichText::new("L'opération a échoué.").size(13.0).color(RED));
