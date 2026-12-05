@@ -22,7 +22,7 @@ Enregistrement automatique des parties, capture 100 % GPU, bibliothèque de vid�
 | | |
 | --- | --- |
 | **Enregistrement automatique** | Démarre au lancement d'une partie et s'arrête à la fin : League of Legends, VALORANT, Counter-Strike 2, Fortnite, Rocket League, Apex Legends (au choix dans les réglages). |
-| **En arrière-plan** | Fermer la fenêtre la range dans la zone de notification : l'app continue d'enregistrer les parties. Pendant une partie, la fenêtre se cache, puis revient à la fin sur la vidéo enregistrée. |
+| **En arrière-plan** | Fermer la fenêtre la range dans la zone de notification : l'app continue d'enregistrer les parties. Pendant une partie, la fenêtre se cache, puis revient à la fin sur la vidéo enregistrée. Une seule instance tourne à la fois : relancer l'app depuis un raccourci réaffiche la fenêtre existante. |
 | **Enregistrement manuel** | **F9** (raccourci global, fonctionne en jeu) pour démarrer ou arrêter. |
 | **Capture 100 % GPU** | Avec une carte NVIDIA, les images de l'écran vont directement de la Desktop Duplication à NVENC, sans passer par le processeur. |
 | **Résistant à l'alt-tab** | Quand Windows retire l'accès à l'écran (jeu en plein écran exclusif, écran de chargement, UAC), la capture repart en une seconde dans la même vidéo. |
@@ -155,6 +155,7 @@ src/
 ├── updater.rs     mises à jour via les GitHub Releases
 ├── remote/        mode Coach : identité, protocole (mod), joueur (host), coach (client), proxy de lecture (proxy)
 ├── window.rs      icône de la zone de notification, fenêtre cachée / réaffichée
+├── single.rs      une seule instance (mutex nommé, la 2e réaffiche la 1re)
 └── youtube.rs     OAuth et envoi YouTube
 installer/         installeur / désinstalleur autonome (app + FFmpeg compressés dedans)
 scripts/           script de publication d'une version
