@@ -15,6 +15,7 @@ mod recorder;
 mod annotate;
 mod remote;
 mod settings;
+mod single;
 mod stats_link;
 mod theme;
 mod titles;
@@ -27,6 +28,8 @@ use eframe::egui;
 use std::time::Duration;
 
 fn main() -> eframe::Result<()> {
+    // Une seule instance : une 2e réaffiche la 1re puis quitte.
+    let instance = single::acquire(!std::env::args().any(|a| a == "--minimized"));
     let p = paths::get();
     let db = db::Db::open(&p.db).expect("Impossible d'ouvrir la base de données");
     let settings = db.load_settings();
@@ -73,9 +76,11 @@ fn main() -> eframe::Result<()> {
             .with_icon(theme::app_icon()),
         ..Default::default()
     };
+    single::listen(&instance);
     eframe::run_native(
         "Capture Lite",
         options,
         Box::new(move |cc| Ok(Box::new(app::App::new(cc, db, shared, rx, settings)))),
     )
+    // `instance` reste en vie jusqu'ici : le verrou dure toute la session.
 }
