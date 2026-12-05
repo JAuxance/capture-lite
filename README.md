@@ -36,7 +36,7 @@ Enregistrement automatique des parties, capture 100 % GPU, bibliothèque de vid�
 | **Publication YouTube** | Envoi en arrière-plan depuis le lecteur, avec titre, description et visibilité. |
 | **Ménage automatique** | Limite d'espace, âge maximum, vidage de la corbeille. Les favoris ne sont jamais supprimés. |
 | **Mode Coach** | Un coach regarde les vidéos d'un joueur depuis son propre Capture Lite, à distance et sans rien télécharger. Le joueur donne un code et accepte chaque nouveau coach. **Regarder ensemble** synchronise lecture, curseurs et dessins en direct. |
-| **Mises à jour** | Recherche automatique des nouvelles versions et installation en un clic. |
+| **Mises à jour** | Automatiques : téléchargées dès leur sortie, installées hors partie, avec une fenêtre qui explique la fermeture de l'app. |
 
 ## Installation
 
@@ -173,11 +173,15 @@ scripts/           script de publication d'une version
 
 ## Mises à jour
 
-Au démarrage puis toutes les 6 heures (désactivable dans Réglages › Mises à jour), l'app consulte la dernière release de ce dépôt. Quand une version plus récente existe et que tu cliques sur « Installer » :
+Au démarrage puis toutes les 6 heures (désactivable dans Réglages › Mises à jour), l'app consulte la dernière release de ce dépôt. Quand une version plus récente sort :
 
-1. l'installeur est téléchargé depuis la release et son empreinte SHA-256 est comparée au fichier `CaptureLite-Setup.exe.sha256` publié avec elle ;
-2. l'app attend la fin d'un éventuel enregistrement, le finalise, lance l'installeur en mode `--update` et se ferme ;
-3. l'installeur remplace les fichiers sans fenêtre et relance Capture Lite.
+1. l'installeur est téléchargé tout seul et son empreinte SHA-256 est comparée au fichier `CaptureLite-Setup.exe.sha256` publié avec elle ;
+2. l'installation attend que le joueur ne soit ni en partie ni en enregistrement ;
+3. si la fenêtre est ouverte, un bandeau prévient 20 secondes avant (« Installer maintenant » ou « Plus tard », qui repousse de 2 heures) ; si l'app est dans la zone de notification ou réduite, elle s'installe directement ;
+4. l'app finalise la capture, lance l'installeur en mode `--update` et se ferme ;
+5. l'installeur affiche une petite fenêtre « Mise à jour de Capture Lite » pendant la copie, relance Capture Lite et se ferme. Au redémarrage, un message confirme la nouvelle version.
+
+Avec les mises à jour automatiques désactivées, « Installer » dans les réglages fait la même chose sans compte à rebours.
 
 Seuls les fichiers servis par les releases de ce dépôt sont acceptés.
 

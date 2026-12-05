@@ -132,7 +132,8 @@ pub struct App {
     yt_connect: Option<Arc<Mutex<Option<Result<(String, String), String>>>>>,
     // Mises à jour
     update: updater::Handle,
-    update_launched: bool,
+    /// Compte à rebours avant une mise à jour automatique (fenêtre à l'écran).
+    update_countdown: Option<Instant>,
     tray: Option<window::Tray>,
     // Mode Coach
     coach: coach::CoachUi,
@@ -203,7 +204,7 @@ impl App {
             yt_dialog: None,
             yt_connect: None,
             update: updater::new_handle(),
-            update_launched: false,
+            update_countdown: None,
             tray: None,
             coach: coach::CoachUi::default(),
             ann: draw::AnnUi::default(),
@@ -219,6 +220,15 @@ impl App {
         {
             let sh = app.shared.clone();
             updater::spawn_auto(&app.update, &app.ctx, move || sh.lock().unwrap().settings.auto_update);
+            install_watch(app.shared.clone(), app.update.clone());
+        }
+        if app.settings.last_version != updater::VERSION {
+            if !app.settings.last_version.is_empty() {
+                app.toast(format!("Capture Lite a été mis à jour en version {}.", updater::VERSION), false);
+            }
+            app.settings.last_version = updater::VERSION.to_string();
+            app.draft.last_version = app.settings.last_version.clone();
+            let _ = app.db.save_settings(&app.settings);
         }
         match Hotkeys::new(app.shared.clone()) {
             Ok(mut hk) => {
@@ -1658,7 +1668,7 @@ impl App {
         let mut yt_start = false;
         let yt_busy = self.yt_connect.is_some();
         let update_state = self.update.lock().unwrap().clone();
-        let recording = self.shared.lock().unwrap().recording.is_some();
+        let update_ok = update_allowed(&self.shared);
         let mut update_action: Option<bool> = None; // Some(true) : installer, Some(false) : rechercher
         let coach_info = self.coach_settings_info();
         let mut coach_actions = Vec::new();
@@ -1939,7 +1949,7 @@ impl App {
 
                 let up_foot = format!("Version installée : {}. Les mises à jour viennent de github.com/{}.", updater::VERSION, updater::REPO);
                 theme::group(ui, "Mises à jour", Some(&up_foot), width, |g| {
-                    g.row("Rechercher automatiquement", None, |ui| {
+                    g.row("Mises à jour automatiques", Some("Installées hors partie"), |ui| {
                         theme::toggle(ui, &mut d.auto_update);
                     });
                     let (label, sub): (String, Option<String>) = match &update_state {
@@ -1948,16 +1958,21 @@ impl App {
                         UpdateState::UpToDate => ("Capture Lite est à jour".into(), None),
                         UpdateState::Available(r) => (format!("Version {} disponible", r.version), notes_line(&r.notes)),
                         UpdateState::Downloading(r, p) => (format!("Téléchargement de la version {}", r.version), Some(format!("{:.0} %", p * 100.0))),
-                        UpdateState::Ready(r, _) if recording => (
+                        UpdateState::Ready(r, _) if !update_ok => (
                             format!("Version {} prête", r.version),
-                            Some("S'installera à la fin de l'enregistrement".into()),
+                            Some("S'installera à la fin de la partie".into()),
                         ),
-                        UpdateState::Ready(r, _) => (format!("Installation de la version {}…", r.version), None),
+                        UpdateState::Ready(r, _) => (format!("Version {} prête", r.version), Some("Capture Lite se ferme quelques secondes puis se rouvre".into())),
                         UpdateState::Failed(e) => ("Échec de la mise à jour".into(), Some(util::truncate(e, 70))),
                     };
                     g.row(&label, sub.as_deref(), |ui| match &update_state {
-                        UpdateState::Checking | UpdateState::Downloading(..) | UpdateState::Ready(..) => {
+                        UpdateState::Checking | UpdateState::Downloading(..) => {
                             ui.add(egui::Spinner::new().size(14.0));
+                        }
+                        UpdateState::Ready(..) => {
+                            if update_ok && theme::button(ui, Kind::Primary, Some(ic::DOWNLOAD_SIMPLE), "Installer maintenant").clicked() {
+                                updater::set_manual();
+                            }
                         }
                         UpdateState::Available(r) => {
                             if theme::button(ui, Kind::Primary, Some(ic::DOWNLOAD_SIMPLE), "Installer").clicked() {
@@ -1991,7 +2006,10 @@ impl App {
 
         self.coach_apply(coach_actions);
         match update_action {
-            Some(true) => updater::download_async(&self.update, &self.ctx),
+            Some(true) => {
+                updater::set_manual();
+                updater::download_async(&self.update, &self.ctx);
+            }
             Some(false) => updater::check_async(&self.update, &self.ctx, true),
             None => {}
         }
@@ -2112,30 +2130,80 @@ impl App {
         }
     }
 
-    /// Installeur prêt : on attend la fin d'un enregistrement, on finalise la
-    /// capture, puis on lance l'installeur et on ferme l'app.
+    /// Installeur prêt et fenêtre à l'écran : demandé → tout de suite ;
+    /// automatique → compte à rebours avec « Plus tard ». Jamais pendant une
+    /// partie ou un enregistrement. Fenêtre cachée ou réduite : `install_watch`.
     fn maybe_install_update(&mut self, ctx: &egui::Context) {
-        if self.update_launched {
+        let Some((rel, path)) = updater::ready(&self.update) else {
+            self.update_countdown = None;
             return;
-        }
-        let path = match &*self.update.lock().unwrap() {
-            UpdateState::Ready(_, p) => p.clone(),
-            _ => return,
         };
-        if self.shared.lock().unwrap().recording.is_some() {
+        let manual = updater::is_manual();
+        if !update_allowed(&self.shared) || (!manual && (!self.settings.auto_update || updater::postponed())) {
+            self.update_countdown = None;
             return;
         }
-        self.update_launched = true;
-        self.player = None;
-        recorder::shutdown(&self.shared);
-        match updater::launch_installer(&path) {
-            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            Err(e) => {
-                *self.update.lock().unwrap() = UpdateState::Failed(e.clone());
-                self.update_launched = false;
-                self.toast(e, true);
+        if !manual {
+            let start = *self.update_countdown.get_or_insert_with(Instant::now);
+            let left = UPDATE_COUNTDOWN.saturating_sub(start.elapsed());
+            if !left.is_zero() {
+                match self.update_banner(ctx, &rel.version, left) {
+                    Some(true) => {}
+                    Some(false) => {
+                        updater::postpone(Duration::from_secs(2 * 3600));
+                        self.update_countdown = None;
+                        return;
+                    }
+                    None => {
+                        ctx.request_repaint_after(Duration::from_millis(250));
+                        return;
+                    }
+                }
             }
         }
+        self.player = None;
+        if let Err(e) = install_update(&self.shared, &self.update, &path) {
+            self.toast(e, true);
+        }
+    }
+
+    /// Bandeau du compte à rebours. Some(true) : installer, Some(false) : plus tard.
+    fn update_banner(&mut self, ctx: &egui::Context, version: &str, left: Duration) -> Option<bool> {
+        let c = p();
+        let mut act = None;
+        egui::Area::new(egui::Id::new("update_banner"))
+            .anchor(Align2::CENTER_TOP, vec2(0.0, 16.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(if theme::is_dark() { Color32::from_rgb(0x32, 0x32, 0x35) } else { Color32::WHITE })
+                    .stroke(Stroke::new(0.5_f32, c.separator))
+                    .rounding(Rounding::same(12.0))
+                    .inner_margin(egui::Margin::symmetric(18.0, 14.0))
+                    .show(ui, |ui| {
+                        ui.set_max_width(420.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(ic::ARROW_CIRCLE_UP).size(22.0).color(c.accent));
+                            ui.vertical(|ui| {
+                                ui.label(theme::bold(format!("Mise à jour de Capture Lite ({version})"), 14.0));
+                                ui.label(theme::secondary(
+                                    format!("Capture Lite va se fermer quelques secondes pour s'installer, puis se rouvrir tout seul. Dans {} s.", left.as_secs() + 1),
+                                    12.5,
+                                ));
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    if theme::button(ui, Kind::Primary, None, "Installer maintenant").clicked() {
+                                        act = Some(true);
+                                    }
+                                    if theme::button(ui, Kind::Secondary, None, "Plus tard").clicked() {
+                                        act = Some(false);
+                                    }
+                                });
+                            });
+                        });
+                    });
+            });
+        act
     }
 
     // ================================================================ Notifications
@@ -2249,6 +2317,46 @@ fn days_combo(ui: &mut Ui, id: &str, value: &mut u32, options: &[u32]) {
     });
 }
 
+/// Délai affiché avant une mise à jour automatique quand la fenêtre est ouverte.
+const UPDATE_COUNTDOWN: Duration = Duration::from_secs(20);
+
+/// Pas de mise à jour pendant une partie ou un enregistrement.
+fn update_allowed(sh: &recorder::Shared) -> bool {
+    let r = sh.lock().unwrap();
+    r.recording.is_none() && r.current_game.is_none()
+}
+
+/// Finalise la capture, lance l'installeur (`--update`) et quitte. L'installeur
+/// affiche sa fenêtre de mise à jour puis relance Capture Lite.
+fn install_update(sh: &recorder::Shared, update: &updater::Handle, path: &std::path::Path) -> Result<(), String> {
+    if !updater::claim_launch() {
+        return Ok(());
+    }
+    recorder::shutdown(sh);
+    match updater::launch_installer(path) {
+        Ok(()) => std::process::exit(0),
+        Err(e) => {
+            *update.lock().unwrap() = UpdateState::Failed(e.clone());
+            updater::release_launch();
+            Err(e)
+        }
+    }
+}
+
+/// Fenêtre cachée (zone de notification) ou réduite : egui ne tourne plus, ce
+/// thread installe la mise à jour prête dès que le joueur n'est pas en partie.
+fn install_watch(sh: recorder::Shared, update: updater::Handle) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(5));
+        let Some((_, path)) = updater::ready(&update) else { continue };
+        let auto = sh.lock().unwrap().settings.auto_update;
+        let wanted = updater::is_manual() || (auto && !updater::postponed());
+        if wanted && !window::on_screen() && update_allowed(&sh) {
+            let _ = install_update(&sh, &update, &path);
+        }
+    });
+}
+
 fn empty_state(ui: &mut Ui, icon: &str, title: &str, sub: &str) {
     let c = p();
     ui.add_space((ui.available_height() / 2.0 - 90.0).max(30.0));
@@ -2281,7 +2389,6 @@ impl eframe::App for App {
             }
             self.poll_uploads();
             self.maybe_restart();
-            self.maybe_install_update(ctx);
             ctx.request_repaint_after(Duration::from_secs(2));
             return;
         }
