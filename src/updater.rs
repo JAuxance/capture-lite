@@ -3,7 +3,8 @@
 //! 1. `check` lit la dernière release publiée et compare son numéro à la version
 //!    de l'app.
 //! 2. `download` télécharge l'installeur (`CaptureLite-Setup.exe`) et vérifie son
-//!    empreinte SHA-256 publiée dans la même release (`…exe.sha256`).
+//!    empreinte SHA-256 publiée dans la même release (`…exe.sha256`), elle-même
+//!    signée avec la clé de publication (`…exe.sig`, voir `signing.rs`).
 //! 3. Hors partie et hors enregistrement, l'app finalise la capture, lance
 //!    l'installeur en mode `--update` puis se ferme. L'installeur affiche une
 //!    petite fenêtre « Mise à jour de Capture Lite » et relance l'app à la fin.
@@ -34,6 +35,7 @@ pub struct Release {
     pub page: String,
     setup_url: String,
     sha_url: String,
+    sig_url: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -124,12 +126,14 @@ fn check_against(current: &str) -> Result<Option<Release>, String> {
     };
     let setup_url = asset(SETUP_ASSET).ok_or("La release ne contient pas l'installeur")?;
     let sha_url = asset(&format!("{SETUP_ASSET}.sha256")).ok_or("La release ne contient pas l'empreinte SHA-256")?;
+    let sig_url = asset(&format!("{SETUP_ASSET}.sig")).ok_or("La release n'est pas signée")?;
     Ok(Some(Release {
         version: tag.trim_start_matches(['v', 'V']).to_string(),
         notes: json["body"].as_str().unwrap_or_default().trim().to_string(),
         page: json["html_url"].as_str().unwrap_or_default().to_string(),
         setup_url,
         sha_url,
+        sig_url,
     }))
 }
 
@@ -155,6 +159,17 @@ pub fn download(rel: &Release, mut progress: impl FnMut(f32)) -> Result<PathBuf,
         .into_string()
         .map_err(|e| e.to_string())
         .and_then(|t| parse_sha(&t).ok_or_else(|| "Empreinte SHA-256 invalide".to_string()))?;
+    let sig = a
+        .get(&rel.sig_url)
+        .call()
+        .map_err(|e| format!("Signature introuvable : {e}"))?
+        .into_string()
+        .map_err(|e| e.to_string())?;
+    // Vérifiée avant de télécharger quoi que ce soit : l'empreinte doit venir
+    // de la clé de publication, pas seulement de GitHub.
+    if !crate::signing::verify(&rel.version, &expected, &sig) {
+        return Err("La mise à jour n'est pas signée par Capture Lite : ignorée".into());
+    }
 
     let dir = download_dir();
     let _ = std::fs::remove_dir_all(&dir); // anciens installeurs

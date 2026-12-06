@@ -78,6 +78,14 @@ Copy-Item (Join-Path $target 'CaptureLite-Setup.exe') $setup -Force
 $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
 [IO.File]::WriteAllText("$setup.sha256", "$hash  CaptureLite-Setup.exe`n", (New-Object System.Text.UTF8Encoding $false))
 Write-Host "SHA-256 : $hash"
+# Signature des mises à jour : clé privée hors du dépôt (voir src/signing.rs).
+$signKey = if ($env:CL_UPDATE_KEY) { $env:CL_UPDATE_KEY } else { Join-Path $env:USERPROFILE 'capture-lite-security\update-signing.key' }
+if (-not (Test-Path $signKey)) { throw "Clé de signature introuvable : $signKey" }
+Remove-Item "$setup.sig" -ErrorAction SilentlyContinue
+$p = Start-Process -FilePath (Join-Path $target 'capture-lite.exe') -ArgumentList @('--sign-update', $Version, $hash, "`"$signKey`"", "`"$setup.sig`"") -Wait -PassThru
+if ($p.ExitCode -ne 0 -or -not (Test-Path "$setup.sig")) {
+    throw "Signature impossible : $(Get-Content (Join-Path $env:TEMP 'capture-lite-sign.log') -ErrorAction SilentlyContinue)"
+}
 
 if ($SkipPublish) {
     Write-Host "`nCompilé dans $dist (non publié)." -ForegroundColor Green
@@ -93,6 +101,6 @@ Run git @('push', 'origin', 'main', $tag)
 
 Step 'Release GitHub'
 $notes = if ($NotesFile) { @('--notes-file', $NotesFile) } else { @('--generate-notes') }
-Run gh (@('release', 'create', $tag, $setup, "$setup.sha256", '--title', "Capture Lite $Version") + $notes)
+Run gh (@('release', 'create', $tag, $setup, "$setup.sha256", "$setup.sig", '--title', "Capture Lite $Version") + $notes)
 
 Write-Host "`nVersion $Version publiée." -ForegroundColor Green
