@@ -580,9 +580,7 @@ async fn live(peer: &Arc<Peer>, m: LiveMsg) -> Vec<u8> {
 }
 
 fn clean_name(s: &str) -> String {
-    // Sans caractères de contrôle ni d'inversion du sens d'écriture (L5).
-    let n = notes::clean(&s.replace('\n', " "), 40);
-    if n.is_empty() { "Coach".into() } else { n }
+    super::clean_name(s, "Coach")
 }
 
 async fn hello(peer: &Arc<Peer>, name: String) -> HelloReply {

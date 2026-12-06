@@ -549,6 +549,7 @@ impl Session {
         }
         match reply {
             Ok(HelloReply::Accepted { name }) => {
+                let name = super::clean_name(&name, "Joueur");
                 *me.name.lock().unwrap() = name.clone();
                 let (id, n) = (me.id.clone(), name);
                 let _ = tokio::task::spawn_blocking(move || Db::open(&paths::get().db).and_then(|db| db.remember_peer(&id, &n))).await;

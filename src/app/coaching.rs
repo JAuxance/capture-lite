@@ -498,7 +498,13 @@ impl App {
 
     fn open_ask(&mut self, v: &VideoRow, now: f64) {
         let req = self.local_request(&v.uuid).cloned();
-        let old: Vec<Note> = self.db.notes_of(&v.uuid).into_iter().filter(|n| n.kind == NoteKind::Ask && n.author_id.is_empty()).collect();
+        // Les questions d'une demande déjà close restent en historique : une
+        // nouvelle demande repart de zéro.
+        let old: Vec<Note> = if req.is_some() {
+            self.db.notes_of(&v.uuid).into_iter().filter(|n| n.kind == NoteKind::Ask && n.author_id.is_empty()).collect()
+        } else {
+            Vec::new()
+        };
         let moments = old.iter().map(|n| Moment { id: Some(n.id.clone()), time: fmt_t(n.t), text: n.text.clone() }).collect();
         self.coaching.ask = Some(Ask {
             video: v.uuid.clone(),

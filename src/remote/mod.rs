@@ -212,6 +212,13 @@ pub enum CoachEvent {
     HomeworkJudged { video: String },
 }
 
+/// Nom annoncé par l'autre PC : une ligne, sans caractères de contrôle ni
+/// d'inversion du sens d'écriture, 40 caractères au plus.
+pub(crate) fn clean_name(s: &str, fallback: &str) -> String {
+    let n = crate::notes::clean(&s.replace(['\n', '\r'], " "), 40);
+    if n.is_empty() { fallback.into() } else { n }
+}
+
 /// Envoie un événement à l'interface et la redessine.
 #[derive(Clone)]
 pub struct Notify(pub Sender<AppEvent>);

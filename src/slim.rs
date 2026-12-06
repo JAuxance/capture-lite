@@ -349,7 +349,14 @@ fn verify_and_swap(db: &Db, ff: &Path, v: &VideoRow, src: &Path, tmp: &Path, dur
 }
 
 fn finish_swap(db: &Db, uuid: &str, path: &str, old: &Path, new_size: i64) -> Result<(), String> {
-    db.set_slim(uuid, path, new_size).map_err(|e| e.to_string())?;
+    if db.set_slim(uuid, path, new_size).map_err(|e| e.to_string())? == 0 {
+        // Vidéo supprimée pendant l'encodage (le fichier, ouvert par FFmpeg,
+        // n'avait pas pu l'être) : on ne laisse aucune copie derrière.
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(old);
+        db.slim_unmark(uuid);
+        return Err("vidéo supprimée pendant l'allègement".into());
+    }
     let _ = db.conn.execute("UPDATE slim_job SET state = 'done', tmp = '' WHERE uuid = ?1", params![uuid]);
     let _ = std::fs::remove_file(old);
     Ok(())

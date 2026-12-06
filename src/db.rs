@@ -600,9 +600,9 @@ impl Db {
     }
 
     /// Remplace le fichier d'une vidéo par sa version allégée (même durée).
-    pub fn set_slim(&self, uuid: &str, path: &str, size: i64) -> rusqlite::Result<()> {
-        self.conn.execute("UPDATE video SET slim = 1, file_path = ?2, size = ?3 WHERE uuid = ?1", params![uuid, path, size])?;
-        Ok(())
+    /// Nombre de lignes modifiées : 0 si la vidéo a été supprimée entre-temps.
+    pub fn set_slim(&self, uuid: &str, path: &str, size: i64) -> rusqlite::Result<usize> {
+        self.conn.execute("UPDATE video SET slim = 1, file_path = ?2, size = ?3 WHERE uuid = ?1", params![uuid, path, size])
     }
 
     /// Le joueur a ouvert la vidéo : ses analyses ne sont plus « nouvelles ».
@@ -693,6 +693,8 @@ impl Db {
         self.conn.execute("DELETE FROM note WHERE video_uuid = ?1", params![v.uuid])?;
         self.conn.execute("DELETE FROM review_request WHERE video_uuid = ?1", params![v.uuid])?;
         self.conn.execute("DELETE FROM video_goal WHERE video_uuid = ?1", params![v.uuid])?;
+        // Table créée par l'allègement ; absente tant qu'il n'a jamais tourné.
+        let _ = self.conn.execute("DELETE FROM slim_job WHERE uuid = ?1", params![v.uuid]);
         self.conn.execute("DELETE FROM video WHERE uuid = ?1", params![v.uuid])?;
         Ok(())
     }

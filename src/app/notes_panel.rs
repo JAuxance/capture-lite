@@ -132,8 +132,13 @@ impl App {
             self.db.notes_of(&v.uuid)
         };
         list.retain(|n| n.t.is_finite());
+        // Les notes du joueur (et les miennes côté coach) d'abord : celles
+        // des autres coachs ne peuvent pas les chasser de l'affichage.
+        let me = self.notes.me.clone();
+        let (mut list, others): (Vec<Note>, Vec<Note>) = list.into_iter().partition(|n| n.author_id.is_empty() || (!me.is_empty() && n.author_id == me));
+        let room = MAX_SHOWN.saturating_sub(list.len());
+        list.extend(others.into_iter().take(room));
         list.sort_by(|a, b| a.t.total_cmp(&b.t));
-        list.truncate(MAX_SHOWN);
         self.notes.list = list;
         self.notes.dirty = false;
         self.notes.loaded_at = Some(Instant::now());
@@ -751,6 +756,12 @@ fn review_points_of(mut pts: Vec<f64>) -> Vec<f64> {
 }
 
 /// Qui a écrit la note, vu d'ici.
+/// Un coach ne peut pas se faire passer pour « Toi » ou « Joueur » : son nom
+/// est toujours préfixé.
+fn coach_label(name: &str) -> String {
+    if name.trim().is_empty() { "Coach".into() } else { format!("Coach · {}", name.trim()) }
+}
+
 fn author_label(n: &Note, remote: bool, me: &str) -> String {
     if remote {
         if n.author_id.is_empty() {
@@ -758,14 +769,12 @@ fn author_label(n: &Note, remote: bool, me: &str) -> String {
         } else if n.author_id == me {
             "Toi".into()
         } else {
-            n.author.clone()
+            coach_label(&n.author)
         }
     } else if n.author_id.is_empty() {
         "Toi".into()
-    } else if n.author.trim().is_empty() {
-        "Coach".into()
     } else {
-        n.author.clone()
+        coach_label(&n.author)
     }
 }
 
@@ -896,12 +905,13 @@ mod tests {
     fn authors_seen_from_each_side() {
         // Joueur
         assert_eq!(author_label(&note("", "Moi"), false, ""), "Toi");
-        assert_eq!(author_label(&note("c1", "Léa"), false, ""), "Léa");
+        assert_eq!(author_label(&note("c1", "Léa"), false, ""), "Coach · Léa");
         assert_eq!(author_label(&note("c1", " "), false, ""), "Coach");
         // Coach c1
         assert_eq!(author_label(&note("", "Moi"), true, "c1"), "Joueur");
         assert_eq!(author_label(&note("c1", "Léa"), true, "c1"), "Toi");
-        assert_eq!(author_label(&note("c2", "Max"), true, "c1"), "Max");
+        assert_eq!(author_label(&note("c2", "Max"), true, "c1"), "Coach · Max");
+        assert_eq!(author_label(&note("c2", "Toi"), false, ""), "Coach · Toi");
     }
 
     #[test]
