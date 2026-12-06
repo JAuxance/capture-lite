@@ -24,6 +24,7 @@ Enregistrement automatique des parties, capture 100 % GPU, bibliothèque de vid�
 | **Enregistrement automatique** | Démarre au lancement d'une partie et s'arrête à la fin : League of Legends, VALORANT, Counter-Strike 2, Fortnite, Rocket League, Apex Legends (au choix dans les réglages). |
 | **En arrière-plan** | Fermer la fenêtre la range dans la zone de notification : l'app continue d'enregistrer les parties. Pendant une partie, la fenêtre se cache, puis revient à la fin sur la vidéo enregistrée. Une seule instance tourne à la fois : relancer l'app depuis un raccourci réaffiche la fenêtre existante. |
 | **Enregistrement manuel** | **F9** (raccourci global, fonctionne en jeu) pour démarrer ou arrêter. |
+| **Clip instantané** | **F8** pendant un enregistrement : les 30 dernières secondes partent en Replay, l'enregistrement continue. |
 | **Capture 100 % GPU** | Avec une carte NVIDIA, les images de l'écran vont directement de la Desktop Duplication à NVENC, sans passer par le processeur. |
 | **Résistant à l'alt-tab** | Quand Windows retire l'accès à l'écran (jeu en plein écran exclusif, écran de chargement, UAC), la capture repart en une seconde dans la même vidéo. |
 | **Son** | Son du système (loopback WASAPI) et micro, avec choix des périphériques, volumes et réduction de bruit, mixés dans la vidéo. Le son de certaines applis (Spotify, Discord…) peut être exclu de l'enregistrement, sans les couper chez toi (Windows 10 2004+). |
@@ -32,11 +33,16 @@ Enregistrement automatique des parties, capture 100 % GPU, bibliothèque de vid�
 | **Bibliothèque** | Filtres par type et par jeu, recherche, favoris, renommage, corbeille. |
 | **Lecteur intégré** | Lecture avec son, plein écran, saut vers chaque moment fort. Sauts en ~0,2 s, aperçu instantané en glissant sur la timeline, image par image (`,` `.`), ← → 5 s, Maj + ← → 1 s. |
 | **Clips** | Découpe début/fin sans ré-encodage. |
+| **Export Discord** | Réencode la vidéo (ou la sélection) pour tenir dans 10 ou 20 Mo et la copie dans le presse-papiers : Ctrl+V dans Discord. |
+| **Revue des morts** | « Revoir mes morts » enchaîne chaque mort (20 s avant, pause 3 s après) ; la cause se choisit en un clic. |
+| **Notes** | Notes horodatées avec thème (Vision, Placement, Vague…), touche **N**, repères sous la timeline. |
+| **Progression** | Thèmes qui reviennent sur 10/20/50 parties, morts par partie, objectif de partie (« Tenu ? »), devoirs du coach. |
 | **Annotations** | Flèches, lignes, rectangles, triangles, cercles, traits libres, texte et pointeur laser dessinés sur la vidéo, rattachés à l'instant et repérés sur la timeline. |
 | **Publication YouTube** | Envoi en arrière-plan depuis le lecteur, avec titre, description et visibilité. |
+| **HEVC et allègement** | Enregistrement en HEVC (≈ 35 % plus léger, si la carte le permet). Les vidéos non favorites peuvent être réencodées en HEVC après N jours, hors partie, en vérifiant la vidéo obtenue avant de remplacer l'originale. |
 | **Ménage automatique** | Limite d'espace, âge maximum, vidage de la corbeille. Les favoris ne sont jamais supprimés. |
-| **Mode Coach** | Un coach regarde les vidéos d'un joueur depuis son propre Capture Lite, à distance et sans rien télécharger. Le joueur donne un code et accepte chaque nouveau coach. **Regarder ensemble** synchronise lecture, curseurs et dessins en direct. |
-| **Mises à jour** | Automatiques : téléchargées dès leur sortie, installées hors partie, avec une fenêtre qui explique la fermeture de l'app. |
+| **Mode Coach** | Un coach regarde les vidéos d'un joueur depuis son propre Capture Lite, à distance, sans serveur de stockage. Le joueur donne un code et accepte chaque nouveau coach. **Regarder ensemble** synchronise lecture, curseurs et dessins en direct. Notes partagées, synthèse et devoir en fin d'analyse, demandes de review, fiche du joueur, et vidéos téléchargées à l'avance pour analyser hors ligne. |
+| **Mises à jour** | Automatiques et signées : téléchargées dès leur sortie, installées hors partie, avec une fenêtre qui explique la fermeture de l'app. |
 
 ## Installation
 
@@ -59,6 +65,8 @@ FFmpeg est fourni avec l'installeur. Le binaire n'est pas signé : Windows Smart
 | Avancer / reculer de 5 s | → / ← |
 | Plein écran | F ou double-clic |
 | Créer un clip | Bouton ciseaux dans le lecteur, puis bornes jaunes sur la timeline |
+| Sauvegarder les 30 dernières secondes | **F8** pendant un enregistrement (Réglages › Raccourcis) |
+| Ajouter une note | **N** dans le lecteur |
 
 Les vidéos sont enregistrées par défaut dans `Vidéos\Capture Lite`. Ces deux comportements se désactivent dans Réglages › Général : « Fermer réduit dans la zone de notification » et « Cacher pendant les parties ».
 
@@ -86,7 +94,7 @@ Tant que le projet Google n'est pas vérifié, YouTube peut forcer les vidéos e
 
 ## Mode Coach
 
-Le coach regarde les vidéos stockées sur le PC du joueur, en lecture seule, sans téléchargement ni serveur de stockage.
+Le coach regarde les vidéos stockées sur le PC du joueur, en lecture seule et sans serveur de stockage : en direct, ou après les avoir téléchargées à l'avance pour analyser hors ligne.
 
 **Côté joueur.**
 
@@ -109,7 +117,15 @@ Le coach regarde les vidéos stockées sur le PC du joueur, en lecture seule, sa
 
 Les dessins restent attachés à leur instant : ils réapparaissent pendant ~2,5 s quand la lecture passe dessus, et un repère sur la timeline permet d'y revenir pile. Les dessins d'un coach sont enregistrés sur le PC du joueur, qui les voit dans son propre lecteur. Le joueur peut effacer n'importe quelle annotation ; le coach n'efface que les siennes.
 
-**Analyse terminée.** Dans le lecteur d'une vidéo du joueur, le coach coche **Analyse terminée** quand il a fini. Le joueur voit une pastille verte « Analysée · *coach* » sur la miniature (avec un point tant qu'il ne l'a pas ouverte) et une notification. Le coach peut décocher.
+**Notes.** Joueur et coach écrivent des notes horodatées (touche **N**) avec un thème. Chacun voit les notes du joueur et les siennes ; un coach ne voit pas celles des autres coachs. Les notes d'un coach portent toujours « Coach · *nom* ».
+
+**Analyse terminée.** Le coach clique **Analyse terminée** : jusqu'à 3 points clés (instants de la vidéo) et un devoir. Le joueur voit une pastille verte « Analysée · *coach* » sur la miniature, une carte « Analyse de *coach* » dans le panneau (points clés cliquables, devoir, case **Lu**) et une notification. À l'analyse suivante, le coach indique si le devoir précédent a été tenu.
+
+**Demande de review.** Le joueur clique **Demander une review** sur une vidéo : une question et jusqu'à 5 moments. Le coach voit une main sur la miniature et le filtre **À analyser**. La demande se ferme quand un coach termine l'analyse.
+
+**Fiche du joueur.** Côté coach : dernier devoir (tenu ou non), historique des analyses, thèmes de ses notes et causes de ses morts.
+
+**Hors ligne et boîte des élèves.** Le coach télécharge à l'avance, dans l'ordre : les demandes de review, les vidéos choisies (**Télécharger**), puis, si l'option est active, les parties récentes pas encore analysées. Les téléchargements se mettent en pause pendant les parties du joueur et respectent une place maximale (Réglages › Coach : vidéos hors ligne). Joueur hors ligne : la dernière bibliothèque reste affichée, les vidéos téléchargées se lisent, et annotations, notes et analyses partent à la reconnexion. La **Boîte des élèves** liste chaque joueur suivi : en ligne ou non, demandes en attente, nouvelles parties, dernier devoir lu ou non, téléchargements.
 
 **Pendant une partie.** Le coach peut continuer à regarder : le joueur lit seulement des fichiers sur le disque et les envoie, ce qui coûte très peu au jeu. Seul le débit montant est utilisé (environ 19 Mb/s en 1440p). Avec une petite connexion, **Mettre en pause pendant mes parties** (Réglages › Coaching) suspend la lecture le temps de la partie.
 
@@ -130,9 +146,10 @@ Les dessins restent attachés à leur instant : ils réapparaissent pendant ~2,5
 **Fonctionnement.**
 
 - **Connexion** : pair à pair avec [iroh](https://iroh.computer) (QUIC chiffré, identités ed25519, traversée des box). Si la connexion directe échoue, elle passe par les relais publics de n0. Le code du joueur est sa clé publique, et la clé privée reste dans `%APPDATA%\CaptureLite\identity.key`.
-- **Ce que le coach peut demander** : la liste des vidéos hors corbeille (sans chemins locaux), leurs miniatures et des plages d'octets de ces vidéos, désignées par leur identifiant. Jamais un chemin de fichier. La seule écriture possible est l'ajout ou le retrait de ses propres annotations : formes vérifiées, auteur fixé par le joueur d'après l'identité de la connexion.
+- **Ce que le coach peut demander** : la liste des vidéos hors corbeille (sans chemins locaux), leurs miniatures et des plages d'octets de ces vidéos, désignées par leur identifiant. Jamais un chemin de fichier. Écritures possibles : ses propres annotations (500 par vidéo) et notes (300 par vidéo), son analyse avec son devoir, et son avis sur ses propres devoirs. Tout est vérifié, et l'auteur est fixé par le joueur d'après l'identité de la connexion. Couper le mode Coach coupe aussitôt tous les accès.
+- **Ce que le coach vérifie** : tout ce qui vient du joueur (identifiants, noms, textes, tailles) est contrôlé avant d'être affiché ou écrit sur son disque, et FFmpeg n'ouvre ces vidéos qu'en MP4 sur HTTP.
 - **Lecture côté coach** : un petit serveur HTTP local (`127.0.0.1`, jeton aléatoire) traduit les requêtes `Range` du lecteur FFmpeg en lectures chez le joueur, par blocs de 1 Mio gardés en mémoire avec préchargement.
-- **Cache** : seules les miniatures sont écrites sur le disque du coach, dans `%LOCALAPPDATA%\CaptureLite\remote`, et sont effacées à la déconnexion.
+- **Cache** : miniatures, dernière bibliothèque et vidéos téléchargées sont dans `%LOCALAPPDATA%\CaptureLite\remote`, un dossier par joueur. **Oublier** un joueur efface son dossier ; **Vider le cache** efface tout.
 
 ## Architecture
 
@@ -142,6 +159,11 @@ src/
 ├── app.rs         interface egui : bibliothèque, lecteur, réglages
 ├── app/coach.rs   interface du mode Coach
 ├── app/draw.rs    outils d'annotation du lecteur
+├── app/notes_panel.rs, journal.rs, coaching.rs, inbox.rs, export.rs
+│                  notes et revue des morts, progression, analyses et demandes, boîte des élèves, export Discord
+├── notes.rs       notes horodatées, thèmes, validation
+├── slim.rs        allègement des vieilles vidéos (HEVC)
+├── discord.rs, clipboard.rs   export Discord, copie de fichier dans le presse-papiers
 ├── annotate.rs    formes, validation et dessin des annotations
 ├── recorder.rs    moteur de capture : processus FFmpeg, segments, enregistrements, relances
 ├── ffmpeg.rs      détection de FFmpeg et des encodeurs, assemblage, découpe, miniatures
@@ -153,7 +175,8 @@ src/
 ├── player.rs      lecteur vidéo intégré
 ├── db.rs          base SQLite (vidéos, favoris, corbeille, clips, réglages)
 ├── updater.rs     mises à jour via les GitHub Releases
-├── remote/        mode Coach : identité, protocole (mod), joueur (host), coach (client), proxy de lecture (proxy)
+├── signing.rs     signature Ed25519 des mises à jour
+├── remote/        mode Coach : identité, protocole (mod), joueur (host), coach (client), proxy de lecture (proxy), hors ligne (offline)
 ├── window.rs      icône de la zone de notification, fenêtre cachée / réaffichée
 ├── single.rs      une seule instance (mutex nommé, la 2e réaffiche la 1re)
 └── youtube.rs     OAuth et envoi YouTube
@@ -175,7 +198,7 @@ scripts/           script de publication d'une version
 
 Au démarrage puis toutes les 6 heures (désactivable dans Réglages › Mises à jour), l'app consulte la dernière release de ce dépôt. Quand une version plus récente sort :
 
-1. l'installeur est téléchargé tout seul et son empreinte SHA-256 est comparée au fichier `CaptureLite-Setup.exe.sha256` publié avec elle ;
+1. l'app vérifie la signature Ed25519 (`CaptureLite-Setup.exe.sig`) de la version et de l'empreinte SHA-256, faite avec une clé privée qui ne quitte pas le PC de publication ; une version non signée est ignorée. L'installeur est ensuite téléchargé et son empreinte comparée, puis vérifiée de nouveau juste avant le lancement ;
 2. l'installation attend que le joueur ne soit ni en partie ni en enregistrement ;
 3. si la fenêtre est ouverte, un bandeau prévient 20 secondes avant (« Installer maintenant » ou « Plus tard », qui repousse de 2 heures) ; si l'app est dans la zone de notification ou réduite, elle s'installe directement ;
 4. l'app finalise la capture, lance l'installeur en mode `--update` et se ferme ;
@@ -219,7 +242,9 @@ Options : `--silent` (installation sans fenêtre), `--update` (mise à jour lanc
 .\scripts\release.ps1 -Version 1.2.0
 ```
 
-Le script met à jour les numéros de version, lance les tests, compile l'app et l'installeur, calcule l'empreinte SHA-256, commite, crée le tag et publie la release GitHub avec [`gh`](https://cli.github.com). Les installations existantes la proposent ensuite d'elles-mêmes.
+Le script met à jour les numéros de version, lance les tests, compile l'app et l'installeur, calcule l'empreinte SHA-256, la signe, commite, crée le tag et publie la release GitHub avec [`gh`](https://cli.github.com). Les installations existantes la proposent ensuite d'elles-mêmes.
+
+La clé de signature est lue dans `%USERPROFILE%\capture-lite-security\update-signing.key` (ou `CL_UPDATE_KEY`). Elle n'est jamais versionnée ; sans elle, les installations en 1.6.0 et plus n'acceptent plus de mise à jour.
 
 ## Confidentialité
 
