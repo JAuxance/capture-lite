@@ -66,6 +66,15 @@ fn annotation_error(e: &str) -> String {
     }
 }
 
+/// Note refusée par le joueur (1.6.0).
+fn note_error(e: &str) -> String {
+    if e.starts_with("Message illisible") {
+        "Le joueur doit mettre Capture Lite à jour (1.6.0) pour recevoir tes notes".into()
+    } else {
+        format!("Note non envoyée : {e}")
+    }
+}
+
 /// Envoie une requête d'écriture au joueur. Sans connexion, elle est confiée
 /// à la file hors ligne (`offline::queue`) et partira à la reconnexion ;
 /// `on_err` reçoit l'erreur sinon.
@@ -164,16 +173,49 @@ impl Session {
         self.library.lock().unwrap().reviews.clone()
     }
 
-    /// Ajoute ou modifie une note de ce coach (TODO coach : envoi au joueur).
-    pub fn upsert_note(self: &Arc<Self>, n: crate::notes::Note) {
-        let mut lib = self.library.lock().unwrap();
-        lib.notes.retain(|x| x.id != n.id);
-        lib.notes.push(n);
+    /// Ce joueur demande une review de cette vidéo.
+    pub fn has_request(&self, uuid: &str) -> bool {
+        self.library.lock().unwrap().requests.iter().any(|r| r.video == uuid)
     }
 
-    /// Retire une note de ce coach (TODO coach : envoi au joueur).
+    /// Ajoute ou modifie une note de ce coach : affichée tout de suite,
+    /// annulée (avec un message) si le joueur la refuse.
+    pub fn upsert_note(self: &Arc<Self>, n: crate::notes::Note) {
+        let before = {
+            let mut lib = self.library.lock().unwrap();
+            let before = lib.notes.iter().find(|x| x.id == n.id).cloned();
+            lib.notes.retain(|x| x.id != n.id);
+            lib.notes.push(n.clone());
+            before
+        };
+        let (id, video) = (n.id.clone(), n.video.clone());
+        send_or_queue(self, Request::Note { n }, move |me, e| {
+            {
+                let mut lib = me.library.lock().unwrap();
+                lib.notes.retain(|x| x.id != id);
+                lib.notes.extend(before);
+            }
+            me.notify.send(CoachEvent::NotesChanged { video, by: None });
+            me.notify.app(AppEvent::Error(note_error(&e)));
+        });
+    }
+
+    /// Retire une note de ce coach (remise en place si le joueur refuse).
     pub fn remove_note(self: &Arc<Self>, id: &str) {
-        self.library.lock().unwrap().notes.retain(|x| x.id != id);
+        let before = {
+            let mut lib = self.library.lock().unwrap();
+            let before = lib.notes.iter().find(|x| x.id == id).cloned();
+            lib.notes.retain(|x| x.id != id);
+            before
+        };
+        send_or_queue(self, Request::Unnote { id: id.to_string() }, move |me, e| {
+            if let Some(n) = before {
+                let video = n.video.clone();
+                me.library.lock().unwrap().notes.push(n);
+                me.notify.send(CoachEvent::NotesChanged { video, by: None });
+            }
+            me.notify.app(AppEvent::Error(note_error(&e)));
+        });
     }
 
     /// Ce coach a marqué son analyse de cette vidéo comme terminée.
@@ -184,8 +226,15 @@ impl Session {
     /// Marque l'analyse comme terminée (ou non) chez le joueur : affiché tout
     /// de suite, annulé si le joueur refuse.
     pub fn set_reviewed(self: &Arc<Self>, uuid: &str, done: bool) {
-        {
+        self.finish_review(uuid, done, String::new());
+    }
+
+    /// Analyse terminée avec un devoir pour la prochaine partie (vide = aucun),
+    /// ou annulée (`done` faux). La demande de review du joueur est close.
+    pub fn finish_review(self: &Arc<Self>, uuid: &str, done: bool, homework: String) {
+        let before = {
             let mut lib = self.library.lock().unwrap();
+            let before = lib.reviews.iter().find(|r| r.video == uuid).cloned();
             lib.reviews.retain(|r| r.video != uuid);
             if done {
                 lib.reviews.push(crate::db::Review {
@@ -194,25 +243,56 @@ impl Session {
                     coach_name: String::new(),
                     done_ms: crate::db::now_ms(),
                     seen: false,
-                    homework: String::new(),
+                    homework: homework.clone(),
                     homework_read: false,
                     homework_kept: None,
                 });
+                lib.requests.retain(|r| r.video != uuid);
             }
-        }
-        let Some(conn) = self.conn.lock().unwrap().clone() else { return };
-        let (me, uuid) = (self.clone(), uuid.to_string());
-        runtime().spawn(async move {
-            if let Err(e) = request(&conn, &Request::Review { uuid: uuid.clone(), done, homework: String::new() }, 1024).await {
-                me.library.lock().unwrap().reviews.retain(|r| r.video != uuid);
-                me.notify.send(CoachEvent::RemoteChanged);
-                let msg = if e.starts_with("Message illisible") {
-                    "Le joueur doit mettre Capture Lite à jour (1.5.2) pour recevoir ton analyse".to_string()
-                } else {
-                    format!("Analyse non envoyée : {e}")
-                };
-                me.notify.app(AppEvent::Error(msg));
+            before
+        };
+        let uuid = uuid.to_string();
+        let req = Request::Review { uuid: uuid.clone(), done, homework };
+        send_or_queue(self, req, move |me, e| {
+            {
+                let mut lib = me.library.lock().unwrap();
+                lib.reviews.retain(|r| r.video != uuid);
+                lib.reviews.extend(before);
             }
+            me.notify.send(CoachEvent::RemoteChanged);
+            let msg = if e.starts_with("Message illisible") {
+                "Le joueur doit mettre Capture Lite à jour (1.5.2) pour recevoir ton analyse".to_string()
+            } else {
+                format!("Analyse non envoyée : {e}")
+            };
+            me.notify.app(AppEvent::Error(msg));
+            // La demande retirée d'avance revient avec la liste du joueur.
+            if me.status() == Status::Connected {
+                me.refresh();
+            }
+        });
+    }
+
+    /// Le coach juge le devoir d'une de ses analyses : tenu, pas tenu, ou
+    /// pas encore jugé (`None`).
+    pub fn homework_kept(self: &Arc<Self>, uuid: &str, kept: Option<bool>) {
+        let before = {
+            let mut lib = self.library.lock().unwrap();
+            let Some(r) = lib.reviews.iter_mut().find(|r| r.video == uuid) else { return };
+            std::mem::replace(&mut r.homework_kept, kept)
+        };
+        let uuid = uuid.to_string();
+        send_or_queue(self, Request::HomeworkKept { uuid: uuid.clone(), kept }, move |me, e| {
+            if let Some(r) = me.library.lock().unwrap().reviews.iter_mut().find(|r| r.video == uuid) {
+                r.homework_kept = before;
+            }
+            me.notify.send(CoachEvent::RemoteChanged);
+            let msg = if e.starts_with("Message illisible") {
+                "Le joueur doit mettre Capture Lite à jour (1.6.0) pour le suivi des devoirs".to_string()
+            } else {
+                format!("Bilan du devoir non envoyé : {e}")
+            };
+            me.notify.app(AppEvent::Error(msg));
         });
     }
 
@@ -255,10 +335,55 @@ impl Session {
         while let Ok(mut recv) = conn.accept_uni().await {
             let me = self.clone();
             tokio::spawn(async move {
-                let Ok(bytes) = recv.read_to_end(64 * 1024).await else { return };
+                // 1 Mo : liste des notes du joueur sur une vidéo (plafonnée).
+                let Ok(bytes) = recv.read_to_end(1 << 20).await else { return };
                 let Ok(m) = decode::<LiveMsg>(&bytes) else { return };
                 // Les annotations du joueur rejoignent la bibliothèque en cache.
                 match &m {
+                    // 1.6.0 : notes du joueur (jamais celles d'un coach).
+                    LiveMsg::PlayerNotes { video, notes } => {
+                        if !crate::notes::valid_uuid(video) {
+                            return;
+                        }
+                        let fresh: Vec<_> = notes
+                            .iter()
+                            .filter(|n| n.video == *video && n.author_id.is_empty())
+                            .take(super::MAX_PLAYER_NOTES)
+                            .cloned()
+                            .filter_map(|mut n| super::accept_note(&mut n).then_some(n))
+                            .collect();
+                        {
+                            let mut lib = me.library.lock().unwrap();
+                            lib.notes.retain(|n| !(n.video == *video && n.author_id.is_empty()));
+                            lib.notes.extend(fresh);
+                        }
+                        return me.notify.send(CoachEvent::NotesChanged { video: video.clone(), by: None });
+                    }
+                    LiveMsg::Note { n } => {
+                        let mut n = n.clone();
+                        if !n.author_id.is_empty() || !super::accept_note(&mut n) {
+                            return;
+                        }
+                        let video = n.video.clone();
+                        {
+                            let mut lib = me.library.lock().unwrap();
+                            if lib.notes.iter().any(|x| x.id == n.id && !x.author_id.is_empty()) {
+                                return;
+                            }
+                            lib.notes.retain(|x| x.id != n.id);
+                            lib.notes.push(n);
+                        }
+                        return me.notify.send(CoachEvent::NotesChanged { video, by: None });
+                    }
+                    LiveMsg::Unnote { id } => {
+                        let video = {
+                            let mut lib = me.library.lock().unwrap();
+                            let Some(video) = lib.notes.iter().find(|x| x.id == *id && x.author_id.is_empty()).map(|x| x.video.clone()) else { return };
+                            lib.notes.retain(|x| x.id != *id);
+                            video
+                        };
+                        return me.notify.send(CoachEvent::NotesChanged { video, by: None });
+                    }
                     LiveMsg::Annot { a } => {
                         if crate::annotate::validate(a).is_err() {
                             return;
@@ -309,7 +434,8 @@ impl Session {
 
     async fn load_library(self: &Arc<Self>) -> Result<(), String> {
         let conn = self.conn.lock().unwrap().clone().ok_or("Non connecté")?;
-        let lib: Library = decode(&request(&conn, &Request::List, MAX_LIST).await?)?;
+        let mut lib: Library = decode(&request(&conn, &Request::List, MAX_LIST).await?)?;
+        lib.sanitize(); // 1.6.0 coaching : données du joueur vérifiées
         {
             let mut sizes = self.sizes.lock().unwrap();
             sizes.clear();
@@ -651,6 +777,109 @@ mod tests {
         wait("analyse dans la liste", 10, || s2.reviewed("vid-1").then_some(()));
         s2.set_reviewed("vid-1", false);
         wait("analyse décochée", 10, || Db::open(&p.db).unwrap().reviews().is_empty().then_some(()));
+
+        // 1.6.0 : notes du coach, au nom de la connexion.
+        use crate::notes::{Note, NoteKind};
+        let note = |id: &str, kind: NoteKind, author_id: &str| Note {
+            id: id.into(),
+            video: "vid-1".into(),
+            t: 12.0,
+            author: "Faux nom".into(),
+            author_id: author_id.into(),
+            kind,
+            tag: "Vision".into(),
+            text: "Pas de ward".into(),
+            created_ms: 0.0,
+        };
+        let db_note = |id: &str| Db::open(&p.db).unwrap().notes_of("vid-1").into_iter().find(|n| n.id == id);
+        s2.upsert_note(note("n-1", NoteKind::Note, "faux"));
+        let saved = wait("note enregistrée", 15, || db_note("n-1"));
+        assert_eq!((saved.author_id.as_str(), saved.author.as_str(), saved.kind), (coach_id.as_str(), "Coach", NoteKind::Note));
+        let got = wait("événement note", 10, || match rx.try_recv() {
+            Ok(AppEvent::Coach(CoachEvent::NotesChanged { video, by })) => Some((video, by)),
+            _ => None,
+        });
+        assert_eq!(got, ("vid-1".to_string(), Some("Coach".to_string())));
+        // Modification : même note, nouveau texte.
+        s2.upsert_note(Note { text: "Ward au bush".into(), ..note("n-1", NoteKind::Note, "") });
+        wait("note modifiée", 15, || db_note("n-1").filter(|n| n.text == "Ward au bush"));
+        // Question (réservée au joueur) : refusée, retirée de l'affichage du coach.
+        s2.upsert_note(note("n-ask", NoteKind::Ask, ""));
+        wait("question refusée", 15, || (!s2.notes("vid-1").iter().any(|n| n.id == "n-ask")).then_some(()));
+        assert!(db_note("n-ask").is_none());
+        // Note du joueur : le coach ne peut pas la remplacer.
+        Db::open(&p.db).unwrap().upsert_note(&Note { text: "Ma mort".into(), kind: NoteKind::Death, ..note("p-n1", NoteKind::Death, "") }).unwrap();
+        s2.upsert_note(Note { text: "Écrasée".into(), ..note("p-n1", NoteKind::Note, "") });
+        wait("remplacement refusé", 15, || (!s2.notes("vid-1").iter().any(|n| n.id == "p-n1")).then_some(()));
+        assert_eq!(db_note("p-n1").unwrap().text, "Ma mort");
+        // Plafond : 300 notes par coach et par vidéo.
+        {
+            let db = Db::open(&p.db).unwrap();
+            for i in 0..299 {
+                let mut n = note(&format!("cap-{i}"), NoteKind::Note, &coach_id);
+                n.author = "Coach".into();
+                db.upsert_note(&n).unwrap();
+            }
+        }
+        s2.upsert_note(note("n-cap", NoteKind::Note, ""));
+        wait("plafond", 15, || (!s2.notes("vid-1").iter().any(|n| n.id == "n-cap")).then_some(()));
+        assert!(db_note("n-cap").is_none());
+        Db::open(&p.db).unwrap().conn.execute("DELETE FROM note WHERE id LIKE 'cap-%'", []).unwrap();
+
+        // Notes et dessins d'un autre coach : jamais montrés à ce coach.
+        Db::open(&p.db).unwrap().upsert_note(&note("autre-1", NoteKind::Note, "autre-coach")).unwrap();
+        Db::open(&p.db).unwrap().add_annotation(&crate::annotate::Annotation { author_id: "autre-coach".into(), ..ann("autre-a1", "vid-1") }).unwrap();
+        Db::open(&p.db).unwrap().add_annotation(&crate::annotate::Annotation { author_id: String::new(), ..ann("joueur-a1", "vid-1") }).unwrap();
+        s2.library.lock().unwrap().notes.clear();
+        s2.refresh();
+        let seen = wait("notes dans la liste", 10, || Some(s2.notes("vid-1")).filter(|v| v.len() >= 2));
+        let ids: Vec<&str> = seen.iter().map(|n| n.id.as_str()).collect();
+        assert!(ids.contains(&"n-1") && ids.contains(&"p-n1") && !ids.contains(&"autre-1"), "{ids:?}");
+        let anns: Vec<String> = s2.annotations("vid-1").into_iter().map(|a| a.id).collect();
+        assert!(anns.contains(&"joueur-a1".to_string()) && !anns.contains(&"autre-a1".to_string()), "{anns:?}");
+
+        // Notes du joueur poussées au coach connecté.
+        Db::open(&p.db).unwrap().upsert_note(&note("p-n2", NoteKind::Death, "")).unwrap();
+        super::super::host::notes_changed("vid-1");
+        wait("note du joueur chez le coach", 10, || s2.notes("vid-1").iter().any(|n| n.id == "p-n2").then_some(()));
+        Db::open(&p.db).unwrap().delete_note_by("p-n2", "");
+        super::super::host::notes_changed("vid-1");
+        wait("note du joueur retirée", 10, || (!s2.notes("vid-1").iter().any(|n| n.id == "p-n2")).then_some(()));
+        assert!(s2.notes("vid-1").iter().any(|n| n.id == "n-1"), "les notes du coach restent");
+        // Retrait par le coach.
+        s2.remove_note("n-1");
+        wait("note retirée", 10, || db_note("n-1").is_none().then_some(()));
+
+        // Demande de review du joueur, vue par le coach, close par l'analyse.
+        Db::open(&p.db).unwrap().set_review_request("vid-1", "Comment mieux farmer ?").unwrap();
+        Db::open(&p.db).unwrap().upsert_note(&Note { text: "Qu'aurais-je dû faire ?".into(), ..note("ask-1", NoteKind::Ask, "") }).unwrap();
+        super::super::host::library_changed();
+        wait("demande chez le coach", 10, || s2.has_request("vid-1").then_some(()));
+        assert!(s2.notes("vid-1").iter().any(|n| n.id == "ask-1" && n.kind == NoteKind::Ask));
+        s2.upsert_note(note("key-1", NoteKind::Key, ""));
+        s2.finish_review("vid-1", true, "Ward avant 3:00".into());
+        let r = wait("analyse avec devoir", 15, || Db::open(&p.db).unwrap().reviews().into_iter().find(|r| r.homework == "Ward avant 3:00"));
+        assert_eq!((r.coach_id.as_str(), r.homework_read, r.homework_kept), (coach_id.as_str(), false, None));
+        wait("demande close", 10, || Db::open(&p.db).unwrap().review_requests().is_empty().then_some(()));
+        wait("point clé", 10, || db_note("key-1").filter(|n| n.kind == NoteKind::Key));
+        s2.library.lock().unwrap().reviews.clear();
+        s2.refresh();
+        wait("liste rechargée", 10, || s2.reviewed("vid-1").then_some(()));
+        assert!(!s2.has_request("vid-1"));
+        assert_eq!(s2.reviews()[0].homework, "Ward avant 3:00");
+        // Le joueur lit le devoir, le coach le voit ; puis le juge tenu ou non.
+        Db::open(&p.db).unwrap().set_homework_read("vid-1", &coach_id, true).unwrap();
+        s2.refresh();
+        wait("devoir lu", 10, || s2.reviews().first().is_some_and(|r| r.homework_read).then_some(()));
+        s2.homework_kept("vid-1", Some(false));
+        wait("devoir jugé", 15, || Db::open(&p.db).unwrap().reviews().into_iter().find(|r| r.homework_kept == Some(false)));
+        // Devoir d'une analyse inconnue : refusé, remis comme avant chez le coach.
+        s2.library.lock().unwrap().reviews.push(crate::db::Review { video: "inconnue".into(), ..r.clone() });
+        s2.homework_kept("inconnue", Some(true));
+        wait("jugement refusé", 15, || s2.reviews().iter().any(|r| r.video == "inconnue" && r.homework_kept.is_none()).then_some(()));
+        s2.set_reviewed("vid-1", false);
+        wait("analyse annulée", 10, || Db::open(&p.db).unwrap().reviews().is_empty().then_some(()));
+        s2.refresh();
 
         // Regarder ensemble : proposition, acceptation, messages dans les deux sens.
         let player_id = super::super::id_string(&player);

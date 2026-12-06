@@ -6,6 +6,7 @@
 
 use super::{decode, encode, err_frame, id_string, ok_frame, CoachEvent, HelloReply, Library, LiveMsg, Notify, Request, BLOCK, DECISION_TIMEOUT, MAX_REQUEST};
 use crate::db::{Db, GameEvent, VideoRow};
+use crate::notes::{self, Note, NoteKind};
 use crate::paths;
 use iroh::endpoint::Connection;
 use iroh::Endpoint;
@@ -268,8 +269,11 @@ async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
             if !peer.new_shapes.load(Ordering::Relaxed) {
                 lib.annotations.retain(|a| a.shape.is_v1());
             }
-            // Chaque coach ne voit que ses propres analyses.
+            // Chaque coach ne voit que ses propres analyses, notes et dessins
+            // (et ceux du joueur), jamais ceux des autres coachs.
             lib.reviews.retain(|r| r.coach_id == peer.id);
+            lib.notes.retain(|n| n.author_id.is_empty() || n.author_id == peer.id);
+            lib.annotations.retain(|a| a.author_id.is_empty() || a.author_id == peer.id);
             ok_frame(&encode(&lib))
         }
         Request::Thumb { uuid } => match file_of(peer, &uuid) {
@@ -298,7 +302,7 @@ async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
                 return err_frame(e);
             }
             // L'auteur est celui de la connexion, jamais celui annoncé.
-            let name = host().sessions.lock().unwrap().get(&peer.id).map(|(_, n, _)| n.clone()).unwrap_or_else(|| "Coach".into());
+            let name = session_name(peer);
             a.author_id = peer.id.clone();
             a.author = name.clone();
             a.created_ms = crate::db::now_ms();
@@ -322,13 +326,24 @@ async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
             ok_frame(b"")
         }
         Request::Live { m } => live(peer, m).await,
-        Request::Review { uuid, done, .. } => {
+        Request::Review { uuid, done, homework } => {
             if file_of(peer, &uuid).is_none() {
                 return err_frame("Vidéo inconnue");
             }
-            let name = host().sessions.lock().unwrap().get(&peer.id).map(|(_, n, _)| n.clone()).unwrap_or_else(|| "Coach".into());
+            let name = session_name(peer);
+            let homework = notes::clean(&homework, notes::MAX_QUESTION);
             let (id, video, n2) = (peer.id.clone(), uuid.clone(), name.clone());
-            let saved = tokio::task::spawn_blocking(move || Db::open(&paths::get().db).and_then(|db| db.set_review(&video, &id, &n2, done))).await;
+            let saved = tokio::task::spawn_blocking(move || {
+                let db = Db::open(&paths::get().db)?;
+                db.set_review(&video, &id, &n2, done)?;
+                if done {
+                    // 1.6.0 : devoir, et la demande de review du joueur est close.
+                    db.set_homework(&video, &id, &homework)?;
+                    db.close_review_request(&video)?;
+                }
+                Ok::<_, rusqlite::Error>(())
+            })
+            .await;
             match saved {
                 Ok(Ok(())) => {
                     notify(CoachEvent::ReviewChanged { video: uuid, by: name, done });
@@ -337,9 +352,140 @@ async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
                 _ => err_frame("Enregistrement impossible chez le joueur"),
             }
         }
-        // 1.6.0 : notes et devoirs (agent « Coaching »).
-        Request::Note { .. } | Request::Unnote { .. } | Request::HomeworkKept { .. } => err_frame("Pas encore pris en charge"),
+        Request::Note { n } => note(peer, n).await,
+        Request::Unnote { id } => {
+            let author = peer.id.clone();
+            let video = tokio::task::spawn_blocking(move || Db::open(&paths::get().db).ok().and_then(|db| db.delete_note_by(&id, &author)))
+                .await
+                .ok()
+                .flatten();
+            if let Some(video) = video {
+                notify(CoachEvent::NotesChanged { video, by: None });
+            }
+            ok_frame(b"")
+        }
+        Request::HomeworkKept { uuid, kept } => {
+            let id = peer.id.clone();
+            let video = uuid.clone();
+            let saved = tokio::task::spawn_blocking(move || {
+                let db = Db::open(&paths::get().db).map_err(|_| "Enregistrement impossible chez le joueur")?;
+                // Seulement le devoir d'une analyse de ce coach.
+                if !db.reviews().iter().any(|r| r.video == video && r.coach_id == id) {
+                    return Err("Analyse inconnue");
+                }
+                db.set_homework_kept(&video, &id, kept).map_err(|_| "Enregistrement impossible chez le joueur")
+            })
+            .await;
+            match saved {
+                Ok(Ok(())) => {
+                    notify(CoachEvent::HomeworkJudged { video: uuid });
+                    ok_frame(b"")
+                }
+                Ok(Err(e)) => err_frame(e),
+                Err(_) => err_frame("Enregistrement impossible chez le joueur"),
+            }
+        }
     }
+}
+
+/// Nom de session du coach (celui accepté par le joueur).
+fn session_name(peer: &Peer) -> String {
+    host().sessions.lock().unwrap().get(&peer.id).map(|(_, n, _)| n.clone()).unwrap_or_else(|| "Coach".into())
+}
+
+/// Note d'un coach (1.6.0) : vérifiée, signée du nom de la connexion,
+/// limitée aux notes libres et points clés, plafonnée par vidéo.
+async fn note(peer: &Arc<Peer>, mut n: Note) -> Vec<u8> {
+    if let Err(e) = notes::validate(&n) {
+        return err_frame(e);
+    }
+    if !matches!(n.kind, NoteKind::Note | NoteKind::Key) {
+        return err_frame("Type de note non autorisé");
+    }
+    if file_of(peer, &n.video).is_none() {
+        return err_frame("Vidéo inconnue");
+    }
+    let name = session_name(peer);
+    n.author_id = peer.id.clone();
+    n.author = name.clone();
+    n.created_ms = crate::db::now_ms();
+    let video = n.video.clone();
+    let saved = tokio::task::spawn_blocking(move || {
+        let db = Db::open(&paths::get().db).map_err(|_| "Note non enregistrée")?;
+        match db.note_owner(&n.id) {
+            Some((author, v)) if author != n.author_id || v != n.video => return Err("Note inconnue"),
+            Some(_) => {}
+            None if db.note_count(&n.video, &n.author_id) >= MAX_COACH_NOTES => return Err("Trop de notes sur cette vidéo (300 au maximum)"),
+            None => {}
+        }
+        db.upsert_note(&n).map_err(|_| "Note non enregistrée")
+    })
+    .await;
+    match saved {
+        Ok(Ok(())) => {
+            notify(CoachEvent::NotesChanged { video, by: Some(name) });
+            ok_frame(b"")
+        }
+        Ok(Err(e)) => err_frame(e),
+        Err(_) => err_frame("Note non enregistrée"),
+    }
+}
+
+/// Notes au plus par coach et par vidéo.
+pub const MAX_COACH_NOTES: usize = 300;
+
+impl Db {
+    /// Auteur et vidéo d'une note existante.
+    fn note_owner(&self, id: &str) -> Option<(String, String)> {
+        use rusqlite::OptionalExtension;
+        self.conn
+            .query_row("SELECT author_id, video_uuid FROM note WHERE id = ?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+            .ok()
+            .flatten()
+    }
+}
+
+/// Le joueur a modifié ses notes sur `video` (ajout, modification, retrait) :
+/// les coachs connectés reçoivent la nouvelle liste de ses notes sur cette
+/// vidéo. À appeler après chaque écriture locale de notes du joueur.
+pub fn notes_changed(video: &str) {
+    let conns: Vec<Connection> = host().sessions.lock().unwrap().values().map(|(_, _, c)| c.clone()).collect();
+    if conns.is_empty() || !notes::valid_uuid(video) {
+        return;
+    }
+    let video = video.to_string();
+    super::runtime().spawn(async move {
+        let v = video.clone();
+        let notes = tokio::task::spawn_blocking(move || {
+            let db = Db::open(&paths::get().db).ok()?;
+            // Vidéo à la corbeille : plus servie, rien à envoyer.
+            db.list().iter().find(|x| x.uuid == v && !x.recycled())?;
+            Some(player_notes(db.notes_of(&v)))
+        })
+        .await
+        .ok()
+        .flatten();
+        let Some(notes) = notes else { return };
+        let msg = encode(&LiveMsg::PlayerNotes { video, notes });
+        for conn in conns {
+            let msg = msg.clone();
+            tokio::spawn(async move {
+                // Un coach en 1.5 ignore ce message.
+                let send = async {
+                    let mut s = conn.open_uni().await.ok()?;
+                    s.write_all(&msg).await.ok()?;
+                    s.finish().ok()
+                };
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(10), send).await;
+            });
+        }
+    });
+}
+
+/// Notes du joueur (pas celles des coachs), plafonnées.
+fn player_notes(all: Vec<Note>) -> Vec<Note> {
+    all.into_iter().filter(|n| n.author_id.is_empty()).take(super::MAX_PLAYER_NOTES).collect()
 }
 
 /// Visionnage ensemble, côté joueur.
@@ -469,7 +615,9 @@ pub fn library() -> Library {
     let served: std::collections::HashSet<&str> = videos.iter().map(|v| v.uuid.as_str()).collect();
     let annotations = db.all_annotations().into_iter().filter(|a| served.contains(a.video.as_str())).collect();
     let reviews = db.reviews().into_iter().filter(|r| served.contains(r.video.as_str())).collect();
-    Library { videos, events, annotations, reviews, notes: vec![], requests: vec![] }
+    let notes = db.all_notes().into_iter().filter(|n| served.contains(n.video.as_str())).collect();
+    let requests = db.review_requests().into_iter().filter(|r| served.contains(r.video.as_str())).collect();
+    Library { videos, events, annotations, reviews, notes, requests }
 }
 
 /// Chemin d'une vidéo servie (uuid connu, hors corbeille), mis en cache par connexion.
@@ -554,6 +702,26 @@ mod tests {
         assert_eq!(read_at(&f, 254, 10).unwrap(), vec![254, 255]);
         assert!(read_at(&f, 300, 10).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_player_notes_are_pushed() {
+        let n = |id: &str, author_id: &str| Note {
+            id: id.into(),
+            video: "v".into(),
+            t: 1.0,
+            author: String::new(),
+            author_id: author_id.into(),
+            kind: NoteKind::Death,
+            tag: "Vision".into(),
+            text: String::new(),
+            created_ms: 0.0,
+        };
+        let mut all = vec![n("p", ""), n("c", "coach")];
+        all.extend((0..400).map(|i| n(&format!("x{i}"), "")));
+        let out = player_notes(all);
+        assert_eq!(out.len(), super::super::MAX_PLAYER_NOTES);
+        assert!(out.iter().all(|x| x.author_id.is_empty()) && out[0].id == "p");
     }
 
     #[test]
