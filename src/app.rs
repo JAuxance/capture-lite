@@ -1923,7 +1923,8 @@ impl App {
                 });
 
                 theme::group(ui, "Raccourcis", None, width, |g| {
-                    let rows: [(&str, usize); 1] = [("Démarrer / arrêter l'enregistrement", 1)];
+                    // 1.6.0 capture : raccourci du clip instantané (F8), même saisie que F9.
+                    let rows: [(&str, usize); 2] = [("Démarrer / arrêter l'enregistrement", 1), ("Clip instantané", 0)];
                     for (label, i) in rows {
                         let value = match i {
                             0 => d.hotkey_save_replay.clone(),
@@ -2140,6 +2141,7 @@ impl App {
         if old.hotkey_save_replay != new.hotkey_save_replay
             || old.hotkey_toggle_record != new.hotkey_toggle_record
             || old.hotkey_toggle_buffer != new.hotkey_toggle_buffer
+            || old.instant_clip != new.instant_clip // 1.6.0 capture : F8 libéré si désactivé
         {
             if let Some(hk) = self.hotkeys.as_mut() {
                 for e in hk.apply(&new) {

@@ -40,6 +40,8 @@ pub type Shared = Arc<Mutex<Recorder>>;
 #[derive(Clone, Copy, Debug)]
 pub enum Action {
     ToggleRecord,
+    /// Clip instantané : sauvegarde les dernières secondes d'un enregistrement en cours.
+    SaveReplay,
 }
 
 #[derive(Debug)]
@@ -314,10 +316,16 @@ pub struct VideoParams {
     pub gpu: bool,
 }
 
+/// Débit HEVC à qualité comparable au H.264 du préréglage.
+pub const HEVC_RATIO: f64 = 0.65;
+
 /// En capture GPU la vidéo garde la hauteur de l'écran : le débit du preset
 /// est augmenté pour une qualité comparable (∝ hauteur^1,25, plafonné).
+/// En HEVC (réglage `codec`), le débit est réduit de `HEVC_RATIO`.
 pub fn video_params(s: &Settings, enc: &str, screen: Option<(u32, u32)>) -> VideoParams {
+    let enc = &ffmpeg::with_codec(enc, &s.codec);
     let (h, fps, kbps) = s.preset.params(s);
+    let kbps = if ffmpeg::is_hevc(enc) { ((kbps as f64 * HEVC_RATIO / 100.0).round() * 100.0) as u32 } else { kbps };
     match screen {
         Some((_, native)) if ffmpeg::gpu_direct(s.capture == CaptureMethod::Dda, enc) => {
             let ratio = (native as f64 / h as f64).max(1.0).powf(1.25);
@@ -446,7 +454,10 @@ fn start_capture(sh: &Shared, resume: bool) -> Result<(), String> {
     };
     let ff = ff.ok_or("FFmpeg introuvable. Indique son chemin dans Réglages › Avancé.")?;
     // Détection potentiellement lente : hors verrou.
-    let enc = ffmpeg::resolve_encoder(&ff, &settings.encoder);
+    let (enc, fell_back) = ffmpeg::resolve_encoder_for(&ff, &settings.encoder, &settings.codec);
+    if fell_back && !resume {
+        log_line(sh, &format!("aucun encodeur HEVC utilisable pour « {} » : enregistrement en H.264 ({enc})", settings.encoder));
+    }
     let screen = if ffmpeg::gpu_direct(settings.capture == CaptureMethod::Dda, &enc) {
         ffmpeg::screen_size(&ff, settings.monitor)
     } else {
@@ -633,10 +644,40 @@ pub fn dispatch(sh: &Shared, a: Action) {
             };
             if active { end_recording(sh) } else { begin_recording(sh, game, false) }
         }
+        Action::SaveReplay => save_instant_clip(sh),
     };
     if let Err(e) = res {
         sh.lock().unwrap().send(AppEvent::Error(e));
     }
+}
+
+/// Nombre de segments pour couvrir `secs` secondes : le dernier, en cours
+/// d'écriture, n'est que partiel, d'où un segment de plus.
+pub fn clip_segment_count(secs: u32) -> usize {
+    (secs.max(1) as u64).div_ceil(SEG_SECS) as usize + 1
+}
+
+/// Clip instantané : les `replay_secs` dernières secondes de l'enregistrement en
+/// cours deviennent un « replay » (même rubrique que les anciens replays, et ce
+/// n'est pas un extrait d'une vidéo existante : l'enregistrement n'est pas fini).
+/// L'enregistrement continue.
+fn save_instant_clip(sh: &Shared) -> Result<(), String> {
+    let r = sh.lock().unwrap();
+    if !r.settings.instant_clip {
+        return Ok(());
+    }
+    let Some(sess) = &r.recording else {
+        r.send(AppEvent::Info("Rien à sauvegarder : aucun enregistrement en cours".into()));
+        return Ok(());
+    };
+    let secs = r.settings.replay_secs.clamp(5, 600);
+    let all = segments_since(sess.start_idx);
+    let segs = all[all.len().saturating_sub(clip_segment_count(secs))..].to_vec();
+    let game = sess.game.clone();
+    // Le segment en cours d'écriture est lié tel quel : la fin du clip est au plus près de l'appui.
+    r.start_job(segs, "replay", util::now_ms(), game, false)?;
+    r.send(AppEvent::Info(format!("Clip des {secs} dernières secondes en cours d'enregistrement")));
+    Ok(())
 }
 
 pub fn dispatch_async(sh: &Shared, a: Action) {
@@ -796,6 +837,8 @@ fn recover_capture(sh: &Shared, why: &str) {
 
 /// Suppression automatique périodique (hors sauvegardes).
 pub fn periodic_cleanup(sh: &Shared) {
+    // 1.6.0 capture : allègement des vieilles parties (thread à part, une à la fois).
+    crate::slim::spawn(sh);
     let Some(job) = sh.lock().unwrap().job_ctx() else { return };
     if let Ok(db) = Db::open(&paths::get().db) {
         let n = db.auto_delete(&job.settings);
@@ -810,5 +853,26 @@ pub fn periodic_cleanup(sh: &Shared) {
 pub fn shutdown(sh: &Shared) {
     if let Some(h) = stop_buffer(sh) {
         let _ = h.join();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instant_clip_segments() {
+        assert_eq!(clip_segment_count(30), 16);
+        assert_eq!(clip_segment_count(31), 17);
+        assert_eq!(clip_segment_count(0), 2);
+    }
+
+    #[test]
+    fn hevc_bitrate() {
+        let s = Settings { codec: "hevc".into(), ..Default::default() };
+        let v = video_params(&s, "hevc_amf", None);
+        assert_eq!(v.kbps, 5200); // Standard : 8000 × 0,65
+        let h = video_params(&Settings::default(), "h264_amf", None);
+        assert_eq!(h.kbps, 8000);
     }
 }
