@@ -144,6 +144,7 @@ fn input_args(c: &mut std::process::Command, path: &Path) {
     if path.to_string_lossy().starts_with("http://") {
         c.args(["-multiple_requests", "1", "-seekable", "1"]);
     }
+    ffmpeg::remote_input_args(c, path);
 }
 
 impl Player {

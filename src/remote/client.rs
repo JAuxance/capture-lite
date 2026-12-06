@@ -586,7 +586,8 @@ impl Session {
 
     async fn load_library(self: &Arc<Self>) -> Result<(), String> {
         let conn = self.conn.lock().unwrap().clone().ok_or("Non connecté")?;
-        let lib: Library = decode(&request(&conn, &Request::List, MAX_LIST).await?)?;
+        let mut lib: Library = decode(&request(&conn, &Request::List, MAX_LIST).await?)?;
+        lib.sanitize(); // avant tout usage des uuid comme noms de fichiers (H1)
         let uuids: Vec<String> = lib.videos.iter().map(|v| v.uuid.clone()).collect();
         // 1.6.0 offline : gardée sur le disque pour le mode hors ligne.
         super::offline::on_library(&self.id, &lib);

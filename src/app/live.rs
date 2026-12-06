@@ -189,8 +189,8 @@ impl App {
                 if hb && recent < HEARTBEAT_GRACE {
                     return;
                 }
-                if uuid != l.uuid {
-                    return;
+                if uuid != l.uuid || !at.is_finite() || at < 0.0 {
+                    return; // instant illisible : ignoré (L4)
                 }
                 let Some(pl) = self.player.as_mut() else { return };
                 if self.player_video.as_ref().is_none_or(|v| v.uuid != uuid) {

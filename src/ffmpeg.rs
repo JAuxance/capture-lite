@@ -314,10 +314,22 @@ pub struct Probe {
     pub codec: String,
 }
 
+/// Vidéo servie par un joueur (mode Coach) : son contenu n'est pas de
+/// confiance. Seul le démultiplexeur MP4 et le protocole HTTP sont permis, pour
+/// qu'une playlist ou un « concat » forgé ne fasse pas lire un fichier local ou
+/// une autre adresse à FFmpeg (M5).
+pub fn remote_input_args(c: &mut Command, path: &Path) {
+    if path.to_string_lossy().starts_with("http://") {
+        c.args(["-protocol_whitelist", "http,tcp", "-f", "mp4"]);
+    }
+}
+
 /// Lit durée, résolution, fréquence d'images et présence d'audio depuis `ffmpeg -i`.
 pub fn probe(ffmpeg: &Path, file: &Path) -> Option<Probe> {
     let mut c = command(ffmpeg);
-    c.args(["-hide_banner", "-i"]).arg(file);
+    c.arg("-hide_banner");
+    remote_input_args(&mut c, file);
+    c.arg("-i").arg(file);
     let out = c.stdout(Stdio::null()).stderr(Stdio::piped()).output().ok()?;
     let s = String::from_utf8_lossy(&out.stderr);
     let mut p = Probe { fps: 30.0, ..Default::default() };

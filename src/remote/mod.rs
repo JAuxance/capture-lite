@@ -132,6 +132,8 @@ pub struct Library {
 pub const MAX_PLAYER_NOTES: usize = 300;
 /// Plafonds d'une bibliothèque reçue (données hostiles).
 const MAX_LIB_NOTES: usize = 50_000;
+const MAX_LIB_VIDEOS: usize = 50_000;
+const MAX_LIB_EVENTS: usize = 200_000;
 const MAX_LIB_ANNOTATIONS: usize = 50_000;
 const MAX_LIB_REQUESTS: usize = 5_000;
 
@@ -144,6 +146,32 @@ pub(crate) fn accept_note(n: &mut crate::notes::Note) -> bool {
 impl Library {
     /// Côté coach : retire ce qui est invalide et plafonne les listes.
     pub(crate) fn sanitize(&mut self) {
+        use crate::notes::{clean, valid_uuid};
+        // L'uuid sert de nom de fichier dans le cache du coach (miniatures,
+        // vidéos téléchargées) : jamais de « ..\ » ni de chemin (H1).
+        self.videos.retain(|v| valid_uuid(&v.uuid) && v.created_ms.is_finite() && v.duration.is_finite());
+        self.videos.truncate(MAX_LIB_VIDEOS);
+        for v in &mut self.videos {
+            v.path = String::new(); // remplacé par l'adresse du lecteur local
+            v.kind = clean(&v.kind, 16);
+            v.name = v.name.as_deref().map(|n| clean(n, 120));
+            v.game = v.game.as_deref().map(|g| clean(g, 60));
+            v.size = v.size.max(0);
+            v.recycled_ms = v.recycled_ms.filter(|x| x.is_finite());
+            v.start_ms = v.start_ms.filter(|x| x.is_finite());
+        }
+        self.events.retain(|e| e.ts.is_finite());
+        self.events.truncate(MAX_LIB_EVENTS);
+        for e in &mut self.events {
+            e.kind = clean(&e.kind, 24);
+            e.label = clean(&e.label, 80);
+        }
+        self.annotations.retain(|a| valid_uuid(&a.video));
+        self.reviews.retain(|r| valid_uuid(&r.video) && r.done_ms.is_finite());
+        self.reviews.truncate(MAX_LIB_VIDEOS);
+        for r in &mut self.reviews {
+            r.coach_name = clean(&r.coach_name, 40);
+        }
         self.notes.retain_mut(accept_note);
         self.notes.truncate(MAX_LIB_NOTES);
         self.annotations.retain(|a| crate::annotate::validate(a).is_ok());
@@ -426,5 +454,28 @@ mod tests {
         assert_eq!(split_frame(ok_frame(b"abc")).unwrap(), b"abc");
         assert_eq!(split_frame(err_frame("non")).unwrap_err(), "non");
         assert!(split_frame(vec![]).is_err());
+    }
+
+    #[test]
+    fn sanitize_drops_unsafe_video_ids() {
+        let v = |u: &str| crate::db::VideoRow {
+            uuid: u.into(),
+            kind: "recording".into(),
+            created_ms: 0.0,
+            duration: 1.0,
+            path: "C:\\Windows\\x.mp4".into(),
+            size: -5,
+            name: Some("a\u{202e}b".into()),
+            game: None,
+            favorite: false,
+            recycled_ms: None,
+            start_ms: None,
+        };
+        let mut l = Library { videos: vec![v("ok-1"), v("..\\..\\x"), v("a/b")], ..Default::default() };
+        l.sanitize();
+        assert_eq!(l.videos.len(), 1);
+        assert_eq!(l.videos[0].path, "");
+        assert_eq!(l.videos[0].size, 0);
+        assert_eq!(l.videos[0].name.as_deref(), Some("ab"));
     }
 }

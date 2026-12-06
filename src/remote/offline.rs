@@ -257,6 +257,7 @@ pub fn library(peer: &str) -> Option<Arc<Library>> {
 
 /// Bornes sur une bibliothèque relue du disque (venue du joueur à l'origine).
 fn sanitize(l: &mut Library) {
+    l.sanitize();
     l.videos.retain(|v| valid_uuid(&v.uuid) && v.created_ms.is_finite() && v.duration.is_finite());
     l.videos.truncate(50_000);
     l.events.truncate(500_000);

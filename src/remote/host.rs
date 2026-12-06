@@ -13,7 +13,7 @@ use iroh::Endpoint;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::oneshot;
 
@@ -165,9 +165,29 @@ pub fn disconnect_all() {
     }
 }
 
+/// Bornes contre l'inondation (M2) : connexions ouvertes, requêtes en cours
+/// par connexion, demandes d'accès affichées.
+const MAX_CONNS: usize = 64;
+const MAX_STREAMS: usize = 16;
+const MAX_PENDING: usize = 3;
+
 pub(super) async fn accept_loop(ep: Endpoint) {
+    static CONNS: AtomicUsize = AtomicUsize::new(0);
+    struct Slot;
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            CONNS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
     while let Some(incoming) = ep.accept().await {
+        if CONNS.fetch_add(1, Ordering::Relaxed) >= MAX_CONNS {
+            CONNS.fetch_sub(1, Ordering::Relaxed);
+            drop(incoming); // refusée
+            continue;
+        }
+        let slot = Slot;
         tokio::spawn(async move {
+            let _slot = slot;
             let Ok(conn) = incoming.await else { return };
             if !host().enabled.load(Ordering::Relaxed) {
                 conn.close(1u32.into(), b"disabled");
@@ -201,12 +221,19 @@ async fn serve(conn: Connection) {
         new_shapes: AtomicBool::new(false),
         files: Mutex::new((0, HashMap::new())),
     });
+    let streams = Arc::new(tokio::sync::Semaphore::new(MAX_STREAMS));
     loop {
         tokio::select! {
             s = conn.accept_bi() => {
                 let Ok((mut send, mut recv)) = s else { break };
+                let Ok(permit) = streams.clone().try_acquire_owned() else {
+                    // Trop de requêtes en même temps : flux abandonné, sans attendre.
+                    drop((send, recv));
+                    continue;
+                };
                 let peer = peer.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let reply = match recv.read_to_end(MAX_REQUEST).await {
                         Ok(bytes) => match decode::<Request>(&bytes) {
                             Ok(req) => handle(&peer, req).await,
@@ -263,6 +290,11 @@ async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
             ok_frame(&encode(&hello(peer, clean_name(&name)).await))
         }
         _ if !peer.accepted.load(Ordering::Relaxed) => err_frame("Accès non autorisé"),
+        // Mode Coach coupé entre-temps : plus rien n'est servi (M1).
+        _ if !host().enabled.load(Ordering::Relaxed) => {
+            peer.conn.close(1u32.into(), b"disabled");
+            err_frame("Mode Coach désactivé")
+        }
         Request::List => {
             let mut lib = tokio::task::spawn_blocking(library).await.unwrap_or_default();
             // Une 1.4.0/1.4.1 refuserait toute la liste à cause d'une forme inconnue.
@@ -307,9 +339,18 @@ async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
             a.author = name.clone();
             a.created_ms = crate::db::now_ms();
             let video = a.video.clone();
-            let saved = tokio::task::spawn_blocking(move || Db::open(&paths::get().db).and_then(|db| db.add_annotation(&a)).is_ok()).await;
-            if !matches!(saved, Ok(true)) {
-                return err_frame("Annotation non enregistrée");
+            // Nombre d'annotations borné par coach et par vidéo (M3).
+            let saved = tokio::task::spawn_blocking(move || {
+                let db = Db::open(&paths::get().db).map_err(|_| "Annotation non enregistrée")?;
+                if db.annotation_count(&a.video, &a.author_id) >= MAX_COACH_ANNOTATIONS {
+                    return Err("Trop d'annotations sur cette vidéo (500 au maximum)");
+                }
+                db.add_annotation(&a).map_err(|_| "Annotation non enregistrée")
+            })
+            .await
+            .unwrap_or(Err("Annotation non enregistrée"));
+            if let Err(e) = saved {
+                return err_frame(e);
             }
             notify(CoachEvent::AnnotationsChanged { video, by: Some(name) });
             ok_frame(b"")
@@ -433,8 +474,15 @@ async fn note(peer: &Arc<Peer>, mut n: Note) -> Vec<u8> {
 
 /// Notes au plus par coach et par vidéo.
 pub const MAX_COACH_NOTES: usize = 300;
+pub const MAX_COACH_ANNOTATIONS: usize = 500;
 
 impl Db {
+    fn annotation_count(&self, video: &str, author_id: &str) -> usize {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM annotation WHERE video_uuid = ?1 AND author_id = ?2", [video, author_id], |r| r.get::<_, i64>(0))
+            .unwrap_or(0) as usize
+    }
+
     /// Auteur et vidéo d'une note existante.
     fn note_owner(&self, id: &str) -> Option<(String, String)> {
         use rusqlite::OptionalExtension;
@@ -532,8 +580,9 @@ async fn live(peer: &Arc<Peer>, m: LiveMsg) -> Vec<u8> {
 }
 
 fn clean_name(s: &str) -> String {
-    let n: String = s.chars().filter(|c| !c.is_control()).take(40).collect();
-    if n.trim().is_empty() { "Coach".into() } else { n.trim().to_string() }
+    // Sans caractères de contrôle ni d'inversion du sens d'écriture (L5).
+    let n = notes::clean(&s.replace('\n', " "), 40);
+    if n.is_empty() { "Coach".into() } else { n }
 }
 
 async fn hello(peer: &Arc<Peer>, name: String) -> HelloReply {
@@ -549,7 +598,15 @@ async fn hello(peer: &Arc<Peer>, name: String) -> HelloReply {
         Decision::Once
     } else {
         let (tx, rx) = oneshot::channel();
-        host().pending.lock().unwrap().insert(id.clone(), (peer.n, tx));
+        {
+            // Une identité de coach ne coûte rien : on borne les demandes
+            // affichées en même temps (M2).
+            let mut p = host().pending.lock().unwrap();
+            if p.len() >= MAX_PENDING && !p.contains_key(&id) {
+                return HelloReply::NoAnswer;
+            }
+            p.insert(id.clone(), (peer.n, tx));
+        }
         notify(CoachEvent::Request { id: id.clone(), name: name.clone() });
         match tokio::time::timeout(DECISION_TIMEOUT, rx).await {
             Ok(Ok(d)) => d,
@@ -573,6 +630,9 @@ async fn hello(peer: &Arc<Peer>, name: String) -> HelloReply {
             if d == Decision::Always {
                 let (id, name) = (id.clone(), name.clone());
                 let _ = tokio::task::spawn_blocking(move || Db::open(&paths::get().db).and_then(|db| db.allow_coach(&id, &name))).await;
+            }
+            if !host().enabled.load(Ordering::Relaxed) {
+                return HelloReply::Refused;
             }
             peer.accepted.store(true, Ordering::Relaxed);
             if let Some((_, _, old)) = host().sessions.lock().unwrap().insert(id, (peer.n, name, peer.conn.clone())) {
@@ -635,9 +695,14 @@ fn file_of(peer: &Peer, uuid: &str) -> Option<PathBuf> {
             return Some(p.clone());
         }
     }
-    let db = Db::open(&paths::get().db).ok()?;
-    let v = db.list().into_iter().find(|v| v.uuid == uuid && !v.recycled())?;
-    let p = PathBuf::from(v.path);
+    // Lecture de la base : bloquante, on prévient le runtime (2 fils
+    // seulement) pour qu'il ne gèle pas les autres connexions (L7).
+    let lookup = || {
+        let db = Db::open(&paths::get().db).ok()?;
+        db.list().into_iter().find(|v| v.uuid == uuid && !v.recycled()).map(|v| PathBuf::from(v.path))
+    };
+    let multi = tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    let p = if multi { tokio::task::block_in_place(lookup)? } else { lookup()? };
     let mut f = peer.files.lock().unwrap();
     if f.0 == gen {
         f.1.insert(uuid.to_string(), p.clone());
