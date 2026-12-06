@@ -36,6 +36,8 @@ pub struct Release {
     setup_url: String,
     sha_url: String,
     sig_url: String,
+    /// Empreinte vérifiée au téléchargement, recontrôlée au lancement.
+    sha: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -134,6 +136,7 @@ fn check_against(current: &str) -> Result<Option<Release>, String> {
         setup_url,
         sha_url,
         sig_url,
+        sha: String::new(),
     }))
 }
 
@@ -149,8 +152,9 @@ fn download_dir() -> PathBuf {
     dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("CaptureLite").join("update")
 }
 
-/// Télécharge et vérifie l'installeur. `progress` reçoit 0..1.
-pub fn download(rel: &Release, mut progress: impl FnMut(f32)) -> Result<PathBuf, String> {
+/// Télécharge et vérifie l'installeur. `progress` reçoit 0..1. Renvoie le
+/// chemin et l'empreinte SHA-256 attendue.
+pub fn download(rel: &Release, mut progress: impl FnMut(f32)) -> Result<(PathBuf, String), String> {
     let a = agent(Duration::from_secs(600))?;
     let expected = a
         .get(&rel.sha_url)
@@ -203,12 +207,24 @@ pub fn download(rel: &Release, mut progress: impl FnMut(f32)) -> Result<PathBuf,
         return Err("L'installeur téléchargé est corrompu (empreinte SHA-256 différente)".into());
     }
     std::fs::rename(&part, &out).map_err(|e| e.to_string())?;
-    Ok(out)
+    Ok((out, expected))
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut f, &mut hasher).map_err(|e| e.to_string())?;
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Lance l'installeur en mode mise à jour (il ferme l'app restante, installe
 /// sans fenêtre puis relance Capture Lite).
-pub fn launch_installer(setup: &Path) -> Result<(), String> {
+/// L'installeur est recontrôlé juste avant : il a pu être remplacé sur le
+/// disque depuis son téléchargement (des heures plus tôt).
+pub fn launch_installer(rel: &Release, setup: &Path) -> Result<(), String> {
+    if rel.sha.is_empty() || sha256_file(setup).ok().as_deref() != Some(rel.sha.as_str()) {
+        return Err("L'installeur a été modifié depuis son téléchargement : installation refusée".into());
+    }
     let mut cmd = std::process::Command::new(setup);
     cmd.arg("--update");
     crate::ffmpeg::no_window(&mut cmd);
@@ -270,7 +286,7 @@ fn download_blocking(h: &Handle, ctx: &egui::Context) {
         }
     });
     match res {
-        Ok(path) => set(h, State::Ready(rel, path), ctx),
+        Ok((path, sha)) => set(h, State::Ready(Release { sha, ..rel }, path), ctx),
         Err(e) => set(h, State::Failed(e), ctx),
     }
 }
@@ -365,7 +381,8 @@ mod tests {
     #[ignore]
     fn finds_and_downloads_latest_release() {
         let rel = check_against("0.0.0").expect("GitHub").expect("une release publiée");
-        let path = download(&rel, |_| {}).expect("téléchargement vérifié");
+        let (path, sha) = download(&rel, |_| {}).expect("téléchargement vérifié");
+        assert_eq!(sha256_file(&path).unwrap(), sha);
         assert!(std::fs::metadata(&path).unwrap().len() > 1_000_000);
         let _ = std::fs::remove_file(path);
     }

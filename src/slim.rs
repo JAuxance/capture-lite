@@ -22,6 +22,8 @@ const RATIO: f64 = 0.40;
 const MAX_DRIFT: f64 = 1.0;
 /// Ne pas descendre sous ce débit (les vidéos déjà légères sont ignorées).
 const MIN_KBPS: u32 = 1200;
+/// Plafond du débit visé (durée minuscule ou taille aberrante).
+const MAX_KBPS: u32 = 200_000;
 /// AV1 si un encodeur matériel existe : le FFmpeg fourni le décode (libaom),
 /// environ 3 × plus vite que le temps réel en 1080p60 sur un 12 threads, mais
 /// deux fois plus lentement que HEVC. HEVC par défaut : lecture plus légère
@@ -99,6 +101,20 @@ impl Db {
             .unwrap_or_default()
     }
 
+    /// État actuel d'une vidéo : (favorite, recyclée, chemin), None si supprimée.
+    fn slim_state(&self, uuid: &str) -> Option<(bool, bool, String)> {
+        self.conn
+            .query_row(
+                "SELECT v.file_path, f.video_uuid IS NOT NULL, r.video_uuid IS NOT NULL FROM video v
+                 LEFT JOIN video_favorited_at f ON f.video_uuid = v.uuid
+                 LEFT JOIN video_recycled_at r ON r.video_uuid = v.uuid
+                 WHERE v.uuid = ?1",
+                params![uuid],
+                |r| Ok((r.get(1)?, r.get(2)?, r.get(0)?)),
+            )
+            .ok()
+    }
+
     fn slim_totals(&self) -> (u32, i64) {
         self.conn
             .query_row("SELECT COUNT(*), COALESCE(SUM(before - after), 0) FROM slim_job WHERE state = 'done'", [], |r| {
@@ -122,7 +138,33 @@ pub fn source_kbps(size: i64, duration: f64, has_audio: bool) -> u32 {
 /// Débit visé, ou None si la vidéo est déjà assez légère.
 pub fn target_kbps(source_kbps: u32) -> Option<u32> {
     let t = ((source_kbps as f64 * RATIO / 100.0).round() * 100.0) as u32;
-    (t >= MIN_KBPS).then_some(t)
+    (t >= MIN_KBPS).then_some(t.min(MAX_KBPS))
+}
+
+/// Déjà en HEVC ou AV1 : rien à gagner.
+pub fn already_compact(codec: &str) -> bool {
+    matches!(codec, "hevc" | "av1")
+}
+
+/// Codec que doit contenir la sortie de `enc`.
+fn expected_codec(enc: &str) -> &'static str {
+    if ffmpeg::is_hevc(enc) { "hevc" } else { "av1" }
+}
+
+/// La vidéo est-elle toujours à alléger (ni supprimée, ni favorite, ni
+/// recyclée, ni déplacée depuis le début de la passe) ?
+fn still_wanted(state: Option<&(bool, bool, String)>, path: &str) -> bool {
+    state.is_some_and(|(fav, rec, p)| !fav && !rec && p == path)
+}
+
+/// Acceptation de la version allégée : codec attendu, durées du conteneur et
+/// du flux vidéo identiques (écart < 1 s), fichier plus petit.
+fn acceptable(codec_ok: bool, container: f64, video: Option<f64>, duration: f64, new_size: i64, size: i64) -> bool {
+    codec_ok
+        && (container - duration).abs() < MAX_DRIFT
+        && video.is_some_and(|d| (d - duration).abs() < MAX_DRIFT)
+        && new_size > 0
+        && new_size < size
 }
 
 /// Encodeur d'allègement : HEVC matériel (AV1 matériel d'abord si `PREFER_AV1`), sinon x265.
@@ -244,12 +286,19 @@ fn log(msg: &str) {
 /// Ok(true) : vidéo allégée ; Ok(false) : ignorée (déjà légère, fichier occupé).
 fn slim_one(sh: &Shared, db: &Db, ff: &Path, enc: &str, v: &VideoRow) -> Result<bool, String> {
     let src = PathBuf::from(&v.path);
-    if !src.is_file() {
+    // Ligne relue : la liste date du début de la passe.
+    if !src.is_file() || !still_wanted(db.slim_state(&v.uuid).as_ref(), &v.path) {
+        return Ok(false);
+    }
+    // Ouverte ailleurs (lecteur, coach) : l'échange serait refusé, on
+    // n'encode pas pour rien. Nouvel essai à la passe suivante.
+    if !exclusive(&src) {
         return Ok(false);
     }
     let info = ffmpeg::probe(ff, &src).ok_or("vidéo illisible")?;
     let size = std::fs::metadata(&src).map(|m| m.len() as i64).unwrap_or(v.size);
-    let Some(kbps) = target_kbps(source_kbps(size, info.duration, info.has_audio)) else {
+    let kbps = if already_compact(&info.codec) { None } else { target_kbps(source_kbps(size, info.duration, info.has_audio)) };
+    let Some(kbps) = kbps else {
         db.slim_mark(&v.uuid, "skip", "", "", size, size).map_err(|e| e.to_string())?;
         return Ok(false);
     };
@@ -258,7 +307,7 @@ fn slim_one(sh: &Shared, db: &Db, ff: &Path, enc: &str, v: &VideoRow) -> Result<
     db.slim_mark(&v.uuid, "encoding", &tmp_s, &v.path, size, 0).map_err(|e| e.to_string())?;
     set_status(|s| s.current = Some((v.display_name(), 0)));
 
-    let fps = if info.fps > 0.0 { info.fps.round() as u32 } else { 30 };
+    let fps = if info.fps > 0.0 { (info.fps.round() as u32).clamp(1, 240) } else { 30 };
     let cmd = slim_cmd(ff, &src, &tmp, enc, kbps, fps);
     let progress = AtomicU32::new(0);
     let name = v.display_name();
@@ -278,7 +327,7 @@ fn slim_one(sh: &Shared, db: &Db, ff: &Path, enc: &str, v: &VideoRow) -> Result<
 fn slim_cmd(ff: &Path, src: &Path, tmp: &Path, enc: &str, kbps: u32, fps: u32) -> std::process::Command {
     let mut cmd = ffmpeg::command(ff);
     ffmpeg::low_priority(&mut cmd);
-    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-i"])
+    cmd.args(["-y", "-hide_banner", "-loglevel", "error", "-xerror", "-nostats", "-progress", "pipe:1", "-i"])
         .arg(src)
         .args(["-map", "0:v:0", "-map", "0:a?", "-vf"])
         .arg(format!("scale=-2:'min(1080,ih)':flags=bicubic,format={}", ffmpeg::pix_fmt(enc)))
@@ -287,11 +336,11 @@ fn slim_cmd(ff: &Path, src: &Path, tmp: &Path, enc: &str, kbps: u32, fps: u32) -
         .arg("-b:v")
         .arg(format!("{kbps}k"))
         .arg("-maxrate")
-        .arg(format!("{}k", kbps * 3 / 2))
+        .arg(format!("{}k", kbps.saturating_mul(3) / 2))
         .arg("-bufsize")
-        .arg(format!("{}k", kbps * 2))
+        .arg(format!("{}k", kbps.saturating_mul(2)))
         .arg("-g")
-        .arg((fps * 2).to_string())
+        .arg(fps.saturating_mul(2).to_string())
         .args(["-c:a", "copy", "-sn", "-dn"]);
     if ffmpeg::is_hevc(enc) {
         cmd.args(ffmpeg::HVC1);
@@ -300,26 +349,57 @@ fn slim_cmd(ff: &Path, src: &Path, tmp: &Path, enc: &str, kbps: u32, fps: u32) -
     cmd
 }
 
-/// Durée identique (écart < 1 s) et fichier plus petit.
-fn verified(ff: &Path, tmp: &Path, duration: f64, size: i64) -> Result<i64, String> {
+/// Durée du flux vidéo seul, d'après son dernier paquet (copie sans
+/// décodage). Le son, copié, a toujours la durée complète : la durée du
+/// conteneur ne suffit pas.
+fn video_duration(ff: &Path, file: &Path) -> Option<f64> {
+    let mut c = ffmpeg::command(ff);
+    c.args(["-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1", "-i"])
+        .arg(file)
+        .args(["-map", "0:v:0", "-c", "copy", "-f", "null", "-"])
+        .stderr(std::process::Stdio::null());
+    let out = c.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).lines().rev().find_map(ffmpeg::parse_progress_line)
+}
+
+/// Codec attendu, durées identiques (écart < 1 s) et fichier plus petit.
+fn verified(ff: &Path, tmp: &Path, duration: f64, size: i64, enc: &str) -> Result<i64, String> {
     let new = ffmpeg::probe(ff, tmp);
     let new_size = std::fs::metadata(tmp).map(|m| m.len() as i64).unwrap_or(0);
-    let ok = new.as_ref().is_some_and(|n| (n.duration - duration).abs() < MAX_DRIFT) && new_size > 0 && new_size < size;
-    if ok {
+    let codec_ok = new.as_ref().is_some_and(|n| n.width > 0 && n.codec == expected_codec(enc));
+    let video = video_duration(ff, tmp);
+    if acceptable(codec_ok, new.as_ref().map(|n| n.duration).unwrap_or(0.0), video, duration, new_size, size) {
         Ok(new_size)
     } else {
         Err(format!(
-            "vérification échouée (durée {:.2} s au lieu de {:.2} s, {new_size} octets)",
-            new.map(|n| n.duration).unwrap_or(0.0),
+            "vérification échouée (codec {}, durée {:.2} s, vidéo {:.2} s au lieu de {:.2} s, {new_size} octets)",
+            new.as_ref().map(|n| n.codec.as_str()).unwrap_or("?"),
+            new.as_ref().map(|n| n.duration).unwrap_or(0.0),
+            video.unwrap_or(0.0),
             duration
         ))
     }
 }
 
+/// Personne d'autre n'a le fichier ouvert (ouverture sans partage).
+#[cfg(windows)]
+fn exclusive(p: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new().read(true).share_mode(0).open(p).is_ok()
+}
+
+#[cfg(not(windows))]
+fn exclusive(_: &Path) -> bool {
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_and_swap(db: &Db, ff: &Path, v: &VideoRow, src: &Path, tmp: &Path, duration: f64, size: i64, enc: &str) -> Result<bool, String> {
     let tmp_s = tmp.to_string_lossy().into_owned();
-    let new_size = match verified(ff, tmp, duration, size) {
+    let new_size = match verified(ff, tmp, duration, size, enc) {
         Ok(n) => n,
         Err(e) => {
             let _ = std::fs::remove_file(tmp);
@@ -327,6 +407,19 @@ fn verify_and_swap(db: &Db, ff: &Path, v: &VideoRow, src: &Path, tmp: &Path, dur
             return Err(e);
         }
     };
+    // Relue juste avant l'échange : favorite, recyclée, supprimée ou déplacée
+    // pendant l'encodage → on garde l'original.
+    let state = db.slim_state(&v.uuid);
+    if !still_wanted(state.as_ref(), &v.path) {
+        let _ = std::fs::remove_file(tmp);
+        db.slim_unmark(&v.uuid);
+        if state.is_none() {
+            // Supprimée pendant l'encodage (le fichier, ouvert par FFmpeg,
+            // n'avait pas pu l'être) : on ne laisse aucune copie derrière.
+            let _ = std::fs::remove_file(src);
+        }
+        return Ok(false);
+    }
 
     // Échange : original → .slim-old, .slim.part → original, base, suppression.
     db.slim_mark(&v.uuid, "swap", &tmp_s, &v.path, size, new_size).map_err(|e| e.to_string())?;
@@ -338,10 +431,15 @@ fn verify_and_swap(db: &Db, ff: &Path, v: &VideoRow, src: &Path, tmp: &Path, dur
         return Ok(false);
     }
     if let Err(e) = std::fs::rename(tmp, src) {
-        let _ = std::fs::rename(&old, src);
-        let _ = std::fs::remove_file(tmp);
-        db.slim_unmark(&v.uuid);
-        return Err(e.to_string());
+        if std::fs::rename(&old, src).is_ok() {
+            let _ = std::fs::remove_file(tmp);
+            db.slim_unmark(&v.uuid);
+            return Err(e.to_string());
+        }
+        // Original non restauré : l'état 'swap' reste, `recover` le remettra
+        // en place au prochain démarrage (pas de marque 'failed' qui l'écraserait).
+        log(&format!("échange de « {} » interrompu ({e}) : reprise au prochain démarrage", v.path));
+        return Ok(false);
     }
     finish_swap(db, &v.uuid, &v.path, &old, new_size)?;
     log(&format!("« {} » allégée en {enc} : {} → {}", v.path, util::fmt_size(size), util::fmt_size(new_size)));
@@ -382,9 +480,11 @@ fn recover(db: &Db, out_dir: &Path) {
                 let _ = finish_swap(db, &uuid, &orig, &old, after);
             }
             "swap" if old.is_file() => {
-                let _ = std::fs::rename(&old, &src);
-                let _ = std::fs::remove_file(&tmp);
-                db.slim_unmark(&uuid);
+                // Sinon : nouvel essai au prochain démarrage.
+                if std::fs::rename(&old, &src).is_ok() {
+                    let _ = std::fs::remove_file(&tmp);
+                    db.slim_unmark(&uuid);
+                }
             }
             _ => {
                 if !tmp.is_empty() {
@@ -444,6 +544,42 @@ mod tests {
         assert_eq!(target_kbps(k), Some(7_400));
         assert_eq!(target_kbps(2_000), None); // déjà légère
         assert_eq!(source_kbps(0, 10.0, true), 0);
+        // Durée minuscule : débit saturé, cible plafonnée, pas de débordement.
+        let huge = source_kbps(i64::MAX, 1e-9, false);
+        assert_eq!(huge, u32::MAX);
+        assert_eq!(target_kbps(huge), Some(MAX_KBPS));
+        let cmd = slim_cmd(Path::new("ffmpeg"), Path::new("a.mp4"), Path::new("b"), "libx265", u32::MAX, u32::MAX);
+        let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert!(args.contains(&format!("{}k", u32::MAX)) && args.contains(&u32::MAX.to_string()));
+    }
+
+    #[test]
+    fn codec_skip() {
+        assert!(already_compact("hevc"));
+        assert!(already_compact("av1"));
+        assert!(!already_compact("h264"));
+        assert_eq!(expected_codec("hevc_nvenc"), "hevc");
+        assert_eq!(expected_codec("libx265"), "hevc");
+        assert_eq!(expected_codec("av1_amf"), "av1");
+    }
+
+    #[test]
+    fn still_wanted_rules() {
+        let p = "C:\\v\\a.mp4";
+        assert!(still_wanted(Some(&(false, false, p.into())), p));
+        assert!(!still_wanted(None, p)); // supprimée
+        assert!(!still_wanted(Some(&(true, false, p.into())), p)); // favorite
+        assert!(!still_wanted(Some(&(false, true, p.into())), p)); // recyclée
+        assert!(!still_wanted(Some(&(false, false, "D:\\a.mp4".into())), p)); // déplacée
+    }
+
+    #[test]
+    fn acceptance() {
+        assert!(acceptable(true, 60.0, Some(59.98), 60.0, 10, 100));
+        assert!(!acceptable(false, 60.0, Some(60.0), 60.0, 10, 100)); // mauvais codec
+        assert!(!acceptable(true, 60.0, Some(12.0), 60.0, 10, 100)); // vidéo tronquée, son complet
+        assert!(!acceptable(true, 60.0, None, 60.0, 10, 100)); // pas de flux vidéo
+        assert!(!acceptable(true, 60.0, Some(60.0), 60.0, 100, 100)); // pas plus petit
     }
 
     #[test]
@@ -470,7 +606,7 @@ mod tests {
             let p = AtomicU32::new(0);
             let t = std::time::Instant::now();
             ffmpeg::run_progress(slim_cmd(&ff, &src, &tmp, &enc, kbps, 60), info.duration, &p, &|| false).unwrap();
-            let new = verified(&ff, &tmp, info.duration, size).unwrap();
+            let new = verified(&ff, &tmp, info.duration, size, &enc).unwrap();
             let n = ffmpeg::probe(&ff, &tmp).unwrap();
             println!("{enc}: {kbps} kb/s, {size} -> {new} octets ({:.0} %), {:.2} s -> {:.2} s, {}p {}, {:.1} s", new as f64 * 100.0 / size as f64, info.duration, n.duration, n.height, n.codec, t.elapsed().as_secs_f64());
             assert_eq!(p.load(Ordering::Relaxed), 1000);
