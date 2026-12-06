@@ -204,7 +204,8 @@ fn moment_editor(ui: &mut Ui, m: &mut Moment, hint: &str, pick: bool) -> (bool, 
     ui.horizontal(|ui| {
         ui.add(egui::TextEdit::singleline(&mut m.time).desired_width(52.0).char_limit(8).margin(vec2(6.0, 5.0)))
             .on_hover_text("Instant (m:ss)");
-        let w = ui.available_width() - if pick { 72.0 } else { 38.0 };
+        // Champ de l'instant, boutons et espacements déduits (marges internes comprises).
+        let w = ui.available_width() - if pick { 92.0 } else { 54.0 };
         ui.add(egui::TextEdit::singleline(&mut m.text).hint_text(hint).desired_width(w).char_limit(SHORT_TEXT).margin(vec2(6.0, 5.0)));
         if pick && theme::icon_button(ui, ic::NOTE_PENCIL, false, "Depuis une de mes notes").clicked() {
             picked = true;
@@ -602,14 +603,19 @@ impl App {
             ui.add_space(12.0);
             ui.label(theme::bold("Devoir pour la prochaine partie", 13.0));
             ui.add_space(4.0);
-            ui.add(
+            let hw = ui.add(
                 egui::TextEdit::multiline(&mut f.homework)
                     .hint_text("Ex. : regarder la minimap à chaque retour de vague")
                     .desired_rows(2)
-                    .desired_width(f32::INFINITY)
+                    .desired_width(ui.available_width() - 16.0)
                     .char_limit(notes::MAX_QUESTION)
                     .margin(vec2(8.0, 6.0)),
             );
+            // Un champ a toujours le clavier : les raccourcis du lecteur
+            // (espace, D…) ne passent pas sous la fenêtre.
+            if ui.memory(|m| m.focused().is_none()) {
+                hw.request_focus();
+            }
             if let Some(e) = &f.error {
                 ui.add_space(8.0);
                 ui.label(RichText::new(e).size(12.0).color(c.red));
@@ -678,14 +684,17 @@ impl App {
             ui.add_space(12.0);
             ui.label(theme::bold("Question", 13.0));
             ui.add_space(4.0);
-            ui.add(
+            let q = ui.add(
                 egui::TextEdit::multiline(&mut a.question)
                     .hint_text("Ex. : comment mieux gérer ma lane ?")
                     .desired_rows(2)
-                    .desired_width(f32::INFINITY)
+                    .desired_width(ui.available_width() - 16.0)
                     .char_limit(notes::MAX_QUESTION)
                     .margin(vec2(8.0, 6.0)),
             );
+            if ui.memory(|m| m.focused().is_none()) {
+                q.request_focus();
+            }
             ui.add_space(12.0);
             ui.label(theme::bold("Moments", 13.0));
             ui.label(theme::secondary("Facultatif. Une question précise à un instant de la vidéo.", 11.5));
@@ -836,7 +845,7 @@ impl App {
                 for r in reviews.iter().take(30) {
                     let title = titles.get(&r.video).cloned().unwrap_or_else(|| "Vidéo retirée".into());
                     ui.horizontal(|ui| {
-                        ui.label(theme::secondary(util::fmt_time(r.done_ms), 11.5));
+                        ui.label(theme::secondary(util::day_label(r.done_ms), 11.5));
                         ui.label(theme::text(util::truncate(&title, 34), 12.5));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             match r.homework_kept {
