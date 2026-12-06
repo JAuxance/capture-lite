@@ -9,7 +9,7 @@ use crate::recorder::AppEvent;
 use iroh::endpoint::Connection;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -55,6 +55,16 @@ pub struct Session {
     /// Prévenu que le joueur est en partie (une fois, jusqu'à la reprise).
     in_game_warned: Arc<AtomicBool>,
     notify: Notify,
+    // 1.6.0 offline : reconnexion sur la même session, bibliothèque hors ligne.
+    peer: iroh::EndpointId,
+    my_name: String,
+    endpoint: Mutex<Option<iroh::Endpoint>>,
+    /// Numéro de la tentative de connexion en cours (les anciennes se taisent).
+    gen: AtomicU64,
+    /// Une bibliothèque est affichable (reçue ou relue du disque).
+    has_library: AtomicBool,
+    /// La dernière connexion a attendu l'accord du joueur.
+    asked: AtomicBool,
 }
 
 /// Un joueur en 1.3.0 ne comprend pas les annotations.
@@ -70,15 +80,23 @@ fn annotation_error(e: &str) -> String {
 /// à la file hors ligne (`offline::queue`) et partira à la reconnexion ;
 /// `on_err` reçoit l'erreur sinon.
 pub(super) fn send_or_queue(s: &Arc<Session>, req: Request, on_err: impl FnOnce(&Arc<Session>, String) + Send + 'static) {
-    let Some(conn) = s.conn.lock().unwrap().clone() else {
+    // 1.6.0 offline : file non vide = on passe derrière (ordre des écritures).
+    let conn = s.conn.lock().unwrap().clone();
+    let Some(conn) = conn.filter(|_| super::offline::pending(&s.id) == 0) else {
         if !super::offline::queue(&s.id, &req) {
             on_err(s, "Pas connecté au joueur".into());
+        } else if s.connection().is_some() {
+            super::offline::flush_soon(s);
         }
         return;
     };
     let me = s.clone();
     runtime().spawn(async move {
         if let Err(e) = request(&conn, &req, 1024).await {
+            // Coupure pendant l'envoi : l'écriture attend la reconnexion.
+            if conn.close_reason().is_some() && super::offline::queue(&me.id, &req) {
+                return;
+            }
             on_err(&me, e);
         }
     });
@@ -132,15 +150,12 @@ impl Session {
     /// Envoie une annotation au joueur (affichée tout de suite, retirée si refusée).
     pub fn annotate(self: &Arc<Self>, a: crate::annotate::Annotation) {
         self.library.lock().unwrap().annotations.push(a.clone());
-        let Some(conn) = self.conn.lock().unwrap().clone() else { return };
-        let me = self.clone();
-        runtime().spawn(async move {
-            let id = a.id.clone();
-            if let Err(e) = request(&conn, &Request::Annotate { a }, 1024).await {
-                me.library.lock().unwrap().annotations.retain(|x| x.id != id);
-                me.notify.send(CoachEvent::RemoteChanged);
-                me.notify.app(AppEvent::Error(annotation_error(&e)));
-            }
+        // 1.6.0 offline : hors ligne, l'annotation attend la reconnexion.
+        let id = a.id.clone();
+        send_or_queue(self, Request::Annotate { a }, move |me, e| {
+            me.library.lock().unwrap().annotations.retain(|x| x.id != id);
+            me.notify.send(CoachEvent::RemoteChanged);
+            me.notify.app(AppEvent::Error(annotation_error(&e)));
         });
     }
 
@@ -200,19 +215,18 @@ impl Session {
                 });
             }
         }
-        let Some(conn) = self.conn.lock().unwrap().clone() else { return };
-        let (me, uuid) = (self.clone(), uuid.to_string());
-        runtime().spawn(async move {
-            if let Err(e) = request(&conn, &Request::Review { uuid: uuid.clone(), done, homework: String::new() }, 1024).await {
-                me.library.lock().unwrap().reviews.retain(|r| r.video != uuid);
-                me.notify.send(CoachEvent::RemoteChanged);
-                let msg = if e.starts_with("Message illisible") {
-                    "Le joueur doit mettre Capture Lite à jour (1.5.2) pour recevoir ton analyse".to_string()
-                } else {
-                    format!("Analyse non envoyée : {e}")
-                };
-                me.notify.app(AppEvent::Error(msg));
-            }
+        // 1.6.0 offline : hors ligne, l'analyse attend la reconnexion.
+        let req = Request::Review { uuid: uuid.to_string(), done, homework: String::new() };
+        let uuid = uuid.to_string();
+        send_or_queue(self, req, move |me, e| {
+            me.library.lock().unwrap().reviews.retain(|r| r.video != uuid);
+            me.notify.send(CoachEvent::RemoteChanged);
+            let msg = if e.starts_with("Message illisible") {
+                "Le joueur doit mettre Capture Lite à jour (1.5.2) pour recevoir ton analyse".to_string()
+            } else {
+                format!("Analyse non envoyée : {e}")
+            };
+            me.notify.app(AppEvent::Error(msg));
         });
     }
 
@@ -279,12 +293,9 @@ impl Session {
 
     pub fn unannotate(self: &Arc<Self>, id: &str) {
         self.library.lock().unwrap().annotations.retain(|x| x.id != id);
-        let Some(conn) = self.conn.lock().unwrap().clone() else { return };
-        let (me, id) = (self.clone(), id.to_string());
-        runtime().spawn(async move {
-            if let Err(e) = request(&conn, &Request::Unannotate { id }, 1024).await {
-                me.notify.app(AppEvent::Error(annotation_error(&e)));
-            }
+        // 1.6.0 offline : hors ligne, le retrait attend la reconnexion.
+        send_or_queue(self, Request::Unannotate { id: id.to_string() }, |me, e| {
+            me.notify.app(AppEvent::Error(annotation_error(&e)));
         });
     }
 
@@ -294,7 +305,146 @@ impl Session {
             c.close(0u32.into(), b"bye");
         }
         self.proxy.lock().unwrap().take();
-        let _ = std::fs::remove_dir_all(self.thumb_dir());
+        // 1.6.0 offline : les miniatures restent (bibliothèque hors ligne) ;
+        // elles partent avec « Oublier ce joueur » (`offline::forget`).
+    }
+
+    // ------------------------------------------------ 1.6.0 offline
+
+    /// Joueur injoignable mais bibliothèque connue : les vidéos téléchargées
+    /// restent lisibles, annotations et analyses partent à la reconnexion.
+    pub fn offline(&self) -> bool {
+        self.status() != Status::Connected && self.has_library.load(Ordering::Relaxed)
+    }
+
+    /// La dernière connexion a attendu l'accord du joueur (pas « Toujours accepter »).
+    pub fn asked(&self) -> bool {
+        self.asked.load(Ordering::Relaxed)
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::Relaxed)
+    }
+
+    /// Connexion ouverte au joueur, s'il y en a une.
+    pub(super) fn connection(&self) -> Option<Connection> {
+        self.conn.lock().unwrap().clone().filter(|c| c.close_reason().is_none())
+    }
+
+    pub(super) fn library_clone(&self) -> Library {
+        self.library.lock().unwrap().clone()
+    }
+
+    pub(super) fn notify_app(&self, ev: AppEvent) {
+        self.notify.app(ev);
+    }
+
+    /// Bibliothèque affichée : `lib` (+ écritures en attente), tailles servies.
+    fn set_library(&self, mut lib: Library) {
+        super::offline::apply_pending(&self.id, &mut lib);
+        {
+            let mut sizes = self.sizes.lock().unwrap();
+            sizes.clear();
+            sizes.extend(lib.videos.iter().map(|v| (v.uuid.clone(), v.size.max(0) as u64)));
+        }
+        *self.library.lock().unwrap() = lib;
+        self.has_library.store(true, Ordering::Relaxed);
+    }
+
+    /// Nouvelle tentative de connexion sur cette même session (bibliothèque,
+    /// lecteur et vidéos téléchargées restent disponibles pendant ce temps).
+    pub fn reconnect(self: &Arc<Self>) {
+        if self.is_closing() || self.connection().is_some() || self.status().busy() {
+            return;
+        }
+        self.set(Status::Connecting);
+        let me = self.clone();
+        std::thread::spawn(move || {
+            let ep = me.endpoint.lock().unwrap().clone().map(Ok).unwrap_or_else(super::endpoint);
+            match ep {
+                Ok(ep) => me.start(ep),
+                Err(e) => me.set(Status::Failed(e)),
+            }
+        });
+    }
+
+    fn start(self: Arc<Self>, ep: iroh::Endpoint) {
+        *self.endpoint.lock().unwrap() = Some(ep.clone());
+        let gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
+        runtime().spawn(self.run(ep, gen));
+    }
+
+    fn current(&self, gen: u64) -> bool {
+        self.gen.load(Ordering::SeqCst) == gen && !self.is_closing()
+    }
+
+    /// Une tentative de connexion, puis la session jusqu'à la coupure.
+    async fn run(self: Arc<Self>, ep: iroh::Endpoint, gen: u64) {
+        let me = self;
+        let peer = me.peer;
+        // L'adresse du joueur peut ne pas être encore publiée (il vient
+        // d'ouvrir Capture Lite) : on réessaie pendant 30 s.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let conn = loop {
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(left, ep.connect(peer, ALPN)).await {
+                Ok(Ok(c)) => break c,
+                Ok(Err(_)) if tokio::time::Instant::now() + Duration::from_secs(2) < deadline && me.current(gen) => {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                _ => {
+                    if me.current(gen) {
+                        me.set(Status::Failed("Joueur injoignable : Capture Lite fermé, mode Coach désactivé ou réseau bloqué".into()));
+                    }
+                    return;
+                }
+            }
+        };
+        if !me.current(gen) {
+            conn.close(0u32.into(), b"bye");
+            return;
+        }
+        *me.conn.lock().unwrap() = Some(conn.clone());
+        me.set(Status::Waiting);
+        let hello = Request::Hello { name: me.my_name.clone(), version: crate::updater::VERSION.into() };
+        let t = std::time::Instant::now();
+        let reply = tokio::time::timeout(DECISION_TIMEOUT + Duration::from_secs(15), request(&conn, &hello, 64 * 1024)).await;
+        // Réponse lente : le joueur a dû accepter à la main.
+        me.asked.store(t.elapsed() > Duration::from_secs(3), Ordering::Relaxed);
+        let reply = match reply {
+            Ok(Ok(b)) => decode::<HelloReply>(&b),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Ok(HelloReply::NoAnswer),
+        };
+        if !me.current(gen) {
+            conn.close(0u32.into(), b"bye");
+            return;
+        }
+        match reply {
+            Ok(HelloReply::Accepted { name }) => {
+                *me.name.lock().unwrap() = name.clone();
+                let (id, n) = (me.id.clone(), name);
+                let _ = tokio::task::spawn_blocking(move || Db::open(&paths::get().db).and_then(|db| db.remember_peer(&id, &n))).await;
+                me.in_game_warned.store(false, Ordering::Relaxed);
+                me.set(Status::Connected);
+                runtime().spawn(me.clone().live_inbox(conn.clone()));
+                // Écritures faites hors ligne d'abord, puis la bibliothèque à jour.
+                super::offline::flush(&me).await;
+                if let Err(e) = me.load_library().await {
+                    me.notify.app(AppEvent::Error(format!("Bibliothèque du joueur : {e}")));
+                }
+            }
+            Ok(HelloReply::Refused) => me.set(Status::Refused),
+            Ok(HelloReply::NoAnswer) => me.set(Status::NoAnswer),
+            Err(e) => me.set(Status::Failed(format!("Connexion refusée : {e}"))),
+        }
+        conn.closed().await;
+        if me.current(gen) {
+            me.conn.lock().unwrap().take();
+            if me.status() == Status::Connected {
+                me.set(Status::Lost);
+            }
+        }
     }
 
     /// Recharge la liste des vidéos du joueur.
@@ -310,13 +460,10 @@ impl Session {
     async fn load_library(self: &Arc<Self>) -> Result<(), String> {
         let conn = self.conn.lock().unwrap().clone().ok_or("Non connecté")?;
         let lib: Library = decode(&request(&conn, &Request::List, MAX_LIST).await?)?;
-        {
-            let mut sizes = self.sizes.lock().unwrap();
-            sizes.clear();
-            sizes.extend(lib.videos.iter().map(|v| (v.uuid.clone(), v.size.max(0) as u64)));
-        }
         let uuids: Vec<String> = lib.videos.iter().map(|v| v.uuid.clone()).collect();
-        *self.library.lock().unwrap() = lib;
+        // 1.6.0 offline : gardée sur le disque pour le mode hors ligne.
+        super::offline::on_library(&self.id, &lib);
+        self.set_library(lib);
         self.notify.send(CoachEvent::RemoteChanged);
         // Miniatures : en cache local, une à la fois (elles sont petites).
         let dir = self.thumb_dir();
@@ -332,6 +479,8 @@ impl Session {
                 }
             }
         }
+        // 1.6.0 offline : téléchargements à l'avance (demandes, choix, nouvelles parties).
+        super::offline::kick(self);
         Ok(())
     }
 }
@@ -347,7 +496,7 @@ pub fn connect(code: &str, my_name: String, notify: Notify) -> Result<Arc<Sessio
 }
 
 /// `endpoint` : endpoint local à utiliser (appelé hors du runtime).
-fn connect_on(
+pub(super) fn connect_on(
     endpoint: impl FnOnce() -> Result<iroh::Endpoint, String> + Send + 'static,
     peer: iroh::EndpointId,
     my_name: String,
@@ -359,7 +508,7 @@ fn connect_on(
         .and_then(|db| db.coach_peers().into_iter().find(|(i, _)| *i == id).map(|(_, n)| n))
         .unwrap_or_else(|| "Joueur".into());
     let s = Arc::new(Session {
-        id,
+        id: id.clone(),
         name: Mutex::new(known_name),
         status: Mutex::new(Status::Connecting),
         library: Mutex::new(Library::default()),
@@ -369,82 +518,45 @@ fn connect_on(
         closing: AtomicBool::new(false),
         in_game_warned: Arc::new(AtomicBool::new(false)),
         notify,
+        peer,
+        my_name,
+        endpoint: Mutex::new(None),
+        gen: AtomicU64::new(0),
+        has_library: AtomicBool::new(false),
+        asked: AtomicBool::new(false),
     });
+    // 1.6.0 offline : dernière bibliothèque connue tout de suite, et un lecteur
+    // local qui sert les vidéos téléchargées même sans le joueur.
+    if let Some(lib) = super::offline::library(&id) {
+        s.set_library((*lib).clone());
+    }
+    let weak = Arc::downgrade(&s);
+    let (warned, n) = (s.in_game_warned.clone(), s.notify.clone());
+    let fetch: Fetch = Arc::new(move |uuid: &str, offset: u64, len: u32| {
+        let me = weak.upgrade().ok_or("Session fermée")?;
+        let c = me.connection().ok_or("Joueur hors ligne : vidéo non téléchargée")?;
+        let req = Request::Read { uuid: uuid.to_string(), offset, len };
+        let r = runtime().block_on(async move { request(&c, &req, len as usize + 16).await });
+        match &r {
+            Err(e) if e == super::host::IN_GAME => {
+                if !warned.swap(true, Ordering::Relaxed) {
+                    n.app(AppEvent::Error(e.clone()));
+                }
+            }
+            Ok(_) => warned.store(false, Ordering::Relaxed),
+            Err(_) => {}
+        }
+        r
+    });
+    let proxy = Proxy::start_local(fetch, s.sizes.clone(), super::offline::videos_dir(&id)).map_err(|e| format!("Lecteur local indisponible : {e}"))?;
+    *s.proxy.lock().unwrap() = Some(proxy);
+    if s.has_library.load(Ordering::Relaxed) {
+        s.notify.send(CoachEvent::RemoteChanged);
+    }
     let me = s.clone();
-    std::thread::spawn(move || {
-        let ep = match endpoint() {
-            Ok(ep) => ep,
-            Err(e) => return me.set(Status::Failed(e)),
-        };
-        runtime().spawn(async move {
-            // L'adresse du joueur peut ne pas être encore publiée (il vient
-            // d'ouvrir Capture Lite) : on réessaie pendant 30 s.
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-            let conn = loop {
-                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                match tokio::time::timeout(left, ep.connect(peer, ALPN)).await {
-                    Ok(Ok(c)) => break c,
-                    Ok(Err(_)) if tokio::time::Instant::now() + Duration::from_secs(2) < deadline && !me.closing.load(Ordering::Relaxed) => {
-                        tokio::time::sleep(Duration::from_secs(2)).await;
-                    }
-                    _ => return me.set(Status::Failed("Joueur injoignable : Capture Lite fermé, mode Coach désactivé ou réseau bloqué".into())),
-                }
-            };
-            if me.closing.load(Ordering::Relaxed) {
-                conn.close(0u32.into(), b"bye");
-                return;
-            }
-            *me.conn.lock().unwrap() = Some(conn.clone());
-            me.set(Status::Waiting);
-            let hello = Request::Hello { name: my_name, version: crate::updater::VERSION.into() };
-            let reply = tokio::time::timeout(DECISION_TIMEOUT + Duration::from_secs(15), request(&conn, &hello, 64 * 1024)).await;
-            let reply = match reply {
-                Ok(Ok(b)) => decode::<HelloReply>(&b),
-                Ok(Err(e)) => Err(e),
-                Err(_) => Ok(HelloReply::NoAnswer),
-            };
-            match reply {
-                Ok(HelloReply::Accepted { name }) => {
-                    *me.name.lock().unwrap() = name.clone();
-                    let (id, n) = (me.id.clone(), name);
-                    let _ = tokio::task::spawn_blocking(move || Db::open(&paths::get().db).and_then(|db| db.remember_peer(&id, &n))).await;
-                    let fetch_conn = conn.clone();
-                    let (warned, n) = (me.in_game_warned.clone(), me.notify.clone());
-                    let fetch: Fetch = Arc::new(move |uuid: &str, offset: u64, len: u32| {
-                        let req = Request::Read { uuid: uuid.to_string(), offset, len };
-                        let c = fetch_conn.clone();
-                        let r = runtime().block_on(async move { request(&c, &req, len as usize + 16).await });
-                        match &r {
-                            Err(e) if e == super::host::IN_GAME => {
-                                if !warned.swap(true, Ordering::Relaxed) {
-                                    n.app(AppEvent::Error(e.clone()));
-                                }
-                            }
-                            Ok(_) => warned.store(false, Ordering::Relaxed),
-                            Err(_) => {}
-                        }
-                        r
-                    });
-                    match Proxy::start(fetch, me.sizes.clone()) {
-                        Ok(p) => *me.proxy.lock().unwrap() = Some(p),
-                        Err(e) => return me.set(Status::Failed(format!("Lecteur local indisponible : {e}"))),
-                    }
-                    me.set(Status::Connected);
-                    runtime().spawn(me.clone().live_inbox(conn.clone()));
-                    if let Err(e) = me.load_library().await {
-                        me.notify.app(AppEvent::Error(format!("Bibliothèque du joueur : {e}")));
-                    }
-                }
-                Ok(HelloReply::Refused) => me.set(Status::Refused),
-                Ok(HelloReply::NoAnswer) => me.set(Status::NoAnswer),
-                Err(e) => me.set(Status::Failed(format!("Connexion refusée : {e}"))),
-            }
-            conn.closed().await;
-            if !me.closing.load(Ordering::Relaxed) && me.status() == Status::Connected {
-                me.proxy.lock().unwrap().take();
-                me.set(Status::Lost);
-            }
-        });
+    std::thread::spawn(move || match endpoint() {
+        Ok(ep) => me.start(ep),
+        Err(e) => me.set(Status::Failed(e)),
     });
     Ok(s)
 }
@@ -498,6 +610,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("cl-e2e-{}", std::process::id()));
         std::env::set_var("CAPTURE_LITE_DATA", &dir);
         let p = paths::get();
+        // 1.6.0 offline : lecture par le réseau testée ici, pas de copie locale.
+        super::super::offline::configure(false, 20.0);
         let src = PathBuf::from(std::env::var("CL_TEST_VIDEO").expect("CL_TEST_VIDEO"));
         let video = dir.join("v.mp4");
         std::fs::copy(&src, &video).unwrap();

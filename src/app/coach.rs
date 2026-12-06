@@ -242,17 +242,19 @@ impl App {
         if matches!(status, Link::Connected | Link::Connecting | Link::Waiting) {
             return;
         }
-        if self.player_video.as_ref().is_some_and(is_remote) {
+        // 1.6.0 offline : une vidéo téléchargée continue sans le joueur.
+        if self.player_video.as_ref().is_some_and(|v| is_remote(v) && !self.offline_playable(v)) {
             self.close_player();
         }
-        if self.coll != Coll::Remote || self.view != View::Library {
+        // 1.6.0 offline : reconnexions automatiques sans message.
+        if (self.coll != Coll::Remote || self.view != View::Library) && !self.inbox_quiet(&s.id) {
             let name = self.peer_name(&s.id).unwrap_or_else(|| s.name.lock().unwrap().clone());
             self.toast(format!("{name} : {}", status.label()), true);
         }
     }
 
     /// Suit le joueur dont on a le code (ou se reconnecte à lui).
-    fn follow(&mut self, code: &str) -> Result<(), String> {
+    pub(super) fn follow(&mut self, code: &str) -> Result<(), String> { // 1.6.0 offline : appelé par la boîte
         let id = remote::parse_code(code).map(|k| remote::id_string(&k)).ok_or("Code invalide")?;
         if let Some(s) = &self.coach.remote {
             if s.id == id && !matches!(s.status(), Link::Lost | Link::Failed(_) | Link::Refused | Link::NoAnswer) {
@@ -380,6 +382,7 @@ impl App {
                 self.stop_following();
             }
             let _ = self.db.forget_peer(&id);
+            self.inbox_forget(&id); // 1.6.0 offline : session et cache du joueur
             self.coach.peers = self.db.coach_peers();
         }
     }
@@ -474,6 +477,8 @@ impl App {
             return;
         }
         match status {
+            // 1.6.0 offline : dernière bibliothèque reçue, vidéos téléchargées.
+            _ if status != Link::Connected && s.offline() => self.offline_library(ui, &s, rows),
             Link::Connecting | Link::Waiting => {
                 ui.vertical_centered(|ui| {
                     ui.add_space(ui.available_height() * 0.35);
