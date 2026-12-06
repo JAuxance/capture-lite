@@ -378,9 +378,12 @@ async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
                 let db = Db::open(&paths::get().db)?;
                 db.set_review(&video, &id, &n2, done)?;
                 if done {
-                    // 1.6.0 : devoir, et la demande de review du joueur est close.
+                    // 1.6.0 : devoir, et la demande de review du joueur est close
+                    // au nom de ce coach : rouverte s'il annule son analyse.
                     db.set_homework(&video, &id, &homework)?;
-                    db.close_review_request(&video)?;
+                    db.close_review_request_by(&video, &id)?;
+                } else {
+                    db.reopen_review_request_by(&video, &id)?;
                 }
                 Ok::<_, rusqlite::Error>(())
             })
@@ -586,13 +589,20 @@ fn clean_name(s: &str) -> String {
 async fn hello(peer: &Arc<Peer>, name: String) -> HelloReply {
     let me = host().name.lock().unwrap().clone();
     let id = peer.id.clone();
+    // Coach « toujours accepté » : nom enregistré à l'acceptation, jamais celui
+    // annoncé à la connexion (sinon il pourrait se faire passer pour un autre).
     let known = {
         let id = id.clone();
-        tokio::task::spawn_blocking(move || Db::open(&paths::get().db).map(|db| db.coaches_allowed().iter().any(|(i, _)| *i == id)).unwrap_or(false))
+        tokio::task::spawn_blocking(move || Db::open(&paths::get().db).ok().and_then(|db| db.coaches_allowed().into_iter().find(|(i, _)| *i == id).map(|(_, n)| n)))
             .await
-            .unwrap_or(false)
+            .ok()
+            .flatten()
     };
-    let decision = if known {
+    let name = match known {
+        Some(ref n) => clean_name(n),
+        None => name,
+    };
+    let decision = if known.is_some() {
         Decision::Once
     } else {
         let (tx, rx) = oneshot::channel();

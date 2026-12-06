@@ -65,6 +65,40 @@ pub struct Session {
     has_library: AtomicBool,
     /// La dernière connexion a attendu l'accord du joueur.
     asked: AtomicBool,
+    /// Une relecture de la bibliothèque à la fois (`reload`) ; `reload_again` :
+    /// le joueur l'a encore changée pendant ce temps.
+    reloading: AtomicBool,
+    reload_again: AtomicBool,
+    /// Vidéo regardée ensemble en ce moment (dessins du joueur acceptés).
+    live_uuid: Mutex<Option<String>>,
+}
+
+/// Miniature reçue : 256 Kio au plus, JPEG seulement.
+const MAX_THUMB: usize = 256 << 10;
+/// Place des miniatures d'un joueur, au plus.
+const MAX_THUMBS_BYTES: u64 = 200 << 20;
+/// Relectures de la bibliothèque demandées par le joueur : une par seconde au plus.
+const RELOAD_EVERY: Duration = Duration::from_secs(1);
+
+fn thumb_ok(b: &[u8]) -> bool {
+    b.len() <= MAX_THUMB && b.starts_with(&[0xFF, 0xD8, 0xFF])
+}
+
+/// Retire les miniatures des vidéos absentes de `known` ; renvoie la place
+/// occupée par les autres.
+fn prune_thumbs(dir: &std::path::Path, known: &std::collections::HashSet<&str>) -> u64 {
+    let mut total = 0;
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    for f in rd.flatten() {
+        let name = f.file_name().to_string_lossy().to_string();
+        let Some(u) = name.strip_suffix(".jpg") else { continue };
+        if !known.contains(u) {
+            let _ = std::fs::remove_file(f.path());
+        } else if let Ok(m) = f.metadata() {
+            total += m.len();
+        }
+    }
+    total
 }
 
 /// Un joueur en 1.3.0 ne comprend pas les annotations.
@@ -319,6 +353,7 @@ impl Session {
             return me.live_event(LiveMsg::Refused { why: "Pas connecté au joueur".into() });
         };
         let req = Request::Live { m: LiveMsg::Start { uuid: uuid.to_string() } };
+        let uuid = uuid.to_string();
         runtime().spawn(async move {
             let reply = tokio::time::timeout(DECISION_TIMEOUT + Duration::from_secs(15), request(&conn, &req, 1024)).await;
             let m = match reply {
@@ -329,12 +364,18 @@ impl Session {
                 Ok(Err(e)) => LiveMsg::Refused { why: e },
                 Err(_) => LiveMsg::Refused { why: String::new() },
             };
+            if m == LiveMsg::Accepted {
+                *me.live_uuid.lock().unwrap() = Some(uuid);
+            }
             me.live_event(m);
         });
     }
 
     /// Message de visionnage ensemble au joueur (sans attendre).
     pub fn live(&self, m: LiveMsg) {
+        if m == LiveMsg::Stop {
+            self.live_uuid.lock().unwrap().take();
+        }
         let Some(conn) = self.conn.lock().unwrap().clone() else { return };
         runtime().spawn(async move {
             let _ = request(&conn, &Request::Live { m }, 1024).await;
@@ -353,36 +394,38 @@ impl Session {
                 // 1 Mo : liste des notes du joueur sur une vidéo (plafonnée).
                 let Ok(bytes) = recv.read_to_end(1 << 20).await else { return };
                 let Ok(m) = decode::<LiveMsg>(&bytes) else { return };
-                // Les annotations du joueur rejoignent la bibliothèque en cache.
-                match &m {
+                // Les annotations du joueur rejoignent la bibliothèque en cache,
+                // vérifiées comme une bibliothèque reçue (`Library::sanitize`).
+                let m = match m {
                     // 1.6.0 : notes du joueur (jamais celles d'un coach).
                     LiveMsg::PlayerNotes { video, notes } => {
-                        if !crate::notes::valid_uuid(video) {
+                        if !crate::notes::valid_uuid(&video) {
                             return;
                         }
                         let fresh: Vec<_> = notes
-                            .iter()
-                            .filter(|n| n.video == *video && n.author_id.is_empty())
+                            .into_iter()
+                            .filter(|n| n.video == video && n.author_id.is_empty())
                             .take(super::MAX_PLAYER_NOTES)
-                            .cloned()
                             .filter_map(|mut n| super::accept_note(&mut n).then_some(n))
                             .collect();
                         {
                             let mut lib = me.library.lock().unwrap();
-                            lib.notes.retain(|n| !(n.video == *video && n.author_id.is_empty()));
+                            if !lib.videos.iter().any(|v| v.uuid == video) {
+                                return;
+                            }
+                            lib.notes.retain(|n| !(n.video == video && n.author_id.is_empty()));
                             lib.notes.extend(fresh);
                         }
-                        return me.notify.send(CoachEvent::NotesChanged { video: video.clone(), by: None });
+                        return me.notify.send(CoachEvent::NotesChanged { video, by: None });
                     }
-                    LiveMsg::Note { n } => {
-                        let mut n = n.clone();
+                    LiveMsg::Note { mut n } => {
                         if !n.author_id.is_empty() || !super::accept_note(&mut n) {
                             return;
                         }
                         let video = n.video.clone();
                         {
                             let mut lib = me.library.lock().unwrap();
-                            if lib.notes.iter().any(|x| x.id == n.id && !x.author_id.is_empty()) {
+                            if !accept_player_note(&lib, &n) {
                                 return;
                             }
                             lib.notes.retain(|x| x.id != n.id);
@@ -393,25 +436,45 @@ impl Session {
                     LiveMsg::Unnote { id } => {
                         let video = {
                             let mut lib = me.library.lock().unwrap();
-                            let Some(video) = lib.notes.iter().find(|x| x.id == *id && x.author_id.is_empty()).map(|x| x.video.clone()) else { return };
-                            lib.notes.retain(|x| x.id != *id);
+                            let Some(video) = lib.notes.iter().find(|x| x.id == id && x.author_id.is_empty()).map(|x| x.video.clone()) else { return };
+                            lib.notes.retain(|x| x.id != id);
                             video
                         };
                         return me.notify.send(CoachEvent::NotesChanged { video, by: None });
                     }
-                    LiveMsg::Annot { a } => {
-                        if crate::annotate::validate(a).is_err() {
+                    // Dessins du joueur : seulement pendant un visionnage ensemble.
+                    LiveMsg::Annot { mut a } => {
+                        if me.live_uuid.lock().unwrap().as_deref() != Some(a.video.as_str()) {
+                            return;
+                        }
+                        a.author = super::clean_name(&a.author, "Joueur");
+                        a.author_id = String::new(); // dessin du joueur, jamais d'un coach
+                        let mut lib = me.library.lock().unwrap();
+                        if !accept_player_annotation(&lib, &a) {
+                            return;
+                        }
+                        lib.annotations.push(a.clone());
+                        LiveMsg::Annot { a }
+                    }
+                    LiveMsg::Unannot { id } => {
+                        if me.live_uuid.lock().unwrap().is_none() {
                             return;
                         }
                         let mut lib = me.library.lock().unwrap();
-                        if !lib.annotations.iter().any(|x| x.id == a.id) {
-                            lib.annotations.push(a.clone());
+                        let before = lib.annotations.len();
+                        lib.annotations.retain(|x| !(x.id == id && x.author_id.is_empty()));
+                        if lib.annotations.len() == before {
+                            return;
                         }
+                        LiveMsg::Unannot { id }
                     }
-                    LiveMsg::Unannot { id } => me.library.lock().unwrap().annotations.retain(|x| x.id != *id),
                     LiveMsg::LibraryChanged => return me.refresh(),
-                    _ => {}
-                }
+                    LiveMsg::Stop => {
+                        me.live_uuid.lock().unwrap().take();
+                        LiveMsg::Stop
+                    }
+                    m => m,
+                };
                 me.live_event(m);
             });
         }
@@ -558,9 +621,7 @@ impl Session {
                 runtime().spawn(me.clone().live_inbox(conn.clone()));
                 // Écritures faites hors ligne d'abord, puis la bibliothèque à jour.
                 super::offline::flush(&me).await;
-                if let Err(e) = me.load_library().await {
-                    me.notify.app(AppEvent::Error(format!("Bibliothèque du joueur : {e}")));
-                }
+                me.reload().await;
             }
             Ok(HelloReply::Refused) => me.set(Status::Refused),
             Ok(HelloReply::NoAnswer) => me.set(Status::NoAnswer),
@@ -569,6 +630,7 @@ impl Session {
         conn.closed().await;
         if me.current(gen) {
             me.conn.lock().unwrap().take();
+            me.live_uuid.lock().unwrap().take();
             if me.status() == Status::Connected {
                 me.set(Status::Lost);
             }
@@ -578,11 +640,32 @@ impl Session {
     /// Recharge la liste des vidéos du joueur.
     pub fn refresh(self: &Arc<Self>) {
         let me = self.clone();
-        runtime().spawn(async move {
-            if let Err(e) = me.load_library().await {
-                me.notify.app(AppEvent::Error(format!("Bibliothèque du joueur : {e}")));
+        runtime().spawn(async move { me.reload().await });
+    }
+
+    /// Une relecture à la fois : une demande pendant celle-ci en relance une
+    /// seule après, une seconde au moins plus tard (inondation de
+    /// `LibraryChanged` par un joueur).
+    async fn reload(self: &Arc<Self>) {
+        if self.reloading.swap(true, Ordering::SeqCst) {
+            self.reload_again.store(true, Ordering::SeqCst);
+            return;
+        }
+        loop {
+            self.reload_again.store(false, Ordering::SeqCst);
+            let t = tokio::time::Instant::now();
+            if let Err(e) = self.load_library().await {
+                self.notify.app(AppEvent::Error(format!("Bibliothèque du joueur : {e}")));
             }
-        });
+            if !self.reload_again.load(Ordering::SeqCst) {
+                self.reloading.store(false, Ordering::SeqCst);
+                // Demande arrivée juste avant : on reprend la main si personne ne l'a fait.
+                if !self.reload_again.load(Ordering::SeqCst) || self.reloading.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+            }
+            tokio::time::sleep_until(t + RELOAD_EVERY).await;
+        }
     }
 
     async fn load_library(self: &Arc<Self>) -> Result<(), String> {
@@ -594,24 +677,55 @@ impl Session {
         super::offline::on_library(&self.id, &lib);
         self.set_library(lib);
         self.notify.send(CoachEvent::RemoteChanged);
-        // Miniatures : en cache local, une à la fois (elles sont petites).
+        // Miniatures : en cache local, une à la fois (elles sont petites),
+        // bornées en taille et en place ; celles des vidéos disparues partent.
         let dir = self.thumb_dir();
         let _ = std::fs::create_dir_all(&dir);
+        let mut total = prune_thumbs(&dir, &uuids.iter().map(String::as_str).collect());
         for uuid in uuids {
+            // Bibliothèque changée entre-temps : la prochaine relecture reprend.
+            if self.reload_again.load(Ordering::SeqCst) || total + MAX_THUMB as u64 > MAX_THUMBS_BYTES {
+                break;
+            }
             let path = dir.join(format!("{uuid}.jpg"));
             if path.exists() {
                 continue;
             }
-            if let Ok(bytes) = request(&conn, &Request::Thumb { uuid: uuid.clone() }, 4 << 20).await {
-                if std::fs::write(&path, bytes).is_ok() {
-                    self.notify.app(AppEvent::ThumbReady(uuid));
+            match request(&conn, &Request::Thumb { uuid: uuid.clone() }, MAX_THUMB + 1).await {
+                Ok(bytes) if thumb_ok(&bytes) => {
+                    if std::fs::write(&path, &bytes).is_ok() {
+                        total += bytes.len() as u64;
+                        self.notify.app(AppEvent::ThumbReady(uuid));
+                    }
                 }
+                _ => {}
             }
         }
         // 1.6.0 offline : téléchargements à l'avance (demandes, choix, nouvelles parties).
         super::offline::kick(self);
         Ok(())
     }
+}
+
+/// Note du joueur reçue hors liste : vidéo connue, plafond par vidéo.
+fn accept_player_note(lib: &Library, n: &crate::notes::Note) -> bool {
+    if lib.notes.iter().any(|x| x.id == n.id && (!x.author_id.is_empty() || x.video != n.video)) {
+        return false;
+    }
+    let replaces = lib.notes.iter().any(|x| x.id == n.id);
+    lib.videos.iter().any(|v| v.uuid == n.video)
+        && (replaces || lib.notes.iter().filter(|x| x.video == n.video && x.author_id.is_empty()).count() < super::MAX_PLAYER_NOTES)
+}
+
+/// Dessin du joueur reçu pendant un visionnage : valide, vidéo connue, nouveau,
+/// plafonné par vidéo.
+fn accept_player_annotation(lib: &Library, a: &crate::annotate::Annotation) -> bool {
+    crate::annotate::validate(a).is_ok()
+        && crate::notes::valid_uuid(&a.video)
+        && a.created_ms.is_finite()
+        && lib.videos.iter().any(|v| v.uuid == a.video)
+        && !lib.annotations.iter().any(|x| x.id == a.id)
+        && lib.annotations.iter().filter(|x| x.video == a.video && x.author_id.is_empty()).count() < super::host::MAX_COACH_ANNOTATIONS
 }
 
 /// Se connecte au joueur dont on a collé le code. Le résultat arrive par
@@ -653,6 +767,9 @@ pub(super) fn connect_on(
         gen: AtomicU64::new(0),
         has_library: AtomicBool::new(false),
         asked: AtomicBool::new(false),
+        reloading: AtomicBool::new(false),
+        reload_again: AtomicBool::new(false),
+        live_uuid: Mutex::new(None),
     });
     // 1.6.0 offline : dernière bibliothèque connue tout de suite, et un lecteur
     // local qui sert les vidéos téléchargées même sans le joueur.
@@ -714,6 +831,77 @@ mod tests {
             Ok(AppEvent::Coach(CoachEvent::Live { from, m })) if want(&m) => Some((from, m)),
             _ => None,
         })
+    }
+
+    #[test]
+    fn thumbs_are_small_jpegs_of_known_videos() {
+        assert!(thumb_ok(&[0xFF, 0xD8, 0xFF, 0xE0, 1, 2]));
+        assert!(!thumb_ok(b"<svg>"));
+        let mut big = vec![0xFF, 0xD8, 0xFF];
+        big.resize(MAX_THUMB + 1, 0);
+        assert!(!thumb_ok(&big));
+        let dir = std::env::temp_dir().join(format!("cl-thumbs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.jpg"), [0u8; 10]).unwrap();
+        std::fs::write(dir.join("gone.jpg"), [0u8; 20]).unwrap();
+        std::fs::write(dir.join("state.json"), b"{}").unwrap();
+        assert_eq!(prune_thumbs(&dir, &["a"].into()), 10);
+        assert!(!dir.join("gone.jpg").exists() && dir.join("state.json").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn player_live_writes_are_checked_and_capped() {
+        use crate::annotate::{Annotation, Shape};
+        use crate::notes::{Note, NoteKind};
+        let v = crate::db::VideoRow {
+            uuid: "v".into(),
+            kind: "recording".into(),
+            created_ms: 0.0,
+            duration: 1.0,
+            path: String::new(),
+            size: 1,
+            name: None,
+            game: None,
+            favorite: false,
+            recycled_ms: None,
+            start_ms: None,
+        };
+        let mut lib = Library { videos: vec![v], ..Default::default() };
+        let a = |id: &str, video: &str| Annotation {
+            id: id.into(),
+            video: video.into(),
+            t: 1.0,
+            author: String::new(),
+            author_id: String::new(),
+            created_ms: 0.0,
+            shape: Shape::Arrow { c: 0, a: [0.1, 0.1], b: [0.2, 0.2] },
+        };
+        assert!(accept_player_annotation(&lib, &a("a1", "v")));
+        assert!(!accept_player_annotation(&lib, &a("a1", "inconnue")));
+        assert!(!accept_player_annotation(&lib, &Annotation { t: f64::NAN, ..a("a1", "v") }));
+        lib.annotations = (0..super::super::host::MAX_COACH_ANNOTATIONS).map(|i| a(&format!("x{i}"), "v")).collect();
+        assert!(!accept_player_annotation(&lib, &a("a1", "v")));
+        assert!(!accept_player_annotation(&lib, &a("x1", "v")), "déjà là");
+
+        let n = |id: &str, author_id: &str| Note {
+            id: id.into(),
+            video: "v".into(),
+            t: 1.0,
+            author: String::new(),
+            author_id: author_id.into(),
+            kind: NoteKind::Death,
+            tag: "Vision".into(),
+            text: String::new(),
+            created_ms: 0.0,
+        };
+        assert!(accept_player_note(&lib, &n("n1", "")));
+        assert!(!accept_player_note(&lib, &Note { video: "inconnue".into(), ..n("n1", "") }));
+        lib.notes.push(n("c1", "coach"));
+        assert!(!accept_player_note(&lib, &n("c1", "")), "note d'un coach");
+        lib.notes.extend((0..super::super::MAX_PLAYER_NOTES).map(|i| n(&format!("p{i}"), "")));
+        assert!(!accept_player_note(&lib, &n("n1", "")));
+        assert!(accept_player_note(&lib, &n("p1", "")), "modification");
     }
 
     fn url2_of(s: &Session) -> String {
