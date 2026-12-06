@@ -66,6 +66,10 @@ enum View {
     Library,
     Player,
     Settings,
+    /// Journal de progression du joueur.
+    Journal,
+    /// Coach : boîte de réception de tous les joueurs suivis.
+    Inbox,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -144,6 +148,14 @@ pub struct App {
     /// Regarder ensemble : visionnage en cours et propositions reçues (id, nom, vidéo).
     live: Option<live::Live>,
     live_requests: Vec<(String, String, String)>,
+    /// Panneau latéral du lecteur (notes, coaching) ouvert.
+    panel_open: bool,
+    // 1.6.0 : un état par module, chacun propriétaire de son fichier.
+    export: export::ExportUi,
+    notes: notes_panel::NotesUi,
+    journal: journal::JournalUi,
+    coaching: coaching::CoachingUi,
+    inbox: inbox::InboxUi,
 }
 
 struct YtDialog {
@@ -156,8 +168,13 @@ struct YtDialog {
 const SIDEBAR_W: f32 = 236.0;
 
 mod coach;
-mod live;
+mod coaching;
 mod draw;
+mod export;
+mod inbox;
+mod journal;
+mod live;
+mod notes_panel;
 
 impl App {
     pub fn new(cc: &eframe::CreationContext, db: Db, shared: Shared, rx: Receiver<AppEvent>, settings: Settings) -> Self {
@@ -210,6 +227,12 @@ impl App {
             ann: draw::AnnUi::default(),
             live: None,
             live_requests: Vec::new(),
+            panel_open: true,
+            export: Default::default(),
+            notes: Default::default(),
+            journal: Default::default(),
+            coaching: Default::default(),
+            inbox: Default::default(),
             shared,
         };
         window::init(cc);
@@ -775,7 +798,7 @@ impl App {
                         if coll == Coll::Replays && n == 0 {
                             continue; // anciens replays seulement
                         }
-                    let sel = self.view != View::Settings && self.coll == coll;
+                    let sel = matches!(self.view, View::Library | View::Player) && self.coll == coll;
                     if side_item(ui, icon, label, Some(n), sel).clicked() {
                         self.go_collection(coll);
                     }
@@ -786,17 +809,21 @@ impl App {
                     (Coll::Favorites, ic::STAR, "Favoris", counts[4]),
                     (Coll::Trash, ic::TRASH, "Supprimés récemment", counts[5]),
                 ] {
-                    let sel = self.view != View::Settings && self.coll == coll;
+                    let sel = matches!(self.view, View::Library | View::Player) && self.coll == coll;
                     if side_item(ui, icon, label, Some(n), sel).clicked() {
                         self.go_collection(coll);
                     }
+                }
+                if side_item(ui, ic::CHART_LINE_UP, "Progression", None, self.view == View::Journal).clicked() {
+                    self.close_player();
+                    self.view = View::Journal;
                 }
                 if !games.is_empty() {
                     ui.add_space(12.0);
                     side_header(ui, "Jeux");
                     for (g, n) in games {
                         let coll = Coll::Game(g.clone());
-                        let sel = self.view != View::Settings && self.coll == coll;
+                        let sel = matches!(self.view, View::Library | View::Player) && self.coll == coll;
                         if side_item(ui, ic::GAME_CONTROLLER, &g, Some(n), sel).clicked() {
                             self.go_collection(coll);
                         }
@@ -1025,8 +1052,15 @@ impl App {
         } else {
             self.ann.annotated.contains(&v.uuid)
         };
+        let mut badge_x = 30.0;
         if annotated {
-            painter.text(trect.left_bottom() + vec2(30.0, -8.0), Align2::LEFT_BOTTOM, ic::PENCIL_SIMPLE_LINE, FontId::proportional(14.0), Color32::WHITE);
+            painter.text(trect.left_bottom() + vec2(badge_x, -8.0), Align2::LEFT_BOTTOM, ic::PENCIL_SIMPLE_LINE, FontId::proportional(14.0), Color32::WHITE);
+            badge_x += 21.0;
+        }
+        // Icônes des modules (demande de review, vidéo téléchargée…).
+        for icon in self.coaching_badges(v).into_iter().chain(self.offline_badges(v)) {
+            painter.text(trect.left_bottom() + vec2(badge_x, -8.0), Align2::LEFT_BOTTOM, icon, FontId::proportional(14.0), Color32::WHITE);
+            badge_x += 21.0;
         }
         painter.text(
             trect.right_bottom() + vec2(-9.0, -8.0),
@@ -1250,18 +1284,11 @@ impl App {
                     close = true;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if theme::icon_button(ui, ic::SIDEBAR_SIMPLE, self.panel_open, "Notes et coaching").clicked() {
+                        self.panel_open = !self.panel_open;
+                    }
                     if is_remote(&v) {
-                        // Case cochée par le coach : le joueur voit « Analysée » sur la vidéo.
-                        if let Some(s) = self.coach.remote.clone() {
-                            let done = s.reviewed(&v.uuid);
-                            let (kind, icon) = if done { (Kind::Primary, icf::CHECK_SQUARE) } else { (Kind::Secondary, ic::SQUARE) };
-                            if theme::button(ui, kind, Some(icon), "Analyse terminée")
-                                .on_hover_text("Coche quand tu as fini : le joueur voit « Analysée » sur la vidéo")
-                                .clicked()
-                            {
-                                s.set_reviewed(&v.uuid, !done);
-                            }
-                        }
+                        self.coaching_toolbar(ui, &mut pl, &v);
                         if theme::icon_button(ui, ic::PENCIL_SIMPLE_LINE, self.ann.drawing.is_some(), "Annoter : le joueur verra tes dessins (D)").clicked() {
                             toggle_draw = true;
                         }
@@ -1287,6 +1314,9 @@ impl App {
                             toggle_draw = true;
                         }
                         self.live_toolbar(ui, &v);
+                        self.coaching_toolbar(ui, &mut pl, &v);
+                        self.review_toolbar(ui, &mut pl, &v);
+                        self.export_toolbar(ui, &mut pl, &v);
                         if theme::icon_button(ui, ic::TRASH, false, "Mettre à la corbeille").clicked() {
                             let _ = self.db.set_recycled(&v.uuid, true);
                             self.reload();
@@ -1330,6 +1360,23 @@ impl App {
         }
         let r = ui.max_rect();
         theme::separator_h(ui, ui.cursor().top(), r.left()..=r.right());
+        self.notes_tick(&mut pl, &v);
+
+        // Panneau latéral : coaching (synthèse, devoir, demande) puis notes.
+        if self.panel_open {
+            egui::SidePanel::right("player_panel")
+                .resizable(false)
+                .exact_width(320.0)
+                .frame(egui::Frame::none().inner_margin(Margin { left: 16.0, right: 16.0, top: 16.0, bottom: 16.0 }))
+                .show_inside(ui, |ui| {
+                    let r = ui.max_rect();
+                    ui.painter().vline(r.left() - 16.0, r.top() - 16.0..=r.bottom() + 16.0, Stroke::new(0.5_f32, c.separator));
+                    egui::ScrollArea::vertical().id_salt("player_panel_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                        self.coaching_panel(ui, &mut pl, &v);
+                        self.notes_panel(ui, &mut pl, &v);
+                    });
+                });
+        }
 
         egui::Frame::none().inner_margin(Margin { left: 28.0, right: 28.0, top: 20.0, bottom: 16.0 }).show(ui, |ui| {
             let avail = ui.available_rect_before_wrap();
@@ -1860,6 +1907,8 @@ impl App {
                     },
                 );
 
+                export::settings_group(ui, d, width);
+
                 theme::group(ui, "Bibliothèque", None, width, |g| {
                     g.row("Nommer les vidéos automatiquement", None, |ui| {
                         theme::toggle(ui, &mut d.auto_titles);
@@ -1995,6 +2044,7 @@ impl App {
                     None => "FFmpeg introuvable".to_string(),
                 };
                 coach_actions = coach::settings_group(ui, d, &coach_info, width);
+                inbox::settings_group(ui, d, width);
 
                 theme::group(ui, "Avancé", Some(&found), width, |g| {
                     g.row("Chemin de FFmpeg", None, |ui| {
@@ -2399,6 +2449,8 @@ impl eframe::App for App {
         }
         self.maybe_restart();
         self.maybe_install_update(ctx);
+        self.export_tick();
+        self.inbox_tick();
 
         let fullscreen_player = self.view == View::Player && self.fullscreen;
         if !fullscreen_player {
@@ -2414,6 +2466,8 @@ impl eframe::App for App {
                 View::Library => self.library(ui),
                 View::Player => self.player_view(ui),
                 View::Settings => self.settings_view(ui),
+                View::Journal => self.journal_view(ui),
+                View::Inbox => self.inbox_view(ui),
             }
         });
         self.yt_dialog_ui(ctx);

@@ -322,7 +322,7 @@ async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
             ok_frame(b"")
         }
         Request::Live { m } => live(peer, m).await,
-        Request::Review { uuid, done } => {
+        Request::Review { uuid, done, .. } => {
             if file_of(peer, &uuid).is_none() {
                 return err_frame("Vidéo inconnue");
             }
@@ -337,6 +337,8 @@ async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
                 _ => err_frame("Enregistrement impossible chez le joueur"),
             }
         }
+        // 1.6.0 : notes et devoirs (agent « Coaching »).
+        Request::Note { .. } | Request::Unnote { .. } | Request::HomeworkKept { .. } => err_frame("Pas encore pris en charge"),
     }
 }
 
@@ -467,7 +469,7 @@ pub fn library() -> Library {
     let served: std::collections::HashSet<&str> = videos.iter().map(|v| v.uuid.as_str()).collect();
     let annotations = db.all_annotations().into_iter().filter(|a| served.contains(a.video.as_str())).collect();
     let reviews = db.reviews().into_iter().filter(|r| served.contains(r.video.as_str())).collect();
-    Library { videos, events, annotations, reviews }
+    Library { videos, events, annotations, reviews, notes: vec![], requests: vec![] }
 }
 
 /// Chemin d'une vidéo servie (uuid connu, hors corbeille), mis en cache par connexion.

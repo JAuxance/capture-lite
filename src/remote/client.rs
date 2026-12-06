@@ -126,6 +126,38 @@ impl Session {
         });
     }
 
+    /// Notes d'une vidéo du joueur : les siennes et celles de ce coach.
+    pub fn notes(&self, video: &str) -> Vec<crate::notes::Note> {
+        self.library.lock().unwrap().notes.iter().filter(|n| n.video == video).cloned().collect()
+    }
+
+    /// Toutes les notes reçues (fiche par thème).
+    pub fn all_notes(&self) -> Vec<crate::notes::Note> {
+        self.library.lock().unwrap().notes.clone()
+    }
+
+    /// Demandes de review en attente chez ce joueur.
+    pub fn requests(&self) -> Vec<crate::notes::ReviewRequest> {
+        self.library.lock().unwrap().requests.clone()
+    }
+
+    /// Analyses de ce coach chez ce joueur (devoirs compris).
+    pub fn reviews(&self) -> Vec<crate::db::Review> {
+        self.library.lock().unwrap().reviews.clone()
+    }
+
+    /// Ajoute ou modifie une note de ce coach (TODO coach : envoi au joueur).
+    pub fn upsert_note(self: &Arc<Self>, n: crate::notes::Note) {
+        let mut lib = self.library.lock().unwrap();
+        lib.notes.retain(|x| x.id != n.id);
+        lib.notes.push(n);
+    }
+
+    /// Retire une note de ce coach (TODO coach : envoi au joueur).
+    pub fn remove_note(self: &Arc<Self>, id: &str) {
+        self.library.lock().unwrap().notes.retain(|x| x.id != id);
+    }
+
     /// Ce coach a marqué son analyse de cette vidéo comme terminée.
     pub fn reviewed(&self, uuid: &str) -> bool {
         self.library.lock().unwrap().reviews.iter().any(|r| r.video == uuid)
@@ -144,13 +176,16 @@ impl Session {
                     coach_name: String::new(),
                     done_ms: crate::db::now_ms(),
                     seen: false,
+                    homework: String::new(),
+                    homework_read: false,
+                    homework_kept: None,
                 });
             }
         }
         let Some(conn) = self.conn.lock().unwrap().clone() else { return };
         let (me, uuid) = (self.clone(), uuid.to_string());
         runtime().spawn(async move {
-            if let Err(e) = request(&conn, &Request::Review { uuid: uuid.clone(), done }, 1024).await {
+            if let Err(e) = request(&conn, &Request::Review { uuid: uuid.clone(), done, homework: String::new() }, 1024).await {
                 me.library.lock().unwrap().reviews.retain(|r| r.video != uuid);
                 me.notify.send(CoachEvent::RemoteChanged);
                 let msg = if e.starts_with("Message illisible") {

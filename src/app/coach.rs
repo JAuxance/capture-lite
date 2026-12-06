@@ -339,7 +339,7 @@ impl App {
         let mut open = None;
         let mut rename = None;
         for (id, name) in self.coach.peers.clone() {
-            let sel = self.view != View::Settings && self.coll == Coll::Remote && current.as_deref() == Some(id.as_str());
+            let sel = matches!(self.view, View::Library | View::Player) && self.coll == Coll::Remote && current.as_deref() == Some(id.as_str());
             let resp = side_item(ui, ic::USER, &name, None, sel);
             if resp.clicked() {
                 open = Some(id.clone());
@@ -354,6 +354,10 @@ impl App {
                     ui.close_menu();
                 }
             });
+        }
+        if !self.coach.peers.is_empty() && side_item(ui, ic::TRAY, "Boîte des élèves", None, self.view == View::Inbox).clicked() {
+            self.close_player();
+            self.view = View::Inbox;
         }
         if side_item(ui, ic::PLUS, "Suivre un joueur", None, false).clicked() {
             self.coach.add = Some((String::new(), None));

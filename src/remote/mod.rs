@@ -50,7 +50,19 @@ pub enum Request {
     /// Visionnage ensemble (1.5.0) : message du coach au joueur.
     Live { m: LiveMsg },
     /// Le coach marque son analyse de la vidéo comme terminée, ou l'inverse (1.5.2).
-    Review { uuid: String, done: bool },
+    /// `homework` : devoir pour la prochaine partie (1.6.0, vide = aucun).
+    Review {
+        uuid: String,
+        done: bool,
+        #[serde(default)]
+        homework: String,
+    },
+    /// Le coach ajoute ou modifie une de ses notes (1.6.0).
+    Note { n: crate::notes::Note },
+    /// Le coach retire une de ses notes (1.6.0).
+    Unnote { id: String },
+    /// Le coach juge le devoir d'une analyse précédente : tenu ou non (1.6.0).
+    HomeworkKept { uuid: String, kept: Option<bool> },
 }
 
 /// Messages du visionnage ensemble. Coach → joueur : une requête `Live` par
@@ -76,6 +88,9 @@ pub enum LiveMsg {
     Unannot { id: String },
     /// Fin du visionnage ensemble.
     Stop,
+    /// Joueur → coach (1.6.0) : note ajoutée, modifiée ou retirée chez le joueur.
+    Note { n: crate::notes::Note },
+    Unnote { id: String },
     /// Joueur → coach (1.5.1) : la bibliothèque a changé (vidéo supprimée,
     /// restaurée, ajoutée, renommée), à recharger.
     LibraryChanged,
@@ -101,6 +116,12 @@ pub struct Library {
     /// Analyses terminées par ce coach (absent avant la 1.5.2).
     #[serde(default)]
     pub reviews: Vec<crate::db::Review>,
+    /// Notes du joueur et de ce coach sur les vidéos partagées (1.6.0).
+    #[serde(default)]
+    pub notes: Vec<crate::notes::Note>,
+    /// Demandes de review en attente (1.6.0).
+    #[serde(default)]
+    pub requests: Vec<crate::notes::ReviewRequest>,
 }
 
 /// Événements envoyés à l'interface.
@@ -299,7 +320,7 @@ mod tests {
             Request::Live { m: LiveMsg::State { seq: 3, uuid: "u".into(), at: 12.5, paused: true, hb: false } },
             Request::Live { m: LiveMsg::Pointer { seq: 4, p: Some([0.5, 0.25]), laser: true } },
             Request::Live { m: LiveMsg::Refused { why: String::new() } },
-            Request::Review { uuid: "u".into(), done: true },
+            Request::Review { uuid: "u".into(), done: true, homework: String::new() },
         ] {
             assert_eq!(decode::<Request>(&encode(&r)).unwrap(), r);
         }

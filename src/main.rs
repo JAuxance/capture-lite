@@ -9,6 +9,7 @@ mod games;
 mod hotkeys;
 mod icon_px;
 mod lol;
+mod notes;
 mod paths;
 mod player;
 mod recorder;

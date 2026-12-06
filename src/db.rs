@@ -20,6 +20,15 @@ pub struct Review {
     /// Côté joueur : déjà vue (vidéo ouverte depuis).
     #[serde(default)]
     pub seen: bool,
+    /// Devoir pour la prochaine partie, laissé par le coach (1.6.0).
+    #[serde(default)]
+    pub homework: String,
+    /// Le joueur a coché « lu » sur le devoir.
+    #[serde(default)]
+    pub homework_read: bool,
+    /// Bilan du devoir posé par le coach à la review suivante : tenu ou non.
+    #[serde(default)]
+    pub homework_kept: Option<bool>,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -145,6 +154,28 @@ CREATE TABLE IF NOT EXISTS coach_peer (
     name TEXT NOT NULL,
     last_ms REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS note (
+    id TEXT NOT NULL PRIMARY KEY,
+    video_uuid TEXT NOT NULL,
+    t REAL NOT NULL,
+    author TEXT NOT NULL,
+    author_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    tag TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL DEFAULT '',
+    created_ms REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS note_video ON note(video_uuid);
+CREATE TABLE IF NOT EXISTS review_request (
+    video_uuid TEXT NOT NULL PRIMARY KEY,
+    question TEXT NOT NULL,
+    created_ms REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS video_goal (
+    video_uuid TEXT NOT NULL PRIMARY KEY,
+    goal TEXT NOT NULL,
+    kept INTEGER
+);
 CREATE TABLE IF NOT EXISTS video_youtube (
     video_uuid TEXT NOT NULL PRIMARY KEY REFERENCES video(uuid) ON DELETE CASCADE,
     url TEXT NOT NULL
@@ -171,6 +202,18 @@ impl Db {
         let has_start: bool = conn.prepare("SELECT 1 FROM pragma_table_info('video') WHERE name = 'start_ms'")?.exists([])?;
         if !has_start {
             conn.execute_batch("ALTER TABLE video ADD COLUMN start_ms REAL")?;
+        }
+        // Migrations 1.6.0 : devoirs du coach, vidéos allégées.
+        for (table, col, def) in [
+            ("coach_review", "homework", "TEXT NOT NULL DEFAULT ''"),
+            ("coach_review", "homework_read", "INTEGER NOT NULL DEFAULT 0"),
+            ("coach_review", "homework_kept", "INTEGER"),
+            ("video", "slim", "INTEGER NOT NULL DEFAULT 0"),
+        ] {
+            let has: bool = conn.prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{col}'"))?.exists([])?;
+            if !has {
+                conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {def}"))?;
+            }
         }
         Ok(Self { conn })
     }
@@ -364,11 +407,23 @@ impl Db {
 
     /// Analyses terminées par les coachs, la plus récente d'abord.
     pub fn reviews(&self) -> Vec<Review> {
-        let Ok(mut st) = self.conn.prepare("SELECT video_uuid, coach_id, coach_name, done_ms, seen FROM coach_review ORDER BY done_ms DESC") else {
+        let Ok(mut st) = self
+            .conn
+            .prepare("SELECT video_uuid, coach_id, coach_name, done_ms, seen, homework, homework_read, homework_kept FROM coach_review ORDER BY done_ms DESC")
+        else {
             return vec![];
         };
         st.query_map([], |r| {
-            Ok(Review { video: r.get(0)?, coach_id: r.get(1)?, coach_name: r.get(2)?, done_ms: r.get(3)?, seen: r.get::<_, i64>(4)? != 0 })
+            Ok(Review {
+                video: r.get(0)?,
+                coach_id: r.get(1)?,
+                coach_name: r.get(2)?,
+                done_ms: r.get(3)?,
+                seen: r.get::<_, i64>(4)? != 0,
+                homework: r.get(5)?,
+                homework_read: r.get::<_, i64>(6)? != 0,
+                homework_kept: r.get::<_, Option<i64>>(7)?.map(|k| k != 0),
+            })
         })
         .map(|r| r.flatten().collect())
         .unwrap_or_default()
@@ -384,6 +439,168 @@ impl Db {
         } else {
             self.conn.execute("DELETE FROM coach_review WHERE video_uuid = ?1 AND coach_id = ?2", params![video, coach_id])?;
         }
+        Ok(())
+    }
+
+    /// Devoir laissé par le coach avec son analyse (vide = aucun).
+    pub fn set_homework(&self, video: &str, coach_id: &str, homework: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE coach_review SET homework = ?3, homework_read = 0 WHERE video_uuid = ?1 AND coach_id = ?2",
+            params![video, coach_id, homework],
+        )?;
+        Ok(())
+    }
+
+    /// Le joueur coche « lu » sur un devoir.
+    pub fn set_homework_read(&self, video: &str, coach_id: &str, read: bool) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE coach_review SET homework_read = ?3 WHERE video_uuid = ?1 AND coach_id = ?2",
+            params![video, coach_id, read as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Le coach indique si le devoir a été tenu (None = pas encore jugé).
+    pub fn set_homework_kept(&self, video: &str, coach_id: &str, kept: Option<bool>) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE coach_review SET homework_kept = ?3 WHERE video_uuid = ?1 AND coach_id = ?2",
+            params![video, coach_id, kept.map(|k| k as i64)],
+        )?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ Notes
+
+    fn notes_where(&self, sql_where: &str, p: &[&dyn rusqlite::ToSql]) -> Vec<crate::notes::Note> {
+        let sql = format!("SELECT id, video_uuid, t, author, author_id, kind, tag, text, created_ms FROM note {sql_where} ORDER BY t");
+        let Ok(mut st) = self.conn.prepare(&sql) else { return vec![] };
+        st.query_map(p, |r| {
+            let kind: String = r.get(5)?;
+            Ok((
+                crate::notes::Note {
+                    id: r.get(0)?,
+                    video: r.get(1)?,
+                    t: r.get(2)?,
+                    author: r.get(3)?,
+                    author_id: r.get(4)?,
+                    kind: crate::notes::NoteKind::Note,
+                    tag: r.get(6)?,
+                    text: r.get(7)?,
+                    created_ms: r.get(8)?,
+                },
+                kind,
+            ))
+        })
+        .map(|rows| {
+            rows.flatten()
+                .filter_map(|(mut n, k)| {
+                    n.kind = serde_json::from_value(serde_json::Value::String(k)).ok()?;
+                    Some(n)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
+    pub fn notes_of(&self, video: &str) -> Vec<crate::notes::Note> {
+        self.notes_where("WHERE video_uuid = ?1", &[&video])
+    }
+
+    pub fn all_notes(&self) -> Vec<crate::notes::Note> {
+        self.notes_where("", &[])
+    }
+
+    /// Nombre de notes d'un auteur sur une vidéo (plafond par coach).
+    pub fn note_count(&self, video: &str, author_id: &str) -> usize {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM note WHERE video_uuid = ?1 AND author_id = ?2", params![video, author_id], |r| r.get::<_, i64>(0))
+            .unwrap_or(0) as usize
+    }
+
+    /// Ajoute ou remplace une note (même identifiant et même auteur).
+    pub fn upsert_note(&self, n: &crate::notes::Note) -> rusqlite::Result<()> {
+        let kind = serde_json::to_value(n.kind).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
+        let owner: Option<String> = self.conn.query_row("SELECT author_id FROM note WHERE id = ?1", params![n.id], |r| r.get(0)).optional()?;
+        if owner.is_some_and(|o| o != n.author_id) {
+            return Ok(()); // identifiant d'un autre auteur : ignoré
+        }
+        self.conn.execute(
+            "INSERT OR REPLACE INTO note(id, video_uuid, t, author, author_id, kind, tag, text, created_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![n.id, n.video, n.t, n.author, n.author_id, kind, n.tag, n.text, n.created_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Supprime une note de cet auteur ; renvoie l'uuid de sa vidéo.
+    pub fn delete_note_by(&self, id: &str, author_id: &str) -> Option<String> {
+        let video: String = self
+            .conn
+            .query_row("SELECT video_uuid FROM note WHERE id = ?1 AND author_id = ?2", params![id, author_id], |r| r.get(0))
+            .optional()
+            .ok()??;
+        self.conn.execute("DELETE FROM note WHERE id = ?1", params![id]).ok()?;
+        Some(video)
+    }
+
+    // ------------------------------------------------------------ Demandes de review
+
+    pub fn review_requests(&self) -> Vec<crate::notes::ReviewRequest> {
+        let Ok(mut st) = self.conn.prepare("SELECT video_uuid, question, created_ms FROM review_request ORDER BY created_ms DESC") else {
+            return vec![];
+        };
+        st.query_map([], |r| Ok(crate::notes::ReviewRequest { video: r.get(0)?, question: r.get(1)?, created_ms: r.get(2)? }))
+            .map(|r| r.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn set_review_request(&self, video: &str, question: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO review_request(video_uuid, question, created_ms) VALUES(?1, ?2, ?3)",
+            params![video, question, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    pub fn close_review_request(&self, video: &str) -> rusqlite::Result<()> {
+        self.conn.execute("DELETE FROM review_request WHERE video_uuid = ?1", params![video])?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ Objectifs de partie
+
+    /// (vidéo, objectif, tenu ?) du plus récent au plus ancien.
+    pub fn goals(&self) -> Vec<(String, String, Option<bool>)> {
+        let Ok(mut st) = self.conn.prepare(
+            "SELECT g.video_uuid, g.goal, g.kept FROM video_goal g JOIN video v ON v.uuid = g.video_uuid ORDER BY v.created_at DESC",
+        ) else {
+            return vec![];
+        };
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<i64>>(2)?.map(|k| k != 0))))
+            .map(|r| r.flatten().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn set_goal(&self, video: &str, goal: &str) -> rusqlite::Result<()> {
+        self.conn.execute("INSERT OR REPLACE INTO video_goal(video_uuid, goal, kept) VALUES(?1, ?2, NULL)", params![video, goal])?;
+        Ok(())
+    }
+
+    pub fn set_goal_kept(&self, video: &str, kept: Option<bool>) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE video_goal SET kept = ?2 WHERE video_uuid = ?1", params![video, kept.map(|k| k as i64)])?;
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ Vidéos allégées
+
+    /// Vidéos allégées (réencodées plus légères).
+    pub fn slim_videos(&self) -> std::collections::HashSet<String> {
+        let Ok(mut st) = self.conn.prepare("SELECT uuid FROM video WHERE slim = 1") else { return Default::default() };
+        st.query_map([], |r| r.get::<_, String>(0)).map(|r| r.flatten().collect()).unwrap_or_default()
+    }
+
+    /// Remplace le fichier d'une vidéo par sa version allégée (même durée).
+    pub fn set_slim(&self, uuid: &str, path: &str, size: i64) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE video SET slim = 1, file_path = ?2, size = ?3 WHERE uuid = ?1", params![uuid, path, size])?;
         Ok(())
     }
 
@@ -472,6 +689,9 @@ impl Db {
         }
         self.conn.execute("DELETE FROM annotation WHERE video_uuid = ?1", params![v.uuid])?;
         self.conn.execute("DELETE FROM coach_review WHERE video_uuid = ?1", params![v.uuid])?;
+        self.conn.execute("DELETE FROM note WHERE video_uuid = ?1", params![v.uuid])?;
+        self.conn.execute("DELETE FROM review_request WHERE video_uuid = ?1", params![v.uuid])?;
+        self.conn.execute("DELETE FROM video_goal WHERE video_uuid = ?1", params![v.uuid])?;
         self.conn.execute("DELETE FROM video WHERE uuid = ?1", params![v.uuid])?;
         Ok(())
     }

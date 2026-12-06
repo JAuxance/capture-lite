@@ -127,6 +127,19 @@ pub struct Settings {
     pub coach_pause_in_game: bool,
     /// Nom montré à l'autre personne (coach ou joueur).
     pub display_name: String,
+    // 1.6.0
+    /// Codec d'enregistrement : "h264" ou "hevc" (avec l'encodeur choisi).
+    pub codec: String,
+    /// Clip instantané : raccourci actif pendant un enregistrement.
+    pub instant_clip: bool,
+    /// Alléger (réencoder plus léger) les parties de plus de N jours, 0 = jamais.
+    pub slim_after_days: u32,
+    /// Objectif de la prochaine partie (journal de progression), vide = aucun.
+    pub goal: String,
+    /// Coach : télécharger à l'avance les nouvelles vidéos des joueurs suivis.
+    pub coach_auto_download: bool,
+    /// Coach : place maximale des vidéos téléchargées (Go).
+    pub coach_cache_gb: f32,
 }
 
 impl Default for Settings {
@@ -179,6 +192,12 @@ impl Default for Settings {
             coach_enabled: false,
             coach_pause_in_game: false,
             display_name: std::env::var("USERNAME").unwrap_or_default(),
+            codec: "h264".into(),
+            instant_clip: true,
+            slim_after_days: 0,
+            goal: String::new(),
+            coach_auto_download: true,
+            coach_cache_gb: 20.0,
         }
     }
 }
@@ -188,6 +207,7 @@ impl Settings {
     pub fn capture_changed(&self, o: &Settings) -> bool {
         self.preset.params(self) != o.preset.params(o)
             || self.encoder != o.encoder
+            || self.codec != o.codec
             || self.capture != o.capture
             || self.monitor != o.monitor
             || self.system_audio != o.system_audio
