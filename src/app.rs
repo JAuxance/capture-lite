@@ -679,6 +679,7 @@ impl App {
                 AppEvent::VideoSaved { uuid, kind, open } => {
                     self.thumbs.remove(&uuid);
                     self.reload();
+                    self.on_video_saved(&uuid, &kind);
                     // Fin de partie : la vidéo s'ouvre, le message serait redondant.
                     let opened = open
                         && self.player.is_none()

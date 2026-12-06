@@ -260,7 +260,11 @@ impl App {
                 return Ok(());
             }
         }
-        let s = client::connect(code, self.my_name(), self.notify())?;
+        // Session déjà ouverte par la boîte des élèves (téléchargements) : reprise.
+        let s = match self.inbox_take_session(&id) {
+            Some(s) => s,
+            None => client::connect(code, self.my_name(), self.notify())?,
+        };
         self.drop_remote();
         self.coach.remote = Some(s);
         self.search.clear();
@@ -270,7 +274,8 @@ impl App {
 
     fn drop_remote(&mut self) {
         if let Some(s) = self.coach.remote.take() {
-            s.disconnect();
+            // La boîte des élèves peut la garder (téléchargements en cours).
+            self.inbox_release_session(s);
         }
         if self.player_video.as_ref().is_some_and(is_remote) {
             self.close_player();

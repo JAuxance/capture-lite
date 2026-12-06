@@ -13,6 +13,9 @@ impl App {
     /// Contenu du panneau latéral du lecteur, sous la partie coaching.
     pub(super) fn notes_panel(&mut self, _ui: &mut Ui, _pl: &mut Player, _v: &VideoRow) {}
 
+    /// Les notes d'une vidéo ont changé (coach, autre fenêtre) : à recharger.
+    pub(super) fn notes_changed(&mut self, _video: &str) {}
+
     /// Appelé à chaque image du lecteur (revue des morts : enchaînement).
     pub(super) fn notes_tick(&mut self, _pl: &mut Player, _v: &VideoRow) {}
 }

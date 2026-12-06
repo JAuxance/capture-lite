@@ -66,6 +66,24 @@ fn annotation_error(e: &str) -> String {
     }
 }
 
+/// Envoie une requête d'écriture au joueur. Sans connexion, elle est confiée
+/// à la file hors ligne (`offline::queue`) et partira à la reconnexion ;
+/// `on_err` reçoit l'erreur sinon.
+pub(super) fn send_or_queue(s: &Arc<Session>, req: Request, on_err: impl FnOnce(&Arc<Session>, String) + Send + 'static) {
+    let Some(conn) = s.conn.lock().unwrap().clone() else {
+        if !super::offline::queue(&s.id, &req) {
+            on_err(s, "Pas connecté au joueur".into());
+        }
+        return;
+    };
+    let me = s.clone();
+    runtime().spawn(async move {
+        if let Err(e) = request(&conn, &req, 1024).await {
+            on_err(&me, e);
+        }
+    });
+}
+
 async fn request(conn: &Connection, req: &Request, limit: usize) -> Result<Vec<u8>, String> {
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
     send.write_all(&encode(req)).await.map_err(|e| e.to_string())?;

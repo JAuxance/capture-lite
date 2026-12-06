@@ -6,8 +6,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use std::time::Duration;
 
+/// Les modules peuvent ajouter leurs requêtes dans leur propre `impl Db`.
 pub struct Db {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 /// Analyse d'une vidéo marquée terminée par un coach.

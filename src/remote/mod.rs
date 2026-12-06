@@ -17,6 +17,7 @@
 
 pub mod client;
 pub mod host;
+pub mod offline;
 pub mod proxy;
 
 use crate::db::{GameEvent, VideoRow};

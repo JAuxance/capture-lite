@@ -20,6 +20,17 @@ impl App {
 
     /// Appelé à chaque image (téléchargements, relève des joueurs suivis).
     pub(super) fn inbox_tick(&mut self) {}
+
+    /// `follow` : session déjà connectée à ce joueur, à réutiliser (le joueur
+    /// n'accepte qu'une connexion par coach).
+    pub(super) fn inbox_take_session(&mut self, _id: &str) -> Option<Arc<client::Session>> {
+        None
+    }
+
+    /// Le coach quitte ce joueur : la boîte peut garder la session ou la fermer.
+    pub(super) fn inbox_release_session(&mut self, s: Arc<client::Session>) {
+        s.disconnect();
+    }
 }
 
 /// Réglages coach : téléchargement à l'avance, place maximale.
