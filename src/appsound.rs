@@ -360,6 +360,7 @@ mod imp {
     /// par appli : l'appelant revient alors au son du système complet.
     pub fn start(muted: Vec<String>, rings: Rings, stop: Arc<AtomicBool>) -> Result<(), String> {
         let (tx, rx) = sync_channel::<Result<(), String>>(1);
+        let stop_on_timeout = stop.clone();
         std::thread::Builder::new()
             .name("son-applis".into())
             .spawn(move || {
@@ -377,7 +378,14 @@ mod imp {
                 run(&muted, &rings, &stop);
             })
             .map_err(|e| e.to_string())?;
-        rx.recv_timeout(Duration::from_secs(5)).map_err(|_| "Windows ne répond pas".to_string())?
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(r) => r,
+            Err(_) => {
+                // Le fil s'arrêtera de lui-même s'il finit par répondre.
+                stop_on_timeout.store(true, Ordering::SeqCst);
+                Err("Windows ne répond pas".to_string())
+            }
+        }
     }
 
     fn run(muted: &[String], rings: &Rings, stop: &AtomicBool) {

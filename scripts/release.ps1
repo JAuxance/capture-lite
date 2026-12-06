@@ -33,6 +33,11 @@ function Run($exe, [string[]] $argv) {
 
 $tag = "v$Version"
 if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = 'C:\t' }  # chemins courts (LNK1104)
+# C:\ laisse les autres comptes créer et modifier des fichiers dans ses sous-dossiers :
+# un autre utilisateur du PC pourrait remplacer l'exe avant qu'il soit signé et publié.
+New-Item -ItemType Directory -Force -Path $env:CARGO_TARGET_DIR | Out-Null
+& icacls $env:CARGO_TARGET_DIR /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Impossible de restreindre les droits de $env:CARGO_TARGET_DIR" }
 $target = Join-Path $env:CARGO_TARGET_DIR 'release'
 
 if (-not $SkipPublish) {

@@ -36,6 +36,19 @@ fn enc(s: &str) -> String {
     o
 }
 
+/// Base64 URL sans remplissage (RFC 4648 §5).
+fn b64url(data: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..=c.len() {
+            out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
 fn dec(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::new();
@@ -43,7 +56,7 @@ fn dec(s: &str) -> String {
     while i < b.len() {
         match b[i] {
             b'%' if i + 2 < b.len() => {
-                if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                if let Some(v) = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok()) {
                     out.push(v);
                     i += 3;
                     continue;
@@ -79,7 +92,7 @@ fn err_text(e: ureq::Error) -> String {
 }
 
 fn open_browser(url: &str) {
-    let mut c = std::process::Command::new("rundll32");
+    let mut c = std::process::Command::new(crate::util::system_tool("rundll32.exe"));
     c.args(["url.dll,FileProtocolHandler", url]);
     let _ = c.spawn();
 }
@@ -93,41 +106,55 @@ pub fn connect(client_id: &str, client_secret: &str) -> Result<(String, String),
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let redirect = format!("http://127.0.0.1:{port}");
     let state = uuid::Uuid::new_v4().simple().to_string();
+    // PKCE (RFC 7636) : un autre programme qui intercepterait le code ne peut
+    // pas l'échanger sans ce secret.
+    let verifier = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+    let challenge = b64url(&<sha2::Sha256 as sha2::Digest>::digest(verifier.as_bytes()));
     let url = format!(
-        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&state={state}",
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent&state={state}&code_challenge={challenge}&code_challenge_method=S256",
         enc(client_id.trim()),
         enc(&redirect),
         enc(SCOPES)
     );
     open_browser(&url);
 
-    // Attend la redirection (2 min max).
+    // Attend la redirection (2 min max). Une connexion sans le bon `state`
+    // (onglet parasite, autre programme local) est ignorée, pas fatale.
     listener.set_nonblocking(true).ok();
     let start = std::time::Instant::now();
-    let mut stream = loop {
-        match listener.accept() {
-            Ok((s, _)) => break s,
-            Err(_) if start.elapsed() < Duration::from_secs(120) => std::thread::sleep(Duration::from_millis(200)),
+    let code = loop {
+        let mut stream = match listener.accept() {
+            Ok((s, _)) => s,
+            Err(_) if start.elapsed() < Duration::from_secs(120) => {
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
             Err(_) => return Err("Connexion annulée (délai dépassé)".into()),
+        };
+        stream.set_nonblocking(false).ok();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let mut line = String::new();
+        if BufReader::new((&stream).take(8192)).read_line(&mut line).is_err() {
+            continue;
+        }
+        let query = line.split_whitespace().nth(1).and_then(|p| p.split_once('?')).map(|(_, q)| q.to_string()).unwrap_or_default();
+        let get = |k: &str| query.split('&').find_map(|kv| kv.split_once('=').filter(|(a, _)| *a == k).map(|(_, v)| dec(v)));
+        let state_ok = get("state").as_deref() == Some(state.as_str());
+        let code = get("code").filter(|_| state_ok);
+        let page = if code.is_some() {
+            "<html><meta charset=utf-8><body style=\"font-family:system-ui;text-align:center;padding-top:80px\"><h2>Connecté à YouTube</h2><p>Tu peux fermer cet onglet et revenir dans Capture Lite.</p></body></html>"
+        } else {
+            "<html><meta charset=utf-8><body style=\"font-family:system-ui;text-align:center;padding-top:80px\"><h2>Connexion refusée</h2></body></html>"
+        };
+        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
+        drop(stream);
+        if let Some(c) = code {
+            break c;
+        }
+        if state_ok {
+            return Err(get("error").unwrap_or_else(|| "Connexion refusée".into()));
         }
     };
-    stream.set_nonblocking(false).ok();
-    let mut line = String::new();
-    BufReader::new(&stream).read_line(&mut line).map_err(|e| e.to_string())?;
-    let query = line.split_whitespace().nth(1).and_then(|p| p.split_once('?')).map(|(_, q)| q.to_string()).unwrap_or_default();
-    let get = |k: &str| query.split('&').find_map(|kv| kv.split_once('=').filter(|(a, _)| *a == k).map(|(_, v)| dec(v)));
-    let ok = get("code").is_some() && get("state").as_deref() == Some(state.as_str());
-    let page = if ok {
-        "<html><meta charset=utf-8><body style=\"font-family:system-ui;text-align:center;padding-top:80px\"><h2>Connecté à YouTube</h2><p>Tu peux fermer cet onglet et revenir dans Capture Lite.</p></body></html>"
-    } else {
-        "<html><meta charset=utf-8><body style=\"font-family:system-ui;text-align:center;padding-top:80px\"><h2>Connexion refusée</h2></body></html>"
-    };
-    let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
-    drop(stream);
-    if !ok {
-        return Err(get("error").unwrap_or_else(|| "Connexion refusée".into()));
-    }
-    let code = get("code").unwrap();
 
     let a = agent()?;
     let tok: Value = a
@@ -138,6 +165,7 @@ pub fn connect(client_id: &str, client_secret: &str) -> Result<(String, String),
             ("client_secret", client_secret.trim()),
             ("redirect_uri", redirect.as_str()),
             ("grant_type", "authorization_code"),
+            ("code_verifier", verifier.as_str()),
         ])
         .map_err(err_text)?
         .into_json()
@@ -247,5 +275,23 @@ pub fn upload(req: &Request, file: &Path, state: &Arc<Mutex<Upload>>) -> Result<
             }
             c => return Err(format!("Statut inattendu : {c}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pkce_challenge_is_base64url_sha256() {
+        let v = "dBjftJeZ4CVP-mB92K9uhvdojWlZ8Pcuo3t2BLasfJ8";
+        assert_eq!(b64url(&<sha2::Sha256 as sha2::Digest>::digest(v.as_bytes())), "eCEeisNzLHcrsE5MLhnrBPoIZbli2vGW3C8XQVQNOfY");
+    }
+
+    #[test]
+    fn dec_never_panics_on_multibyte() {
+        assert_eq!(dec("a%41+b"), "aA b");
+        let _ = dec("%é%");
+        let _ = dec("%\u{1F600}x");
     }
 }

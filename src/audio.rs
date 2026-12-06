@@ -115,10 +115,11 @@ impl AudioSource {
     /// Démarre la capture et crée le tube. À appeler avant de lancer FFmpeg.
     pub fn start(loopback: bool, device: &str, volume: f32) -> Result<Self, String> {
         let pipe = format!(
-            r"\\.\pipe\capturelite-{}-{}-{}",
+            r"\\.\pipe\capturelite-{}-{}-{}-{}",
             std::process::id(),
             if loopback { "sys" } else { "mic" },
-            COUNTER.fetch_add(1, Ordering::Relaxed)
+            COUNTER.fetch_add(1, Ordering::Relaxed),
+            uuid::Uuid::new_v4().simple()
         );
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = sync_channel::<Result<(u32, u16), String>>(1);
@@ -148,9 +149,14 @@ impl AudioSource {
             writer_loop(handle, &Arc::new(Mutex::new(vec![ring])), rate, ch as usize, &stop2);
             drop(stream);
         });
-        let (rate, channels) = rx
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| "le périphérique audio ne répond pas".to_string())??;
+        let (rate, channels) = match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(r) => r?,
+            Err(_) => {
+                // Le fil de capture s'arrêtera de lui-même (micro relâché).
+                stop.store(true, Ordering::SeqCst);
+                return Err("le périphérique audio ne répond pas".to_string());
+            }
+        };
         Ok(Self { pipe, rate, channels, volume, filter: String::new(), stop })
     }
 
@@ -158,9 +164,10 @@ impl AudioSource {
     /// Échoue si Windows ne propose pas la capture par appli (avant 10 2004).
     pub fn start_apps(muted: &[String], volume: f32) -> Result<Self, String> {
         let pipe = format!(
-            r"\\.\pipe\capturelite-{}-apps-{}",
+            r"\\.\pipe\capturelite-{}-apps-{}-{}",
             std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
+            COUNTER.fetch_add(1, Ordering::Relaxed),
+            uuid::Uuid::new_v4().simple()
         );
         let stop = Arc::new(AtomicBool::new(false));
         let rings: Rings = Arc::new(Mutex::new(Vec::new()));
@@ -223,15 +230,67 @@ struct PipeHandle(windows_sys::Win32::Foundation::HANDLE);
 #[cfg(windows)]
 unsafe impl Send for PipeHandle {}
 
+/// Descripteur de sécurité du tube : seul l'utilisateur courant (et SYSTEM)
+/// peut s'y connecter. Sans lui, le tube aurait la sécurité par défaut et un
+/// autre compte de la machine pourrait lire le son (micro compris).
+#[cfg(windows)]
+fn pipe_security() -> Option<(windows_sys::Win32::Security::SECURITY_ATTRIBUTES, windows_sys::Win32::Security::PSECURITY_DESCRIPTOR)> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; 256];
+        let mut len = 0u32;
+        let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), buf.len() as u32, &mut len);
+        CloseHandle(token);
+        if ok == 0 {
+            return None;
+        }
+        let user = &*(buf.as_ptr() as *const TOKEN_USER);
+        let mut sid_str: windows_sys::core::PWSTR = std::ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut sid_str) == 0 {
+            return None;
+        }
+        let n = (0..).take_while(|&i| *sid_str.add(i) != 0).count();
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_str, n));
+        LocalFree(sid_str.cast());
+        // DACL protégée : accès complet pour l'utilisateur et SYSTEM, rien d'autre.
+        let sddl = wide(&format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)"));
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let sa = SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 };
+        Some((sa, sd))
+    }
+}
+
 #[cfg(windows)]
 fn create_pipe(name: &str) -> Result<PipeHandle, String> {
-    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_OUTBOUND;
-    use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE, PIPE_WAIT};
+    use windows_sys::Win32::Foundation::{LocalFree, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_OUTBOUND};
+    use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT};
     let w = wide(name);
+    // Sans descripteur, on refuse plutôt que d'ouvrir le son à tout le monde.
+    let (sa, sd) = pipe_security().ok_or("impossible de sécuriser le tube audio")?;
     let h = unsafe {
-        CreateNamedPipeW(w.as_ptr(), PIPE_ACCESS_OUTBOUND, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 1 << 14, 0, 0, std::ptr::null())
+        CreateNamedPipeW(
+            w.as_ptr(),
+            PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            1 << 14,
+            0,
+            0,
+            &sa,
+        )
     };
+    unsafe { LocalFree(sd.cast()) };
     if h == INVALID_HANDLE_VALUE {
         return Err("impossible de créer le tube audio".into());
     }
@@ -243,6 +302,10 @@ fn writer_loop(h: PipeHandle, rings: &Rings, rate: u32, ch: usize, stop: &Atomic
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_PIPE_CONNECTED};
     use windows_sys::Win32::System::Pipes::ConnectNamedPipe;
+    if stop.load(Ordering::SeqCst) {
+        unsafe { CloseHandle(h.0) };
+        return;
+    }
     let ok = unsafe { ConnectNamedPipe(h.0, std::ptr::null_mut()) != 0 || GetLastError() == ERROR_PIPE_CONNECTED };
     if !ok || stop.load(Ordering::SeqCst) {
         unsafe { CloseHandle(h.0) };

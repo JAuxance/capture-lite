@@ -89,13 +89,13 @@ pub fn kind_label(kind: &str) -> &'static str {
 /// Ouvre la vidéo avec le lecteur par défaut de Windows.
 #[allow(dead_code)]
 pub fn open_external(path: &str) {
-    let _ = Command::new("explorer").arg(path).spawn();
+    let _ = Command::new(system_tool("explorer.exe")).arg(path).spawn();
 }
 
 /// Ouvre un lien http(s) dans le navigateur par défaut (lien déjà vérifié).
 pub fn open_url(url: &str) {
     if url.starts_with("https://") || url.starts_with("http://") {
-        let mut c = Command::new("rundll32");
+        let mut c = Command::new(system_tool("rundll32.exe"));
         c.args(["url.dll,FileProtocolHandler", url]);
         let _ = c.spawn();
     }
@@ -103,13 +103,24 @@ pub fn open_url(url: &str) {
 
 /// Ouvre l'Explorateur avec le fichier sélectionné.
 pub fn reveal(path: &str) {
-    let mut c = Command::new("explorer");
+    let mut c = Command::new(system_tool("explorer.exe"));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         c.raw_arg(format!("/select,\"{path}\""));
     }
     let _ = c.spawn();
+}
+
+/// Chemin absolu d'un outil de Windows (System32), pour ne jamais lancer un
+/// homonyme posé dans le dossier courant ou dans le PATH.
+pub fn system_tool(exe: &str) -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
+    if exe == "explorer.exe" {
+        root.join(exe)
+    } else {
+        root.join("System32").join(exe)
+    }
 }
 
 pub fn truncate(s: &str, max: usize) -> String {
@@ -124,7 +135,7 @@ const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// Ajoute / retire l'app du lancement au démarrage de Windows (démarrage réduit).
 pub fn set_autostart(on: bool) {
-    let mut c = Command::new("reg");
+    let mut c = Command::new(system_tool("reg.exe"));
     crate::ffmpeg::no_window(&mut c);
     if on {
         let Ok(exe) = std::env::current_exe() else { return };
