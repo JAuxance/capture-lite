@@ -16,6 +16,7 @@ mod recorder;
 mod annotate;
 mod remote;
 mod settings;
+mod signing;
 mod single;
 mod stats_link;
 mod theme;
@@ -29,6 +30,9 @@ use eframe::egui;
 use std::time::Duration;
 
 fn main() -> eframe::Result<()> {
+    if let Some(code) = signing::cli() {
+        std::process::exit(code);
+    }
     // Une seule instance : une 2e réaffiche la 1re puis quitte.
     let instance = single::acquire(!std::env::args().any(|a| a == "--minimized"));
     let p = paths::get();

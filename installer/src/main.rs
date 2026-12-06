@@ -60,6 +60,35 @@ fn desktop_lnk() -> Option<PathBuf> {
     dirs::desktop_dir().map(|d| d.join(format!("{APP}.lnk")))
 }
 
+/// Chemin absolu d'un outil de Windows (System32), pour ne jamais lancer un
+/// homonyme posé dans le dossier courant ou dans le PATH.
+fn system_tool(exe: &str) -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
+    if exe == "explorer.exe" {
+        root.join(exe)
+    } else {
+        root.join("System32").join(exe)
+    }
+}
+
+/// Efface le dossier d'installation après la fin de ce processus (qui s'y
+/// trouve). `raw_arg` : cmd ne comprend pas les guillemets échappés par Rust,
+/// le dossier n'était jamais effacé.
+fn remove_dir_later() {
+    let d = install_dir().to_string_lossy().to_string();
+    if d.contains('"') {
+        return;
+    }
+    let mut c = Command::new(system_tool("cmd.exe"));
+    c.current_dir(std::env::temp_dir());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.raw_arg(format!("/C ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{d}\""));
+    }
+    let _ = hidden(&mut c).spawn();
+}
+
 fn hidden(cmd: &mut Command) -> &mut Command {
     use std::os::windows::process::CommandExt;
     cmd.creation_flags(0x0800_0000)
@@ -70,7 +99,7 @@ fn run_quiet(cmd: &mut Command) -> bool {
 }
 
 fn reg_add(key: &str, name: &str, kind: &str, value: &str) {
-    run_quiet(Command::new("reg").args(["add", key, "/v", name, "/t", kind, "/d", value, "/f"]));
+    run_quiet(Command::new(system_tool("reg.exe")).args(["add", key, "/v", name, "/t", kind, "/d", value, "/f"]));
 }
 
 fn make_shortcut(lnk: &Path, target: &Path) -> bool {
@@ -83,11 +112,11 @@ fn make_shortcut(lnk: &Path, target: &Path) -> bool {
         q(dir),
         q(target)
     );
-    run_quiet(Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]))
+    run_quiet(Command::new(system_tool("WindowsPowerShell\\v1.0\\powershell.exe")).args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script]))
 }
 
 fn stop_running_app() {
-    run_quiet(Command::new("taskkill").args(["/IM", "CaptureLite.exe", "/F"]));
+    run_quiet(Command::new(system_tool("taskkill.exe")).args(["/IM", "CaptureLite.exe", "/F"]));
     std::thread::sleep(Duration::from_millis(700));
 }
 
@@ -179,8 +208,8 @@ fn uninstall(st: &Shared, ctx: &Ctx, wipe_settings: bool) -> Result<(), String> 
     if let Some(l) = desktop_lnk() {
         let _ = std::fs::remove_file(l);
     }
-    run_quiet(Command::new("reg").args(["delete", RUN_KEY, "/v", APP, "/f"]));
-    run_quiet(Command::new("reg").args(["delete", UNINSTALL_KEY, "/f"]));
+    run_quiet(Command::new(system_tool("reg.exe")).args(["delete", RUN_KEY, "/v", APP, "/f"]));
+    run_quiet(Command::new(system_tool("reg.exe")).args(["delete", UNINSTALL_KEY, "/f"]));
     for f in ["CaptureLite.exe", "ffmpeg.exe", "LICENCES.txt"] {
         let _ = std::fs::remove_file(dir.join(f));
     }
@@ -236,8 +265,7 @@ fn main() -> eframe::Result<()> {
         let st: Shared = Arc::new(Mutex::new(Phase::Welcome));
         let r = if uninstall_mode { uninstall(&st, &None, false) } else { install(&st, &None, true) };
         if uninstall_mode {
-            let d = install_dir().to_string_lossy().to_string();
-            let _ = hidden(Command::new("cmd").args(["/C", &format!("ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{d}\"")])).spawn();
+            remove_dir_later();
         }
         std::process::exit(if r.is_ok() { 0 } else { 1 });
     }
@@ -256,8 +284,7 @@ fn main() -> eframe::Result<()> {
     };
     let r = eframe::run_native(title, options, Box::new(move |cc| Ok(Box::new(Setup::new(cc, uninstall_mode)))));
     if UNINSTALLED.load(std::sync::atomic::Ordering::SeqCst) {
-        let d = install_dir().to_string_lossy().to_string();
-        let _ = hidden(Command::new("cmd").args(["/C", &format!("ping -n 3 127.0.0.1 >nul & rmdir /s /q \"{d}\"")])).spawn();
+        remove_dir_later();
     }
     r
 }

@@ -33,6 +33,11 @@ function Run($exe, [string[]] $argv) {
 
 $tag = "v$Version"
 if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = 'C:\t' }  # chemins courts (LNK1104)
+# C:\ laisse les autres comptes créer et modifier des fichiers dans ses sous-dossiers :
+# un autre utilisateur du PC pourrait remplacer l'exe avant qu'il soit signé et publié.
+New-Item -ItemType Directory -Force -Path $env:CARGO_TARGET_DIR | Out-Null
+& icacls $env:CARGO_TARGET_DIR /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Impossible de restreindre les droits de $env:CARGO_TARGET_DIR" }
 $target = Join-Path $env:CARGO_TARGET_DIR 'release'
 
 if (-not $SkipPublish) {
@@ -73,6 +78,14 @@ Copy-Item (Join-Path $target 'CaptureLite-Setup.exe') $setup -Force
 $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
 [IO.File]::WriteAllText("$setup.sha256", "$hash  CaptureLite-Setup.exe`n", (New-Object System.Text.UTF8Encoding $false))
 Write-Host "SHA-256 : $hash"
+# Signature des mises à jour : clé privée hors du dépôt (voir src/signing.rs).
+$signKey = if ($env:CL_UPDATE_KEY) { $env:CL_UPDATE_KEY } else { Join-Path $env:USERPROFILE 'capture-lite-security\update-signing.key' }
+if (-not (Test-Path $signKey)) { throw "Clé de signature introuvable : $signKey" }
+Remove-Item "$setup.sig" -ErrorAction SilentlyContinue
+$p = Start-Process -FilePath (Join-Path $target 'capture-lite.exe') -ArgumentList @('--sign-update', $Version, $hash, "`"$signKey`"", "`"$setup.sig`"") -Wait -PassThru
+if ($p.ExitCode -ne 0 -or -not (Test-Path "$setup.sig")) {
+    throw "Signature impossible : $(Get-Content (Join-Path $env:TEMP 'capture-lite-sign.log') -ErrorAction SilentlyContinue)"
+}
 
 if ($SkipPublish) {
     Write-Host "`nCompilé dans $dist (non publié)." -ForegroundColor Green
@@ -88,6 +101,6 @@ Run git @('push', 'origin', 'main', $tag)
 
 Step 'Release GitHub'
 $notes = if ($NotesFile) { @('--notes-file', $NotesFile) } else { @('--generate-notes') }
-Run gh (@('release', 'create', $tag, $setup, "$setup.sha256", '--title', "Capture Lite $Version") + $notes)
+Run gh (@('release', 'create', $tag, $setup, "$setup.sha256", "$setup.sig", '--title', "Capture Lite $Version") + $notes)
 
 Write-Host "`nVersion $Version publiée." -ForegroundColor Green

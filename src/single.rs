@@ -73,8 +73,14 @@ mod imp {
                     std::process::exit(0);
                 }
             }
-            // Auto-reset, non signalé.
-            let event = CreateEventW(std::ptr::null(), 0, 0, e.as_ptr());
+            // Auto-reset, non signalé. S'il existait déjà, un autre processus
+            // l'a créé avant nous : on ne l'écoute pas (il pourrait le
+            // signaler en boucle pour faire réapparaître la fenêtre).
+            let mut event = CreateEventW(std::ptr::null(), 0, 0, e.as_ptr());
+            if !event.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(event);
+                event = std::ptr::null_mut();
+            }
             Guard { _mutex: mutex, event }
         }
     }
