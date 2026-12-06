@@ -87,7 +87,15 @@ pub fn validate(n: &Note) -> Result<(), &'static str> {
 
 /// Identifiant de vidéo acceptable (uuid) : sert aussi de nom de fichier en cache.
 pub fn valid_uuid(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && !windows_device(s)
+}
+
+/// Nom de périphérique Windows (CON, NUL, COM1…), même suivi d'une extension :
+/// jamais un nom de fichier utilisable.
+fn windows_device(s: &str) -> bool {
+    let stem = s.split('.').next().unwrap_or(s).to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit())
 }
 
 #[cfg(test)]
@@ -124,6 +132,11 @@ mod tests {
         assert!(!valid_uuid("..\\..\\x"));
         assert!(!valid_uuid("C:/x"));
         assert!(!valid_uuid(""));
+        for d in ["CON", "con", "Prn", "aux", "NUL", "com1", "COM9", "lpt1", "LPT9"] {
+            assert!(!valid_uuid(d), "{d}");
+            assert!(windows_device(&format!("{d}.jpg")), "{d}.jpg");
+        }
+        assert!(!valid_uuid("COM0") && valid_uuid("console") && valid_uuid("com10") && valid_uuid("nul-1"));
     }
 
     #[test]

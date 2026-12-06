@@ -210,6 +210,8 @@ impl Db {
             ("coach_review", "homework_read", "INTEGER NOT NULL DEFAULT 0"),
             ("coach_review", "homework_kept", "INTEGER"),
             ("video", "slim", "INTEGER NOT NULL DEFAULT 0"),
+            // Demande close par l'analyse d'un coach (id), rouverte s'il l'annule.
+            ("review_request", "closed_by", "TEXT"),
         ] {
             let has: bool = conn.prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{col}'"))?.exists([])?;
             if !has {
@@ -546,7 +548,7 @@ impl Db {
     // ------------------------------------------------------------ Demandes de review
 
     pub fn review_requests(&self) -> Vec<crate::notes::ReviewRequest> {
-        let Ok(mut st) = self.conn.prepare("SELECT video_uuid, question, created_ms FROM review_request ORDER BY created_ms DESC") else {
+        let Ok(mut st) = self.conn.prepare("SELECT video_uuid, question, created_ms FROM review_request WHERE closed_by IS NULL ORDER BY created_ms DESC") else {
             return vec![];
         };
         st.query_map([], |r| Ok(crate::notes::ReviewRequest { video: r.get(0)?, question: r.get(1)?, created_ms: r.get(2)? }))
@@ -564,6 +566,22 @@ impl Db {
 
     pub fn close_review_request(&self, video: &str) -> rusqlite::Result<()> {
         self.conn.execute("DELETE FROM review_request WHERE video_uuid = ?1", params![video])?;
+        Ok(())
+    }
+
+    /// Analyse terminée par un coach : la demande est close à son nom (gardée,
+    /// pour la rouvrir s'il annule son analyse).
+    pub fn close_review_request_by(&self, video: &str, coach_id: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE review_request SET closed_by = ?2 WHERE video_uuid = ?1 AND closed_by IS NULL",
+            params![video, coach_id],
+        )?;
+        Ok(())
+    }
+
+    /// Le coach qui avait clos la demande annule son analyse : elle est rouverte.
+    pub fn reopen_review_request_by(&self, video: &str, coach_id: &str) -> rusqlite::Result<()> {
+        self.conn.execute("UPDATE review_request SET closed_by = NULL WHERE video_uuid = ?1 AND closed_by = ?2", params![video, coach_id])?;
         Ok(())
     }
 
@@ -765,6 +783,24 @@ mod peer_tests {
         db.forget_peer("p1").unwrap();
         db.remember_peer("p1", "Pseudo").unwrap();
         assert_eq!(db.coach_peers()[0].1, "Pseudo");
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn review_request_reopens_when_the_closing_coach_undoes() {
+        let path = std::env::temp_dir().join(format!("cl-db-rr-{}.sqlite3", std::process::id()));
+        let db = Db::open(&path).unwrap();
+        db.set_review_request("v", "Pourquoi ?").unwrap();
+        db.close_review_request_by("v", "c1").unwrap();
+        assert!(db.review_requests().is_empty());
+        db.reopen_review_request_by("v", "c2").unwrap(); // un autre coach : sans effet
+        assert!(db.review_requests().is_empty());
+        db.reopen_review_request_by("v", "c1").unwrap();
+        assert_eq!(db.review_requests().len(), 1);
+        db.close_review_request("v").unwrap(); // retrait par le joueur : définitif
+        db.reopen_review_request_by("v", "c1").unwrap();
+        assert!(db.review_requests().is_empty());
         drop(db);
         let _ = std::fs::remove_file(path);
     }

@@ -134,7 +134,7 @@ pub const MAX_PLAYER_NOTES: usize = 300;
 const MAX_LIB_NOTES: usize = 50_000;
 const MAX_LIB_VIDEOS: usize = 50_000;
 const MAX_LIB_EVENTS: usize = 200_000;
-const MAX_LIB_ANNOTATIONS: usize = 50_000;
+pub(crate) const MAX_LIB_ANNOTATIONS: usize = 50_000;
 const MAX_LIB_REQUESTS: usize = 5_000;
 
 /// Note reçue d'un autre PC, acceptable ? (le nom d'auteur est nettoyé).
@@ -176,6 +176,9 @@ impl Library {
         self.notes.truncate(MAX_LIB_NOTES);
         self.annotations.retain(|a| crate::annotate::validate(a).is_ok());
         self.annotations.truncate(MAX_LIB_ANNOTATIONS);
+        for a in &mut self.annotations {
+            a.author = clean_name(&a.author, "");
+        }
         self.requests.retain(|r| {
             crate::notes::valid_uuid(&r.video) && r.question == crate::notes::clean(&r.question, crate::notes::MAX_QUESTION) && r.created_ms.is_finite()
         });

@@ -279,7 +279,23 @@ pub(super) fn on_library(peer: &str, lib: &Library) {
     mgr().libs.lock().unwrap().insert(k.clone(), Some(Arc::new(lib.clone())));
     mgr().loaded.lock().unwrap().insert(k.clone(), Instant::now());
     // Occupé dès maintenant : la relève ne ferme pas la session avant le plan.
-    mgr().jobs.lock().unwrap().entry(k.clone()).or_default().running = true;
+    let current = {
+        let mut jobs = mgr().jobs.lock().unwrap();
+        let j = jobs.entry(k.clone()).or_default();
+        j.running = true;
+        j.uuid.clone()
+    };
+    // `.part` d'une vidéo disparue de la bibliothèque : plus jamais repris.
+    let known: HashSet<&str> = lib.videos.iter().map(|v| v.uuid.as_str()).collect();
+    let mut removed = false;
+    for (pk, u, _, complete) in scan() {
+        if pk == k && !complete && !known.contains(u.as_str()) && current.as_deref() != Some(u.as_str()) {
+            removed |= std::fs::remove_file(dir_of(&k).join("videos").join(part_name(&u))).is_ok();
+        }
+    }
+    if removed {
+        rescan();
+    }
     update_state(&k, |s| s.last_seen_ms = crate::db::now_ms());
 }
 
@@ -547,20 +563,27 @@ pub struct Cached {
     pub reviewed: bool,
     /// Ouverte, choisie par le coach ou demandée par le joueur : jamais évincée.
     pub protected: bool,
+    /// Téléchargement interrompu (`.part`) : évincé en premier.
+    pub part: bool,
 }
 
-/// Ordre d'éviction : les plus anciennes déjà analysées, puis les plus anciennes.
+/// Ordre d'éviction : téléchargements interrompus, puis les plus anciennes
+/// déjà analysées, puis les plus anciennes.
 fn eviction_order(files: &[Cached]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..files.len()).filter(|&i| !files[i].protected).collect();
-    order.sort_by(|&a, &b| (!files[a].reviewed).cmp(&!files[b].reviewed).then(files[a].created_ms.total_cmp(&files[b].created_ms)));
+    order.sort_by(|&a, &b| {
+        let (fa, fb) = (&files[a], &files[b]);
+        (!fa.part).cmp(&!fb.part).then((!fa.reviewed).cmp(&!fb.reviewed)).then(fa.created_ms.total_cmp(&fb.created_ms))
+    });
     order
 }
 
 /// Indices des fichiers à supprimer pour que `used + need <= cap`.
 /// `older_than` (téléchargement automatique) : seules les vidéos analysées ou
 /// plus anciennes que celle à télécharger peuvent partir (pas de va-et-vient).
-/// `None` si la place ne peut pas être faite.
-pub fn evict_plan(files: &[Cached], used: u64, need: u64, cap: u64, older_than: Option<f64>) -> Option<Vec<usize>> {
+/// `only` (demande de review d'un joueur) : seuls les fichiers de ce joueur
+/// peuvent partir, jamais ceux d'un autre. `None` si la place ne peut pas être faite.
+pub fn evict_plan(files: &[Cached], used: u64, need: u64, cap: u64, older_than: Option<f64>, only: Option<&str>) -> Option<Vec<usize>> {
     if need > cap {
         return None;
     }
@@ -570,7 +593,10 @@ pub fn evict_plan(files: &[Cached], used: u64, need: u64, cap: u64, older_than: 
         if total + need <= cap {
             break;
         }
-        if !files[i].reviewed && older_than.is_some_and(|t| files[i].created_ms >= t) {
+        if only.is_some_and(|k| files[i].key != k) {
+            continue;
+        }
+        if !files[i].reviewed && !files[i].part && older_than.is_some_and(|t| files[i].created_ms >= t) {
             continue;
         }
         total = total.saturating_sub(files[i].size);
@@ -579,9 +605,13 @@ pub fn evict_plan(files: &[Cached], used: u64, need: u64, cap: u64, older_than: 
     (total + need <= cap).then_some(out)
 }
 
-/// Fichiers complets du cache, avec ce que la bibliothèque en dit.
-fn cached_files() -> Vec<Cached> {
+/// Fichiers du cache, avec ce que la bibliothèque en dit. Les `.part` comptent
+/// dans la place occupée : évinçables, sauf le téléchargement en cours de
+/// chaque joueur et `keep` (celui qu'on s'apprête à reprendre).
+fn cached_files(keep: Option<(&str, &str)>) -> Vec<Cached> {
     let playing = mgr().playing.lock().unwrap().clone();
+    let current: HashSet<(String, String)> =
+        mgr().jobs.lock().unwrap().iter().filter_map(|(k, j)| j.uuid.clone().map(|u| (k.clone(), u))).collect();
     let have = with_have(|h| h.clone());
     let mut out = vec![];
     for (k, vids) in have {
@@ -592,8 +622,14 @@ fn cached_files() -> Vec<Cached> {
             let reviewed = lib.as_ref().is_some_and(|l| l.reviews.iter().any(|r| r.video == u));
             let requested = lib.as_ref().is_some_and(|l| l.requests.iter().any(|r| r.video == u));
             let protected = pinned.contains(&u) || requested || playing.as_ref().is_some_and(|(pk, pu)| *pk == k && *pu == u);
-            out.push(Cached { key: k.clone(), uuid: u, size, created_ms, reviewed, protected });
+            out.push(Cached { key: k.clone(), uuid: u, size, created_ms, reviewed, protected, part: false });
         }
+    }
+    for (k, u, size, complete) in scan() {
+        if complete || current.contains(&(k.clone(), u.clone())) || keep == Some((k.as_str(), u.as_str())) {
+            continue;
+        }
+        out.push(Cached { key: k, uuid: u, size, created_ms: 0.0, reviewed: false, protected: false, part: true });
     }
     out
 }
@@ -601,7 +637,8 @@ fn cached_files() -> Vec<Cached> {
 fn delete(files: &[Cached], idx: &[usize]) {
     for &i in idx {
         let f = &files[i];
-        let _ = std::fs::remove_file(dir_of(&f.key).join("videos").join(final_name(&f.uuid)));
+        let name = if f.part { part_name(&f.uuid) } else { final_name(&f.uuid) };
+        let _ = std::fs::remove_file(dir_of(&f.key).join("videos").join(name));
         update_state(&f.key, |st| remember_fetched(st, &f.uuid));
     }
     if !idx.is_empty() {
@@ -609,15 +646,16 @@ fn delete(files: &[Cached], idx: &[usize]) {
     }
 }
 
-/// Libère de la place pour `need` octets ; `false` si impossible.
-fn make_room(need: u64, older_than: Option<f64>) -> bool {
+/// Libère de la place pour `need` octets ; `false` si impossible. `only` :
+/// voir `evict_plan` ; `keep` : `.part` à garder (vidéo qu'on va reprendre).
+fn make_room(need: u64, older_than: Option<f64>, only: Option<&str>, keep: Option<(&str, &str)>) -> bool {
     let cap = cap_bytes();
     let used = used_bytes();
     if used + need <= cap {
         return true;
     }
-    let files = cached_files();
-    match evict_plan(&files, used, need, cap, older_than) {
+    let files = cached_files(keep);
+    match evict_plan(&files, used, need, cap, older_than, only) {
         Some(idx) => {
             delete(&files, &idx);
             true
@@ -629,10 +667,10 @@ fn make_room(need: u64, older_than: Option<f64>) -> bool {
 /// Plafond abaissé : évince jusqu'à repasser dessous, au mieux (les vidéos
 /// protégées restent).
 fn enforce_cap() {
-    if make_room(0, None) {
+    if make_room(0, None, None, None) {
         return;
     }
-    let files = cached_files();
+    let files = cached_files(None);
     let cap = cap_bytes();
     let mut used = used_bytes();
     let mut del = vec![];
@@ -792,7 +830,10 @@ async fn run(s: &Arc<Session>, k: &str) {
         for w in wants {
             let partial = std::fs::metadata(dir.join(part_name(&w.uuid))).map(|m| m.len()).unwrap_or(0).min(w.size);
             let older = (w.prio == Prio::Auto).then_some(w.created_ms);
-            if make_room(w.size - partial, older) {
+            // Une demande de review (décidée par le joueur) ne prend jamais
+            // la place des vidéos d'un autre joueur.
+            let only = (w.prio == Prio::Request).then_some(k);
+            if make_room(w.size - partial, older, only, Some((k, w.uuid.as_str()))) {
                 next = Some(w);
                 break;
             }
@@ -1115,7 +1156,7 @@ mod tests {
     }
 
     fn cached(uuid: &str, size: u64, created_ms: f64, reviewed: bool, protected: bool) -> Cached {
-        Cached { key: "k".into(), uuid: uuid.into(), size, created_ms, reviewed, protected }
+        Cached { key: "k".into(), uuid: uuid.into(), size, created_ms, reviewed, protected, part: false }
     }
 
     #[test]
@@ -1129,18 +1170,32 @@ mod tests {
         ];
         let names = |idx: Vec<usize>| idx.into_iter().map(|i| files[i].uuid.clone()).collect::<Vec<_>>();
         // Assez de place : rien à faire.
-        assert_eq!(evict_plan(&files, 50, 10, 100, None), Some(vec![]));
+        assert_eq!(evict_plan(&files, 50, 10, 100, None, None), Some(vec![]));
         // 50 + 25 > 60 : 15 octets à libérer → les deux analysées, la plus ancienne d'abord.
-        assert_eq!(names(evict_plan(&files, 50, 25, 60, None).unwrap()), ["c-reviewed-old", "b-reviewed-new"]);
+        assert_eq!(names(evict_plan(&files, 50, 25, 60, None, None).unwrap()), ["c-reviewed-old", "b-reviewed-new"]);
         // Plus encore : puis la plus ancienne non analysée.
-        assert_eq!(names(evict_plan(&files, 50, 35, 60, None).unwrap()), ["c-reviewed-old", "b-reviewed-new", "a-old"]);
+        assert_eq!(names(evict_plan(&files, 50, 35, 60, None, None).unwrap()), ["c-reviewed-old", "b-reviewed-new", "a-old"]);
         // La vidéo ouverte ne part jamais : impossible.
-        assert_eq!(evict_plan(&files, 50, 55, 60, None), None);
+        assert_eq!(evict_plan(&files, 50, 55, 60, None, None), None);
         // Téléchargement automatique d'une vidéo de t=5 : « e-new » (plus récente) reste.
-        assert_eq!(names(evict_plan(&files, 50, 35, 60, Some(5.0)).unwrap()), ["c-reviewed-old", "b-reviewed-new", "a-old"]);
-        assert_eq!(evict_plan(&files, 50, 45, 60, Some(5.0)), None);
+        assert_eq!(names(evict_plan(&files, 50, 35, 60, Some(5.0), None).unwrap()), ["c-reviewed-old", "b-reviewed-new", "a-old"]);
+        assert_eq!(evict_plan(&files, 50, 45, 60, Some(5.0), None), None);
         // Plus grand que le plafond : jamais.
-        assert_eq!(evict_plan(&[], 0, 101, 100, None), None);
+        assert_eq!(evict_plan(&[], 0, 101, 100, None, None), None);
+    }
+
+    #[test]
+    fn requests_never_evict_another_player_and_parts_go_first() {
+        let other = |uuid: &str, size, part: bool| Cached { key: "autre".into(), part, reviewed: !part, ..cached(uuid, size, 1.0, true, false) };
+        let files = vec![cached("mine", 10, 5.0, false, false), other("theirs", 10, false), other("orphan", 10, true)];
+        let names = |idx: Vec<usize>| idx.into_iter().map(|i| files[i].uuid.clone()).collect::<Vec<_>>();
+        // Sans restriction : le `.part` d'abord, puis l'analysée.
+        assert_eq!(names(evict_plan(&files, 30, 15, 30, None, None).unwrap()), ["orphan", "theirs"]);
+        // Demande de review de « k » : seuls ses fichiers peuvent partir.
+        assert_eq!(names(evict_plan(&files, 30, 10, 30, None, Some("k")).unwrap()), ["mine"]);
+        assert_eq!(evict_plan(&files, 30, 15, 30, None, Some("k")), None);
+        // Un `.part` plus récent que la vidéo automatique part quand même.
+        assert_eq!(names(evict_plan(&files, 30, 5, 30, Some(0.0), None).unwrap()), ["orphan"]);
     }
 
     fn ann(id: &str) -> crate::annotate::Annotation {

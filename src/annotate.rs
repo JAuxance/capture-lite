@@ -85,9 +85,31 @@ impl Shape {
 
 /// Liste d'annotations reçue d'un autre PC : celles qu'on ne comprend pas
 /// (formes d'une version plus récente) sont ignorées au lieu de tout refuser.
+/// Au-delà de `MAX_LIB_ANNOTATIONS`, le reste est sauté sans être gardé.
 pub fn lenient_list<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Annotation>, D::Error> {
-    let raw: Vec<serde_json::Value> = Deserialize::deserialize(d)?;
-    Ok(raw.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
+    d.deserialize_seq(Lenient(crate::remote::MAX_LIB_ANNOTATIONS))
+}
+
+struct Lenient(usize);
+
+impl<'de> serde::de::Visitor<'de> for Lenient {
+    type Value = Vec<Annotation>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("une liste d'annotations")
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut out = Vec::new();
+        while out.len() < self.0 {
+            match seq.next_element::<serde_json::Value>()? {
+                Some(v) => out.extend(serde_json::from_value::<Annotation>(v).ok()),
+                None => return Ok(out),
+            }
+        }
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(out)
+    }
 }
 
 /// Texte accepté : non vide, borné, sans caractères de contrôle.
@@ -277,6 +299,21 @@ mod tests {
         let l: L = serde_json::from_value(serde_json::json!({ "a": [ok, future] })).unwrap();
         assert_eq!(l.a.len(), 1);
         assert!(!l.a[0].shape.is_v1());
+    }
+
+    #[test]
+    fn lenient_list_stops_at_its_cap() {
+        #[derive(Deserialize)]
+        struct L {
+            #[serde(deserialize_with = "lenient_list")]
+            a: Vec<Annotation>,
+        }
+        let one = serde_json::to_string(&ann(Shape::Arrow { c: 0, a: [0.1, 0.1], b: [0.2, 0.2] })).unwrap();
+        let max = crate::remote::MAX_LIB_ANNOTATIONS;
+        // Valeurs invalides ignorées, puis plus que le plafond (le reste sauté).
+        let items: Vec<&str> = std::iter::repeat_n("0", 1000).chain(std::iter::repeat_n(one.as_str(), max + 10)).collect();
+        let l: L = serde_json::from_str(&format!("{{\"a\":[{}]}}", items.join(","))).unwrap();
+        assert_eq!(l.a.len(), max);
     }
 
     #[test]
