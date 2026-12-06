@@ -123,13 +123,17 @@ pub fn connect(client_id: &str, client_secret: &str) -> Result<(String, String),
     listener.set_nonblocking(true).ok();
     let start = std::time::Instant::now();
     let code = loop {
+        // Vérifié à chaque tour : des connexions locales répétées ne
+        // prolongent pas l'attente.
+        if start.elapsed() >= Duration::from_secs(120) {
+            return Err("Connexion annulée (délai dépassé)".into());
+        }
         let mut stream = match listener.accept() {
             Ok((s, _)) => s,
-            Err(_) if start.elapsed() < Duration::from_secs(120) => {
+            Err(_) => {
                 std::thread::sleep(Duration::from_millis(200));
                 continue;
             }
-            Err(_) => return Err("Connexion annulée (délai dépassé)".into()),
         };
         stream.set_nonblocking(false).ok();
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok();

@@ -2228,7 +2228,7 @@ impl App {
             }
         }
         self.player = None;
-        if let Err(e) = install_update(&self.shared, &self.update, &path) {
+        if let Err(e) = install_update(&self.shared, &self.update, &rel, &path) {
             self.toast(e, true);
         }
     }
@@ -2394,12 +2394,12 @@ fn update_allowed(sh: &recorder::Shared) -> bool {
 
 /// Finalise la capture, lance l'installeur (`--update`) et quitte. L'installeur
 /// affiche sa fenêtre de mise à jour puis relance Capture Lite.
-fn install_update(sh: &recorder::Shared, update: &updater::Handle, path: &std::path::Path) -> Result<(), String> {
+fn install_update(sh: &recorder::Shared, update: &updater::Handle, rel: &updater::Release, path: &std::path::Path) -> Result<(), String> {
     if !updater::claim_launch() {
         return Ok(());
     }
     recorder::shutdown(sh);
-    match updater::launch_installer(path) {
+    match updater::launch_installer(rel, path) {
         Ok(()) => std::process::exit(0),
         Err(e) => {
             *update.lock().unwrap() = UpdateState::Failed(e.clone());
@@ -2414,11 +2414,11 @@ fn install_update(sh: &recorder::Shared, update: &updater::Handle, path: &std::p
 fn install_watch(sh: recorder::Shared, update: updater::Handle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(5));
-        let Some((_, path)) = updater::ready(&update) else { continue };
+        let Some((rel, path)) = updater::ready(&update) else { continue };
         let auto = sh.lock().unwrap().settings.auto_update;
         let wanted = updater::is_manual() || (auto && !updater::postponed());
         if wanted && !window::on_screen() && update_allowed(&sh) {
-            let _ = install_update(&sh, &update, &path);
+            let _ = install_update(&sh, &update, &rel, &path);
         }
     });
 }
