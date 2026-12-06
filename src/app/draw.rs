@@ -93,7 +93,8 @@ impl App {
 
     pub(super) fn can_annotate(&self, v: &VideoRow) -> bool {
         if is_remote(v) {
-            self.coach.remote.as_ref().is_some_and(|s| s.status() == client::Status::Connected)
+            // 1.6.0 offline : hors ligne, les annotations attendent la reconnexion.
+            self.coach.remote.as_ref().is_some_and(|s| s.status() == client::Status::Connected || s.offline())
         } else {
             !v.recycled()
         }

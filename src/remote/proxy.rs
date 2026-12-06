@@ -4,9 +4,13 @@
 //! FFmpeg du lecteur (image et son) lisent ainsi les mêmes octets une seule fois.
 //! Petits blocs = première image rapide après un saut ; les blocs suivants sont
 //! préchargés en parallèle (~6 Mio, quelques secondes de vidéo) pour la fluidité.
+//!
+//! 1.6.0 : une vidéo téléchargée à l'avance (`offline`) est lue directement
+//! depuis le fichier local, sans réseau, avec les mêmes requêtes `Range`.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
@@ -40,6 +44,8 @@ struct Cache {
     want: Mutex<Want>,
     wake: Condvar,
     closed: AtomicBool,
+    /// Dossier des vidéos téléchargées (`<uuid>.mp4`), servies sans réseau.
+    local: Option<PathBuf>,
 }
 
 impl Cache {
@@ -164,7 +170,13 @@ impl Drop for Proxy {
 
 impl Proxy {
     /// `sizes` : taille de chaque vidéo servie (uuid → octets).
+    #[cfg(test)] // 1.6.0 : l'app passe par `start_local`.
     pub fn start(fetch: Fetch, sizes: Arc<Mutex<HashMap<String, u64>>>) -> Result<Self, String> {
+        Self::start_local(fetch, sizes, None)
+    }
+
+    /// `local` : dossier des copies complètes `<uuid>.mp4`, lues en priorité.
+    pub fn start_local(fetch: Fetch, sizes: Arc<Mutex<HashMap<String, u64>>>, local: Option<PathBuf>) -> Result<Self, String> {
         let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").map_err(|e| e.to_string())?);
         let port = server.server_addr().to_ip().map(|a| a.port()).ok_or("Port local indisponible")?;
         let token = uuid::Uuid::new_v4().simple().to_string();
@@ -175,6 +187,7 @@ impl Proxy {
             want: Mutex::new(Want::default()),
             wake: Condvar::new(),
             closed: AtomicBool::new(false),
+            local,
         });
         for _ in 0..PREFETCH_WORKERS {
             let c = cache.clone();
@@ -245,10 +258,29 @@ fn respond(req: tiny_http::Request, cache: &Arc<Cache>, sizes: &Mutex<HashMap<St
     if status == 206 {
         headers.push(Header::from_bytes("Content-Range", format!("bytes {start}-{}/{size}", end - 1)).unwrap());
     }
-    let body = BlockReader { cache: cache.clone(), uuid, size, pos: start, end };
     // Taille annoncée (pas de « chunked ») : FFmpeg en a besoin pour se déplacer.
-    let resp = Response::new(StatusCode(status), headers, body, Some((end - start) as usize), None).with_chunked_threshold(usize::MAX);
+    let len = Some((end - start) as usize);
+    if let Some(file) = local_file(cache, &uuid, size, start) {
+        let body = file.take(end - start);
+        let _ = req.respond(Response::new(StatusCode(status), headers, body, len, None).with_chunked_threshold(usize::MAX));
+        return;
+    }
+    let body = BlockReader { cache: cache.clone(), uuid, size, pos: start, end };
+    let resp = Response::new(StatusCode(status), headers, body, len, None).with_chunked_threshold(usize::MAX);
     let _ = req.respond(resp);
+}
+
+/// Copie locale complète de la vidéo (taille identique), placée à `start`.
+fn local_file(cache: &Cache, uuid: &str, size: u64, start: u64) -> Option<std::fs::File> {
+    if !crate::notes::valid_uuid(uuid) {
+        return None;
+    }
+    let mut f = std::fs::File::open(cache.local.as_ref()?.join(format!("{uuid}.mp4"))).ok()?;
+    if f.metadata().ok()?.len() != size {
+        return None;
+    }
+    f.seek(SeekFrom::Start(start)).ok()?;
+    Some(f)
 }
 
 #[cfg(test)]
@@ -320,5 +352,36 @@ mod tests {
 
         assert_eq!(get(&p.base, "/mauvais-jeton/v/abc.mp4", None).0, 404);
         assert_eq!(get(&p.base, &path, Some(&format!("bytes={size}-"))).0, 416);
+    }
+
+    #[test]
+    fn serves_complete_local_copies_without_network() {
+        let dir = std::env::temp_dir().join(format!("cl-proxy-local-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let size = (BLOCK * 2 + 99) as usize;
+        let data: Vec<u8> = (0..size).map(|i| (i % 241) as u8).collect();
+        std::fs::write(dir.join("loc-1.mp4"), &data).unwrap();
+        // Copie incomplète : le réseau prend le relais.
+        std::fs::write(dir.join("part-1.mp4"), &data[..100]).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let (c, d) = (calls.clone(), data.clone());
+        let fetch: Fetch = Arc::new(move |_: &str, off: u64, len: u32| {
+            c.fetch_add(1, Ordering::SeqCst);
+            let s = (off as usize).min(d.len());
+            Ok(d[s..(s + len as usize).min(d.len())].to_vec())
+        });
+        let sizes = Arc::new(Mutex::new(HashMap::from([("loc-1".to_string(), size as u64), ("part-1".to_string(), size as u64)])));
+        let p = Proxy::start_local(fetch, sizes, Some(dir.clone())).unwrap();
+        let tok = p.base.rsplit('/').next().unwrap().to_string();
+        let path = format!("/{tok}/v/loc-1.mp4");
+        assert_eq!(get(&p.base, &path, None), (200, data.clone()));
+        let a = BLOCK as usize + 5;
+        assert_eq!(get(&p.base, &path, Some(&format!("bytes={a}-{}", a + 999))), (206, data[a..a + 1000].to_vec()));
+        assert_eq!(get(&p.base, &path, Some("bytes=-10")), (206, data[size - 10..].to_vec()));
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "copie locale : aucune lecture réseau");
+        assert_eq!(get(&p.base, &format!("/{tok}/v/part-1.mp4"), Some("bytes=0-9")), (206, data[..10].to_vec()));
+        assert!(calls.load(Ordering::SeqCst) > 0);
+        drop(p);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1122,12 +1122,18 @@ impl App {
             util::fmt_size(v.size)
         );
         painter.text(rect.min + vec2(2.0, th + 27.0), Align2::LEFT_TOP, util::truncate(&meta, max_chars + 4), FontId::proportional(11.5), c.text2);
+        // 1.6.0 offline : progression, « Non téléchargée », menu Télécharger.
+        self.offline_tile(ui, &resp, trect, v);
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
     // ================================================================ Lecteur
 
     fn open_player(&mut self, v: VideoRow) {
+        // 1.6.0 offline : joueur hors ligne et vidéo non téléchargée.
+        if self.offline_blocked(&v) {
+            return;
+        }
         if !is_remote(&v) && !std::path::Path::new(&v.path).exists() {
             self.toast("Fichier introuvable sur le disque".into(), true);
             return;
@@ -1293,6 +1299,7 @@ impl App {
                         self.panel_open = !self.panel_open;
                     }
                     if is_remote(&v) {
+                        self.offline_toolbar(ui, &v); // 1.6.0 offline
                         self.coaching_toolbar(ui, &mut pl, &v);
                         if theme::icon_button(ui, ic::PENCIL_SIMPLE_LINE, self.ann.drawing.is_some(), "Annoter : le joueur verra tes dessins (D)").clicked() {
                             toggle_draw = true;
@@ -2448,6 +2455,7 @@ impl eframe::App for App {
             }
             self.poll_uploads();
             self.maybe_restart();
+            self.inbox_tick(); // 1.6.0 offline : relève des joueurs suivis, même réduite
             ctx.request_repaint_after(Duration::from_secs(2));
             return;
         }
