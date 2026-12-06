@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "capture-lite-setup"
-version = "1.5.4"
+version = "1.6.0"
 dependencies = [
  "dirs",
  "eframe",
