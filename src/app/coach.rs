@@ -161,6 +161,25 @@ impl App {
         self.coach.allowed = self.db.coaches_allowed();
         self.coach.code = remote::my_code();
         self.coach_configure();
+        self.coaching_reload();
+    }
+
+    /// Au moins un coach est toujours accepté (demande de review possible).
+    pub(super) fn has_allowed_coach(&self) -> bool {
+        !self.coach.allowed.is_empty()
+    }
+
+    /// Nom affiché du joueur suivi.
+    pub(super) fn remote_name(&self) -> String {
+        match &self.coach.remote {
+            Some(s) => self.peer_name(&s.id).unwrap_or_else(|| s.name.lock().unwrap().clone()),
+            None => "Joueur".into(),
+        }
+    }
+
+    /// Mon nom pour les notes écrites ici.
+    pub(super) fn author_name(&self) -> String {
+        self.my_name()
     }
 
     pub(super) fn coach_configure(&mut self) {
@@ -186,10 +205,16 @@ impl App {
             }
             CoachEvent::ReviewChanged { video, by, done } => {
                 self.reviews = self.db.reviews();
+                self.coaching_reload(); // la demande de review est close
                 if done {
                     let title = self.videos.iter().find(|v| v.uuid == video).map(|v| self.title_of(v)).unwrap_or_default();
                     self.toast(format!("{by} a terminé l'analyse de « {title} »"), false);
                 }
+            }
+            CoachEvent::NotesChanged { video, by } => self.coaching_notes_event(video, by),
+            CoachEvent::HomeworkJudged { video } => {
+                self.reviews = self.db.reviews();
+                self.coaching_notes_event(video, None);
             }
             CoachEvent::LiveRequest { id, name, uuid } => self.live_request(id, name, uuid),
             CoachEvent::Live { from, m } => self.live_event(from, m),
@@ -233,6 +258,9 @@ impl App {
                 self.toast("Le joueur a retiré cette vidéo".into(), false);
             } else {
                 self.load_annotations();
+                if let Some(uuid) = self.player_video.as_ref().map(|v| v.uuid.clone()) {
+                    self.notes_changed(&uuid);
+                }
             }
         }
         if self.coach.last_status.as_ref() == Some(&status) {
@@ -343,13 +371,19 @@ impl App {
         let mut forget = None;
         let mut open = None;
         let mut rename = None;
+        let mut profile = false;
         for (id, name) in self.coach.peers.clone() {
             let sel = matches!(self.view, View::Library | View::Player) && self.coll == Coll::Remote && current.as_deref() == Some(id.as_str());
             let resp = side_item(ui, ic::USER, &name, None, sel);
             if resp.clicked() {
                 open = Some(id.clone());
             }
+            let following = current.as_deref() == Some(id.as_str());
             resp.context_menu(|ui| {
+                if following && ui.button("Fiche du joueur").clicked() {
+                    profile = true;
+                    ui.close_menu();
+                }
                 if ui.button("Renommer…").clicked() {
                     rename = Some((id.clone(), name.clone()));
                     ui.close_menu();
@@ -374,6 +408,9 @@ impl App {
         }
         if rename.is_some() {
             self.coach.rename = rename;
+        }
+        if profile {
+            self.open_profile();
         }
         if let Some(id) = forget {
             if current.as_deref() == Some(id.as_str()) {
@@ -448,6 +485,7 @@ impl App {
                         if theme::icon_button(ui, ic::ARROW_CLOCKWISE, false, "Actualiser la liste").clicked() {
                             refresh = true;
                         }
+                        self.coaching_library_bar(ui, &s);
                         ui.add_space(4.0);
                         theme::search_field(ui, &mut self.search, 200.0);
                     } else if !status.busy() && theme::button(ui, Kind::Primary, None, "Réessayer").clicked() {
@@ -493,7 +531,14 @@ impl App {
                     empty_state(ui, ic::MAGNIFYING_GLASS, "Aucun résultat", "Essaie un autre nom.");
                 }
             }
-            Link::Connected => self.grid(ui, &rows),
+            Link::Connected => {
+                let rows = self.coaching_filter(&s, rows);
+                if rows.is_empty() {
+                    empty_state(ui, ic::HAND_WAVING, "Rien à analyser", "Aucune demande de review en attente.");
+                } else {
+                    self.grid(ui, &rows);
+                }
+            }
             _ => empty_state(ui, ic::WIFI_SLASH, &status.label(), "Le joueur doit avoir Capture Lite ouvert et le mode Coach activé."),
         }
     }
@@ -501,7 +546,7 @@ impl App {
     // ---------------------------------------------------------------- Fenêtres
 
     pub(super) fn coach_dialogs_ui(&mut self, ctx: &egui::Context) {
-        if self.live_dialog_ui(ctx) {
+        if self.live_dialog_ui(ctx) || self.coaching_dialogs_ui(ctx) {
             return;
         }
         if let Some((id, name)) = self.coach.requests.first().cloned() {

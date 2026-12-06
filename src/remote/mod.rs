@@ -95,6 +95,9 @@ pub enum LiveMsg {
     /// Joueur → coach (1.5.1) : la bibliothèque a changé (vidéo supprimée,
     /// restaurée, ajoutée, renommée), à recharger.
     LibraryChanged,
+    /// Joueur → coach (1.6.0) : toutes les notes du joueur sur `video`, après
+    /// une modification chez lui (remplacent celles connues du coach).
+    PlayerNotes { video: String, notes: Vec<crate::notes::Note> },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -125,6 +128,36 @@ pub struct Library {
     pub requests: Vec<crate::notes::ReviewRequest>,
 }
 
+/// Notes du joueur envoyées au plus par vidéo (`LiveMsg::PlayerNotes`).
+pub const MAX_PLAYER_NOTES: usize = 300;
+/// Plafonds d'une bibliothèque reçue (données hostiles).
+const MAX_LIB_NOTES: usize = 50_000;
+const MAX_LIB_ANNOTATIONS: usize = 50_000;
+const MAX_LIB_REQUESTS: usize = 5_000;
+
+/// Note reçue d'un autre PC, acceptable ? (le nom d'auteur est nettoyé).
+pub(crate) fn accept_note(n: &mut crate::notes::Note) -> bool {
+    n.author = crate::notes::clean(&n.author, 40);
+    crate::notes::validate(n).is_ok() && crate::notes::valid_uuid(&n.video) && n.created_ms.is_finite() && n.author_id.len() <= 64
+}
+
+impl Library {
+    /// Côté coach : retire ce qui est invalide et plafonne les listes.
+    pub(crate) fn sanitize(&mut self) {
+        self.notes.retain_mut(accept_note);
+        self.notes.truncate(MAX_LIB_NOTES);
+        self.annotations.retain(|a| crate::annotate::validate(a).is_ok());
+        self.annotations.truncate(MAX_LIB_ANNOTATIONS);
+        self.requests.retain(|r| {
+            crate::notes::valid_uuid(&r.video) && r.question == crate::notes::clean(&r.question, crate::notes::MAX_QUESTION) && r.created_ms.is_finite()
+        });
+        self.requests.truncate(MAX_LIB_REQUESTS);
+        for r in &mut self.reviews {
+            r.homework = crate::notes::clean(&r.homework, crate::notes::MAX_QUESTION);
+        }
+    }
+}
+
 /// Événements envoyés à l'interface.
 #[derive(Debug, Clone)]
 pub enum CoachEvent {
@@ -144,6 +177,11 @@ pub enum CoachEvent {
     LiveRequest { id: String, name: String, uuid: String },
     /// Visionnage ensemble : message de l'autre (`from` = son identité).
     Live { from: String, m: LiveMsg },
+    /// Notes d'une vidéo modifiées par l'autre (1.6.0). Côté joueur : `by` =
+    /// nom du coach qui a ajouté une note ; côté coach : notes du joueur.
+    NotesChanged { video: String, by: Option<String> },
+    /// Côté joueur : un coach a jugé le devoir d'une analyse (1.6.0).
+    HomeworkJudged { video: String },
 }
 
 /// Envoie un événement à l'interface et la redessine.
@@ -321,10 +359,66 @@ mod tests {
             Request::Live { m: LiveMsg::State { seq: 3, uuid: "u".into(), at: 12.5, paused: true, hb: false } },
             Request::Live { m: LiveMsg::Pointer { seq: 4, p: Some([0.5, 0.25]), laser: true } },
             Request::Live { m: LiveMsg::Refused { why: String::new() } },
-            Request::Review { uuid: "u".into(), done: true, homework: String::new() },
+            Request::Review { uuid: "u".into(), done: true, homework: "Ward avant 3:00".into() },
+            Request::Unnote { id: "n".into() },
+            Request::HomeworkKept { uuid: "u".into(), kept: Some(false) },
+            Request::Live { m: LiveMsg::PlayerNotes { video: "u".into(), notes: vec![] } },
         ] {
             assert_eq!(decode::<Request>(&encode(&r)).unwrap(), r);
         }
+    }
+
+    fn note(id: &str, text: &str) -> crate::notes::Note {
+        crate::notes::Note {
+            id: id.into(),
+            video: "v".into(),
+            t: 1.0,
+            author: "  Coach\u{0}  ".into(),
+            author_id: String::new(),
+            kind: crate::notes::NoteKind::Note,
+            tag: String::new(),
+            text: text.into(),
+            created_ms: 0.0,
+        }
+    }
+
+    #[test]
+    fn old_versions_stay_compatible() {
+        // Coach 1.5.x : `Review` sans devoir.
+        let r: Request = decode(br#"{"t":"Review","uuid":"u","done":true}"#).unwrap();
+        assert_eq!(r, Request::Review { uuid: "u".into(), done: true, homework: String::new() });
+        // Joueur 1.5.x : bibliothèque sans notes ni demandes.
+        let l: Library = decode(br#"{"videos":[],"events":[]}"#).unwrap();
+        assert!(l.notes.is_empty() && l.requests.is_empty());
+        // Un 1.5.x ne comprend pas les nouvelles requêtes : « Message illisible ».
+        #[derive(Deserialize)]
+        #[serde(tag = "t")]
+        #[allow(dead_code)]
+        enum Old {
+            List,
+        }
+        let e = decode::<Old>(&encode(&Request::Unnote { id: "n".into() })).err().unwrap();
+        assert!(e.starts_with("Message illisible"));
+    }
+
+    #[test]
+    fn libraries_are_sanitized() {
+        let mut l = Library {
+            notes: vec![note("ok", "bien"), note("../x", "chemin"), note("vide", ""), crate::notes::Note { t: f64::INFINITY, ..note("inf", "x") }],
+            requests: vec![
+                crate::notes::ReviewRequest { video: "v".into(), question: "Pourquoi ?".into(), created_ms: 0.0 },
+                crate::notes::ReviewRequest { video: "..".into(), question: "x".into(), created_ms: 0.0 },
+                crate::notes::ReviewRequest { video: "v".into(), question: "a\u{202e}b".into(), created_ms: 0.0 },
+            ],
+            ..Default::default()
+        };
+        l.notes.extend((0..MAX_LIB_NOTES + 5).map(|i| note(&format!("n{i}"), "x")));
+        l.sanitize();
+        assert_eq!(l.notes[0].id, "ok");
+        assert_eq!(l.notes[0].author, "Coach");
+        assert_eq!(l.notes.len(), MAX_LIB_NOTES);
+        assert!(!l.notes.iter().any(|n| n.id == "../x" || n.id == "vide" || n.id == "inf"));
+        assert_eq!(l.requests.len(), 1);
     }
 
     #[test]
