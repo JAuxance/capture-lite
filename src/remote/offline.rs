@@ -830,9 +830,10 @@ async fn run(s: &Arc<Session>, k: &str) {
         for w in wants {
             let partial = std::fs::metadata(dir.join(part_name(&w.uuid))).map(|m| m.len()).unwrap_or(0).min(w.size);
             let older = (w.prio == Prio::Auto).then_some(w.created_ms);
-            // Une demande de review (décidée par le joueur) ne prend jamais
-            // la place des vidéos d'un autre joueur.
-            let only = (w.prio == Prio::Request).then_some(k);
+            // Ce que le joueur décide (demande de review) ou annonce (dates des
+            // nouvelles parties) ne prend jamais la place des vidéos d'un autre
+            // joueur : seul un choix du coach le peut.
+            let only = (w.prio != Prio::Pinned).then_some(k);
             if make_room(w.size - partial, older, only, Some((k, w.uuid.as_str()))) {
                 next = Some(w);
                 break;
