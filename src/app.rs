@@ -1199,6 +1199,10 @@ impl App {
         if !typing && !self.fullscreen {
             esc_used = self.drawing_keys(ui, &mut pl, &v);
         }
+        // 1.6.0 review : N (écrire une note), Échap (quitter la revue des morts).
+        if !typing && !self.fullscreen && !esc_used {
+            esc_used = self.review_keys(ui, &mut pl, &v);
+        }
         if !typing {
             let (space, left, right, f, esc, shift, prev_frame, next_frame) = ui.input(|i| {
                 (
@@ -1591,6 +1595,8 @@ impl App {
             painter.circle_filled(knob + vec2(0.0, 0.5), 7.5, Color32::from_black_alpha(60));
             painter.circle_filled(knob, 7.0, Color32::WHITE);
         }
+        // 1.6.0 review : repères des notes sous la barre (clic = arrêt sur la note).
+        self.note_marks(ui, pl, v, track, dur, overlay);
         if let Some(px) = resp.interact_pointer_pos() {
             let t = ((px.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64 * dur;
             if resp.dragged() || resp.drag_started() {
