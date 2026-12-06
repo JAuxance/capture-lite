@@ -256,8 +256,17 @@ fn load_or_create_key() -> SecretKey {
         .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
         .map(|arr| SecretKey::from_bytes(&arr))
         .unwrap_or_else(|| {
+            // Fichier illisible : mis de côté plutôt qu'écrasé.
+            if path.exists() {
+                let _ = std::fs::rename(path, path.with_extension("key.bad"));
+            }
             let k = SecretKey::generate();
-            let _ = std::fs::write(path, k.to_bytes());
+            // Écriture atomique (L9) : une coupure ne laisse jamais une clé
+            // tronquée, qui changerait l'identité aux yeux des joueurs.
+            let tmp = path.with_extension("key.tmp");
+            if std::fs::write(&tmp, k.to_bytes()).is_ok() {
+                let _ = std::fs::rename(&tmp, path);
+            }
             k
         });
     *slot = Some(key.clone());
