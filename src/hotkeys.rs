@@ -44,8 +44,10 @@ impl Hotkeys {
         let mut map = self.map.lock().unwrap();
         map.clear();
         let mut errors = Vec::new();
-        // Seul l'enregistrement a un raccourci (plus de replay buffer).
-        for (txt, action) in [(&s.hotkey_toggle_record, Action::ToggleRecord)] {
+        // Enregistrement, et clip instantané (dernières secondes d'un enregistrement
+        // en cours) s'il est activé : sinon sa touche reste libre pour les jeux.
+        let clip = if s.instant_clip { s.hotkey_save_replay.as_str() } else { "" };
+        for (txt, action) in [(s.hotkey_toggle_record.as_str(), Action::ToggleRecord), (clip, Action::SaveReplay)] {
             if txt.trim().is_empty() {
                 continue;
             }

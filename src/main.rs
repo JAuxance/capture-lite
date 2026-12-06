@@ -24,6 +24,10 @@ mod updater;
 mod util;
 mod window;
 mod youtube;
+// 1.6.0 capture : export Discord, presse-papiers de fichiers, allègement.
+mod clipboard;
+mod discord;
+mod slim;
 
 use eframe::egui;
 use std::time::Duration;
