@@ -151,7 +151,10 @@ impl App {
             }
         } else {
             match self.db.upsert_note(&n) {
-                Ok(()) => host::library_changed(),
+                Ok(()) => {
+                    host::library_changed();
+                    host::notes_changed(&v.uuid);
+                }
                 Err(e) => self.toast(format!("Note non enregistrée : {e}"), true),
             }
         }
@@ -165,17 +168,12 @@ impl App {
             }
         } else if self.db.delete_note_by(id, "").is_some() {
             host::library_changed();
+            host::notes_changed(&v.uuid);
         }
         if self.notes.editing.as_deref() == Some(id) {
             self.reset_composer();
         }
         self.notes.dirty = true;
-    }
-
-    fn author_name(&self) -> String {
-        let n = self.settings.display_name.trim();
-        let fallback = if self.notes.me.is_empty() { "Joueur" } else { "Coach" };
-        notes::clean(if n.is_empty() { fallback } else { n }, 40)
     }
 
     // ================================================================ Points d'accroche
