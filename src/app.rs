@@ -1924,7 +1924,7 @@ impl App {
                 theme::group(
                     ui,
                     "Assistant LoL",
-                    Some("L'overlay ne s'affiche qu'avec le jeu en mode « fenêtré sans bordure ». Maintiens Tab pour voir le panneau des Flash, clic sur un ennemi quand il utilise Flash : le délai est calculé (bottes ioniennes comprises) et une voix t'annonce son retour. Re-clic : annuler. Clic droit : Perspicacité cosmique. En jeu, glisse le titre du panneau pour le déplacer ; S/M/L change la taille."),
+                    Some("L'overlay ne s'affiche qu'avec le jeu en mode « fenêtré sans bordure ». Maintiens Tab pour voir le panneau des Flash, clic sur un ennemi quand il utilise Flash (ou ping-le dans le chat) : l'heure de son retour en temps de jeu s'affiche, prête à noter dans le chat (bottes ioniennes comprises). Re-clic : annuler. Clic droit : Perspicacité cosmique. En jeu, glisse le titre du panneau pour le déplacer ; S/M/L change la taille."),
                     width,
                     |g| {
                         g.row("Bip minimap", Some("Rappel régulier de regarder la carte"), |ui| {
@@ -1956,12 +1956,6 @@ impl App {
                                     theme::toggle(ui, &mut d.overlay_flash_tab_only);
                                 });
                             }
-                            g.row("Annoncer le retour des Flash", Some("Voix de Windows : « Ahri, Flash disponible »"), |ui| {
-                                if theme::button(ui, Kind::Secondary, None, "Tester").clicked() {
-                                    crate::speech::say(crate::overlay::timers::flash_back_message("Ahri"));
-                                }
-                                theme::toggle(ui, &mut d.overlay_voice);
-                            });
                             if d.overlay_flash {
                                 // Langue de lecture du chat : celle du client LoL.
                                 #[cfg(windows)]

@@ -152,8 +152,6 @@ pub struct Settings {
     pub overlay_objectives: bool,
     /// Panneau cliquable des Flash ennemis.
     pub overlay_flash: bool,
-    /// Annonce vocale quand le Flash d'un ennemi revient.
-    pub overlay_voice: bool,
     /// Compte les Flash annoncés dans le chat (lecture de l'écran).
     pub overlay_chat: bool,
     /// Panneau Flash visible seulement en maintenant Tab.
@@ -224,7 +222,6 @@ impl Default for Settings {
             overlay_enabled: false,
             overlay_objectives: true,
             overlay_flash: true,
-            overlay_voice: true,
             overlay_chat: true,
             overlay_flash_tab_only: true,
             lol_force_borderless: true,

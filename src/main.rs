@@ -20,7 +20,6 @@ mod recorder;
 mod annotate;
 mod remote;
 mod settings;
-mod speech;
 mod signing;
 mod single;
 mod stats_link;

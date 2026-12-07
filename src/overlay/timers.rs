@@ -157,10 +157,6 @@ pub fn fmt_clock(secs: f64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-/// Annonce vocale du retour d'un Flash : « Ahri, Flash disponible ».
-pub fn flash_back_message(champion: &str) -> String {
-    format!("{champion}, Flash disponible")
-}
 
 
 
@@ -171,8 +167,9 @@ pub struct FlashPing {
     pub said_at: f64,
     /// Indice de l'ennemi dans la liste passée à `parse_flash_ping`.
     pub enemy: usize,
-    /// Temps de partie du retour du Flash.
-    pub back_at: f64,
+    /// Délai restant écrit dans le message (« 298秒 »), sinon `None` : le
+    /// Flash vient d'être utilisé, le délai se calcule.
+    pub remaining: Option<f64>,
 }
 
 /// Texte comparable : sans espaces (l'OCR en ajoute entre les caractères
@@ -217,7 +214,8 @@ fn remaining_after(s: &str) -> Option<f64> {
 }
 
 /// Reconnaît un ping « Flash utilisé » d'un ennemi dans une ligne du chat,
-/// par exemple « 03:12 Pseudo (伊泽瑞尔): 飞斯 闪现 - 298秒 ».
+/// par exemple « 00:39 Pseudo (伊泽瑞尔): 飞斯 闪现 » ou, avec le délai
+/// restant, « 03:12 Pseudo (伊泽瑞尔): 飞斯 闪现 - 298秒 ».
 /// `enemies` : noms possibles de chaque ennemi (langue du jeu, anglais).
 /// `flash_words` : « Flash » dans la langue du jeu, et ses variantes.
 pub fn parse_flash_ping(line: &str, enemies: &[Vec<String>], flash_words: &[String]) -> Option<FlashPing> {
@@ -236,11 +234,11 @@ pub fn parse_flash_ping(line: &str, enemies: &[Vec<String>], flash_words: &[Stri
     let enemy = enemies.iter().position(|names| {
         names.iter().map(|n| normalize(n)).any(|n| !n.is_empty() && content.contains(&n))
     })?;
-    let remaining = remaining_after(&content[fpos + flen..])?;
-    if !(1.0..=FLASH_BASE).contains(&remaining) {
+    let remaining = remaining_after(&content[fpos + flen..]);
+    if remaining.is_some_and(|r| !(1.0..=FLASH_BASE).contains(&r)) {
         return None;
     }
-    Some(FlashPing { said_at, enemy, back_at: said_at + remaining })
+    Some(FlashPing { said_at, enemy, remaining })
 }
 
 #[cfg(test)]
@@ -310,7 +308,6 @@ mod tests {
     fn messages() {
         assert_eq!(fmt_clock(872.2), "14:33");
         assert_eq!(fmt_clock(5.0), "0:05");
-        assert_eq!(flash_back_message("Ahri"), "Ahri, Flash disponible");
         assert_eq!(role_short("UTILITY"), Some("supp"));
         assert_eq!(role_short(""), None);
     }
@@ -325,9 +322,9 @@ mod tests {
         let flash = vec!["闪现".to_string(), "Flash".to_string()];
         // L'OCR ajoute des espaces entre les caractères.
         let p = parse_flash_ping("03:12 Wushuang (伊 泽 瑞 尔): 飞 斯 闪 现 - 298秒", &enemies, &flash).unwrap();
-        assert_eq!(p, FlashPing { said_at: 192.0, enemy: 0, back_at: 490.0 });
-        // « Flash disponible » : pas de délai, rien à compter.
-        assert_eq!(parse_flash_ping("00:39 Wushuang (伊泽瑞尔): 飞斯 闪现", &enemies, &flash), None);
+        assert_eq!(p, FlashPing { said_at: 192.0, enemy: 0, remaining: Some(298.0) });
+        // Ping simple, sans délai : Flash qui vient d'être utilisé.
+        assert_eq!(parse_flash_ping("00:39 Wushuang (伊泽瑞尔): 飞斯 闪现", &enemies, &flash), Some(FlashPing { said_at: 39.0, enemy: 0, remaining: None }));
         // Le champion de l'auteur du message ne compte pas.
         assert_eq!(parse_flash_ping("01:42 Wushuang (伊泽瑞尔): 等待闪现 - 298秒", &enemies, &flash), None);
         // Pas d'heure en début de ligne : ligne coupée par l'OCR.
@@ -339,9 +336,9 @@ mod tests {
         let enemies = names(&[&["Fizz"], &["Miss Fortune"]]);
         let flash = vec!["Flash".to_string()];
         let p = parse_flash_ping("12:05 Moi (Ahri)：Miss Fortune Flash - 4:58", &enemies, &flash).unwrap();
-        assert_eq!((p.enemy, p.back_at), (1, 725.0 + 298.0));
+        assert_eq!((p.enemy, p.remaining), (1, Some(298.0)));
         let p = parse_flash_ping("12:05 Moi (Ahri): fizz flash 120s", &enemies, &flash).unwrap();
-        assert_eq!(p.back_at, 845.0);
+        assert_eq!(p.remaining, Some(120.0));
         // Délai impossible : ignoré.
         assert_eq!(parse_flash_ping("12:05 Moi (Ahri): Fizz Flash - 900秒", &enemies, &flash), None);
     }

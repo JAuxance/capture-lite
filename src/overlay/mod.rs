@@ -74,14 +74,13 @@ struct Cfg {
     enabled: bool,
     objectives: bool,
     flash: bool,
-    voice: bool,
     /// Panneau Flash seulement en maintenant Tab.
     tab_only: bool,
 }
 
 impl Cfg {
     fn from(s: &Settings) -> Self {
-        Self { enabled: s.overlay_enabled, objectives: s.overlay_objectives, flash: s.overlay_flash, voice: s.overlay_voice, tab_only: s.overlay_flash_tab_only }
+        Self { enabled: s.overlay_enabled, objectives: s.overlay_objectives, flash: s.overlay_flash, tab_only: s.overlay_flash_tab_only }
     }
 }
 
@@ -171,8 +170,10 @@ pub struct PanelRow {
     /// Bottes ioniennes, Perspicacité cosmique.
     pub ionian: bool,
     pub cosmic: bool,
-    /// Temps restant, vide si disponible.
+    /// Heure de retour en temps de jeu (« 19:32 »), vide si disponible.
     pub right: String,
+    /// Temps restant (« dans 4:12 »), vide si disponible.
+    pub remaining: String,
     pub down: bool,
     /// Part du délai restant, de 1 (vient d'être utilisé) à 0.
     pub progress: f32,
@@ -274,6 +275,7 @@ fn info_row(text: &str) -> PanelRow {
         ionian: false,
         cosmic: false,
         right: String::new(),
+        remaining: String::new(),
         down: false,
         progress: 0.0,
     }
@@ -299,7 +301,8 @@ fn flash_rows(snap: &LiveSnapshot, flashes: &HashMap<String, FlashState>, now: f
                 name: p.champion.clone(),
                 ionian: p.ionian,
                 cosmic: st.cosmic,
-                right: left_time.map(timers::fmt_clock).unwrap_or_default(),
+                right: st.back_at.filter(|_| left_time.is_some()).map(timers::fmt_clock).unwrap_or_default(),
+                remaining: left_time.map(|l| format!("dans {}", timers::fmt_clock(l))).unwrap_or_default(),
                 down: left_time.is_some(),
                 progress: left_time.map(|l| (l / st.total.max(1.0)) as f32).unwrap_or(0.0).clamp(0.0, 1.0),
             }
@@ -386,7 +389,7 @@ fn preview_scene(layout: &Layout, hud: MinimapHud, game: Area) -> Scene {
         label_at(area, Obj::Inhib { blue: false, lane: Lane::Bot }, "0:21".into(), true),
         label_at(area, Obj::NexusTurret { blue: false }, "1:48 · 2:05".into(), false),
     ];
-    let row = |role: &str, id: &str, name: &str, ionian, cosmic, right: &str, progress: f32| PanelRow {
+    let row = |role: &str, id: &str, name: &str, ionian, cosmic, right: &str, left: &str, progress: f32| PanelRow {
         key: name.into(),
         champ_id: id.into(),
         role: role.into(),
@@ -394,15 +397,16 @@ fn preview_scene(layout: &Layout, hud: MinimapHud, game: Area) -> Scene {
         ionian,
         cosmic,
         right: right.into(),
+        remaining: if left.is_empty() { String::new() } else { format!("dans {left}") },
         down: !right.is_empty(),
         progress,
     };
     let rows = vec![
-        row("TOP", "Garen", "Garen", false, false, "", 0.0),
-        row("JGL", "LeeSin", "Lee Sin", false, false, "", 0.0),
-        row("MID", "Ahri", "Ahri", true, false, "3:12", 0.7),
-        row("ADC", "Jinx", "Jinx", false, false, "", 0.0),
-        row("SUPP", "Thresh", "Thresh", false, true, "0:48", 0.19),
+        row("TOP", "Garen", "Garen", false, false, "", "", 0.0),
+        row("JGL", "LeeSin", "Lee Sin", false, false, "", "", 0.0),
+        row("MID", "Ahri", "Ahri", true, false, "14:32", "3:12", 0.7),
+        row("ADC", "Jinx", "Jinx", false, false, "", "", 0.0),
+        row("SUPP", "Thresh", "Thresh", false, true, "12:08", "0:48", 0.19),
     ];
     Scene {
         minimap: Some(MinimapScene { area, labels, outline: true, scale: layout.scale() }),
@@ -473,17 +477,26 @@ fn apply_chat(snap: &LiveSnapshot, flashes: &mut HashMap<String, FlashState>, se
             continue;
         }
         let Some(ping) = timers::parse_flash_ping(line, &names, &words) else { continue };
+        let enemy = enemies[ping.enemy];
+        let st = flashes.entry(enemy.champion.clone()).or_default();
+        // Délai écrit dans le message, sinon celui du Flash de cet ennemi
+        // (bottes ioniennes, Perspicacité cosmique) depuis l'heure du message.
+        let (total, back_at) = match ping.remaining {
+            Some(r) => (timers::FLASH_BASE, ping.said_at + r),
+            None => {
+                let cd = timers::flash_cooldown(enemy.ionian, st.cosmic);
+                (cd, ping.said_at + cd)
+            }
+        };
         // Message d'une autre partie ou mal lu : heure dans le futur.
-        if ping.said_at > now + 5.0 || ping.back_at <= now {
+        if ping.said_at > now + 5.0 || back_at <= now {
             continue;
         }
-        let champion = enemies[ping.enemy].champion.clone();
-        let st = flashes.entry(champion).or_default();
         if st.back_at.is_some_and(|t| t > now) {
             continue; // déjà en cours : on garde le premier ping
         }
-        st.total = timers::FLASH_BASE;
-        st.back_at = Some(ping.back_at);
+        st.total = total;
+        st.back_at = Some(back_at);
     }
 }
 
@@ -601,11 +614,7 @@ impl Driver {
             handle_click(&snap, &self.rows, &mut self.flashes, row, right);
         }
         apply_chat(&snap, &mut self.flashes, &mut self.seen, &chat);
-        for champion in take_returned(&mut self.flashes, snap.now()) {
-            if cfg.enabled && cfg.voice {
-                crate::speech::say(timers::flash_back_message(&champion));
-            }
-        }
+        take_returned(&mut self.flashes, snap.now());
         let hud = *self.hud.get_or_insert_with(read_hud);
         self.chat_area = game.map(|g| chat_area(g, hud.chat));
         if !cfg.enabled {
@@ -1026,11 +1035,13 @@ mod win {
             }
             c.text(&sub, tx, top + u(23.0), wf - tx - right_w, u(15.0), FONT, u(10.0), false, Align::Left, GREY_DARK);
 
-            // À droite : icône Flash (prêt) ou temps restant.
+            // À droite : icône Flash (prêt), ou heure de retour en temps de jeu
+            // (à recopier dans le chat) avec le temps restant dessous.
             let isz = u(22.0);
             let ix = wf - u(14.0) - isz;
             if r.down {
-                c.text(&r.right, ix - u(30.0), top, isz + u(30.0), rh, FONT, u(17.0), false, Align::Right, GOLD);
+                c.text(&r.right, ix - u(30.0), top + u(3.0), isz + u(30.0), u(21.0), FONT, u(17.0), false, Align::Right, GOLD);
+                c.text(&r.remaining, ix - u(30.0), top + u(23.0), isz + u(30.0), u(15.0), FONT, u(10.0), false, Align::Right, GREY_DARK);
             } else {
                 match images.get(icons::FLASH) {
                     Some(img) => {
@@ -1227,12 +1238,15 @@ mod tests {
         let rows = flash_rows(&s, &flashes, s.now());
         assert!(rows[1].down);
         assert!(rows[1].progress > 0.95);
+        // Heure de retour en temps de jeu, à recopier dans le chat.
+        assert_eq!(rows[1].right, timers::fmt_clock(back));
+        assert_eq!(rows[1].remaining, "dans 5:00");
         handle_click(&s, &rows, &mut flashes, 1, false);
         assert!(flashes["Jinx"].back_at.is_none());
     }
 
     #[test]
-    fn returned_flash_is_announced_once() {
+    fn returned_flash_is_cleared() {
         let s = snap();
         let mut flashes = HashMap::new();
         let rows = flash_rows(&s, &flashes, s.now());
@@ -1269,9 +1283,13 @@ mod tests {
         let again = vec![lines[0].clone(), "09:58 Ami (阿狸): 金克丝 闪现 - 282秒".to_string(), "09:59 Autre (盖伦): Jinx Flash - 4:40".to_string()];
         apply_chat(&s, &mut flashes, &mut seen, &again);
         assert_eq!(flashes["Jinx"].back_at, Some(880.0));
-        // Ping « disponible » d'un autre ennemi : rien.
+        // Ping simple d'un autre ennemi : Flash utilisé à l'heure du message,
+        // délai calculé avec ses bottes ioniennes.
         apply_chat(&s, &mut flashes, &mut seen, &["09:59 Ami (阿狸): 盖伦 闪现".to_string()]);
-        assert!(!flashes.contains_key("Garen"));
+        assert_eq!(flashes["Garen"].back_at, Some(599.0 + timers::flash_cooldown(true, false)));
+        // Re-pings du même Flash : ignorés.
+        apply_chat(&s, &mut flashes, &mut seen, &["10:03 Autre (盖伦): 盖伦 闪现".to_string()]);
+        assert_eq!(flashes["Garen"].back_at, Some(599.0 + timers::flash_cooldown(true, false)));
     }
 
     #[test]
