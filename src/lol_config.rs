@@ -1,4 +1,3 @@
-#![allow(dead_code)]
 //! Lecture de la configuration d'interface de League of Legends (taille et côté
 //! de la minimap) depuis `PersistedSettings.json` ou `game.cfg`, en lecture seule.
 
@@ -13,6 +12,7 @@ pub struct LolHud {
     /// `[HUD] FlipMiniMap` = 1 : minimap à gauche.
     pub flip: bool,
     /// `[HUD] GlobalScale` (taille de l'interface, défaut 0.0 si absent).
+    #[allow(dead_code)]
     pub global_scale: f32,
 }
 

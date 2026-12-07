@@ -413,7 +413,7 @@ pub fn spawn(shared: Shared) {
 
 /// Minimap d'après la config du jeu (relue à chaque partie).
 fn read_hud() -> MinimapHud {
-    FALLBACK_HUD
+    crate::lol_config::read().map(|h| MinimapHud { scale: h.minimap_scale, flip: h.flip }).unwrap_or(FALLBACK_HUD)
 }
 
 /// Une étape : lit l'état, traite les actions, calcule la scène à afficher.
