@@ -1929,16 +1929,59 @@ impl App {
                     });
                 });
 
-                theme::group(ui, "Assistant LoL", Some("Bip régulier pendant la partie pour penser à regarder la minimap."), width, |g| {
-                    g.row("Bip minimap", None, |ui| { theme::toggle(ui, &mut d.map_beep_enabled); });
-                    if d.map_beep_enabled {
-                        g.row("Intervalle", None, |ui| { ui.add(egui::Slider::new(&mut d.map_beep_interval_s, 3..=60).suffix(" s")); });
-                        g.row("Volume", None, |ui| {
-                            ui.add(egui::Slider::new(&mut d.map_beep_volume, 0.0..=1.0).show_value(false));
-                            if theme::button(ui, Kind::Secondary, None, "Tester").clicked() { crate::beep::play_test(d.map_beep_volume); }
+                theme::group(
+                    ui,
+                    "Assistant LoL",
+                    Some("L'overlay ne s'affiche qu'avec le jeu en mode « fenêtré sans bordure ». Clic sur un ennemi : son Flash est noté et « mid flash 19:32 » est copié, à coller dans le chat avec Ctrl+V. Clic droit : Perspicacité cosmique."),
+                    width,
+                    |g| {
+                        g.row("Bip minimap", Some("Rappel régulier de regarder la carte"), |ui| {
+                            theme::toggle(ui, &mut d.map_beep_enabled);
                         });
-                    }
-                });
+                        if d.map_beep_enabled {
+                            g.row("Intervalle", None, |ui| {
+                                ui.add(egui::Slider::new(&mut d.map_beep_interval_s, 3..=60).suffix(" s"));
+                            });
+                            g.row("Volume", None, |ui| {
+                                if theme::button(ui, Kind::Secondary, None, "Tester").clicked() {
+                                    crate::beep::play_test(d.map_beep_volume);
+                                }
+                                ui.add(egui::Slider::new(&mut d.map_beep_volume, 0.0..=1.0).show_value(false));
+                            });
+                        }
+                        g.row("Overlay en partie", None, |ui| {
+                            theme::toggle(ui, &mut d.overlay_enabled);
+                        });
+                        if d.overlay_enabled {
+                            g.row("Timers dragon, Nashor, inhibiteurs", Some("Affichés sur la minimap"), |ui| {
+                                theme::toggle(ui, &mut d.overlay_objectives);
+                            });
+                            g.row("Panneau des Flash ennemis", None, |ui| {
+                                theme::toggle(ui, &mut d.overlay_flash);
+                            });
+                            g.row("Taille de la minimap", Some("Réglage « Échelle de la minimap » du jeu"), |ui| {
+                                ui.add(egui::Slider::new(&mut d.overlay_minimap_pct, 10.0..=45.0).suffix(" %").fixed_decimals(1));
+                            });
+                            g.row("Minimap à gauche", None, |ui| {
+                                theme::toggle(ui, &mut d.overlay_minimap_left);
+                            });
+                            // La ligne se remplit de droite à gauche : y d'abord pour lire « x | y ».
+                            g.row("Décalage de la minimap", None, |ui| {
+                                ui.add(egui::DragValue::new(&mut d.overlay_minimap_dy).range(-200..=200).prefix("y ").suffix(" px"));
+                                ui.add(egui::DragValue::new(&mut d.overlay_minimap_dx).range(-200..=200).prefix("x ").suffix(" px"));
+                            });
+                            g.row("Position du panneau Flash", None, |ui| {
+                                ui.add(egui::DragValue::new(&mut d.overlay_panel_y_pct).range(0.0..=95.0).speed(0.2).prefix("y ").suffix(" %"));
+                                ui.add(egui::DragValue::new(&mut d.overlay_panel_x_pct).range(0.0..=95.0).speed(0.2).prefix("x ").suffix(" %"));
+                            });
+                            g.row("Placer l'overlay", Some("Aperçu de 15 s par-dessus le jeu ou l'écran"), |ui| {
+                                if theme::button(ui, Kind::Secondary, None, "Aperçu").clicked() {
+                                    crate::overlay::preview();
+                                }
+                            });
+                        }
+                    },
+                );
 
                 theme::group(ui, "Raccourcis", None, width, |g| {
                     // 1.6.0 capture : raccourci du clip instantané (F8), même saisie que F9.

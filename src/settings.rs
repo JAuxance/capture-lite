@@ -144,6 +144,23 @@ pub struct Settings {
     pub map_beep_enabled: bool,
     pub map_beep_interval_s: u32,
     pub map_beep_volume: f32,
+    // Assistant LoL : overlay en partie
+    /// Overlay au-dessus du jeu (timers et panneau Flash).
+    pub overlay_enabled: bool,
+    /// Timers de réapparition (dragon, Nashor, inhibiteurs) sur la minimap.
+    pub overlay_objectives: bool,
+    /// Panneau cliquable des Flash ennemis.
+    pub overlay_flash: bool,
+    /// Taille de la minimap, en % de la hauteur de la fenêtre du jeu.
+    pub overlay_minimap_pct: f32,
+    /// Minimap placée à gauche de l'écran (option du jeu).
+    pub overlay_minimap_left: bool,
+    /// Décalage de la minimap depuis son coin, en pixels.
+    pub overlay_minimap_dx: i32,
+    pub overlay_minimap_dy: i32,
+    /// Position du panneau Flash, en % de la fenêtre du jeu.
+    pub overlay_panel_x_pct: f32,
+    pub overlay_panel_y_pct: f32,
 }
 
 impl Default for Settings {
@@ -205,6 +222,15 @@ impl Default for Settings {
             map_beep_enabled: true,
             map_beep_interval_s: 10,
             map_beep_volume: 0.4,
+            overlay_enabled: true,
+            overlay_objectives: true,
+            overlay_flash: true,
+            overlay_minimap_pct: 26.0,
+            overlay_minimap_left: false,
+            overlay_minimap_dx: 0,
+            overlay_minimap_dy: 0,
+            overlay_panel_x_pct: 1.0,
+            overlay_panel_y_pct: 30.0,
         }
     }
 }

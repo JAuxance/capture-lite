@@ -30,16 +30,34 @@ pub fn hdrop_bytes(path: &str) -> Vec<u8> {
 
 #[cfg(windows)]
 pub fn copy_file(path: &Path) -> Result<(), String> {
-    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
-    use windows_sys::Win32::Foundation::GlobalFree;
-    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     const CF_HDROP: u32 = 15;
 
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     // canonicalize renvoie « \\?\C:\… », que certaines applis refusent.
     let s = abs.to_string_lossy();
     let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
-    let bytes = hdrop_bytes(s);
+    set_data(CF_HDROP, &hdrop_bytes(s))
+}
+
+/// Copie du texte (Ctrl+V dans le chat du jeu, par exemple).
+#[cfg(windows)]
+pub fn copy_text(text: &str) -> Result<(), String> {
+    const CF_UNICODETEXT: u32 = 13;
+    let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    set_data(CF_UNICODETEXT, &bytes)
+}
+
+#[cfg(not(windows))]
+pub fn copy_text(_text: &str) -> Result<(), String> {
+    Err("Presse-papiers indisponible".into())
+}
+
+/// Remplace le contenu du presse-papiers par `bytes` au format `format`.
+#[cfg(windows)]
+fn set_data(format: u32, bytes: &[u8]) -> Result<(), String> {
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     unsafe {
         // Le presse-papiers peut être tenu un instant par une autre appli.
         let mut opened = false;
@@ -66,7 +84,7 @@ pub fn copy_file(path: &Path) -> Result<(), String> {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
             GlobalUnlock(mem);
             EmptyClipboard();
-            if SetClipboardData(CF_HDROP, mem).is_null() {
+            if SetClipboardData(format, mem).is_null() {
                 GlobalFree(mem);
                 return Err("Copie refusée par Windows".to_string());
             }

@@ -132,7 +132,6 @@ pub fn play_test(volume: f32) {
 /// Lance le thread de fond qui surveille les parties LoL et joue le bip minimap.
 pub fn spawn(shared: crate::recorder::Shared) {
     std::thread::spawn(move || {
-        let mut game_started: Option<Instant> = None;
         let mut last_beep: Option<Instant> = None;
         let mut output: Option<BeepOutput> = None;
         let mut was_active = false;
@@ -147,7 +146,6 @@ pub fn spawn(shared: crate::recorder::Shared) {
 
             let in_game = crate::games::running_exes().contains(LOL_EXE);
             if !in_game {
-                game_started = None;
                 last_beep = None;
                 output = None;
                 was_active = false;
@@ -157,7 +155,6 @@ pub fn spawn(shared: crate::recorder::Shared) {
             }
 
             let now = Instant::now();
-            let started = *game_started.get_or_insert(now);
 
             if !enabled {
                 output = None;
@@ -170,7 +167,10 @@ pub fn spawn(shared: crate::recorder::Shared) {
                 was_active = true;
             }
 
-            if now.duration_since(started) < FIRST_BEEP_DELAY {
+            // Temps de partie réel (API Live Client) : rien pendant l'écran de
+            // chargement, premier bip une minute après le début de la partie.
+            let game_time = crate::lol::live().map(|s| s.now()).unwrap_or(0.0);
+            if game_time < FIRST_BEEP_DELAY.as_secs_f64() {
                 continue;
             }
 
