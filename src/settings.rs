@@ -75,6 +75,7 @@ pub struct Settings {
     pub custom_height: u32,
     pub custom_fps: u32,
     pub custom_kbps: u32,
+    /// Plus utilisé (encodage automatique), gardé pour les anciens réglages.
     pub encoder: String,
     pub capture: CaptureMethod,
     pub monitor: u32,
@@ -128,7 +129,7 @@ pub struct Settings {
     /// Nom montré à l'autre personne (coach ou joueur).
     pub display_name: String,
     // 1.6.0
-    /// Codec d'enregistrement : "h264" ou "hevc" (avec l'encodeur choisi).
+    /// Plus utilisé (encodage automatique), gardé pour les anciens réglages.
     pub codec: String,
     /// Clip instantané : raccourci actif pendant un enregistrement.
     pub instant_clip: bool,
@@ -226,8 +227,6 @@ impl Settings {
     /// Paramètres qui imposent de relancer la capture s'ils changent.
     pub fn capture_changed(&self, o: &Settings) -> bool {
         self.preset.params(self) != o.preset.params(o)
-            || self.encoder != o.encoder
-            || self.codec != o.codec
             || self.capture != o.capture
             || self.monitor != o.monitor
             || self.system_audio != o.system_audio

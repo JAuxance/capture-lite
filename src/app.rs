@@ -1766,7 +1766,7 @@ impl App {
                     });
                 });
 
-                let enc = ffmpeg::resolved_encoder_cached(&d.encoder).unwrap_or_default();
+                let enc = ffmpeg::resolved_encoder_cached(ffmpeg::RECORD_ENCODER).unwrap_or_default();
                 let v = recorder::video_params(d, &enc, ffmpeg::cached_screen_size(d.monitor));
                 let mut foot = format!(
                     "{}p · {} i/s · {:.1} Mb/s — environ {:.1} Go par heure",
@@ -1778,6 +1778,10 @@ impl App {
                 .replace('.', ",") + ".";
                 if v.gpu {
                     foot.push_str(" Capture 100 % GPU : résolution native de l'écran.");
+                }
+                if !enc.is_empty() {
+                    let label = ffmpeg::encoder_label(&ffmpeg::with_codec(&enc, ffmpeg::RECORD_CODEC));
+                    foot.push_str(&format!(" Encodé avec {label}."));
                 }
                 theme::group(ui, "Vidéo", Some(&foot), width, |g| {
                     g.row("Qualité", None, |ui| {
@@ -1798,18 +1802,6 @@ impl App {
                             ui.add(egui::DragValue::new(&mut d.custom_kbps).range(1000..=100000).speed(100).suffix(" kb/s"));
                         });
                     }
-                    g.row("Encodeur", None, |ui| {
-                        let mut options = vec!["auto".to_string()];
-                        match ffmpeg::cached_encoders() {
-                            Some(list) => options.extend(list.iter().cloned()),
-                            None => options.extend(ffmpeg::ENCODER_ORDER.iter().map(|s| s.to_string())),
-                        }
-                        egui::ComboBox::from_id_salt("encoder").selected_text(ffmpeg::encoder_label(&d.encoder)).show_ui(ui, |ui| {
-                            for o in options {
-                                ui.selectable_value(&mut d.encoder, o.clone(), ffmpeg::encoder_label(&o));
-                            }
-                        });
-                    });
                     g.row("Méthode de capture", None, |ui| {
                         theme::segmented(ui, &mut d.capture, &[(CaptureMethod::Dda, "Duplication"), (CaptureMethod::Gdi, "GDI")]);
                     });

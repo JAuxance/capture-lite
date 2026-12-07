@@ -109,6 +109,9 @@ pub const ENCODER_ORDER: [&str; 4] = ["h264_nvenc", "h264_amf", "h264_qsv", "lib
 pub const HEVC_ORDER: [&str; 3] = ["hevc_nvenc", "hevc_amf", "hevc_qsv"];
 /// Encodeurs AV1 matériels (allègement des vieilles parties seulement).
 pub const AV1_ORDER: [&str; 3] = ["av1_nvenc", "av1_amf", "av1_qsv"];
+/// Enregistrement : toujours le meilleur encodeur matériel, en HEVC s'il existe.
+pub const RECORD_ENCODER: &str = "auto";
+pub const RECORD_CODEC: &str = "hevc";
 
 /// Le réglage « Encodeur » désigne la carte ; le codec est choisi à part.
 pub fn encoder_label(name: &str) -> &'static str {
@@ -569,6 +572,12 @@ mod tests {
         assert_eq!(pick_encoder("libx264", "hevc", &h, &x), "libx264");
         // Aucun HEVC : H.264.
         assert_eq!(pick_encoder("auto", "hevc", &h, &[]), "h264_nvenc");
+    }
+
+    #[test]
+    fn pick_record_auto() {
+        assert_eq!(pick_encoder(RECORD_ENCODER, RECORD_CODEC, &v(&["h264_nvenc"]), &v(&["hevc_nvenc"])), "hevc_nvenc");
+        assert_eq!(pick_encoder(RECORD_ENCODER, RECORD_CODEC, &v(&["h264_amf"]), &[]), "h264_amf");
     }
 
     #[test]
