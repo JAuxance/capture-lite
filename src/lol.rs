@@ -93,7 +93,7 @@ pub struct LiveEvent {
     pub time: f64,
     /// Équipe du tueur, vide si inconnue (sbire, monstre…).
     pub team: String,
-    /// « DragonType » ou « InhibKilled » selon l'événement.
+    /// Bâtiment détruit : « InhibKilled » ou « TurretKilled » selon l'événement.
     pub detail: String,
 }
 
@@ -173,9 +173,8 @@ pub fn parse_snapshot(data: &Value) -> Option<LiveSnapshot> {
     for e in data.pointer("/events/Events").and_then(Value::as_array).into_iter().flatten() {
         let name = str_of(e, "EventName");
         let detail = match name {
-            "DragonKill" => str_of(e, "DragonType"),
             "InhibKilled" => str_of(e, "InhibKilled"),
-            "BaronKill" => "",
+            "TurretKilled" => str_of(e, "TurretKilled"),
             _ => continue,
         };
         events.push(LiveEvent {
@@ -211,7 +210,7 @@ mod tests {
             ],
             "events": { "Events": [
                 { "EventID": 0, "EventName": "GameStart", "EventTime": 0.0 },
-                { "EventID": 1, "EventName": "DragonKill", "EventTime": 400.0, "DragonType": "Fire", "KillerName": "Eux" },
+                { "EventID": 1, "EventName": "TurretKilled", "EventTime": 400.0, "TurretKilled": "Turret_T1_C_01_A", "KillerName": "Eux" },
                 { "EventID": 2, "EventName": "InhibKilled", "EventTime": 800.0, "InhibKilled": "Barracks_T2_C1", "KillerName": "Moi" }
             ] }
         });
@@ -225,7 +224,7 @@ mod tests {
         assert_eq!(e[0].position, "");
         assert_eq!(s.events.len(), 2);
         assert_eq!(s.events[0].team, "CHAOS");
-        assert_eq!(s.events[0].detail, "Fire");
+        assert_eq!(s.events[0].detail, "Turret_T1_C_01_A");
         assert_eq!(s.events[1].detail, "Barracks_T2_C1");
     }
 

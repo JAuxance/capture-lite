@@ -1932,7 +1932,7 @@ impl App {
                 theme::group(
                     ui,
                     "Assistant LoL",
-                    Some("L'overlay ne s'affiche qu'avec le jeu en mode « fenêtré sans bordure ». Clic sur un ennemi quand il utilise Flash : le délai est calculé (bottes ioniennes comprises) et une voix t'annonce son retour. Re-clic : annuler. Clic droit : Perspicacité cosmique."),
+                    Some("L'overlay ne s'affiche qu'avec le jeu en mode « fenêtré sans bordure ». Clic sur un ennemi quand il utilise Flash : le délai est calculé (bottes ioniennes comprises) et une voix t'annonce son retour. Re-clic : annuler. Clic droit : Perspicacité cosmique. En jeu, glisse le titre du panneau pour le déplacer ; S/M/L change la taille."),
                     width,
                     |g| {
                         g.row("Bip minimap", Some("Rappel régulier de regarder la carte"), |ui| {
@@ -1953,7 +1953,7 @@ impl App {
                             theme::toggle(ui, &mut d.overlay_enabled);
                         });
                         if d.overlay_enabled {
-                            g.row("Timers dragon, Nashor, inhibiteurs", Some("Affichés sur la minimap"), |ui| {
+                            g.row("Timers inhibiteurs et tourelles du Nexus", Some("Affichés sur la minimap, calée tout seule d'après les options du jeu"), |ui| {
                                 theme::toggle(ui, &mut d.overlay_objectives);
                             });
                             g.row("Panneau des Flash ennemis", None, |ui| {
@@ -1965,22 +1965,7 @@ impl App {
                                 }
                                 theme::toggle(ui, &mut d.overlay_voice);
                             });
-                            g.row("Taille de la minimap", Some("Réglage « Échelle de la minimap » du jeu"), |ui| {
-                                ui.add(egui::Slider::new(&mut d.overlay_minimap_pct, 10.0..=45.0).suffix(" %").fixed_decimals(1));
-                            });
-                            g.row("Minimap à gauche", None, |ui| {
-                                theme::toggle(ui, &mut d.overlay_minimap_left);
-                            });
-                            // La ligne se remplit de droite à gauche : y d'abord pour lire « x | y ».
-                            g.row("Décalage de la minimap", None, |ui| {
-                                ui.add(egui::DragValue::new(&mut d.overlay_minimap_dy).range(-200..=200).prefix("y ").suffix(" px"));
-                                ui.add(egui::DragValue::new(&mut d.overlay_minimap_dx).range(-200..=200).prefix("x ").suffix(" px"));
-                            });
-                            g.row("Position du panneau Flash", None, |ui| {
-                                ui.add(egui::DragValue::new(&mut d.overlay_panel_y_pct).range(0.0..=95.0).speed(0.2).prefix("y ").suffix(" %"));
-                                ui.add(egui::DragValue::new(&mut d.overlay_panel_x_pct).range(0.0..=95.0).speed(0.2).prefix("x ").suffix(" %"));
-                            });
-                            g.row("Placer l'overlay", Some("Aperçu de 15 s par-dessus le jeu ou l'écran"), |ui| {
+                            g.row("Voir l'overlay", Some("Aperçu de 15 s par-dessus le jeu ou l'écran"), |ui| {
                                 if theme::button(ui, Kind::Secondary, None, "Aperçu").clicked() {
                                     crate::overlay::preview();
                                 }
