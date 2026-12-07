@@ -100,7 +100,7 @@ fn run(shared: Shared) {
             let s = &r.settings;
             wanted = Wanted {
                 read_chat: s.overlay_enabled && s.overlay_flash && s.overlay_chat,
-                borderless: s.lol_force_borderless,
+                borderless: s.overlay_enabled && s.lol_force_borderless,
             };
         }
         let live = crate::lol::live().is_some();
