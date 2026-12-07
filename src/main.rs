@@ -10,6 +10,7 @@ mod games;
 mod hotkeys;
 mod icon_px;
 mod lol;
+mod lol_config;
 mod notes;
 mod overlay;
 mod paths;
