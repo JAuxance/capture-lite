@@ -342,7 +342,7 @@ pub fn install_language(capability: &str) {
         let exe = if ps.exists() { ps } else { PathBuf::from("powershell") };
 
         let script = format!(
-            "Start-Process powershell -Verb RunAs -ArgumentList '-NoProfile -Command Add-WindowsCapability -Online -Name {capability}'"
+            "Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList '-NoProfile -Command Add-WindowsCapability -Online -Name {capability}'"
         );
         let mut cmd = Command::new(exe);
         cmd.args(["-NoProfile", "-Command", &script]);

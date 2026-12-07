@@ -82,6 +82,17 @@ pub fn spawn(shared: Shared) {
     let _ = std::thread::Builder::new().name("lookout-chat".into()).spawn(move || run(shared));
 }
 
+/// Vrai la première fois qu'on propose d'installer `capability` : on ne
+/// redemande pas si l'utilisateur a refusé (le bouton reste dans les réglages).
+fn first_install_attempt(capability: &str) -> bool {
+    let path = crate::paths::get().capture_log.with_file_name("ocr-install-tried.txt");
+    let tried = std::fs::read_to_string(&path).unwrap_or_default();
+    if tried.lines().any(|l| l.trim() == capability) {
+        return false;
+    }
+    std::fs::write(&path, format!("{tried}{capability}\n")).is_ok()
+}
+
 #[derive(Clone, Copy)]
 struct Wanted {
     read_chat: bool,
@@ -95,6 +106,7 @@ fn run(shared: Shared) {
     let mut lang_checked_at = Instant::now();
     let mut last_hash = 0u64;
     let mut last_error = String::new();
+    let started = Instant::now();
     loop {
         if let Ok(r) = shared.try_lock() {
             let s = &r.settings;
@@ -108,12 +120,24 @@ fn run(shared: Shared) {
             game_lang = None;
             last_hash = 0;
             // Jeu fermé : on peut toucher à sa config (il la relit au lancement).
-            if wanted.borderless && !borderless_checked && crate::games::pid_of("league of legends.exe").is_none() {
+            let game_closed = crate::games::pid_of("league of legends.exe").is_none();
+            if wanted.borderless && !borderless_checked && game_closed {
                 borderless_checked = true;
                 match crate::lol_config::ensure_borderless() {
                     Ok(true) => super::win::log("config LoL : passée en fenêtré sans bordure"),
                     Ok(false) => {}
                     Err(e) => super::win::log(&format!("config LoL : sans bordure impossible ({e})")),
+                }
+            }
+            // Pack de lecture de la langue du jeu : vérifié toutes les 30 s
+            // hors partie, installé tout seul s'il manque (jamais en partie :
+            // la fenêtre de confirmation de Windows ferait sortir du jeu).
+            if wanted.read_chat && game_closed && started.elapsed() > Duration::from_secs(20) && lang_checked_at.elapsed() > Duration::from_secs(30) {
+                lang_checked_at = Instant::now();
+                let l = refresh_lang();
+                if l.usable.is_none() && first_install_attempt(&l.capability) {
+                    super::win::log(&format!("chat : installation du pack de lecture {} lancée", l.wanted));
+                    chat_ocr::install_language(&l.capability);
                 }
             }
             std::thread::sleep(Duration::from_secs(2));

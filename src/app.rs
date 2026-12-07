@@ -1964,7 +1964,7 @@ impl App {
                                 let missing: Option<()> = None;
                                 let hint = match &missing {
                                     #[cfg(windows)]
-                                    Some(l) => format!("Pack de lecture « {} » absent de Windows : installe-le (droits administrateur)", l.wanted),
+                                    Some(l) => format!("Pack de lecture « {} » manquant : Lookout le demande à Windows, accepte sa fenêtre de confirmation (ou clique Installer)", l.wanted),
                                     #[allow(unreachable_patterns)]
                                     _ => "Quand un allié annonce un Flash ennemi dans le chat, le délai démarre tout seul (la 1re annonce compte)".to_string(),
                                 };
