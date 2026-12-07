@@ -1,4 +1,4 @@
-//! Mode Coach : un coach regarde, depuis son Capture Lite, les vidéos stockées
+//! Mode Coach : un coach regarde, depuis son Lookout, les vidéos stockées
 //! sur le PC d'un joueur, sans téléchargement ni serveur de stockage.
 //!
 //! Connexion pair à pair avec iroh (QUIC chiffré, identités ed25519, traversée

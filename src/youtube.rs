@@ -146,9 +146,12 @@ pub fn connect(client_id: &str, client_secret: &str) -> Result<(String, String),
         let state_ok = get("state").as_deref() == Some(state.as_str());
         let code = get("code").filter(|_| state_ok);
         let page = if code.is_some() {
-            "<html><meta charset=utf-8><body style=\"font-family:system-ui;text-align:center;padding-top:80px\"><h2>Connecté à YouTube</h2><p>Tu peux fermer cet onglet et revenir dans Capture Lite.</p></body></html>"
+            format!(
+                "<html><meta charset=utf-8><body style=\"font-family:system-ui;text-align:center;padding-top:80px\"><h2>Connecté à YouTube</h2><p>Tu peux fermer cet onglet et revenir dans {}.</p></body></html>",
+                crate::util::APP_NAME
+            )
         } else {
-            "<html><meta charset=utf-8><body style=\"font-family:system-ui;text-align:center;padding-top:80px\"><h2>Connexion refusée</h2></body></html>"
+            "<html><meta charset=utf-8><body style=\"font-family:system-ui;text-align:center;padding-top:80px\"><h2>Connexion refusée</h2></body></html>".into()
         };
         let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
         drop(stream);

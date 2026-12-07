@@ -1,7 +1,7 @@
-//! Installeur / désinstalleur de Capture Lite.
+//! Installeur / désinstalleur de Lookout.
 //!
 //! Installation par utilisateur (pas besoin d'être administrateur) :
-//!   %LOCALAPPDATA%\Programs\Capture Lite\  (CaptureLite.exe, ffmpeg.exe, uninstall.exe)
+//!   %LOCALAPPDATA%\Programs\Lookout\  (Lookout.exe, ffmpeg.exe, uninstall.exe)
 //!   raccourcis Menu Démarrer (+ Bureau), entrée « Applications installées ».
 //! Lancé avec `--uninstall` (ou nommé uninstall.exe), il désinstalle.
 
@@ -21,9 +21,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const APP: &str = "Capture Lite";
-const UNINSTALL_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\CaptureLite";
+const APP: &str = "Lookout";
+const EXE: &str = "Lookout.exe";
+const UNINSTALL_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Lookout";
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+// Ancienne installation (avant le renommage) : nettoyée à l'installation.
+const LEGACY_APP: &str = "Capture Lite";
+const LEGACY_EXE: &str = "CaptureLite.exe";
+const LEGACY_UNINSTALL_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\CaptureLite";
 
 /// uninstall.exe ne peut pas se supprimer lui-même : le dossier est effacé juste après la fermeture.
 static UNINSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -45,7 +50,7 @@ macro_rules! payload {
 }
 
 fn payloads() -> [Payload; 3] {
-    [payload!("CaptureLite.exe"), payload!("ffmpeg.exe"), payload!("LICENCES.txt")]
+    [payload!("Lookout.exe"), payload!("ffmpeg.exe"), payload!("LICENCES.txt")]
 }
 
 fn install_dir() -> PathBuf {
@@ -58,6 +63,22 @@ fn start_menu_lnk() -> PathBuf {
 
 fn desktop_lnk() -> Option<PathBuf> {
     dirs::desktop_dir().map(|d| d.join(format!("{APP}.lnk")))
+}
+
+fn legacy_install_dir() -> PathBuf {
+    dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(r"C:\")).join("Programs").join(LEGACY_APP)
+}
+
+fn legacy_start_menu_lnk() -> PathBuf {
+    dirs::data_dir().unwrap_or_default().join(r"Microsoft\Windows\Start Menu\Programs").join(format!("{LEGACY_APP}.lnk"))
+}
+
+fn legacy_desktop_lnk() -> Option<PathBuf> {
+    dirs::desktop_dir().map(|d| d.join(format!("{LEGACY_APP}.lnk")))
+}
+
+fn has_desktop_lnk() -> bool {
+    desktop_lnk().is_some_and(|l| l.exists()) || legacy_desktop_lnk().is_some_and(|l| l.exists())
 }
 
 /// Chemin absolu d'un outil de Windows (System32), pour ne jamais lancer un
@@ -116,8 +137,30 @@ fn make_shortcut(lnk: &Path, target: &Path) -> bool {
 }
 
 fn stop_running_app() {
-    run_quiet(Command::new(system_tool("taskkill.exe")).args(["/IM", "CaptureLite.exe", "/F"]));
+    run_quiet(Command::new(system_tool("taskkill.exe")).args(["/IM", EXE, "/F"]));
     std::thread::sleep(Duration::from_millis(700));
+}
+
+fn reg_key_exists(key: &str) -> bool {
+    run_quiet(Command::new(system_tool("reg.exe")).args(["query", key]))
+}
+
+/// Si une ancienne installation existe, la ferme puis retire son dossier, ses
+/// raccourcis et ses clés de registre.
+fn cleanup_legacy_install() {
+    let old_dir = legacy_install_dir();
+    if !old_dir.exists() && !reg_key_exists(LEGACY_UNINSTALL_KEY) {
+        return;
+    }
+    run_quiet(Command::new(system_tool("taskkill.exe")).args(["/IM", LEGACY_EXE, "/F"]));
+    std::thread::sleep(Duration::from_millis(700));
+    let _ = std::fs::remove_dir_all(&old_dir);
+    let _ = std::fs::remove_file(legacy_start_menu_lnk());
+    if let Some(l) = legacy_desktop_lnk() {
+        let _ = std::fs::remove_file(l);
+    }
+    run_quiet(Command::new(system_tool("reg.exe")).args(["delete", LEGACY_UNINSTALL_KEY, "/f"]));
+    run_quiet(Command::new(system_tool("reg.exe")).args(["delete", RUN_KEY, "/v", LEGACY_APP, "/f"]));
 }
 
 // ===================================================================== Installation
@@ -142,7 +185,7 @@ fn set(st: &Shared, p: Phase, ctx: &Ctx) {
 
 fn install(st: &Shared, ctx: &Ctx, desktop: bool) -> Result<(), String> {
     let dir = install_dir();
-    set(st, Phase::Working(0.0, "Fermeture de Capture Lite…".into()), ctx);
+    set(st, Phase::Working(0.0, format!("Fermeture de {APP}…")), ctx);
     stop_running_app();
     std::fs::create_dir_all(&dir).map_err(|e| format!("Impossible de créer {} : {e}", dir.display()))?;
 
@@ -170,7 +213,7 @@ fn install(st: &Shared, ctx: &Ctx, desktop: bool) -> Result<(), String> {
     }
 
     set(st, Phase::Working(0.93, "Création des raccourcis…".into()), ctx);
-    let exe = dir.join("CaptureLite.exe");
+    let exe = dir.join(EXE);
     let uninstaller = dir.join("uninstall.exe");
     if let Ok(me) = std::env::current_exe() {
         if me != uninstaller {
@@ -195,13 +238,14 @@ fn install(st: &Shared, ctx: &Ctx, desktop: bool) -> Result<(), String> {
     reg_add(UNINSTALL_KEY, "EstimatedSize", "REG_DWORD", &size_kb.to_string());
     reg_add(UNINSTALL_KEY, "NoModify", "REG_DWORD", "1");
     reg_add(UNINSTALL_KEY, "NoRepair", "REG_DWORD", "1");
+    cleanup_legacy_install();
     set(st, Phase::Done, ctx);
     Ok(())
 }
 
 fn uninstall(st: &Shared, ctx: &Ctx, wipe_settings: bool) -> Result<(), String> {
     let dir = install_dir();
-    set(st, Phase::Working(0.2, "Fermeture de Capture Lite…".into()), ctx);
+    set(st, Phase::Working(0.2, format!("Fermeture de {APP}…")), ctx);
     stop_running_app();
     set(st, Phase::Working(0.5, "Suppression des fichiers…".into()), ctx);
     let _ = std::fs::remove_file(start_menu_lnk());
@@ -210,16 +254,16 @@ fn uninstall(st: &Shared, ctx: &Ctx, wipe_settings: bool) -> Result<(), String> 
     }
     run_quiet(Command::new(system_tool("reg.exe")).args(["delete", RUN_KEY, "/v", APP, "/f"]));
     run_quiet(Command::new(system_tool("reg.exe")).args(["delete", UNINSTALL_KEY, "/f"]));
-    for f in ["CaptureLite.exe", "ffmpeg.exe", "LICENCES.txt"] {
+    for f in [EXE, "ffmpeg.exe", "LICENCES.txt"] {
         let _ = std::fs::remove_file(dir.join(f));
     }
     // Segments temporaires et miniatures : toujours.
     if let Some(local) = dirs::data_local_dir() {
-        let _ = std::fs::remove_dir_all(local.join("CaptureLite"));
+        let _ = std::fs::remove_dir_all(local.join(APP));
     }
     if wipe_settings {
         if let Some(roaming) = dirs::data_dir() {
-            let _ = std::fs::remove_dir_all(roaming.join("CaptureLite"));
+            let _ = std::fs::remove_dir_all(roaming.join(APP));
         }
     }
     UNINSTALLED.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -231,16 +275,16 @@ fn main() -> eframe::Result<()> {
     let me = std::env::current_exe().ok();
     let uninstall_mode = std::env::args().any(|a| a == "--uninstall")
         || me.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_lowercase().contains("uninstall")).unwrap_or(false);
-    // Mise à jour lancée par l'app : petite fenêtre « Mise à jour de Capture
-    // Lite » (le joueur sait pourquoi l'app a disparu), raccourci Bureau conservé
-    // seulement s'il existait, puis relance de Capture Lite.
+    // Mise à jour lancée par l'app : petite fenêtre « Mise à jour de Lookout »
+    // (le joueur sait pourquoi l'app a disparu), raccourci Bureau conservé
+    // seulement s'il existait, puis relance de Lookout.
     if !uninstall_mode && std::env::args().any(|a| a == "--update") {
         let n = 64;
         let icon = egui::IconData { rgba: icon_px::icon_rgba(n), width: n as u32, height: n as u32 };
-        let title = "Mise à jour de Capture Lite";
+        let title = format!("Mise à jour de {APP}");
         let options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_title(title)
+                .with_title(title.as_str())
                 .with_inner_size(ui::WINDOW)
                 .with_resizable(false)
                 .with_maximize_button(false)
@@ -249,18 +293,18 @@ fn main() -> eframe::Result<()> {
             centered: true,
             ..Default::default()
         };
-        if eframe::run_native(title, options, Box::new(|cc| Ok(Box::new(Setup::new_update(cc))))).is_ok() {
+        if eframe::run_native(&title, options, Box::new(|cc| Ok(Box::new(Setup::new_update(cc))))).is_ok() {
             std::process::exit(0);
         }
         // Pas de fenêtre possible : installation silencieuse comme avant.
         let st: Shared = Arc::new(Mutex::new(Phase::Welcome));
-        let desktop = desktop_lnk().is_some_and(|l| l.exists());
+        let desktop = has_desktop_lnk();
         let r = install(&st, &None, desktop);
         // Relance même en cas d'échec : l'ancienne version reste en place.
-        let _ = Command::new(install_dir().join("CaptureLite.exe")).current_dir(install_dir()).spawn();
+        let _ = Command::new(install_dir().join(EXE)).current_dir(install_dir()).spawn();
         std::process::exit(if r.is_ok() { 0 } else { 1 });
     }
-    // Mode silencieux : CaptureLite-Setup.exe --silent  (ou uninstall.exe --uninstall --silent)
+    // Mode silencieux : Lookout-Setup.exe --silent  (ou uninstall.exe --uninstall --silent)
     if std::env::args().any(|a| a == "--silent") {
         let st: Shared = Arc::new(Mutex::new(Phase::Welcome));
         let r = if uninstall_mode { uninstall(&st, &None, false) } else { install(&st, &None, true) };
@@ -271,10 +315,10 @@ fn main() -> eframe::Result<()> {
     }
     let n = 64;
     let icon = egui::IconData { rgba: icon_px::icon_rgba(n), width: n as u32, height: n as u32 };
-    let title = if uninstall_mode { "Désinstaller Capture Lite" } else { "Installer Capture Lite" };
+    let title = if uninstall_mode { format!("Désinstaller {APP}") } else { format!("Installer {APP}") };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title(title)
+            .with_title(title.as_str())
             .with_inner_size(ui::WINDOW)
             .with_resizable(false)
             .with_maximize_button(false)
@@ -282,7 +326,7 @@ fn main() -> eframe::Result<()> {
         centered: true,
         ..Default::default()
     };
-    let r = eframe::run_native(title, options, Box::new(move |cc| Ok(Box::new(Setup::new(cc, uninstall_mode)))));
+    let r = eframe::run_native(&title, options, Box::new(move |cc| Ok(Box::new(Setup::new(cc, uninstall_mode)))));
     if UNINSTALLED.load(std::sync::atomic::Ordering::SeqCst) {
         remove_dir_later();
     }

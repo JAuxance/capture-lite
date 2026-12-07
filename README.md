@@ -1,6 +1,6 @@
 <div align="center">
 
-# Capture Lite
+# Lookout
 
 **Enregistreur de parties léger pour Windows, écrit en Rust.**
 
@@ -41,13 +41,13 @@ Enregistrement automatique des parties, capture 100 % GPU, bibliothèque de vid�
 | **Publication YouTube** | Envoi en arrière-plan depuis le lecteur, avec titre, description et visibilité. |
 | **HEVC et allègement** | Enregistrement en HEVC (≈ 35 % plus léger, si la carte le permet). Les vidéos non favorites peuvent être réencodées en HEVC après N jours, hors partie, en vérifiant la vidéo obtenue avant de remplacer l'originale. |
 | **Ménage automatique** | Limite d'espace, âge maximum, vidage de la corbeille. Les favoris ne sont jamais supprimés. |
-| **Mode Coach** | Un coach regarde les vidéos d'un joueur depuis son propre Capture Lite, à distance, sans serveur de stockage. Le joueur donne un code et accepte chaque nouveau coach. **Regarder ensemble** synchronise lecture, curseurs et dessins en direct. Notes partagées, synthèse et devoir en fin d'analyse, demandes de review, fiche du joueur, et vidéos téléchargées à l'avance pour analyser hors ligne. |
+| **Mode Coach** | Un coach regarde les vidéos d'un joueur depuis son propre Lookout, à distance, sans serveur de stockage. Le joueur donne un code et accepte chaque nouveau coach. **Regarder ensemble** synchronise lecture, curseurs et dessins en direct. Notes partagées, synthèse et devoir en fin d'analyse, demandes de review, fiche du joueur, et vidéos téléchargées à l'avance pour analyser hors ligne. |
 | **Mises à jour** | Automatiques et signées : téléchargées dès leur sortie, installées hors partie, avec une fenêtre qui explique la fermeture de l'app. |
 
 ## Installation
 
-1. Télécharge `CaptureLite-Setup.exe` depuis la [dernière release](https://github.com/JAuxance/capture-lite/releases/latest).
-2. Lance-le : l'installation se fait pour l'utilisateur courant, sans droits administrateur, dans `%LOCALAPPDATA%\Programs\Capture Lite`.
+1. Télécharge `Lookout-Setup.exe` depuis la [dernière release](https://github.com/JAuxance/capture-lite/releases/latest).
+2. Lance-le : l'installation se fait pour l'utilisateur courant, sans droits administrateur, dans `%LOCALAPPDATA%\Programs\Lookout`.
 
 FFmpeg est fourni avec l'installeur. Le binaire n'est pas signé : Windows SmartScreen peut demander une confirmation au premier lancement (« Informations complémentaires » puis « Exécuter quand même »).
 
@@ -59,7 +59,7 @@ FFmpeg est fourni avec l'installeur. Le binaire n'est pas signé : Windows Smart
 | --- | --- |
 | Démarrer / arrêter un enregistrement | **F9** (modifiable dans Réglages › Raccourcis) |
 | Enregistrer une partie | Automatique dès que le jeu est détecté |
-| Rouvrir la fenêtre | Clic sur l'icône Capture Lite dans la zone de notification |
+| Rouvrir la fenêtre | Clic sur l'icône Lookout dans la zone de notification |
 | Quitter vraiment | Clic droit sur l'icône › Quitter |
 | Lecture / pause | Espace |
 | Avancer / reculer de 5 s | → / ← |
@@ -68,7 +68,7 @@ FFmpeg est fourni avec l'installeur. Le binaire n'est pas signé : Windows Smart
 | Sauvegarder les 30 dernières secondes | **F8** pendant un enregistrement (Réglages › Raccourcis) |
 | Ajouter une note | **N** dans le lecteur |
 
-Les vidéos sont enregistrées par défaut dans `Vidéos\Capture Lite`. Ces deux comportements se désactivent dans Réglages › Général : « Fermer réduit dans la zone de notification » et « Cacher pendant les parties ».
+Les vidéos sont enregistrées par défaut dans `Vidéos\Lookout`. Ces deux comportements se désactivent dans Réglages › Général : « Fermer réduit dans la zone de notification » et « Cacher pendant les parties ».
 
 ### Qualité
 
@@ -139,17 +139,17 @@ Les dessins restent attachés à leur instant : ils réapparaissent pendant ~2,5
 
 **Conditions.**
 
-- Le PC du joueur doit être allumé, avec Capture Lite ouvert (la zone de notification suffit).
+- Le PC du joueur doit être allumé, avec Lookout ouvert (la zone de notification suffit).
 - La lecture demande au joueur un débit montant au moins égal à celui de la vidéo, environ 19 Mb/s en 1440p avec les réglages par défaut. En dessous, la lecture fait des pauses de chargement.
-- Le Pare-feu Windows peut demander d'autoriser Capture Lite au premier usage.
+- Le Pare-feu Windows peut demander d'autoriser Lookout au premier usage.
 
 **Fonctionnement.**
 
-- **Connexion** : pair à pair avec [iroh](https://iroh.computer) (QUIC chiffré, identités ed25519, traversée des box). Si la connexion directe échoue, elle passe par les relais publics de n0. Le code du joueur est sa clé publique, et la clé privée reste dans `%APPDATA%\CaptureLite\identity.key`.
+- **Connexion** : pair à pair avec [iroh](https://iroh.computer) (QUIC chiffré, identités ed25519, traversée des box). Si la connexion directe échoue, elle passe par les relais publics de n0. Le code du joueur est sa clé publique, et la clé privée reste dans `%APPDATA%\Lookout\identity.key`.
 - **Ce que le coach peut demander** : la liste des vidéos hors corbeille (sans chemins locaux), leurs miniatures et des plages d'octets de ces vidéos, désignées par leur identifiant. Jamais un chemin de fichier. Écritures possibles : ses propres annotations (500 par vidéo) et notes (300 par vidéo), son analyse avec son devoir, et son avis sur ses propres devoirs. Tout est vérifié, et l'auteur est fixé par le joueur d'après l'identité de la connexion. Couper le mode Coach coupe aussitôt tous les accès.
 - **Ce que le coach vérifie** : tout ce qui vient du joueur (identifiants, noms, textes, tailles) est contrôlé avant d'être affiché ou écrit sur son disque, et FFmpeg n'ouvre ces vidéos qu'en MP4 sur HTTP.
 - **Lecture côté coach** : un petit serveur HTTP local (`127.0.0.1`, jeton aléatoire) traduit les requêtes `Range` du lecteur FFmpeg en lectures chez le joueur, par blocs de 1 Mio gardés en mémoire avec préchargement.
-- **Cache** : miniatures, dernière bibliothèque et vidéos téléchargées sont dans `%LOCALAPPDATA%\CaptureLite\remote`, un dossier par joueur. **Oublier** un joueur efface son dossier ; **Vider le cache** efface tout.
+- **Cache** : miniatures, dernière bibliothèque et vidéos téléchargées sont dans `%LOCALAPPDATA%\Lookout\remote`, un dossier par joueur. **Oublier** un joueur efface son dossier ; **Vider le cache** efface tout.
 
 ## Architecture
 
@@ -192,17 +192,17 @@ scripts/           script de publication d'une version
 
 **Robustesse.** FFmpeg est rattaché à un Job Object Windows : il s'arrête avec l'app, même en cas de plantage. Un enregistrement en cours est finalisé à la fermeture.
 
-**Données.** Réglages et bibliothèque dans `%APPDATA%\CaptureLite\db.sqlite3`. Segments temporaires et journal de capture (`capture.log`) dans `%LOCALAPPDATA%\CaptureLite`.
+**Données.** Réglages et bibliothèque dans `%APPDATA%\Lookout\db.sqlite3`. Segments temporaires et journal de capture (`capture.log`) dans `%LOCALAPPDATA%\Lookout`.
 
 ## Mises à jour
 
 Au démarrage puis toutes les 6 heures (désactivable dans Réglages › Mises à jour), l'app consulte la dernière release de ce dépôt. Quand une version plus récente sort :
 
-1. l'app vérifie la signature Ed25519 (`CaptureLite-Setup.exe.sig`) de la version et de l'empreinte SHA-256, faite avec une clé privée qui ne quitte pas le PC de publication ; une version non signée est ignorée. L'installeur est ensuite téléchargé et son empreinte comparée, puis vérifiée de nouveau juste avant le lancement ;
+1. l'app vérifie la signature Ed25519 (`Lookout-Setup.exe.sig`) de la version et de l'empreinte SHA-256, faite avec une clé privée qui ne quitte pas le PC de publication ; une version non signée est ignorée. L'installeur est ensuite téléchargé et son empreinte comparée, puis vérifiée de nouveau juste avant le lancement ;
 2. l'installation attend que le joueur ne soit ni en partie ni en enregistrement ;
 3. si la fenêtre est ouverte, un bandeau prévient 20 secondes avant (« Installer maintenant » ou « Plus tard », qui repousse de 2 heures) ; si l'app est dans la zone de notification ou réduite, elle s'installe directement ;
 4. l'app finalise la capture, lance l'installeur en mode `--update` et se ferme ;
-5. l'installeur affiche une petite fenêtre « Mise à jour de Capture Lite » pendant la copie, relance Capture Lite et se ferme. Au redémarrage, un message confirme la nouvelle version.
+5. l'installeur affiche une petite fenêtre « Mise à jour de Lookout » pendant la copie, relance Lookout et se ferme. Au redémarrage, un message confirme la nouvelle version.
 
 Avec les mises à jour automatiques désactivées, « Installer » dans les réglages fait la même chose sans compte à rebours.
 
@@ -225,10 +225,10 @@ Si l'édition de liens échoue avec `LNK1104` parce que le chemin est trop long,
 
 ### Installeur
 
-L'installeur embarque `CaptureLite.exe`, `ffmpeg.exe` et `LICENCES.txt` depuis `installer/payload/` (les `.exe` ne sont pas versionnés) :
+L'installeur embarque `Lookout.exe`, `ffmpeg.exe` et `LICENCES.txt` depuis `installer/payload/` (les `.exe` ne sont pas versionnés) :
 
 ```powershell
-copy C:\t\release\capture-lite.exe installer\payload\CaptureLite.exe
+copy C:\t\release\lookout.exe installer\payload\Lookout.exe
 copy <chemin>\ffmpeg.exe installer\payload\ffmpeg.exe
 cd installer
 cargo build --release
@@ -248,7 +248,7 @@ La clé de signature est lue dans `%USERPROFILE%\capture-lite-security\update-si
 
 ## Confidentialité
 
-Capture Lite ne collecte rien. Les seules connexions réseau sont :
+Lookout ne collecte rien. Les seules connexions réseau sont :
 
 - l'API locale de League of Legends (`127.0.0.1`), pendant une partie ;
 - l'API GitHub, pour les mises à jour (désactivable) ;

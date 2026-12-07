@@ -2,6 +2,9 @@ use chrono::{Datelike, Local, TimeZone};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub const APP_NAME: &str = "Lookout";
+pub const APP_ID: &str = "Lookout"; // sans espace : dossiers, exe, clés
+
 pub fn now_ms() -> f64 {
     chrono::Utc::now().timestamp_millis() as f64
 }
@@ -139,11 +142,16 @@ pub fn set_autostart(on: bool) {
     crate::ffmpeg::no_window(&mut c);
     if on {
         let Ok(exe) = std::env::current_exe() else { return };
-        c.args(["add", RUN_KEY, "/v", "Capture Lite", "/t", "REG_SZ", "/d"])
+        c.args(["add", RUN_KEY, "/v", APP_NAME, "/t", "REG_SZ", "/d"])
             .arg(format!("\"{}\" --minimized", exe.to_string_lossy()))
             .arg("/f");
     } else {
-        c.args(["delete", RUN_KEY, "/v", "Capture Lite", "/f"]);
+        c.args(["delete", RUN_KEY, "/v", APP_NAME, "/f"]);
     }
     let _ = c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    // Nettoyage de l'ancienne valeur de registre (avant le renommage).
+    let mut old = Command::new(system_tool("reg.exe"));
+    crate::ffmpeg::no_window(&mut old);
+    old.args(["delete", RUN_KEY, "/v", "Capture Lite", "/f"]);
+    let _ = old.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
 }

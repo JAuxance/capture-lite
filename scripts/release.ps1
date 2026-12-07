@@ -1,11 +1,12 @@
 ﻿<#
 .SYNOPSIS
-    Publie une nouvelle version de Capture Lite sur GitHub.
+    Publie une nouvelle version de Lookout sur GitHub.
 
 .DESCRIPTION
     1. Met à jour le numéro de version (app + installeur).
     2. Lance les tests, compile l'app puis l'installeur (qui embarque l'app et FFmpeg).
-    3. Écrit dist\CaptureLite-Setup.exe et son empreinte SHA-256.
+    3. Écrit dist\Lookout-Setup.exe (et une copie CaptureLite-Setup.exe pour les mises à jour
+       depuis la 1.6.0), leurs empreintes SHA-256 et leurs signatures.
     4. Commite, crée le tag vX.Y.Z, pousse, puis publie la release avec gh.
 
     Les installations existantes voient la release via l'API GitHub et la proposent.
@@ -64,7 +65,7 @@ Run cargo @('test', '--release')
 
 Step "Compilation de l'app"
 Run cargo @('build', '--release')
-Copy-Item (Join-Path $target 'capture-lite.exe') (Join-Path $root 'installer\payload\CaptureLite.exe') -Force
+Copy-Item (Join-Path $target 'lookout.exe') (Join-Path $root 'installer\payload\Lookout.exe') -Force
 
 Step "Compilation de l'installeur"
 Run cargo @('test', '--release', '--manifest-path', 'installer\Cargo.toml')
@@ -73,19 +74,24 @@ Run cargo @('build', '--release', '--manifest-path', 'installer\Cargo.toml')
 Step 'Fichiers de la release'
 $dist = Join-Path $root 'dist'
 New-Item -ItemType Directory -Force $dist | Out-Null
-$setup = Join-Path $dist 'CaptureLite-Setup.exe'
-Copy-Item (Join-Path $target 'CaptureLite-Setup.exe') $setup -Force
+$setup = Join-Path $dist 'Lookout-Setup.exe'
+$legacySetup = Join-Path $dist 'CaptureLite-Setup.exe'
+Copy-Item (Join-Path $target 'Lookout-Setup.exe') $setup -Force
+Copy-Item $setup $legacySetup -Force
 $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
-[IO.File]::WriteAllText("$setup.sha256", "$hash  CaptureLite-Setup.exe`n", (New-Object System.Text.UTF8Encoding $false))
+$utf8 = New-Object System.Text.UTF8Encoding $false
+[IO.File]::WriteAllText("$setup.sha256", "$hash  Lookout-Setup.exe`n", $utf8)
+[IO.File]::WriteAllText("$legacySetup.sha256", "$hash  CaptureLite-Setup.exe`n", $utf8)
 Write-Host "SHA-256 : $hash"
 # Signature des mises à jour : clé privée hors du dépôt (voir src/signing.rs).
 $signKey = if ($env:CL_UPDATE_KEY) { $env:CL_UPDATE_KEY } else { Join-Path $env:USERPROFILE 'capture-lite-security\update-signing.key' }
 if (-not (Test-Path $signKey)) { throw "Clé de signature introuvable : $signKey" }
-Remove-Item "$setup.sig" -ErrorAction SilentlyContinue
-$p = Start-Process -FilePath (Join-Path $target 'capture-lite.exe') -ArgumentList @('--sign-update', $Version, $hash, "`"$signKey`"", "`"$setup.sig`"") -Wait -PassThru
+Remove-Item "$setup.sig", "$legacySetup.sig" -ErrorAction SilentlyContinue
+$p = Start-Process -FilePath (Join-Path $target 'lookout.exe') -ArgumentList @('--sign-update', $Version, $hash, "`"$signKey`"", "`"$setup.sig`"") -Wait -PassThru
 if ($p.ExitCode -ne 0 -or -not (Test-Path "$setup.sig")) {
     throw "Signature impossible : $(Get-Content (Join-Path $env:TEMP 'capture-lite-sign.log') -ErrorAction SilentlyContinue)"
 }
+Copy-Item "$setup.sig" "$legacySetup.sig" -Force
 
 if ($SkipPublish) {
     Write-Host "`nCompilé dans $dist (non publié)." -ForegroundColor Green
@@ -96,11 +102,11 @@ Step 'Commit et tag'
 Run git @('add', 'Cargo.toml', 'Cargo.lock', 'installer/Cargo.toml', 'installer/Cargo.lock')
 git diff --cached --quiet
 if ($LASTEXITCODE -ne 0) { Run git @('commit', '-m', "Version $Version") }  # rien si déjà à ce numéro
-Run git @('tag', '-a', $tag, '-m', "Capture Lite $Version")
+Run git @('tag', '-a', $tag, '-m', "Lookout $Version")
 Run git @('push', 'origin', 'main', $tag)
 
 Step 'Release GitHub'
 $notes = if ($NotesFile) { @('--notes-file', $NotesFile) } else { @('--generate-notes') }
-Run gh (@('release', 'create', $tag, $setup, "$setup.sha256", "$setup.sig", '--title', "Capture Lite $Version") + $notes)
+Run gh (@('release', 'create', $tag, $setup, "$setup.sha256", "$setup.sig", $legacySetup, "$legacySetup.sha256", "$legacySetup.sig", '--title', "Lookout $Version") + $notes)
 
 Write-Host "`nVersion $Version publiée." -ForegroundColor Green

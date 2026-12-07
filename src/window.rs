@@ -190,7 +190,7 @@ pub fn create_tray(shared: Shared) -> Result<Tray, String> {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-    let open = MenuItem::new("Ouvrir Capture Lite", true, None);
+    let open = MenuItem::new(format!("Ouvrir {}", crate::util::APP_NAME), true, None);
     let record = MenuItem::new("Démarrer / arrêter l'enregistrement", true, None);
     let quit_item = MenuItem::new("Quitter", true, None);
     let menu = Menu::new();
@@ -200,7 +200,7 @@ pub fn create_tray(shared: Shared) -> Result<Tray, String> {
     let icon = Icon::from_rgba(crate::icon_px::icon_rgba(n), n as u32, n as u32).map_err(|e| e.to_string())?;
     let tray = TrayIconBuilder::new()
         .with_icon(icon)
-        .with_tooltip("Capture Lite")
+        .with_tooltip(crate::util::APP_NAME)
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
         .build()

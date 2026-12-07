@@ -115,7 +115,7 @@ impl AudioSource {
     /// Démarre la capture et crée le tube. À appeler avant de lancer FFmpeg.
     pub fn start(loopback: bool, device: &str, volume: f32) -> Result<Self, String> {
         let pipe = format!(
-            r"\\.\pipe\capturelite-{}-{}-{}-{}",
+            r"\\.\pipe\lookout-{}-{}-{}-{}",
             std::process::id(),
             if loopback { "sys" } else { "mic" },
             COUNTER.fetch_add(1, Ordering::Relaxed),
@@ -164,7 +164,7 @@ impl AudioSource {
     /// Échoue si Windows ne propose pas la capture par appli (avant 10 2004).
     pub fn start_apps(muted: &[String], volume: f32) -> Result<Self, String> {
         let pipe = format!(
-            r"\\.\pipe\capturelite-{}-apps-{}-{}",
+            r"\\.\pipe\lookout-{}-apps-{}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed),
             uuid::Uuid::new_v4().simple()

@@ -104,7 +104,7 @@ fn prune_thumbs(dir: &std::path::Path, known: &std::collections::HashSet<&str>) 
 /// Un joueur en 1.3.0 ne comprend pas les annotations.
 fn annotation_error(e: &str) -> String {
     if e.starts_with("Message illisible") {
-        "Le joueur doit mettre Capture Lite à jour pour recevoir les annotations".into()
+        format!("Le joueur doit mettre {} à jour pour recevoir les annotations", crate::util::APP_NAME)
     } else {
         format!("Annotation non envoyée : {e}")
     }
@@ -113,7 +113,7 @@ fn annotation_error(e: &str) -> String {
 /// Note refusée par le joueur (1.6.0).
 fn note_error(e: &str) -> String {
     if e.starts_with("Message illisible") {
-        "Le joueur doit mettre Capture Lite à jour (1.6.0) pour recevoir tes notes".into()
+        format!("Le joueur doit mettre {} à jour (1.6.0) pour recevoir tes notes", crate::util::APP_NAME)
     } else {
         format!("Note non envoyée : {e}")
     }
@@ -310,7 +310,7 @@ impl Session {
             }
             me.notify.send(CoachEvent::RemoteChanged);
             let msg = if e.starts_with("Message illisible") {
-                "Le joueur doit mettre Capture Lite à jour (1.5.2) pour recevoir ton analyse".to_string()
+                format!("Le joueur doit mettre {} à jour (1.5.2) pour recevoir ton analyse", crate::util::APP_NAME)
             } else {
                 format!("Analyse non envoyée : {e}")
             };
@@ -337,7 +337,7 @@ impl Session {
             }
             me.notify.send(CoachEvent::RemoteChanged);
             let msg = if e.starts_with("Message illisible") {
-                "Le joueur doit mettre Capture Lite à jour (1.6.0) pour le suivi des devoirs".to_string()
+                format!("Le joueur doit mettre {} à jour (1.6.0) pour le suivi des devoirs", crate::util::APP_NAME)
             } else {
                 format!("Bilan du devoir non envoyé : {e}")
             };
@@ -359,7 +359,7 @@ impl Session {
             let m = match reply {
                 Ok(Ok(b)) => decode::<LiveMsg>(&b).unwrap_or(LiveMsg::Refused { why: "Réponse illisible".into() }),
                 Ok(Err(e)) if e.starts_with("Message illisible") => {
-                    LiveMsg::Refused { why: "Le joueur doit mettre Capture Lite à jour (1.5.0) pour regarder ensemble".into() }
+                    LiveMsg::Refused { why: format!("Le joueur doit mettre {} à jour (1.5.0) pour regarder ensemble", crate::util::APP_NAME) }
                 }
                 Ok(Err(e)) => LiveMsg::Refused { why: e },
                 Err(_) => LiveMsg::Refused { why: String::new() },
@@ -573,7 +573,7 @@ impl Session {
         let me = self;
         let peer = me.peer;
         // L'adresse du joueur peut ne pas être encore publiée (il vient
-        // d'ouvrir Capture Lite) : on réessaie pendant 30 s.
+        // d'ouvrir Lookout) : on réessaie pendant 30 s.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let conn = loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -584,7 +584,7 @@ impl Session {
                 }
                 _ => {
                     if me.current(gen) {
-                        me.set(Status::Failed("Joueur injoignable : Capture Lite fermé, mode Coach désactivé ou réseau bloqué".into()));
+                        me.set(Status::Failed(format!("Joueur injoignable : {} fermé, mode Coach désactivé ou réseau bloqué", crate::util::APP_NAME)));
                     }
                     return;
                 }

@@ -1,12 +1,12 @@
 [package]
-name = "capture-lite-setup"
+name = "lookout-setup"
 version = "1.6.0"
 edition = "2021"
-description = "Installeur de Capture Lite"
+description = "Installeur de Lookout"
 build = "build.rs"
 
 [[bin]]
-name = "CaptureLite-Setup"
+name = "Lookout-Setup"
 path = "src/main.rs"
 
 [dependencies]
