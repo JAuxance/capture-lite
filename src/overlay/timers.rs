@@ -45,8 +45,9 @@ impl Obj {
     /// base bleue en bas à gauche).
     pub fn map_pos(self) -> (f32, f32) {
         match self {
-            Obj::Baron => (0.337, 0.296),
-            Obj::Dragon | Obj::Elder => (0.663, 0.703),
+            // Juste sous l'icône de la fosse (relevé sur une vraie minimap).
+            Obj::Baron => (0.29, 0.40),
+            Obj::Dragon | Obj::Elder => (0.70, 0.71),
             Obj::Inhib { blue: true, lane: Lane::Top } => (0.079, 0.760),
             Obj::Inhib { blue: true, lane: Lane::Mid } => (0.215, 0.784),
             Obj::Inhib { blue: true, lane: Lane::Bot } => (0.232, 0.917),
