@@ -321,9 +321,9 @@ pub const HEVC_RATIO: f64 = 0.65;
 
 /// En capture GPU la vidéo garde la hauteur de l'écran : le débit du preset
 /// est augmenté pour une qualité comparable (∝ hauteur^1,25, plafonné).
-/// En HEVC (réglage `codec`), le débit est réduit de `HEVC_RATIO`.
+/// En HEVC, le débit est réduit de `HEVC_RATIO`.
 pub fn video_params(s: &Settings, enc: &str, screen: Option<(u32, u32)>) -> VideoParams {
-    let enc = &ffmpeg::with_codec(enc, &s.codec);
+    let enc = &ffmpeg::with_codec(enc, ffmpeg::RECORD_CODEC);
     let (h, fps, kbps) = s.preset.params(s);
     let kbps = if ffmpeg::is_hevc(enc) { ((kbps as f64 * HEVC_RATIO / 100.0).round() * 100.0) as u32 } else { kbps };
     match screen {
@@ -454,9 +454,9 @@ fn start_capture(sh: &Shared, resume: bool) -> Result<(), String> {
     };
     let ff = ff.ok_or("FFmpeg introuvable. Indique son chemin dans Réglages › Avancé.")?;
     // Détection potentiellement lente : hors verrou.
-    let (enc, fell_back) = ffmpeg::resolve_encoder_for(&ff, &settings.encoder, &settings.codec);
+    let (enc, fell_back) = ffmpeg::resolve_encoder_for(&ff, ffmpeg::RECORD_ENCODER, ffmpeg::RECORD_CODEC);
     if fell_back && !resume {
-        log_line(sh, &format!("aucun encodeur HEVC utilisable pour « {} » : enregistrement en H.264 ({enc})", settings.encoder));
+        log_line(sh, &format!("aucun encodeur HEVC utilisable : enregistrement en H.264 ({enc})"));
     }
     let screen = if ffmpeg::gpu_direct(settings.capture == CaptureMethod::Dda, &enc) {
         ffmpeg::screen_size(&ff, settings.monitor)
@@ -869,10 +869,10 @@ mod tests {
 
     #[test]
     fn hevc_bitrate() {
-        let s = Settings { codec: "hevc".into(), ..Default::default() };
+        let s = Settings::default();
         let v = video_params(&s, "hevc_amf", None);
         assert_eq!(v.kbps, 5200); // Standard : 8000 × 0,65
-        let h = video_params(&Settings::default(), "h264_amf", None);
+        let h = video_params(&s, "h264_amf", None);
         assert_eq!(h.kbps, 8000);
     }
 }

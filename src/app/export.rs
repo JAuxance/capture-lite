@@ -1,5 +1,5 @@
-//! Lecteur et capture côté joueur : export pour Discord, clip instantané,
-//! codec d'enregistrement et allègement des vieilles parties.
+//! Lecteur et capture côté joueur : export pour Discord, clip instantané
+//! et allègement des vieilles parties.
 //! (Périmètre de l'agent « Capture & export ».)
 
 use super::*;
@@ -116,7 +116,7 @@ impl App {
                 range,
                 plan,
                 target_mb: self.export.target(),
-                encoder: self.settings.encoder.clone(),
+                encoder: ffmpeg::RECORD_ENCODER.into(),
                 out_dir: self.settings.output_dir.join("Discord"),
                 name: discord::file_name(&v.display_name()),
             };
@@ -151,25 +151,9 @@ impl App {
     }
 }
 
-/// Réglages : codec, clip instantané, allègement (groupe ajouté sous « Vidéo »).
+/// Réglages : clip instantané, allègement (groupe ajouté sous « Vidéo »).
 pub(super) fn settings_group(ui: &mut Ui, d: &mut Settings, width: f32) {
-    let hevc_list = ffmpeg::cached_hevc();
-    let hevc_ok = hevc_list.is_some_and(|l| !l.is_empty());
-    let codec_sub = match hevc_list {
-        None => "Détection des encodeurs…",
-        Some(_) if !hevc_ok => "Aucun encodeur HEVC sur ce PC : H.264 utilisé",
-        Some(_) if d.codec == "hevc" => "≈ 35 % plus léger, même qualité",
-        Some(_) => "Compatible partout",
-    };
     theme::group(ui, "Enregistrement", None, width, |g| {
-        g.row("Codec", Some(codec_sub), |ui| {
-            let mut hevc = d.codec == "hevc";
-            ui.add_enabled_ui(hevc_ok || hevc, |ui| {
-                if theme::segmented(ui, &mut hevc, &[(false, "H.264"), (true, "HEVC")]) {
-                    d.codec = if hevc { "hevc" } else { "h264" }.into();
-                }
-            });
-        });
         let key = if d.hotkey_save_replay.trim().is_empty() { "Raccourci à choisir".to_string() } else { d.hotkey_save_replay.clone() };
         let sub = format!("{key} pendant un enregistrement garde les dernières secondes");
         g.row("Clip instantané", Some(&sub), |ui| {
