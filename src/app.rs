@@ -1929,6 +1929,17 @@ impl App {
                     });
                 });
 
+                theme::group(ui, "Assistant LoL", Some("Bip régulier pendant la partie pour penser à regarder la minimap."), width, |g| {
+                    g.row("Bip minimap", None, |ui| { theme::toggle(ui, &mut d.map_beep_enabled); });
+                    if d.map_beep_enabled {
+                        g.row("Intervalle", None, |ui| { ui.add(egui::Slider::new(&mut d.map_beep_interval_s, 3..=60).suffix(" s")); });
+                        g.row("Volume", None, |ui| {
+                            ui.add(egui::Slider::new(&mut d.map_beep_volume, 0.0..=1.0).show_value(false));
+                            if theme::button(ui, Kind::Secondary, None, "Tester").clicked() { crate::beep::play_test(d.map_beep_volume); }
+                        });
+                    }
+                });
+
                 theme::group(ui, "Raccourcis", None, width, |g| {
                     // 1.6.0 capture : raccourci du clip instantané (F8), même saisie que F9.
                     let rows: [(&str, usize); 2] = [("Démarrer / arrêter l'enregistrement", 1), ("Clip instantané", 0)];

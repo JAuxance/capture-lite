@@ -3,6 +3,7 @@
 mod app;
 mod appsound;
 mod audio;
+mod beep;
 mod db;
 mod ffmpeg;
 mod games;
@@ -70,6 +71,7 @@ fn main() -> eframe::Result<()> {
         });
     }
     lol::spawn();
+    beep::spawn(shared.clone());
     // Détection des encodeurs en tâche de fond pour que le démarrage soit instantané.
     if let Some(ff) = shared.lock().unwrap().ffmpeg.clone() {
         std::thread::spawn(move || {

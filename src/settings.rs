@@ -140,6 +140,10 @@ pub struct Settings {
     pub coach_auto_download: bool,
     /// Coach : place maximale des vidéos téléchargées (Go).
     pub coach_cache_gb: f32,
+    // Assistant LoL : bip minimap
+    pub map_beep_enabled: bool,
+    pub map_beep_interval_s: u32,
+    pub map_beep_volume: f32,
 }
 
 impl Default for Settings {
@@ -198,6 +202,9 @@ impl Default for Settings {
             goal: String::new(),
             coach_auto_download: true,
             coach_cache_gb: 20.0,
+            map_beep_enabled: true,
+            map_beep_interval_s: 10,
+            map_beep_volume: 0.4,
         }
     }
 }
