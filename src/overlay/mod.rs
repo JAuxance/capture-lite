@@ -75,11 +75,13 @@ struct Cfg {
     objectives: bool,
     flash: bool,
     voice: bool,
+    /// Panneau Flash seulement en maintenant Tab.
+    tab_only: bool,
 }
 
 impl Cfg {
     fn from(s: &Settings) -> Self {
-        Self { enabled: s.overlay_enabled, objectives: s.overlay_objectives, flash: s.overlay_flash, voice: s.overlay_voice }
+        Self { enabled: s.overlay_enabled, objectives: s.overlay_objectives, flash: s.overlay_flash, voice: s.overlay_voice, tab_only: s.overlay_flash_tab_only }
     }
 }
 
@@ -553,7 +555,7 @@ impl Driver {
     }
 
     /// `game` : zone du jeu à l'écran, `None` si le jeu n'est pas visible.
-    fn step(&mut self, shared: &Shared, game: Option<Area>, screen: Area) -> Option<Scene> {
+    fn step(&mut self, shared: &Shared, game: Option<Area>, screen: Area, tab: bool) -> Option<Scene> {
         // Réglages : on garde les derniers connus si le verrou est occupé.
         if let Ok(r) = shared.try_lock() {
             self.cfg = Some(Cfg::from(&r.settings));
@@ -609,6 +611,9 @@ impl Driver {
         if !cfg.enabled {
             return None;
         }
+        let mut cfg = cfg;
+        // Comme le tableau des scores : visible tant que Tab est enfoncé.
+        cfg.flash &= !cfg.tab_only || tab;
         let scene = game_scene(&cfg, &self.layout, hud, game?, &snap, &self.flashes);
         self.rows = scene.panel.as_ref().map(|p| p.rows.clone()).unwrap_or_default();
         Some(scene)
@@ -623,7 +628,7 @@ mod win {
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, SetCapture, VK_TAB};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     static MAP: AtomicIsize = AtomicIsize::new(0);
@@ -673,7 +678,7 @@ mod win {
             let scene = if in_game {
                 let gw = unsafe { game_window(map, panel) };
                 let visible = gw.area.filter(|_| gw.foreground || previewing());
-                let scene = driver.step(&shared, visible, unsafe { screen_area() });
+                let scene = driver.step(&shared, visible, unsafe { screen_area() }, tab_held());
                 set_chat_area(driver.chat_area);
                 // Pas de valeur qui bouge chaque seconde dans la ligne d'état :
                 // une ligne de journal par changement réel.
@@ -689,14 +694,15 @@ mod win {
                     log("fin de partie");
                     last_status.clear();
                 }
-                driver.step(&shared, None, unsafe { screen_area() })
+                driver.step(&shared, None, unsafe { screen_area() }, false)
             };
             unsafe { apply(map, panel, &scene, shown.as_ref(), &mut images) };
             shown = scene;
             let wait = if DRAGGING.load(Ordering::Relaxed) {
                 15
             } else if in_game {
-                200
+                // Tab doit faire apparaître le panneau sans délai visible.
+                30
             } else {
                 1000
             };
@@ -704,6 +710,12 @@ mod win {
                 MsgWaitForMultipleObjects(0, std::ptr::null(), 0, wait, QS_ALLINPUT);
             }
         }
+    }
+
+    /// Tab enfoncé (simple lecture de l'état du clavier, rien n'est envoyé au jeu),
+    /// ou panneau en cours de déplacement.
+    fn tab_held() -> bool {
+        DRAGGING.load(Ordering::Relaxed) || unsafe { GetAsyncKeyState(VK_TAB as i32) } < 0
     }
 
     /// Zone du chat à lire, `None` hors partie ou jeu caché.
@@ -849,10 +861,9 @@ mod win {
         };
         let shown = match scene {
             Some(sc) => format!(
-                "affiché : minimap {:?} (timers {}), panneau {} lignes",
+                "affiché : minimap {:?} (timers {})",
                 sc.minimap.as_ref().map(|m| m.area),
                 sc.minimap.as_ref().map_or(0, |m| m.labels.len()),
-                sc.panel.as_ref().map_or(0, |p| p.rows.len())
             ),
             None => "rien d'affiché".into(),
         };

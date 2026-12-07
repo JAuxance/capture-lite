@@ -156,6 +156,8 @@ pub struct Settings {
     pub overlay_voice: bool,
     /// Compte les Flash annoncés dans le chat (lecture de l'écran).
     pub overlay_chat: bool,
+    /// Panneau Flash visible seulement en maintenant Tab.
+    pub overlay_flash_tab_only: bool,
     /// Met LoL en fenêtré sans bordure (seul mode où l'overlay s'affiche).
     pub lol_force_borderless: bool,
 }
@@ -224,6 +226,7 @@ impl Default for Settings {
             overlay_flash: true,
             overlay_voice: true,
             overlay_chat: true,
+            overlay_flash_tab_only: true,
             lol_force_borderless: true,
         }
     }
