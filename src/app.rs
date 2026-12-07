@@ -1957,6 +1957,31 @@ impl App {
                                 }
                                 theme::toggle(ui, &mut d.overlay_voice);
                             });
+                            if d.overlay_flash {
+                                // Langue de lecture du chat : celle du client LoL.
+                                #[cfg(windows)]
+                                let missing = crate::overlay::chat::lang().filter(|l| l.usable.is_none());
+                                #[cfg(not(windows))]
+                                let missing: Option<()> = None;
+                                let hint = match &missing {
+                                    #[cfg(windows)]
+                                    Some(l) => format!("Pack de lecture « {} » absent de Windows : installe-le (droits administrateur)", l.wanted),
+                                    #[allow(unreachable_patterns)]
+                                    _ => "Quand un allié annonce un Flash ennemi dans le chat, le délai démarre tout seul (la 1re annonce compte)".to_string(),
+                                };
+                                g.row("Flash annoncés dans le chat", Some(&hint), |ui| {
+                                    #[cfg(windows)]
+                                    if let Some(l) = &missing {
+                                        if theme::button(ui, Kind::Secondary, None, "Installer").clicked() {
+                                            crate::chat_ocr::install_language(&l.capability);
+                                        }
+                                    }
+                                    theme::toggle(ui, &mut d.overlay_chat);
+                                });
+                            }
+                            g.row("Mettre LoL en fenêtré sans bordure", Some("Seul mode où l'overlay s'affiche ; appliqué quand le jeu est fermé"), |ui| {
+                                theme::toggle(ui, &mut d.lol_force_borderless);
+                            });
                             g.row("Voir l'overlay", Some("Aperçu de 15 s par-dessus le jeu ou l'écran"), |ui| {
                                 if theme::button(ui, Kind::Secondary, None, "Aperçu").clicked() {
                                     crate::overlay::preview();

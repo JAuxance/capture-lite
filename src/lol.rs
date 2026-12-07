@@ -84,6 +84,10 @@ pub struct LivePlayer {
     pub has_flash: bool,
     /// Bottes ioniennes de lucidité : réduisent le délai des sorts d'invocateur.
     pub ionian: bool,
+    /// Identifiant interne (« MonkeyKing ») : nom des images Data Dragon.
+    pub champ_id: String,
+    /// Nom dans la langue du jeu (« 飞斯 ») : celui des messages du chat.
+    pub local_name: String,
 }
 
 /// Événement d'objectif (dragon, Baron, inhibiteur) en temps de partie.
@@ -105,6 +109,8 @@ pub struct LiveSnapshot {
     pub my_team: String,
     pub players: Vec<LivePlayer>,
     pub events: Vec<LiveEvent>,
+    /// « Flash » dans la langue du jeu (« 闪现 »), vide si inconnu.
+    pub flash_word: String,
 }
 
 impl LiveSnapshot {
@@ -145,14 +151,23 @@ pub fn parse_snapshot(data: &Value) -> Option<LiveSnapshot> {
     let mut my_team = String::new();
     let mut names: Vec<(Vec<String>, String)> = Vec::new();
     let mut players = Vec::new();
+    let mut flash_word = String::new();
     for p in data.get("allPlayers").and_then(Value::as_array).into_iter().flatten() {
         let team = str_of(p, "team").to_string();
         let n = names_of(p);
         if my_team.is_empty() && n.iter().any(|x| me.contains(x)) {
             my_team = team.clone();
         }
-        let spell = |k: &str| p.pointer(&format!("/summonerSpells/{k}/rawDisplayName")).and_then(Value::as_str).unwrap_or("").to_string();
-        let has_flash = [spell("summonerSpellOne"), spell("summonerSpellTwo")].iter().any(|s| s.contains("SummonerFlash"));
+        let mut has_flash = false;
+        for k in ["summonerSpellOne", "summonerSpellTwo"] {
+            let s = p.pointer(&format!("/summonerSpells/{k}")).unwrap_or(&Value::Null);
+            if str_of(s, "rawDisplayName").contains("SummonerFlash") {
+                has_flash = true;
+                if flash_word.is_empty() {
+                    flash_word = str_of(s, "displayName").to_string();
+                }
+            }
+        }
         let ionian = p
             .get("items")
             .and_then(Value::as_array)
@@ -162,7 +177,9 @@ pub fn parse_snapshot(data: &Value) -> Option<LiveSnapshot> {
             x => x,
         }
         .to_string();
-        players.push(LivePlayer { champion: champion_name(p), team: team.clone(), position, has_flash, ionian });
+        let champ_id = str_of(p, "rawChampionName").strip_prefix("game_character_displayname_").unwrap_or("").to_string();
+        let local_name = str_of(p, "championName").to_string();
+        players.push(LivePlayer { champion: champion_name(p), team: team.clone(), position, has_flash, ionian, champ_id, local_name });
         names.push((n, team));
     }
     let team_of = |n: &str| {
@@ -184,7 +201,7 @@ pub fn parse_snapshot(data: &Value) -> Option<LiveSnapshot> {
             detail: detail.to_string(),
         });
     }
-    Some(LiveSnapshot { game_time, at: Instant::now(), my_team, players, events })
+    Some(LiveSnapshot { game_time, at: Instant::now(), my_team, players, events, flash_word })
 }
 
 #[cfg(test)]
@@ -203,9 +220,9 @@ mod tests {
                                       "summonerSpellTwo": { "rawDisplayName": "GeneratedTip_SummonerSpell_SummonerDot_DisplayName" } },
                   "items": [] },
                 { "riotIdGameName": "Eux", "team": "CHAOS", "position": "NONE",
-                  "rawChampionName": "game_character_displayname_KogMaw",
+                  "rawChampionName": "game_character_displayname_KogMaw", "championName": "大嘴",
                   "summonerSpells": { "summonerSpellOne": { "rawDisplayName": "GeneratedTip_SummonerSpell_SummonerHeal_DisplayName" },
-                                      "summonerSpellTwo": { "rawDisplayName": "GeneratedTip_SummonerSpell_SummonerFlash_DisplayName" } },
+                                      "summonerSpellTwo": { "rawDisplayName": "GeneratedTip_SummonerSpell_SummonerFlash_DisplayName", "displayName": "闪现" } },
                   "items": [ { "itemID": 3158 } ] }
             ],
             "events": { "Events": [
@@ -220,6 +237,8 @@ mod tests {
         let e: Vec<_> = s.enemies().collect();
         assert_eq!(e.len(), 1);
         assert_eq!(e[0].champion, "Kog'Maw");
+        assert_eq!((e[0].champ_id.as_str(), e[0].local_name.as_str()), ("KogMaw", "大嘴"));
+        assert_eq!(s.flash_word, "闪现");
         assert!(e[0].has_flash && e[0].ionian);
         assert_eq!(e[0].position, "");
         assert_eq!(s.events.len(), 2);

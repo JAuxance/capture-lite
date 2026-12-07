@@ -154,6 +154,10 @@ pub struct Settings {
     pub overlay_flash: bool,
     /// Annonce vocale quand le Flash d'un ennemi revient.
     pub overlay_voice: bool,
+    /// Compte les Flash annoncés dans le chat (lecture de l'écran).
+    pub overlay_chat: bool,
+    /// Met LoL en fenêtré sans bordure (seul mode où l'overlay s'affiche).
+    pub lol_force_borderless: bool,
 }
 
 impl Default for Settings {
@@ -219,6 +223,8 @@ impl Default for Settings {
             overlay_objectives: true,
             overlay_flash: true,
             overlay_voice: true,
+            overlay_chat: true,
+            lol_force_borderless: true,
         }
     }
 }

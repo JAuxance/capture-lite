@@ -1,25 +1,34 @@
 //! Overlay en partie (League of Legends) : timers des bâtiments posés sur la
 //! minimap et panneau des Flash ennemis, au style de l'interface du jeu.
 //!
-//! Deux fenêtres Win32 « layered », toujours au premier plan, gérées par leur
-//! propre thread : la fenêtre principale (egui) est cachée pendant les parties
-//! et ne dessine plus, l'overlay ne peut donc pas en dépendre.
+//! Deux fenêtres Win32 « layered » à transparence par pixel (dessin lissé
+//! GDI+, voir `gfx`), toujours au premier plan, gérées par leur propre thread :
+//! la fenêtre principale (egui) est cachée pendant les parties et ne dessine
+//! plus, l'overlay ne peut donc pas en dépendre.
 //! - Minimap : transparente aux clics (`WS_EX_TRANSPARENT`), calée sur la
 //!   minimap du jeu d'après sa config (`lol_config`).
 //! - Panneau Flash : cliquable mais sans jamais prendre le focus
 //!   (`WS_EX_NOACTIVATE`), le jeu garde le clavier. Se déplace en glissant son
 //!   en-tête ; le bouton S/M/L change la taille de tout l'overlay.
 //!
+//! Les Flash ennemis se lancent au clic, ou tout seuls quand un allié les
+//! « pinge » dans le chat (lu à l'écran par `chat`).
+//!
 //! Le jeu doit être en mode « fenêtré sans bordure » : en plein écran
 //! exclusif, aucune fenêtre ne peut s'afficher par-dessus.
 
+pub mod icons;
 pub mod timers;
+#[cfg(windows)]
+mod gfx;
+#[cfg(windows)]
+pub mod chat;
 
 use crate::lol::{LivePlayer, LiveSnapshot};
 use crate::recorder::Shared;
 use crate::settings::Settings;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use timers::{Lane, Obj};
@@ -29,6 +38,8 @@ static PREVIEW_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 static INPUT: Mutex<Vec<Input>> = Mutex::new(Vec::new());
 /// Ce qui est à l'écran, lu par la procédure de fenêtre.
 static SCENE: Mutex<Option<Scene>> = Mutex::new(None);
+/// Lignes du chat lues à l'écran, pas encore traitées.
+pub static CHAT_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Input {
@@ -113,6 +124,11 @@ impl Layout {
     }
 }
 
+/// Échelle de l'interface : taille choisie × résolution (dessiné pour 1080p).
+fn ui_scale(layout: &Layout, game: Area) -> f32 {
+    layout.scale() * (game.h as f32 / 1080.0).clamp(0.7, 2.5)
+}
+
 /// Zone à l'écran (x, y, largeur, hauteur).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Area {
@@ -145,14 +161,19 @@ pub struct MinimapScene {
 pub struct PanelRow {
     /// Champion ennemi (clé des timers Flash), vide pour une ligne d'info.
     pub key: String,
+    /// Identifiant Data Dragon du portrait.
+    pub champ_id: String,
     /// « MID », vide sans rôle.
     pub role: String,
     pub name: String,
-    /// Bottes ioniennes (B) et Perspicacité cosmique (C).
-    pub marks: String,
-    /// Temps restant, ou « prêt ».
+    /// Bottes ioniennes, Perspicacité cosmique.
+    pub ionian: bool,
+    pub cosmic: bool,
+    /// Temps restant, vide si disponible.
     pub right: String,
     pub down: bool,
+    /// Part du délai restant, de 1 (vient d'être utilisé) à 0.
+    pub progress: f32,
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -164,16 +185,21 @@ pub struct Panel {
     pub rows: Vec<PanelRow>,
 }
 
-/// Dimensions du panneau à l'échelle 1.
-pub const PANEL_W: i32 = 210;
-pub const HEADER_H: i32 = 26;
-pub const ROW_H: i32 = 24;
-pub const PANEL_PAD: i32 = 4;
-/// Largeur du bouton S/M/L, à droite de l'en-tête.
-pub const SIZE_BTN_W: i32 = 26;
+/// Dimensions du panneau à l'échelle 1 (1080p, taille moyenne).
+pub const PANEL_W: i32 = 236;
+pub const HEADER_H: i32 = 30;
+pub const ROW_H: i32 = 44;
+pub const INFO_ROW_H: i32 = 30;
+pub const PANEL_PAD: i32 = 6;
+/// Zone du bouton S/M/L, à droite de l'en-tête.
+pub const SIZE_BTN_W: i32 = 40;
 
 fn px(v: i32, scale: f32) -> i32 {
     (v as f32 * scale).round() as i32
+}
+
+fn row_h(info: bool, scale: f32) -> i32 {
+    px(if info { INFO_ROW_H } else { ROW_H }, scale)
 }
 
 impl Panel {
@@ -182,7 +208,8 @@ impl Panel {
     }
 
     pub fn height(&self) -> i32 {
-        px(HEADER_H, self.scale) + px(ROW_H, self.scale) * self.rows.len() as i32 + px(PANEL_PAD, self.scale)
+        let rows: i32 = self.rows.iter().map(|r| row_h(r.key.is_empty(), self.scale)).sum();
+        px(HEADER_H, self.scale) + rows + px(PANEL_PAD, self.scale)
     }
 }
 
@@ -196,19 +223,28 @@ pub enum Hit {
     Nothing,
 }
 
-pub fn hit_test(scale: f32, rows: usize, x: i32, y: i32) -> Hit {
-    let header = px(HEADER_H, scale);
+pub fn hit_test(p: &Panel, x: i32, y: i32) -> Hit {
+    let header = px(HEADER_H, p.scale);
     if y < header {
-        return if x >= px(PANEL_W - SIZE_BTN_W - 4, scale) { Hit::SizeButton } else { Hit::Drag };
+        return if x >= px(PANEL_W - SIZE_BTN_W, p.scale) { Hit::SizeButton } else { Hit::Drag };
     }
-    let row = ((y - header) / px(ROW_H, scale).max(1)) as usize;
-    if row < rows { Hit::Row(row) } else { Hit::Nothing }
+    let mut top = header;
+    for (i, r) in p.rows.iter().enumerate() {
+        let h = row_h(r.key.is_empty(), p.scale);
+        if y < top + h {
+            return Hit::Row(i);
+        }
+        top += h;
+    }
+    Hit::Nothing
 }
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Scene {
     pub minimap: Option<MinimapScene>,
     pub panel: Option<Panel>,
+    /// Images téléchargées depuis : force le redessin quand un portrait arrive.
+    pub icons: u32,
 }
 
 /// Flash utilisé par un ennemi.
@@ -216,6 +252,8 @@ pub struct Scene {
 struct FlashState {
     /// Temps de partie du retour, `None` si disponible.
     back_at: Option<f64>,
+    /// Délai complet du Flash en cours (pour la jauge).
+    total: f64,
     /// Perspicacité cosmique (rune invisible dans l'API, réglée au clic droit).
     cosmic: bool,
 }
@@ -226,7 +264,17 @@ fn role_order(p: &LivePlayer) -> usize {
 
 /// Ligne non cliquable (message) : clé vide.
 fn info_row(text: &str) -> PanelRow {
-    PanelRow { key: String::new(), role: String::new(), name: text.into(), marks: String::new(), right: String::new(), down: false }
+    PanelRow {
+        key: String::new(),
+        champ_id: String::new(),
+        role: String::new(),
+        name: text.into(),
+        ionian: false,
+        cosmic: false,
+        right: String::new(),
+        down: false,
+        progress: 0.0,
+    }
 }
 
 /// Lignes du panneau : un ennemi avec Flash par ligne, ou un message sans
@@ -242,20 +290,16 @@ fn flash_rows(snap: &LiveSnapshot, flashes: &HashMap<String, FlashState>, now: f
         .map(|p| {
             let st = flashes.get(&p.champion).copied().unwrap_or_default();
             let left_time = st.back_at.map(|t| t - now).filter(|r| *r > 0.0);
-            let mut marks = String::new();
-            if p.ionian {
-                marks.push('B');
-            }
-            if st.cosmic {
-                marks.push('C');
-            }
             PanelRow {
                 key: p.champion.clone(),
+                champ_id: p.champ_id.clone(),
                 role: timers::role_short(&p.position).map(|r| r.to_uppercase()).unwrap_or_default(),
                 name: p.champion.clone(),
-                marks,
-                right: left_time.map(timers::fmt_clock).unwrap_or_else(|| "prêt".into()),
+                ionian: p.ionian,
+                cosmic: st.cosmic,
+                right: left_time.map(timers::fmt_clock).unwrap_or_default(),
                 down: left_time.is_some(),
+                progress: left_time.map(|l| (l / st.total.max(1.0)) as f32).unwrap_or(0.0).clamp(0.0, 1.0),
             }
         })
         .collect()
@@ -268,6 +312,8 @@ pub struct MinimapHud {
     pub scale: f32,
     /// `FlipMiniMap` : minimap à gauche.
     pub flip: bool,
+    /// `ChatScale` : taille du chat, en %.
+    pub chat: f32,
 }
 
 /// Côté de la minimap en fraction de la hauteur du jeu, selon `MinimapScale`.
@@ -282,9 +328,8 @@ fn minimap_frac(scale: f32) -> f32 {
 const MINIMAP_MARGIN_X: f32 = 10.0 / 1440.0;
 const MINIMAP_MARGIN_Y: f32 = 21.0 / 1440.0;
 
-/// Valeur utilisée si la config du jeu est illisible (réglage mesuré chez
-/// l'utilisateur).
-const FALLBACK_HUD: MinimapHud = MinimapHud { scale: 2.34, flip: false };
+/// Valeurs par défaut du jeu, si sa config est illisible.
+const FALLBACK_HUD: MinimapHud = MinimapHud { scale: 1.0, flip: false, chat: 100.0 };
 
 fn minimap_area(hud: MinimapHud, game: Area) -> Area {
     let h = game.h as f32;
@@ -293,6 +338,16 @@ fn minimap_area(hud: MinimapHud, game: Area) -> Area {
     let my = (h * MINIMAP_MARGIN_Y).round() as i32;
     let x = if hud.flip { game.x + mx } else { game.x + game.w - size - mx };
     Area { x, y: game.y + game.h - size - my, w: size, h: size }
+}
+
+/// Zone du chat (en bas à gauche), où l'on lit les pings.
+/// Mesurée avec `ChatScale` = 100 ; le chat grandit vers le haut et la droite.
+pub fn chat_area(game: Area, chat_scale: f32) -> Area {
+    let h = game.h as f32;
+    let k = (chat_scale / 100.0).clamp(0.5, 2.0);
+    let bottom = h * 0.86;
+    let height = h * 0.31 * k;
+    Area { x: game.x, y: game.y + (bottom - height).max(0.0) as i32, w: (h * 0.42 * k) as i32, h: height as i32 }
 }
 
 fn label_at(area: Area, obj: Obj, text: String, soon: bool) -> Label {
@@ -312,7 +367,7 @@ fn objective_labels(snap: &LiveSnapshot, area: Area, now: f64) -> Vec<Label> {
 }
 
 fn panel_at(layout: &Layout, game: Area, rows: Vec<PanelRow>) -> Panel {
-    let scale = layout.scale();
+    let scale = ui_scale(layout, game);
     let mut p = Panel { x: 0, y: 0, scale, size_name: SIZE_NAMES[layout.size.min(2)], rows };
     let x = game.x + (game.w as f32 * layout.panel_x_pct / 100.0) as i32;
     let y = game.y + (game.h as f32 * layout.panel_y_pct / 100.0) as i32;
@@ -329,24 +384,28 @@ fn preview_scene(layout: &Layout, hud: MinimapHud, game: Area) -> Scene {
         label_at(area, Obj::Inhib { blue: false, lane: Lane::Bot }, "0:21".into(), true),
         label_at(area, Obj::NexusTurret { blue: false }, "1:48 · 2:05".into(), false),
     ];
-    let row = |role: &str, name: &str, marks: &str, right: &str, down| PanelRow {
-        key: String::new(),
+    let row = |role: &str, id: &str, name: &str, ionian, cosmic, right: &str, progress: f32| PanelRow {
+        key: name.into(),
+        champ_id: id.into(),
         role: role.into(),
         name: name.into(),
-        marks: marks.into(),
+        ionian,
+        cosmic,
         right: right.into(),
-        down,
+        down: !right.is_empty(),
+        progress,
     };
     let rows = vec![
-        row("TOP", "Garen", "", "prêt", false),
-        row("JGL", "Lee Sin", "", "prêt", false),
-        row("MID", "Ahri", "B", "3:12", true),
-        row("ADC", "Jinx", "", "prêt", false),
-        row("SUPP", "Thresh", "C", "0:48", true),
+        row("TOP", "Garen", "Garen", false, false, "", 0.0),
+        row("JGL", "LeeSin", "Lee Sin", false, false, "", 0.0),
+        row("MID", "Ahri", "Ahri", true, false, "3:12", 0.7),
+        row("ADC", "Jinx", "Jinx", false, false, "", 0.0),
+        row("SUPP", "Thresh", "Thresh", false, true, "0:48", 0.19),
     ];
     Scene {
         minimap: Some(MinimapScene { area, labels, outline: true, scale: layout.scale() }),
         panel: Some(panel_at(layout, game, rows)),
+        icons: icons::generation(),
     }
 }
 
@@ -357,7 +416,15 @@ fn game_scene(cfg: &Cfg, layout: &Layout, hud: MinimapHud, game: Area, snap: &Li
         MinimapScene { area, labels: objective_labels(snap, area, now), outline: false, scale: layout.scale() }
     });
     let panel = cfg.flash.then(|| panel_at(layout, game, flash_rows(snap, flashes, now)));
-    Scene { minimap, panel }
+    Scene { minimap, panel, icons: icons::generation() }
+}
+
+/// Démarre le Flash de `champion`, utilisé au temps `used_at`.
+fn start_flash(snap: &LiveSnapshot, flashes: &mut HashMap<String, FlashState>, champion: &str, used_at: f64) {
+    let Some(p) = snap.enemies().find(|p| p.champion == champion) else { return };
+    let st = flashes.entry(champion.to_string()).or_default();
+    st.total = timers::flash_cooldown(p.ionian, st.cosmic);
+    st.back_at = Some(used_at + st.total);
 }
 
 /// Clic sur une ligne du panneau. Gauche : Flash utilisé maintenant (ou annulé
@@ -372,7 +439,8 @@ fn handle_click(snap: &LiveSnapshot, rows: &[PanelRow], flashes: &mut HashMap<St
         // Recalcule un timer en cours avec le nouveau délai.
         if let Some(back) = st.back_at.filter(|t| *t > now) {
             let used = back - timers::flash_cooldown(p.ionian, !st.cosmic);
-            st.back_at = Some(used + timers::flash_cooldown(p.ionian, st.cosmic));
+            st.total = timers::flash_cooldown(p.ionian, st.cosmic);
+            st.back_at = Some(used + st.total);
         }
         return;
     }
@@ -380,7 +448,41 @@ fn handle_click(snap: &LiveSnapshot, rows: &[PanelRow], flashes: &mut HashMap<St
         st.back_at = None;
         return;
     }
-    st.back_at = Some(now + timers::flash_cooldown(p.ionian, st.cosmic));
+    start_flash(snap, flashes, &r.key, now);
+}
+
+/// Pings Flash lus dans le chat. Dans une partie on pinge souvent plusieurs
+/// fois le même Flash : seul le premier compte, les suivants sont ignorés tant
+/// que le Flash n'est pas revenu.
+fn apply_chat(snap: &LiveSnapshot, flashes: &mut HashMap<String, FlashState>, seen: &mut HashSet<String>, lines: &[String]) {
+    let enemies: Vec<&LivePlayer> = snap.enemies().filter(|p| p.has_flash).collect();
+    if enemies.is_empty() || lines.is_empty() {
+        return;
+    }
+    let names: Vec<Vec<String>> = enemies.iter().map(|p| vec![p.local_name.clone(), p.champion.clone()]).collect();
+    let mut words = vec!["Flash".to_string(), "Éclair".to_string()];
+    if !snap.flash_word.is_empty() {
+        words.insert(0, snap.flash_word.clone());
+    }
+    let now = snap.now();
+    for line in lines {
+        // L'OCR relit la même ligne tant qu'elle reste à l'écran.
+        if !seen.insert(timers::normalize(line)) {
+            continue;
+        }
+        let Some(ping) = timers::parse_flash_ping(line, &names, &words) else { continue };
+        // Message d'une autre partie ou mal lu : heure dans le futur.
+        if ping.said_at > now + 5.0 || ping.back_at <= now {
+            continue;
+        }
+        let champion = enemies[ping.enemy].champion.clone();
+        let st = flashes.entry(champion).or_default();
+        if st.back_at.is_some_and(|t| t > now) {
+            continue; // déjà en cours : on garde le premier ping
+        }
+        st.total = timers::FLASH_BASE;
+        st.back_at = Some(ping.back_at);
+    }
 }
 
 /// Flash revenus depuis la dernière étape : remis à « disponible », et leurs
@@ -406,14 +508,17 @@ fn moved_layout(layout: Layout, game: Area, x: i32, y: i32) -> Layout {
 /// Thread de l'overlay. Ne fait rien tant que LoL ne tourne pas.
 pub fn spawn(shared: Shared) {
     #[cfg(windows)]
-    std::thread::spawn(move || win::run(shared));
+    {
+        chat::spawn(shared.clone());
+        std::thread::spawn(move || win::run(shared));
+    }
     #[cfg(not(windows))]
     let _ = shared;
 }
 
 /// Minimap d'après la config du jeu (relue à chaque partie).
 fn read_hud() -> MinimapHud {
-    crate::lol_config::read().map(|h| MinimapHud { scale: h.minimap_scale, flip: h.flip }).unwrap_or(FALLBACK_HUD)
+    crate::lol_config::read().map(|h| MinimapHud { scale: h.minimap_scale, flip: h.flip, chat: h.chat_scale }).unwrap_or(FALLBACK_HUD)
 }
 
 /// Une étape : lit l'état, traite les actions, calcule la scène à afficher.
@@ -422,10 +527,14 @@ struct Driver {
     layout: Layout,
     hud: Option<MinimapHud>,
     flashes: HashMap<String, FlashState>,
+    /// Lignes du chat déjà traitées.
+    seen: HashSet<String>,
     last_time: f64,
     /// Dernière zone de jeu connue (conversion des déplacements en %).
     last_game: Option<Area>,
     rows: Vec<PanelRow>,
+    /// Zone du chat à lire (partie en cours, jeu visible).
+    chat_area: Option<Area>,
 }
 
 impl Driver {
@@ -435,9 +544,11 @@ impl Driver {
             layout: Layout::load(),
             hud: None,
             flashes: HashMap::new(),
+            seen: HashSet::new(),
             last_time: 0.0,
             last_game: None,
             rows: Vec::new(),
+            chat_area: None,
         }
     }
 
@@ -449,6 +560,7 @@ impl Driver {
         }
         let cfg = self.cfg.clone()?;
         let inputs: Vec<Input> = INPUT.lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default();
+        let chat: Vec<String> = CHAT_LINES.lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default();
         let area = game.unwrap_or(screen);
         let mut clicks = Vec::new();
         for i in inputs {
@@ -465,6 +577,7 @@ impl Driver {
             }
         }
         self.last_game = Some(area);
+        self.chat_area = None;
 
         if previewing() {
             let hud = *self.hud.get_or_insert_with(read_hud);
@@ -472,26 +585,30 @@ impl Driver {
         }
         let Some(snap) = crate::lol::live() else {
             self.flashes.clear();
+            self.seen.clear();
             self.last_time = 0.0;
             self.hud = None; // relue à la prochaine partie
             return None;
         };
         if snap.game_time + 5.0 < self.last_time {
             self.flashes.clear(); // nouvelle partie
+            self.seen.clear();
         }
         self.last_time = snap.game_time;
         for (row, right) in clicks {
             handle_click(&snap, &self.rows, &mut self.flashes, row, right);
         }
+        apply_chat(&snap, &mut self.flashes, &mut self.seen, &chat);
         for champion in take_returned(&mut self.flashes, snap.now()) {
             if cfg.enabled && cfg.voice {
                 crate::speech::say(timers::flash_back_message(&champion));
             }
         }
+        let hud = *self.hud.get_or_insert_with(read_hud);
+        self.chat_area = game.map(|g| chat_area(g, hud.chat));
         if !cfg.enabled {
             return None;
         }
-        let hud = *self.hud.get_or_insert_with(read_hud);
         let scene = game_scene(&cfg, &self.layout, hud, game?, &snap, &self.flashes);
         self.rows = scene.panel.as_ref().map(|p| p.rows.clone()).unwrap_or_default();
         Some(scene)
@@ -500,10 +617,11 @@ impl Driver {
 
 #[cfg(windows)]
 mod win {
+    use super::gfx::{alpha, argb, Align, Canvas, Image};
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-    use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
-    use windows_sys::Win32::Graphics::Gdi::*;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -515,27 +633,21 @@ mod win {
     /// Écart entre la souris et le coin du panneau pendant le déplacement.
     static GRAB: Mutex<(i32, i32)> = Mutex::new((0, 0));
 
-    const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
-        r as u32 | (g as u32) << 8 | (b as u32) << 16
-    }
-
-    /// Couleur rendue transparente sur la fenêtre minimap.
-    const KEY: COLORREF = rgb(255, 0, 255);
-
     // Palette de l'interface de LoL.
-    const BG: COLORREF = rgb(1, 10, 19);
-    const BG_ROW_DOWN: COLORREF = rgb(9, 34, 52);
-    const GOLD: COLORREF = rgb(200, 170, 110);
-    const GOLD_DARK: COLORREF = rgb(120, 90, 40);
-    const GOLD_LINE: COLORREF = rgb(70, 55, 20);
-    const CREAM: COLORREF = rgb(240, 230, 210);
-    const GREY: COLORREF = rgb(160, 155, 140);
-    const GREY_DARK: COLORREF = rgb(91, 90, 86);
-    const TEAL: COLORREF = rgb(10, 200, 185);
-    const BRIGHT_GOLD: COLORREF = rgb(255, 215, 94);
+    const BG_TOP: u32 = argb(238, 16, 25, 38);
+    const BG_BOTTOM: u32 = argb(238, 6, 10, 18);
+    const GOLD: u32 = argb(255, 200, 170, 110);
+    const GOLD_DIM: u32 = argb(255, 120, 90, 40);
+    const BRIGHT_GOLD: u32 = argb(255, 240, 210, 130);
+    const CREAM: u32 = argb(255, 240, 230, 210);
+    const GREY: u32 = argb(255, 160, 155, 140);
+    const GREY_DARK: u32 = argb(255, 100, 100, 95);
+    const TEAL: u32 = argb(255, 10, 200, 185);
+    const FONT: &str = "Bahnschrift SemiBold";
+    const FONT_BODY: &str = "Segoe UI Semibold";
 
     fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().collect()
+        s.encode_utf16().chain([0]).collect()
     }
 
     pub fn run(shared: Shared) {
@@ -548,6 +660,7 @@ mod win {
         let mut driver = Driver::new();
         let mut shown: Option<Scene> = None;
         let mut last_status = String::new();
+        let mut images = Images::default();
         loop {
             unsafe {
                 let mut msg: MSG = std::mem::zeroed();
@@ -559,7 +672,9 @@ mod win {
             let in_game = crate::lol::live().is_some() || previewing();
             let scene = if in_game {
                 let gw = unsafe { game_window(map, panel) };
-                let scene = driver.step(&shared, gw.area.filter(|_| gw.foreground || previewing()), unsafe { screen_area() });
+                let visible = gw.area.filter(|_| gw.foreground || previewing());
+                let scene = driver.step(&shared, visible, unsafe { screen_area() });
+                set_chat_area(driver.chat_area);
                 // Pas de valeur qui bouge chaque seconde dans la ligne d'état :
                 // une ligne de journal par changement réel.
                 let status = status_line(&gw, &scene);
@@ -569,13 +684,14 @@ mod win {
                 }
                 scene
             } else {
+                set_chat_area(None);
                 if !last_status.is_empty() {
                     log("fin de partie");
                     last_status.clear();
                 }
                 driver.step(&shared, None, unsafe { screen_area() })
             };
-            unsafe { apply(map, panel, &scene, shown.as_ref()) };
+            unsafe { apply(map, panel, &scene, shown.as_ref(), &mut images) };
             shown = scene;
             let wait = if DRAGGING.load(Ordering::Relaxed) {
                 15
@@ -590,10 +706,18 @@ mod win {
         }
     }
 
+    /// Zone du chat à lire, `None` hors partie ou jeu caché.
+    pub static CHAT_AREA: Mutex<Option<Area>> = Mutex::new(None);
+
+    fn set_chat_area(area: Option<Area>) {
+        if let Ok(mut a) = CHAT_AREA.lock() {
+            *a = area;
+        }
+    }
+
     unsafe fn create_windows() -> (HWND, HWND) {
         let hinst = GetModuleHandleW(std::ptr::null());
-        let mut class = wide(&format!("{}Overlay", crate::util::APP_ID));
-        class.push(0);
+        let class = wide(&format!("{}Overlay", crate::util::APP_ID));
         let wc = WNDCLASSW {
             style: 0,
             lpfnWndProc: Some(wndproc),
@@ -625,15 +749,7 @@ mod win {
                 std::ptr::null(),
             )
         };
-        let map = make(ex | WS_EX_TRANSPARENT);
-        let panel = make(ex);
-        if !map.is_null() {
-            SetLayeredWindowAttributes(map, KEY, 255, LWA_COLORKEY);
-        }
-        if !panel.is_null() {
-            SetLayeredWindowAttributes(panel, 0, 232, LWA_ALPHA);
-        }
-        (map, panel)
+        (make(ex | WS_EX_TRANSPARENT), make(ex))
     }
 
     unsafe fn screen_area() -> Area {
@@ -676,6 +792,7 @@ mod win {
     /// Fenêtre du jeu (processus « League of Legends.exe ») : zone cliente à
     /// l'écran, et si elle est au premier plan.
     unsafe fn game_window(map: HWND, panel: HWND) -> GameWindow {
+        use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
         let mut gw = GameWindow { pid: None, area: None, foreground: false, minimized: false };
         let Some(pid) = crate::games::pid_of("league of legends.exe") else { return gw };
         gw.pid = Some(pid);
@@ -706,7 +823,7 @@ mod win {
 
     /// Journal de diagnostic (`overlay.log`, à côté du journal de capture) :
     /// une ligne à chaque changement d'état, pas à chaque image.
-    fn log(line: &str) {
+    pub fn log(line: &str) {
         use std::io::Write;
         let path = crate::paths::get().capture_log.with_file_name("overlay.log");
         if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
@@ -745,37 +862,183 @@ mod win {
         )
     }
 
-    unsafe fn apply(map: HWND, panel: HWND, scene: &Option<Scene>, shown: Option<&Scene>) {
+    /// Portraits et icônes décodés, gardés pour toute la session.
+    #[derive(Default)]
+    struct Images {
+        cache: HashMap<String, Option<Image>>,
+    }
+
+    impl Images {
+        fn get(&mut self, name: &str) -> Option<&Image> {
+            if !self.cache.get(name).is_some_and(|i| i.is_some()) {
+                let img = icons::path(name).and_then(|p| Image::load(&p));
+                self.cache.insert(name.to_string(), img);
+            }
+            self.cache.get(name).and_then(|i| i.as_ref())
+        }
+    }
+
+    unsafe fn apply(map: HWND, panel: HWND, scene: &Option<Scene>, shown: Option<&Scene>, images: &mut Images) {
         let changed = scene.as_ref() != shown;
         if let Ok(mut s) = SCENE.lock() {
             *s = scene.clone();
         }
-        let place = |h: HWND, x: i32, y: i32, w: i32, hh: i32, keep_pos: bool| {
-            let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | if keep_pos { SWP_NOMOVE } else { 0 };
-            SetWindowPos(h, HWND_TOPMOST, x, y, w, hh, flags);
-            if changed {
-                InvalidateRect(h, std::ptr::null(), 0);
-            }
-        };
         match scene.as_ref().and_then(|s| s.minimap.as_ref()) {
-            Some(m) => place(map, m.area.x, m.area.y, m.area.w, m.area.h, false),
+            Some(m) => {
+                if changed {
+                    if let Some(c) = draw_map(m) {
+                        c.present(map, m.area.x, m.area.y);
+                    }
+                }
+                ShowWindow(map, SW_SHOWNOACTIVATE);
+                SetWindowPos(map, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
             None => {
                 ShowWindow(map, SW_HIDE);
             }
         }
         match scene.as_ref().and_then(|s| s.panel.as_ref()) {
-            Some(p) => place(panel, p.x, p.y, p.width(), p.height(), DRAGGING.load(Ordering::Relaxed)),
+            Some(p) => {
+                let dragging = DRAGGING.load(Ordering::Relaxed);
+                if changed {
+                    if let Some(c) = draw_panel(p, images) {
+                        // Pendant un déplacement, la fenêtre garde sa place.
+                        let (x, y) = if dragging { window_pos(panel) } else { (p.x, p.y) };
+                        c.present(panel, x, y);
+                    }
+                }
+                ShowWindow(panel, SW_SHOWNOACTIVATE);
+                SetWindowPos(panel, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
             None => {
                 ShowWindow(panel, SW_HIDE);
             }
         }
     }
 
+    unsafe fn window_pos(h: HWND) -> (i32, i32) {
+        let mut r: RECT = std::mem::zeroed();
+        GetWindowRect(h, &mut r);
+        (r.left, r.top)
+    }
+
+    /// Timers posés sur la minimap : pastilles sombres à liseré doré.
+    fn draw_map(m: &MinimapScene) -> Option<Canvas> {
+        let c = Canvas::new(m.area.w, m.area.h)?;
+        let (w, h) = (m.area.w as f32, m.area.h as f32);
+        if m.outline {
+            c.stroke_round(1.0, 1.0, w - 2.0, h - 2.0, 4.0, 2.0, GOLD);
+        }
+        let size = (h / 300.0 * 12.5 * m.scale).clamp(10.0, 30.0);
+        for l in &m.labels {
+            let tw = c.measure(&l.text, FONT, size, false);
+            let (bw, bh) = (tw + size * 1.1, size * 1.6);
+            let x = (l.x as f32 - bw / 2.0).clamp(1.0, (w - bw - 1.0).max(1.0));
+            let y = (l.y as f32 - bh / 2.0).clamp(1.0, (h - bh - 1.0).max(1.0));
+            c.fill_round(x + 1.0, y + 1.5, bw, bh, bh / 2.0, argb(110, 0, 0, 0)); // ombre
+            c.fill_round_v(x, y, bw, bh, bh / 2.0, BG_TOP, BG_BOTTOM);
+            c.stroke_round(x + 0.5, y + 0.5, bw - 1.0, bh - 1.0, bh / 2.0, 1.2, if l.soon { BRIGHT_GOLD } else { GOLD_DIM });
+            c.text(&l.text, x, y, bw, bh, FONT, size, false, Align::Center, if l.soon { BRIGHT_GOLD } else { CREAM });
+        }
+        Some(c)
+    }
+
+    fn draw_panel(p: &Panel, images: &mut Images) -> Option<Canvas> {
+        let s = p.scale;
+        let (w, h) = (p.width(), p.height());
+        let c = Canvas::new(w, h)?;
+        let (wf, hf) = (w as f32, h as f32);
+        let u = |v: f32| v * s;
+
+        // Fond : dégradé bleu nuit, double liseré doré.
+        c.fill_round_v(0.0, 0.0, wf, hf, u(7.0), BG_TOP, BG_BOTTOM);
+        c.stroke_round(0.5, 0.5, wf - 1.0, hf - 1.0, u(7.0), 1.0, alpha(GOLD, 200));
+        c.stroke_round(u(2.5), u(2.5), wf - u(5.0), hf - u(5.0), u(5.0), 1.0, alpha(GOLD_DIM, 90));
+
+        // En-tête : losange, titre, bouton de taille.
+        let header = px(HEADER_H, s) as f32;
+        c.diamond(u(15.0), header / 2.0, u(4.0), GOLD);
+        c.text("FLASH ENNEMIS", u(25.0), 0.0, wf, header, FONT, u(12.0), false, Align::Left, GOLD);
+        let (bw, bh) = (u(24.0), u(17.0));
+        let (bx, by) = (wf - u(10.0) - bw, (header - bh) / 2.0);
+        c.fill_round(bx, by, bw, bh, u(4.0), argb(90, 0, 0, 0));
+        c.stroke_round(bx, by, bw, bh, u(4.0), 1.0, GOLD_DIM);
+        c.text(p.size_name, bx, by, bw, bh, FONT, u(10.5), false, Align::Center, GREY);
+        c.hline_fade(u(8.0), header - 1.0, wf - u(16.0), 1.0, alpha(GOLD, 150));
+
+        let mut top = header;
+        for (i, r) in p.rows.iter().enumerate() {
+            let rh = row_h(r.key.is_empty(), s) as f32;
+            if r.key.is_empty() {
+                c.text(&r.name, u(14.0), top, wf - u(28.0), rh, FONT_BODY, u(11.5), false, Align::Left, GREY_DARK);
+                top += rh;
+                continue;
+            }
+            if i > 0 {
+                c.hline_fade(u(12.0), top, wf - u(24.0), 1.0, argb(28, 255, 255, 255));
+            }
+            if r.down {
+                c.fill_rect(u(3.0), top + 1.0, wf - u(6.0), rh - 2.0, argb(60, 200, 170, 110));
+            }
+            // Portrait rond, anneau turquoise (prêt) ou jauge dorée (recharge).
+            let rad = u(15.5);
+            let (cx, cy) = (u(14.0) + rad, top + rh / 2.0);
+            c.fill_circle(cx, cy, rad, argb(255, 20, 28, 40));
+            match images.get(&r.champ_id) {
+                Some(img) => c.image_circle(img, cx, cy, rad),
+                None => {
+                    let initial: String = r.name.chars().take(1).collect();
+                    c.text(&initial, cx - rad, cy - rad, rad * 2.0, rad * 2.0, FONT, u(14.0), false, Align::Center, GREY);
+                }
+            }
+            if r.down {
+                c.fill_circle(cx, cy, rad, argb(120, 0, 0, 0));
+                c.pie(cx, cy, rad, r.progress, argb(110, 0, 0, 0));
+                c.stroke_circle(cx, cy, rad + u(1.5), u(2.0), argb(255, 40, 40, 45));
+                c.arc(cx, cy, rad + u(1.5), u(2.2), r.progress, GOLD);
+            } else {
+                c.stroke_circle(cx, cy, rad + u(1.5), u(1.8), TEAL);
+            }
+
+            // Nom et détails.
+            let tx = cx + rad + u(11.0);
+            let right_w = u(58.0);
+            c.text(&r.name, tx, top + u(5.0), wf - tx - right_w, u(19.0), FONT_BODY, u(13.5), false, Align::Left, if r.down { GREY } else { CREAM });
+            let mut sub = r.role.clone();
+            for (on, label) in [(r.ionian, "Lucidité"), (r.cosmic, "Cosmique")] {
+                if on {
+                    if !sub.is_empty() {
+                        sub.push_str(" · ");
+                    }
+                    sub.push_str(label);
+                }
+            }
+            c.text(&sub, tx, top + u(23.0), wf - tx - right_w, u(15.0), FONT, u(10.0), false, Align::Left, GREY_DARK);
+
+            // À droite : icône Flash (prêt) ou temps restant.
+            let isz = u(22.0);
+            let ix = wf - u(14.0) - isz;
+            if r.down {
+                c.text(&r.right, ix - u(30.0), top, isz + u(30.0), rh, FONT, u(17.0), false, Align::Right, GOLD);
+            } else {
+                match images.get(icons::FLASH) {
+                    Some(img) => {
+                        c.image_round(img, ix, cy - isz / 2.0, isz, u(4.0));
+                        c.stroke_round(ix, cy - isz / 2.0, isz, isz, u(4.0), 1.2, alpha(TEAL, 220));
+                    }
+                    None => c.text("PRÊT", ix - u(20.0), top, isz + u(20.0), rh, FONT, u(10.5), false, Align::Right, TEAL),
+                }
+            }
+            top += rh;
+        }
+        Some(c)
+    }
+
     /// Zone du panneau sous le point (coordonnées clientes).
     fn panel_hit(x: i32, y: i32) -> Hit {
         let scene = SCENE.lock().ok().and_then(|s| s.clone());
         match scene.and_then(|s| s.panel) {
-            Some(p) => hit_test(p.scale, p.rows.len(), x, y),
+            Some(p) => hit_test(&p, x, y),
             None => Hit::Nothing,
         }
     }
@@ -786,16 +1049,14 @@ mod win {
 
     unsafe fn end_drag(h: HWND) {
         if DRAGGING.swap(false, Ordering::Relaxed) {
-            let mut r: RECT = std::mem::zeroed();
-            GetWindowRect(h, &mut r);
-            push_input(Input::Moved(r.left, r.top));
+            let (x, y) = window_pos(h);
+            push_input(Input::Moved(x, y));
         }
     }
 
     unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
-            WM_ERASEBKGND => 1,
             WM_SETCURSOR => {
                 let mut pt = POINT { x: 0, y: 0 };
                 GetCursorPos(&mut pt);
@@ -814,10 +1075,9 @@ mod win {
                     Hit::Drag if msg == WM_LBUTTONDOWN => {
                         let mut pt = POINT { x: 0, y: 0 };
                         GetCursorPos(&mut pt);
-                        let mut r: RECT = std::mem::zeroed();
-                        GetWindowRect(h, &mut r);
+                        let (wx, wy) = window_pos(h);
                         if let Ok(mut g) = GRAB.lock() {
-                            *g = (pt.x - r.left, pt.y - r.top);
+                            *g = (pt.x - wx, pt.y - wy);
                         }
                         DRAGGING.store(true, Ordering::Relaxed);
                         SetCapture(h);
@@ -848,117 +1108,11 @@ mod win {
                 end_drag(h);
                 0
             }
-            WM_PAINT => {
-                paint(h);
-                0
-            }
             _ => DefWindowProcW(h, msg, wp, lp),
         }
     }
 
-    unsafe fn font(px: i32, face: &str, weight: i32, smooth: bool) -> HFONT {
-        let mut f = wide(face);
-        f.push(0);
-        let quality = if smooth { CLEARTYPE_QUALITY } else { NONANTIALIASED_QUALITY };
-        CreateFontW(
-            -px,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET as _,
-            OUT_DEFAULT_PRECIS as _,
-            CLIP_DEFAULT_PRECIS as _,
-            quality as _,
-            0,
-            f.as_ptr(),
-        )
-    }
-
-    unsafe fn text_size(dc: HDC, s: &[u16]) -> SIZE {
-        let mut sz = SIZE { cx: 0, cy: 0 };
-        GetTextExtentPoint32W(dc, s.as_ptr(), s.len() as i32, &mut sz);
-        sz
-    }
-
-    unsafe fn text(dc: HDC, x: i32, y: i32, s: &[u16], color: COLORREF) {
-        SetTextColor(dc, color);
-        TextOutW(dc, x, y, s.as_ptr(), s.len() as i32);
-    }
-
-    unsafe fn fill(dc: HDC, r: &RECT, color: COLORREF) {
-        let b = CreateSolidBrush(color);
-        FillRect(dc, r, b);
-        DeleteObject(b as _);
-    }
-
-    unsafe fn frame(dc: HDC, r: &RECT, color: COLORREF) {
-        let b = CreateSolidBrush(color);
-        FrameRect(dc, r, b);
-        DeleteObject(b as _);
-    }
-
-    fn inset(r: &RECT, d: i32) -> RECT {
-        RECT { left: r.left + d, top: r.top + d, right: r.right - d, bottom: r.bottom - d }
-    }
-
-    unsafe fn paint(h: HWND) {
-        let mut ps: PAINTSTRUCT = std::mem::zeroed();
-        let dc = BeginPaint(h, &mut ps);
-        let mut rc: RECT = std::mem::zeroed();
-        GetClientRect(h, &mut rc);
-        let (w, hh) = (rc.right - rc.left, rc.bottom - rc.top);
-        // Double tampon : pas de scintillement.
-        let mem = CreateCompatibleDC(dc);
-        let bmp = CreateCompatibleBitmap(dc, w.max(1), hh.max(1));
-        let old_bmp = SelectObject(mem, bmp as _);
-        SetBkMode(mem, TRANSPARENT as _);
-        let scene = SCENE.lock().ok().and_then(|s| s.clone());
-        if h as isize == MAP.load(Ordering::Relaxed) {
-            paint_map(mem, &rc, scene.as_ref().and_then(|s| s.minimap.as_ref()));
-        } else if let Some(p) = scene.as_ref().and_then(|s| s.panel.as_ref()) {
-            paint_panel(mem, &rc, p);
-        }
-        BitBlt(dc, 0, 0, w, hh, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old_bmp);
-        DeleteObject(bmp as _);
-        DeleteDC(mem);
-        EndPaint(h, &ps);
-    }
-
-    /// Timers posés sur la minimap : petites étiquettes sombres à liseré doré,
-    /// comme celles du jeu. Le fond opaque permet un texte lissé malgré la
-    /// couleur de transparence.
-    unsafe fn paint_map(dc: HDC, rc: &RECT, m: Option<&MinimapScene>) {
-        fill(dc, rc, KEY);
-        let Some(m) = m else { return };
-        if m.outline {
-            frame(dc, rc, GOLD);
-            frame(dc, &inset(rc, 1), GOLD);
-        }
-        let size = (m.area.h as f32 / 300.0 * 12.0 * m.scale).round().clamp(9.0, 26.0) as i32;
-        let f = font(size, "Bahnschrift", FW_SEMIBOLD as i32, true);
-        let old = SelectObject(dc, f as _);
-        for l in &m.labels {
-            let s = wide(&l.text);
-            let sz = text_size(dc, &s);
-            let (pad_x, pad_y) = (size / 3 + 2, 1);
-            let (bw, bh) = (sz.cx + pad_x * 2, sz.cy + pad_y * 2);
-            let x = (l.x - bw / 2).clamp(0, (m.area.w - bw).max(0));
-            let y = (l.y - bh / 2).clamp(0, (m.area.h - bh).max(0));
-            let r = RECT { left: x, top: y, right: x + bw, bottom: y + bh };
-            fill(dc, &r, BG);
-            frame(dc, &r, if l.soon { BRIGHT_GOLD } else { GOLD_DARK });
-            text(dc, x + pad_x, y + pad_y, &s, if l.soon { BRIGHT_GOLD } else { CREAM });
-        }
-        SelectObject(dc, old);
-        DeleteObject(f as _);
-    }
-
-    /// Essai visuel : affiche l'aperçu par-dessus l'écran pendant 20 s
+    /// Essai visuel : affiche l'aperçu par-dessus l'écran pendant 25 s
     /// (`cargo test --release overlay_look -- --ignored`).
     #[test]
     #[ignore]
@@ -969,8 +1123,9 @@ mod win {
             PANEL.store(panel as isize, Ordering::Relaxed);
             let screen = screen_area();
             let mut layout = Layout { panel_x_pct: 30.0, panel_y_pct: 30.0, size: 1 };
-            let end = Instant::now() + Duration::from_secs(20);
+            let end = Instant::now() + Duration::from_secs(25);
             let mut shown: Option<Scene> = None;
+            let mut images = Images::default();
             while Instant::now() < end {
                 let mut msg: MSG = std::mem::zeroed();
                 while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
@@ -985,87 +1140,10 @@ mod win {
                     }
                 }
                 let scene = Some(preview_scene(&layout, FALLBACK_HUD, screen));
-                apply(map, panel, &scene, shown.as_ref());
+                apply(map, panel, &scene, shown.as_ref(), &mut images);
                 shown = scene;
                 MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 30, QS_ALLINPUT);
             }
-        }
-    }
-
-    unsafe fn paint_panel(dc: HDC, rc: &RECT, p: &Panel) {
-        let s = p.scale;
-        fill(dc, rc, BG);
-        // Double liseré doré du jeu.
-        frame(dc, rc, GOLD_DARK);
-        frame(dc, &inset(rc, 2), GOLD_LINE);
-
-        // En-tête : titre et bouton de taille.
-        let header = px(HEADER_H, s);
-        let title_f = font(px(12, s), "Bahnschrift", FW_SEMIBOLD as i32, true);
-        let old = SelectObject(dc, title_f as _);
-        let title = wide("FLASH ENNEMIS");
-        let tsz = text_size(dc, &title);
-        text(dc, px(10, s), (header - tsz.cy) / 2 + 1, &title, GOLD);
-        let btn = RECT {
-            left: rc.right - px(SIZE_BTN_W + 6, s),
-            top: px(5, s),
-            right: rc.right - px(6, s),
-            bottom: header - px(4, s),
-        };
-        frame(dc, &btn, GOLD_DARK);
-        let label = wide(p.size_name);
-        let lsz = text_size(dc, &label);
-        text(dc, btn.left + (btn.right - btn.left - lsz.cx) / 2, btn.top + (btn.bottom - btn.top - lsz.cy) / 2, &label, GREY);
-        fill(dc, &RECT { left: px(8, s), top: header - 1, right: rc.right - px(8, s), bottom: header }, GOLD_LINE);
-        SelectObject(dc, old);
-        DeleteObject(title_f as _);
-
-        let body_f = font(px(14, s), "Segoe UI", FW_SEMIBOLD as i32, true);
-        let small_f = font(px(11, s), "Bahnschrift", FW_SEMIBOLD as i32, true);
-        let time_f = font(px(15, s), "Bahnschrift", FW_SEMIBOLD as i32, true);
-        let old = SelectObject(dc, body_f as _);
-        let row_h = px(ROW_H, s);
-        let role_w = px(38, s);
-        for (i, r) in p.rows.iter().enumerate() {
-            let top = header + i as i32 * row_h;
-            if r.down {
-                fill(dc, &RECT { left: 3, top: top + 1, right: rc.right - 3, bottom: top + row_h - 1 }, BG_ROW_DOWN);
-                // Trait doré à gauche : Flash en recharge.
-                fill(dc, &RECT { left: 3, top: top + 1, right: 3 + px(2, s).max(2), bottom: top + row_h - 1 }, GOLD);
-            }
-            let mid = |sz: SIZE| top + (row_h - sz.cy) / 2;
-            if r.key.is_empty() && r.role.is_empty() {
-                SelectObject(dc, small_f as _);
-                let t = wide(&r.name);
-                let sz = text_size(dc, &t);
-                text(dc, px(10, s), mid(sz), &t, GREY_DARK);
-                continue;
-            }
-            // Rôle en petit, champion, marques.
-            SelectObject(dc, small_f as _);
-            let role = wide(&r.role);
-            let sz = text_size(dc, &role);
-            text(dc, px(10, s), mid(sz), &role, GREY);
-            SelectObject(dc, body_f as _);
-            let name = wide(&r.name);
-            let nsz = text_size(dc, &name);
-            let nx = px(10, s) + role_w;
-            text(dc, nx, mid(nsz), &name, if r.down { GREY } else { CREAM });
-            if !r.marks.is_empty() {
-                SelectObject(dc, small_f as _);
-                let m = wide(&r.marks);
-                let msz = text_size(dc, &m);
-                text(dc, nx + nsz.cx + px(5, s), mid(msz), &m, GOLD_DARK);
-            }
-            // Temps restant (or) ou « prêt » (turquoise).
-            SelectObject(dc, if r.down { time_f } else { small_f } as _);
-            let t = wide(&r.right);
-            let tsz = text_size(dc, &t);
-            text(dc, rc.right - px(10, s) - tsz.cx, mid(tsz), &t, if r.down { GOLD } else { TEAL });
-        }
-        SelectObject(dc, old);
-        for f in [body_f, small_f, time_f] {
-            DeleteObject(f as _);
         }
     }
 }
@@ -1076,24 +1154,27 @@ mod tests {
     use crate::lol::LiveEvent;
 
     fn snap() -> LiveSnapshot {
-        let p = |c: &str, team: &str, pos: &str, flash: bool, ionian: bool| LivePlayer {
+        let p = |c: &str, local: &str, team: &str, pos: &str, flash: bool, ionian: bool| LivePlayer {
             champion: c.into(),
             team: team.into(),
             position: pos.into(),
             has_flash: flash,
             ionian,
+            champ_id: c.replace(' ', ""),
+            local_name: local.into(),
         };
         LiveSnapshot {
             game_time: 600.0,
             at: Instant::now(),
             my_team: "ORDER".into(),
             players: vec![
-                p("Ahri", "ORDER", "MIDDLE", true, false),
-                p("Jinx", "CHAOS", "BOTTOM", true, false),
-                p("Garen", "CHAOS", "TOP", true, true),
-                p("Lee Sin", "CHAOS", "JUNGLE", false, false),
+                p("Ahri", "阿狸", "ORDER", "MIDDLE", true, false),
+                p("Jinx", "金克丝", "CHAOS", "BOTTOM", true, false),
+                p("Garen", "盖伦", "CHAOS", "TOP", true, true),
+                p("Lee Sin", "李青", "CHAOS", "JUNGLE", false, false),
             ],
             events: vec![LiveEvent { name: "InhibKilled".into(), time: 500.0, team: "ORDER".into(), detail: "Barracks_T2_C1".into() }],
+            flash_word: "闪现".into(),
         }
     }
 
@@ -1106,9 +1187,9 @@ mod tests {
         let rows = flash_rows(&snap(), &HashMap::new(), 600.0);
         let keys: Vec<_> = rows.iter().map(|r| r.key.as_str()).collect();
         assert_eq!(keys, ["Garen", "Jinx"]);
-        assert_eq!((rows[0].role.as_str(), rows[0].name.as_str(), rows[0].marks.as_str()), ("TOP", "Garen", "B"));
-        assert_eq!(rows[0].right, "prêt");
-        assert!(!rows[0].down);
+        assert_eq!((rows[0].role.as_str(), rows[0].name.as_str(), rows[0].ionian), ("TOP", "Garen", true));
+        assert_eq!(rows[0].champ_id, "Garen");
+        assert!(rows[0].right.is_empty() && !rows[0].down);
     }
 
     #[test]
@@ -1134,6 +1215,7 @@ mod tests {
         assert!((back - (s.now() + 300.0)).abs() < 1.0);
         let rows = flash_rows(&s, &flashes, s.now());
         assert!(rows[1].down);
+        assert!(rows[1].progress > 0.95);
         handle_click(&s, &rows, &mut flashes, 1, false);
         assert!(flashes["Jinx"].back_at.is_none());
     }
@@ -1165,16 +1247,44 @@ mod tests {
     }
 
     #[test]
+    fn chat_ping_starts_flash_only_once() {
+        let s = snap();
+        let mut flashes = HashMap::new();
+        let mut seen = HashSet::new();
+        let lines = vec!["09:50 Ami (阿狸): 金 克 丝 闪 现 - 290秒".to_string()];
+        apply_chat(&s, &mut flashes, &mut seen, &lines);
+        assert_eq!(flashes["Jinx"].back_at, Some(590.0 + 290.0));
+        // Même ligne relue, puis un second ping plus tard : on garde le premier.
+        let again = vec![lines[0].clone(), "09:58 Ami (阿狸): 金克丝 闪现 - 282秒".to_string(), "09:59 Autre (盖伦): Jinx Flash - 4:40".to_string()];
+        apply_chat(&s, &mut flashes, &mut seen, &again);
+        assert_eq!(flashes["Jinx"].back_at, Some(880.0));
+        // Ping « disponible » d'un autre ennemi : rien.
+        apply_chat(&s, &mut flashes, &mut seen, &["09:59 Ami (阿狸): 盖伦 闪现".to_string()]);
+        assert!(!flashes.contains_key("Garen"));
+    }
+
+    #[test]
     fn minimap_follows_game_config() {
         let game = Area { x: 0, y: 0, w: 2560, h: 1440 };
-        let a = minimap_area(MinimapHud { scale: 2.34, flip: false }, game);
+        let a = minimap_area(MinimapHud { scale: 2.34, flip: false, chat: 100.0 }, game);
         // Mesuré sur une vraie partie : 462 px, à 10 px du bord droit, 21 px du bas.
         assert!((a.w - 462).abs() <= 1, "{a:?}");
         assert_eq!((game.w - (a.x + a.w), game.h - (a.y + a.h)), (10, 21));
-        let left = minimap_area(MinimapHud { scale: 2.34, flip: true }, Area { x: 100, ..game });
+        let left = minimap_area(MinimapHud { scale: 2.34, flip: true, chat: 100.0 }, Area { x: 100, ..game });
         assert_eq!(left.x, 110);
-        let small = minimap_area(MinimapHud { scale: 1.0, flip: false }, game);
+        let small = minimap_area(MinimapHud { scale: 1.0, flip: false, chat: 100.0 }, game);
         assert!(small.w < a.w);
+    }
+
+    #[test]
+    fn chat_area_follows_chat_scale() {
+        let game = Area { x: 0, y: 0, w: 2560, h: 1440 };
+        let n = chat_area(game, 100.0);
+        let big = chat_area(game, 150.0);
+        // Le chat grandit vers le haut, son bas ne bouge pas.
+        assert!(big.w > n.w && big.h > n.h);
+        assert!(((big.y + big.h) - (n.y + n.h)).abs() <= 1);
+        assert!(big.y >= 0);
     }
 
     #[test]
@@ -1189,14 +1299,27 @@ mod tests {
 
     #[test]
     fn panel_hit_zones_follow_size() {
-        for scale in SIZES {
-            let header = px(HEADER_H, scale);
-            assert_eq!(hit_test(scale, 3, 5, 2), Hit::Drag);
-            assert_eq!(hit_test(scale, 3, px(PANEL_W, scale) - 4, 2), Hit::SizeButton);
-            assert_eq!(hit_test(scale, 3, 20, header + 1), Hit::Row(0));
-            assert_eq!(hit_test(scale, 3, 20, header + px(ROW_H, scale) * 2 + 1), Hit::Row(2));
-            assert_eq!(hit_test(scale, 3, 20, header + px(ROW_H, scale) * 3 + 1), Hit::Nothing);
+        let game = Area { x: 0, y: 0, w: 1920, h: 1080 };
+        for size in 0..3 {
+            let layout = Layout { size, ..Layout::default() };
+            let p = panel_at(&layout, game, flash_rows(&snap(), &HashMap::new(), 600.0));
+            let s = p.scale;
+            let header = px(HEADER_H, s);
+            assert_eq!(hit_test(&p, 5, 2), Hit::Drag);
+            assert_eq!(hit_test(&p, p.width() - 4, 2), Hit::SizeButton);
+            assert_eq!(hit_test(&p, 20, header + 1), Hit::Row(0));
+            assert_eq!(hit_test(&p, 20, header + px(ROW_H, s) + 1), Hit::Row(1));
+            assert_eq!(hit_test(&p, 20, header + px(ROW_H, s) * 2 + 1), Hit::Nothing);
         }
+    }
+
+    #[test]
+    fn panel_grows_with_resolution() {
+        let rows = || vec![info_row("x")];
+        let p1080 = panel_at(&Layout::default(), Area { x: 0, y: 0, w: 1920, h: 1080 }, rows());
+        let p1440 = panel_at(&Layout::default(), Area { x: 0, y: 0, w: 2560, h: 1440 }, rows());
+        assert_eq!(p1080.width(), PANEL_W);
+        assert!(p1440.width() > p1080.width());
     }
 
     #[test]
