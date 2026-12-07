@@ -130,7 +130,7 @@ impl App {
 
     fn inbox_my_name(&self) -> String {
         let n = self.settings.display_name.trim();
-        if n.is_empty() { "Capture Lite".into() } else { n.to_string() }
+        if n.is_empty() { util::APP_NAME.into() } else { n.to_string() }
     }
 
     /// Session ouverte vers ce joueur (vue du joueur ou relève).
@@ -531,7 +531,7 @@ impl App {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     ui.add_space(4.0);
-                    let foot = "Relevé toutes les 15 minutes tant que Capture Lite est ouvert. Les demandes de review sont téléchargées d'abord.";
+                    let foot = format!("Relevé toutes les 15 minutes tant que {} est ouvert. Les demandes de review sont téléchargées d'abord.", util::APP_NAME);
                     ui.add(egui::Label::new(RichText::new(foot).size(11.0).color(c.text2)).wrap());
                 });
             });

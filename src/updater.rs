@@ -7,7 +7,7 @@
 //!    signée avec la clé de publication (`…exe.sig`, voir `signing.rs`).
 //! 3. Hors partie et hors enregistrement, l'app finalise la capture, lance
 //!    l'installeur en mode `--update` puis se ferme. L'installeur affiche une
-//!    petite fenêtre « Mise à jour de Capture Lite » et relance l'app à la fin.
+//!    petite fenêtre « Mise à jour de Lookout » et relance l'app à la fin.
 //!    Si la fenêtre de l'app est à l'écran, un compte à rebours prévient avant
 //!    (« Plus tard » repousse de 2 h).
 //!
@@ -149,7 +149,7 @@ fn parse_sha(text: &str) -> Option<String> {
 }
 
 fn download_dir() -> PathBuf {
-    dirs::data_local_dir().unwrap_or_else(std::env::temp_dir).join("CaptureLite").join("update")
+    crate::paths::migrate_dir(&dirs::data_local_dir().unwrap_or_else(std::env::temp_dir)).join("update")
 }
 
 /// Télécharge et vérifie l'installeur. `progress` reçoit 0..1. Renvoie le
@@ -172,13 +172,13 @@ pub fn download(rel: &Release, mut progress: impl FnMut(f32)) -> Result<(PathBuf
     // Vérifiée avant de télécharger quoi que ce soit : l'empreinte doit venir
     // de la clé de publication, pas seulement de GitHub.
     if !crate::signing::verify(&rel.version, &expected, &sig) {
-        return Err("La mise à jour n'est pas signée par Capture Lite : ignorée".into());
+        return Err(format!("La mise à jour n'est pas signée par {} : ignorée", crate::util::APP_NAME));
     }
 
     let dir = download_dir();
     let _ = std::fs::remove_dir_all(&dir); // anciens installeurs
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let out = dir.join(format!("CaptureLite-Setup-{}.exe", rel.version));
+    let out = dir.join(format!("{}-Setup-{}.exe", crate::util::APP_ID, rel.version));
     let part = out.with_extension("part");
 
     let resp = a.get(&rel.setup_url).call().map_err(|e| format!("Téléchargement impossible : {e}"))?;
@@ -218,7 +218,7 @@ fn sha256_file(path: &Path) -> Result<String, String> {
 }
 
 /// Lance l'installeur en mode mise à jour (il ferme l'app restante, installe
-/// sans fenêtre puis relance Capture Lite).
+/// sans fenêtre puis relance Lookout).
 /// L'installeur est recontrôlé juste avant : il a pu être remplacé sur le
 /// disque depuis son téléchargement (des heures plus tôt).
 pub fn launch_installer(rel: &Release, setup: &Path) -> Result<(), String> {
@@ -370,7 +370,7 @@ mod tests {
     #[test]
     fn parses_checksums() {
         let h = "a".repeat(64);
-        assert_eq!(parse_sha(&format!("{h}  CaptureLite-Setup.exe\n")), Some(h.clone()));
+        assert_eq!(parse_sha(&format!("{h}  {SETUP_ASSET}\n")), Some(h.clone()));
         assert_eq!(parse_sha(&h.to_uppercase()), Some(h));
         assert_eq!(parse_sha("pas une empreinte"), None);
         assert_eq!(parse_sha(""), None);

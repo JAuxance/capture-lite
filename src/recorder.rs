@@ -433,7 +433,7 @@ fn log_line(sh: &Shared, msg: &str) {
     let log = sh.lock().unwrap().log.clone();
     log.lock().unwrap().push_back(msg.to_string());
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&paths::get().capture_log) {
-        let _ = writeln!(f, "{} [Capture Lite] {msg}", chrono::Local::now().format("%H:%M:%S"));
+        let _ = writeln!(f, "{} [{}] {msg}", chrono::Local::now().format("%H:%M:%S"), crate::util::APP_NAME);
     }
 }
 

@@ -2,7 +2,7 @@
 //! reconnaissance du site et récupération de son logo.
 //!
 //! Le logo est téléchargé une seule fois depuis le site lui-même (aucun service
-//! tiers), puis gardé dans %APPDATA%\CaptureLite\icons. Sans logo, un badge aux
+//! tiers), puis gardé dans %APPDATA%\Lookout\icons. Sans logo, un badge aux
 //! couleurs du site le remplace.
 
 use std::io::Read;
@@ -74,7 +74,7 @@ pub fn site(host: &str) -> Site {
 }
 
 fn icons_dir() -> PathBuf {
-    dirs::data_dir().unwrap_or_else(|| PathBuf::from(".")).join("CaptureLite").join("icons")
+    crate::paths::migrate_dir(&dirs::data_dir().unwrap_or_else(|| PathBuf::from("."))).join("icons")
 }
 
 fn cache_path(host: &str) -> PathBuf {

@@ -1,4 +1,4 @@
-//! Une seule instance de Capture Lite à la fois.
+//! Une seule instance de Lookout à la fois.
 //!
 //! Sans verrou, ouvrir l'app depuis un raccourci pendant qu'elle tourne cachée
 //! dans la zone de notification (démarrage avec Windows en `--minimized`, ou

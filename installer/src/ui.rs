@@ -2,7 +2,7 @@
 //! native, fond clair, cases à cocher, barre de progression, boutons en bas
 //! à droite).
 
-use crate::{desktop_lnk, icon_px, install, install_dir, set, uninstall, Phase, Shared, VERSION};
+use crate::{has_desktop_lnk, icon_px, install, install_dir, set, uninstall, Phase, Shared, APP, EXE, VERSION};
 use eframe::egui::{self, vec2, Color32, FontId, Layout, Margin, RichText, Rounding, Stroke};
 use std::path::Path;
 use std::process::Command;
@@ -110,7 +110,7 @@ impl Setup {
     pub fn new_update(cc: &eframe::CreationContext) -> Self {
         let mut s = Self::new(cc, false);
         s.update_mode = true;
-        s.desktop = desktop_lnk().is_some_and(|l| l.exists());
+        s.desktop = has_desktop_lnk();
         s.start(&cc.egui_ctx);
         s
     }
@@ -131,7 +131,7 @@ impl Setup {
 
     fn open_app(&self) {
         if !self.preview {
-            let _ = Command::new(install_dir().join("CaptureLite.exe")).spawn();
+            let _ = Command::new(install_dir().join(EXE)).spawn();
         }
     }
 }
@@ -216,11 +216,11 @@ impl eframe::App for Setup {
                     ui.vertical(|ui| {
                         ui.add_space(2.0);
                         let title = if self.update_mode {
-                            "Mise à jour de Capture Lite"
+                            format!("Mise à jour de {APP}")
                         } else if self.uninstall_mode {
-                            "Désinstallation de Capture Lite"
+                            format!("Désinstallation de {APP}")
                         } else {
-                            "Installation de Capture Lite"
+                            format!("Installation de {APP}")
                         };
                         ui.label(bold(title, 16.0));
                         ui.label(RichText::new(format!("Version {VERSION}")).size(12.0).color(TEXT2));
@@ -232,7 +232,7 @@ impl eframe::App for Setup {
         egui::CentralPanel::default().frame(egui::Frame::none().fill(Color32::WHITE).inner_margin(Margin::symmetric(24.0, 18.0))).show(ctx, |ui| {
             match &phase {
                 Phase::Welcome if self.uninstall_mode => {
-                    ui.label(text("Capture Lite va être supprimé de cet ordinateur."));
+                    ui.label(text(format!("{APP} va être supprimé de cet ordinateur.")));
                     ui.label(RichText::new("Tes vidéos sont conservées dans le dossier Vidéos.").size(12.5).color(TEXT2));
                     ui.add_space(10.0);
                     ui.checkbox(&mut self.wipe, text("Supprimer aussi mes réglages"));
@@ -242,15 +242,15 @@ impl eframe::App for Setup {
                     ui.label(RichText::new(install_dir().display().to_string()).size(12.5).color(TEXT2));
                     ui.add_space(10.0);
                     ui.checkbox(&mut self.desktop, text("Créer un raccourci sur le Bureau"));
-                    ui.checkbox(&mut self.launch, text("Lancer Capture Lite à la fin"));
+                    ui.checkbox(&mut self.launch, text(format!("Lancer {APP} à la fin")));
                 }
                 Phase::Working(f, step) => {
                     let label = if self.update_mode {
-                        "Capture Lite s'est fermé pour installer sa mise à jour."
+                        format!("{APP} s'est fermé pour installer sa mise à jour.")
                     } else if self.uninstall_mode {
-                        "Désinstallation en cours…"
+                        "Désinstallation en cours…".into()
                     } else {
-                        "Installation en cours…"
+                        "Installation en cours…".into()
                     };
                     ui.label(text(label));
                     if self.update_mode {
@@ -263,11 +263,11 @@ impl eframe::App for Setup {
                     ctx.request_repaint_after(Duration::from_millis(50));
                 }
                 Phase::Done if self.update_mode => {
-                    ui.label(text(format!("Capture Lite est à jour (version {VERSION}).")));
-                    ui.label(RichText::new("Réouverture de Capture Lite…").size(12.5).color(TEXT2));
+                    ui.label(text(format!("{APP} est à jour (version {VERSION}).")));
+                    ui.label(RichText::new(format!("Réouverture de {APP}…")).size(12.5).color(TEXT2));
                 }
                 Phase::Done => {
-                    let msg = if self.uninstall_mode { "Capture Lite a été désinstallé." } else { "Capture Lite est installé." };
+                    let msg = if self.uninstall_mode { format!("{APP} a été désinstallé.") } else { format!("{APP} est installé.") };
                     ui.label(text(msg));
                     if !self.uninstall_mode {
                         ui.label(RichText::new("Il se lance avec Windows et enregistre tes parties tout seul.").size(12.5).color(TEXT2));
@@ -280,7 +280,7 @@ impl eframe::App for Setup {
                 Phase::Failed(e) if self.update_mode => {
                     ui.label(RichText::new("La mise à jour a échoué.").size(13.0).color(RED));
                     ui.label(RichText::new(e).size(12.5).color(TEXT2));
-                    ui.label(RichText::new("Capture Lite a été rouvert dans sa version précédente.").size(12.5).color(TEXT2));
+                    ui.label(RichText::new(format!("{APP} a été rouvert dans sa version précédente.")).size(12.5).color(TEXT2));
                 }
                 Phase::Failed(e) => {
                     ui.label(RichText::new("L'opération a échoué.").size(13.0).color(RED));

@@ -646,35 +646,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "capture-lite"
-version = "1.6.0"
-dependencies = [
- "chrono",
- "cpal",
- "dirs 5.0.1",
- "eframe",
- "egui-phosphor",
- "global-hotkey",
- "image",
- "iroh",
- "native-tls",
- "raw-window-handle",
- "rfd",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tiny_http",
- "tokio",
- "tray-icon",
- "ureq",
- "uuid",
- "windows 0.62.2",
- "windows-core 0.62.2",
- "windows-sys 0.59.0",
-]
-
-[[package]]
 name = "cc"
 version = "1.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3004,6 +2975,35 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "lookout"
+version = "1.6.0"
+dependencies = [
+ "chrono",
+ "cpal",
+ "dirs 5.0.1",
+ "eframe",
+ "egui-phosphor",
+ "global-hotkey",
+ "image",
+ "iroh",
+ "native-tls",
+ "raw-window-handle",
+ "rfd",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tiny_http",
+ "tokio",
+ "tray-icon",
+ "ureq",
+ "uuid",
+ "windows 0.62.2",
+ "windows-core 0.62.2",
+ "windows-sys 0.59.0",
+]
 
 [[package]]
 name = "loom"

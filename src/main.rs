@@ -83,7 +83,7 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("Capture Lite")
+            .with_title(util::APP_NAME)
             .with_inner_size([1260.0, 820.0])
             .with_min_inner_size([920.0, 620.0])
             .with_icon(theme::app_icon()),
@@ -91,7 +91,7 @@ fn main() -> eframe::Result<()> {
     };
     single::listen(&instance);
     eframe::run_native(
-        "Capture Lite",
+        util::APP_NAME,
         options,
         Box::new(move |cc| Ok(Box::new(app::App::new(cc, db, shared, rx, settings)))),
     )

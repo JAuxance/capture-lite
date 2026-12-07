@@ -55,8 +55,12 @@ fn short_code(code: &str) -> String {
 /// Section « Coaching » des réglages. Les actions sont appliquées après coup.
 pub(super) fn settings_group(ui: &mut Ui, d: &mut Settings, info: &SettingsInfo, width: f32) -> Vec<Action> {
     let mut out = Vec::new();
-    let footer = "Le coach regarde tes vidéos depuis son Capture Lite, en lecture seule, sans les télécharger. Ton PC doit rester allumé avec Capture Lite ouvert.";
-    theme::group(ui, "Coaching", Some(footer), width, |g| {
+    let footer = format!(
+        "Le coach regarde tes vidéos depuis son {}, en lecture seule, sans les télécharger. Ton PC doit rester allumé avec {} ouvert.",
+        util::APP_NAME,
+        util::APP_NAME
+    );
+    theme::group(ui, "Coaching", Some(&footer), width, |g| {
         g.row("Autoriser un coach à voir mes vidéos", Some("Tu acceptes chaque nouveau coach"), |ui| {
             theme::toggle(ui, &mut d.coach_enabled);
         });
@@ -149,7 +153,7 @@ impl App {
 
     fn my_name(&self) -> String {
         let n = self.settings.display_name.trim();
-        if n.is_empty() { "Capture Lite".into() } else { n.to_string() }
+        if n.is_empty() { util::APP_NAME.into() } else { n.to_string() }
     }
 
     fn notify(&self) -> remote::Notify {
@@ -544,7 +548,12 @@ impl App {
                     self.grid(ui, &rows);
                 }
             }
-            _ => empty_state(ui, ic::WIFI_SLASH, &status.label(), "Le joueur doit avoir Capture Lite ouvert et le mode Coach activé."),
+            _ => empty_state(
+                ui,
+                ic::WIFI_SLASH,
+                &status.label(),
+                &format!("Le joueur doit avoir {} ouvert et le mode Coach activé.", util::APP_NAME),
+            ),
         }
     }
 

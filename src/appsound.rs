@@ -30,8 +30,8 @@ pub struct SoundApp {
 /// Nom lisible d'un exécutable : `spotify.exe` → `Spotify`.
 pub fn display_name(exe: &str) -> String {
     let stem = exe.strip_suffix(".exe").or_else(|| exe.strip_suffix(".EXE")).unwrap_or(exe);
-    if stem.eq_ignore_ascii_case("capturelite") {
-        return "Capture Lite".into();
+    if stem.eq_ignore_ascii_case(crate::util::APP_ID) {
+        return crate::util::APP_NAME.into();
     }
     let mut c = stem.chars();
     match c.next() {
@@ -462,7 +462,7 @@ mod tests {
         assert_eq!(display_name("spotify.exe"), "Spotify");
         assert_eq!(display_name("league of legends.exe"), "League of legends");
         assert_eq!(display_name(""), "");
-        assert_eq!(display_name("capturelite.exe"), "Capture Lite");
+        assert_eq!(display_name("lookout.exe"), crate::util::APP_NAME);
     }
 
     #[test]

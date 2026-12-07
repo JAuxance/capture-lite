@@ -168,7 +168,7 @@ impl Default for Settings {
         let output_dir = dirs::video_dir()
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("."))
-            .join("Capture Lite");
+            .join(crate::util::APP_NAME);
         Self {
             appearance: Appearance::Dark,
             output_dir,

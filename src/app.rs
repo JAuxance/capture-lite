@@ -247,7 +247,7 @@ impl App {
         }
         if app.settings.last_version != updater::VERSION {
             if !app.settings.last_version.is_empty() {
-                app.toast(format!("Capture Lite a été mis à jour en version {}.", updater::VERSION), false);
+                app.toast(format!("{} a été mis à jour en version {}.", util::APP_NAME, updater::VERSION), false);
             }
             app.settings.last_version = updater::VERSION.to_string();
             app.draft.last_version = app.settings.last_version.clone();
@@ -2073,14 +2073,17 @@ impl App {
                     let (label, sub): (String, Option<String>) = match &update_state {
                         UpdateState::Idle => ("Aucune recherche effectuée".into(), None),
                         UpdateState::Checking => ("Recherche en cours…".into(), None),
-                        UpdateState::UpToDate => ("Capture Lite est à jour".into(), None),
+                        UpdateState::UpToDate => (format!("{} est à jour", util::APP_NAME), None),
                         UpdateState::Available(r) => (format!("Version {} disponible", r.version), notes_line(&r.notes)),
                         UpdateState::Downloading(r, p) => (format!("Téléchargement de la version {}", r.version), Some(format!("{:.0} %", p * 100.0))),
                         UpdateState::Ready(r, _) if !update_ok => (
                             format!("Version {} prête", r.version),
                             Some("S'installera à la fin de la partie".into()),
                         ),
-                        UpdateState::Ready(r, _) => (format!("Version {} prête", r.version), Some("Capture Lite se ferme quelques secondes puis se rouvre".into())),
+                        UpdateState::Ready(r, _) => (
+                            format!("Version {} prête", r.version),
+                            Some(format!("{} se ferme quelques secondes puis se rouvre", util::APP_NAME)),
+                        ),
                         UpdateState::Failed(e) => ("Échec de la mise à jour".into(), Some(util::truncate(e, 70))),
                     };
                     g.row(&label, sub.as_deref(), |ui| match &update_state {
@@ -2305,9 +2308,9 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(ic::ARROW_CIRCLE_UP).size(22.0).color(c.accent));
                             ui.vertical(|ui| {
-                                ui.label(theme::bold(format!("Mise à jour de Capture Lite ({version})"), 14.0));
+                                ui.label(theme::bold(format!("Mise à jour de {} ({version})", util::APP_NAME), 14.0));
                                 ui.label(theme::secondary(
-                                    format!("Capture Lite va se fermer quelques secondes pour s'installer, puis se rouvrir tout seul. Dans {} s.", left.as_secs() + 1),
+                                    format!("{} va se fermer quelques secondes pour s'installer, puis se rouvrir tout seul. Dans {} s.", util::APP_NAME, left.as_secs() + 1),
                                     12.5,
                                 ));
                                 ui.add_space(6.0);
@@ -2447,7 +2450,7 @@ fn update_allowed(sh: &recorder::Shared) -> bool {
 }
 
 /// Finalise la capture, lance l'installeur (`--update`) et quitte. L'installeur
-/// affiche sa fenêtre de mise à jour puis relance Capture Lite.
+/// affiche sa fenêtre de mise à jour puis relance Lookout.
 fn install_update(sh: &recorder::Shared, update: &updater::Handle, rel: &updater::Release, path: &std::path::Path) -> Result<(), String> {
     if !updater::claim_launch() {
         return Ok(());

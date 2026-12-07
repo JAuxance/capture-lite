@@ -6,7 +6,7 @@ use flate2::{write::DeflateEncoder, Compression};
 use std::io::Write;
 use std::path::PathBuf;
 
-const FILES: [&str; 3] = ["CaptureLite.exe", "ffmpeg.exe", "LICENCES.txt"];
+const FILES: [&str; 3] = ["Lookout.exe", "ffmpeg.exe", "LICENCES.txt"];
 
 fn main() {
     let out = PathBuf::from(std::env::var("OUT_DIR").unwrap());
