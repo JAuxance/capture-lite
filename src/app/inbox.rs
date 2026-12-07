@@ -724,8 +724,8 @@ mod tests {
             ],
             reviews: vec![review("a", now - 4.0 * DAY_MS, "ward", true), review("b", now - 2.0 * DAY_MS, "farm", false)],
             requests: vec![
-                ReviewRequest { video: "c".into(), question: String::new(), created_ms: now },
-                ReviewRequest { video: "supprimée".into(), question: String::new(), created_ms: now },
+                ReviewRequest { video: "c".into(), question: String::new(), created_ms: now, to: vec![] },
+                ReviewRequest { video: "supprimée".into(), question: String::new(), created_ms: now, to: vec![] },
             ],
             ..Default::default()
         };

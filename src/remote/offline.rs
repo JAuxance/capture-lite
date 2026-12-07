@@ -1139,8 +1139,8 @@ mod tests {
             ],
             reviews: vec![review("reviewed")],
             requests: vec![
-                ReviewRequest { video: "asked".into(), question: String::new(), created_ms: 1.0 },
-                ReviewRequest { video: "deleted".into(), question: String::new(), created_ms: 0.0 },
+                ReviewRequest { video: "asked".into(), question: String::new(), created_ms: 1.0, to: vec![] },
+                ReviewRequest { video: "deleted".into(), question: String::new(), created_ms: 0.0, to: vec![] },
             ],
             ..Default::default()
         };

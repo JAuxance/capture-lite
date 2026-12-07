@@ -57,6 +57,21 @@ struct Ask {
     old_ids: Vec<String>,
     now: f64,
     error: Option<String>,
+    /// Coachs acceptés (identité, nom) et s'ils reçoivent la demande.
+    to: Vec<(String, String, bool)>,
+}
+
+/// « Envoyée à Max et Léa », « Envoyée à tous tes coachs ».
+fn recipients_label(to: &[String], allowed: &[(String, String)]) -> String {
+    let names: Vec<&str> = allowed.iter().filter(|(id, _)| to.contains(id)).map(|(_, n)| n.as_str()).collect();
+    if to.is_empty() || names.len() == allowed.len() && allowed.len() > 1 {
+        return if allowed.len() == 1 { format!("Envoyée à {}", allowed[0].1) } else { "Envoyée à tous tes coachs".into() };
+    }
+    match names.as_slice() {
+        [] => "Envoyée à un coach que tu n'as plus".into(),
+        [one] => format!("Envoyée à {one}"),
+        [rest @ .., last] => format!("Envoyée à {} et {last}", rest.join(", ")),
+    }
 }
 
 #[derive(Default)]
@@ -272,7 +287,7 @@ impl App {
             }
         } else if self.has_allowed_coach()
             && theme::button(ui, Kind::Secondary, Some(ic::HAND_WAVING), "Demander une review")
-                .on_hover_text("Tes coachs verront ta question sur cette vidéo")
+                .on_hover_text("Choisis le ou les coachs qui verront ta question")
                 .clicked()
         {
             self.open_ask(v, pl.position());
@@ -342,6 +357,8 @@ impl App {
         if let Some(req) = &request {
             card(ui, |ui| {
                 card_title(ui, ic::HAND_WAVING, "Review demandée");
+                ui.label(theme::secondary(recipients_label(&req.to, &self.coach.allowed), 11.5));
+                ui.add_space(2.0);
                 ui.add(egui::Label::new(RichText::new(&req.question).size(12.5).color(c.text)).wrap());
                 ui.add_space(4.0);
                 for n in notes.iter().filter(|n| n.kind == NoteKind::Ask && n.author_id.is_empty()) {
@@ -506,7 +523,15 @@ impl App {
             Vec::new()
         };
         let moments = old.iter().map(|n| Moment { id: Some(n.id.clone()), time: fmt_t(n.t), text: n.text.clone() }).collect();
+        let sent_to = req.as_ref().map(|r| r.to.clone()).unwrap_or_default();
+        let to = self
+            .coach
+            .allowed
+            .iter()
+            .map(|(id, name)| (id.clone(), name.clone(), sent_to.is_empty() || sent_to.contains(id)))
+            .collect();
         self.coaching.ask = Some(Ask {
+            to,
             video: v.uuid.clone(),
             title: self.title_of(v),
             question: req.as_ref().map(|r| r.question.clone()).unwrap_or_default(),
@@ -701,6 +726,16 @@ impl App {
             if ui.memory(|m| m.focused().is_none()) {
                 q.request_focus();
             }
+            if !a.to.is_empty() {
+                ui.add_space(12.0);
+                ui.label(theme::bold("Envoyer à", 13.0));
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for (_, name, on) in a.to.iter_mut() {
+                        ui.checkbox(on, util::truncate(name, 24));
+                    }
+                });
+            }
             ui.add_space(12.0);
             ui.label(theme::bold("Moments", 13.0));
             ui.label(theme::secondary("Facultatif. Une question précise à un instant de la vidéo.", 11.5));
@@ -754,6 +789,7 @@ impl App {
             let question = notes::clean(&a.question, notes::MAX_QUESTION);
             match parse_moments(&a.moments, "Moment") {
                 _ if question.is_empty() => a.error = Some("Écris ta question.".into()),
+                _ if !a.to.is_empty() && a.to.iter().all(|(_, _, on)| !on) => a.error = Some("Choisis au moins un coach.".into()),
                 Ok(moments) => match self.save_ask(&a, &question, moments) {
                     Ok(()) => {
                         self.toast(if a.existing { "Demande de review mise à jour".into() } else { "Demande de review envoyée".into() }, false);
@@ -770,7 +806,9 @@ impl App {
     }
 
     fn save_ask(&mut self, a: &Ask, question: &str, moments: Parsed) -> rusqlite::Result<()> {
-        self.db.set_review_request(&a.video, question)?;
+        // Tous cochés : « tous mes coachs », y compris ceux acceptés plus tard.
+        let to: Vec<String> = if a.to.iter().all(|(_, _, on)| *on) { Vec::new() } else { a.to.iter().filter(|(_, _, on)| *on).map(|(id, _, _)| id.clone()).collect() };
+        self.db.set_review_request(&a.video, question, &to)?;
         let kept: Vec<String> = moments.iter().filter_map(|m| m.0.clone()).collect();
         for id in a.old_ids.iter().filter(|id| !kept.contains(id)) {
             self.db.delete_note_by(id, "");
@@ -909,6 +947,16 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recipients_are_named() {
+        let coaches = vec![("a".to_string(), "Léa".to_string()), ("b".to_string(), "Max".to_string()), ("c".to_string(), "Tom".to_string())];
+        assert_eq!(recipients_label(&[], &coaches), "Envoyée à tous tes coachs");
+        assert_eq!(recipients_label(&["b".into()], &coaches), "Envoyée à Max");
+        assert_eq!(recipients_label(&["a".into(), "c".into()], &coaches), "Envoyée à Léa et Tom");
+        assert_eq!(recipients_label(&[], &coaches[..1]), "Envoyée à Léa");
+        assert_eq!(recipients_label(&["zz".into()], &coaches), "Envoyée à un coach que tu n'as plus");
+    }
 
     fn note(tag: &str) -> Note {
         Note {

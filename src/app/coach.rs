@@ -16,7 +16,7 @@ pub(super) struct CoachUi {
     /// Côté joueur : demandes en attente (id, nom) et coachs connectés.
     requests: Vec<(String, String)>,
     sessions: Vec<(String, String)>,
-    allowed: Vec<(String, String)>,
+    pub(super) allowed: Vec<(String, String)>,
     /// Joueurs déjà suivis (historique).
     peers: Vec<(String, String)>,
     pub(super) code: String,
@@ -156,7 +156,7 @@ impl App {
         if n.is_empty() { util::APP_NAME.into() } else { n.to_string() }
     }
 
-    fn notify(&self) -> remote::Notify {
+    pub(super) fn notify(&self) -> remote::Notify {
         remote::Notify(self.shared.lock().unwrap().events_tx())
     }
 
@@ -221,13 +221,16 @@ impl App {
                 self.coaching_notes_event(video, None);
             }
             CoachEvent::LiveRequest { id, name, uuid } => self.live_request(id, name, uuid),
+            CoachEvent::Messages => self.messages_event(),
             CoachEvent::Live { from, m } => self.live_event(from, m),
             CoachEvent::SessionsChanged => {
                 self.coach.sessions = host::sessions();
                 self.coach.allowed = self.db.coaches_allowed();
+                self.messages_reload();
             }
             CoachEvent::RemoteChanged => {
                 self.remote_changed();
+                self.messages_reload();
                 self.live_check_link();
             }
             CoachEvent::AnnotationsChanged { video, by } => {

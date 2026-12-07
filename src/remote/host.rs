@@ -189,6 +189,11 @@ pub(super) async fn accept_loop(ep: Endpoint) {
         tokio::spawn(async move {
             let _slot = slot;
             let Ok(conn) = incoming.await else { return };
+            // Messagerie : indépendante du mode Coach (contacts déjà liés).
+            if conn.alpn() == super::msg::ALPN {
+                super::msg::serve(conn).await;
+                return;
+            }
             if !host().enabled.load(Ordering::Relaxed) {
                 conn.close(1u32.into(), b"disabled");
                 return;
@@ -306,6 +311,15 @@ async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
             lib.reviews.retain(|r| r.coach_id == peer.id);
             lib.notes.retain(|n| n.author_id.is_empty() || n.author_id == peer.id);
             lib.annotations.retain(|a| a.author_id.is_empty() || a.author_id == peer.id);
+            // Demandes de review : seulement celles adressées à ce coach (ou à
+            // tous), sans la liste des autres destinataires ; les questions
+            // horodatées d'une demande qui ne le vise pas restent cachées.
+            let hidden = hidden_requests(&lib.requests, &peer.id);
+            lib.requests.retain(|r| !hidden.contains(&r.video));
+            for r in &mut lib.requests {
+                r.to.clear();
+            }
+            lib.notes.retain(|n| !(n.kind == crate::notes::NoteKind::Ask && n.author_id.is_empty() && hidden.contains(&n.video)));
             ok_frame(&encode(&lib))
         }
         Request::Thumb { uuid } => match file_of(peer, &uuid) {
@@ -501,7 +515,7 @@ impl Db {
 /// les coachs connectés reçoivent la nouvelle liste de ses notes sur cette
 /// vidéo. À appeler après chaque écriture locale de notes du joueur.
 pub fn notes_changed(video: &str) {
-    let conns: Vec<Connection> = host().sessions.lock().unwrap().values().map(|(_, _, c)| c.clone()).collect();
+    let conns: Vec<(String, Connection)> = host().sessions.lock().unwrap().iter().map(|(id, (_, _, c))| (id.clone(), c.clone())).collect();
     if conns.is_empty() || !notes::valid_uuid(video) {
         return;
     }
@@ -512,15 +526,20 @@ pub fn notes_changed(video: &str) {
             let db = Db::open(&paths::get().db).ok()?;
             // Vidéo à la corbeille : plus servie, rien à envoyer.
             db.list().iter().find(|x| x.uuid == v && !x.recycled())?;
-            Some(player_notes(db.notes_of(&v)))
+            Some((player_notes(db.notes_of(&v)), db.review_requests().into_iter().filter(|r| r.video == v).collect::<Vec<_>>()))
         })
         .await
         .ok()
         .flatten();
-        let Some(notes) = notes else { return };
-        let msg = encode(&LiveMsg::PlayerNotes { video, notes });
-        for conn in conns {
-            let msg = msg.clone();
+        let Some((notes, requests)) = notes else { return };
+        for (id, conn) in conns {
+            // Questions d'une demande adressée à d'autres coachs : cachées.
+            let notes = if hidden_requests(&requests, &id).is_empty() {
+                notes.clone()
+            } else {
+                notes.iter().filter(|n| n.kind != crate::notes::NoteKind::Ask).cloned().collect()
+            };
+            let msg = encode(&LiveMsg::PlayerNotes { video: video.clone(), notes });
             tokio::spawn(async move {
                 // Un coach en 1.5 ignore ce message.
                 let send = async {
@@ -532,6 +551,11 @@ pub fn notes_changed(video: &str) {
             });
         }
     });
+}
+
+/// Vidéos dont la demande de review ne vise pas le coach `peer`.
+fn hidden_requests(requests: &[crate::notes::ReviewRequest], peer: &str) -> std::collections::HashSet<String> {
+    requests.iter().filter(|r| !r.to.is_empty() && !r.to.iter().any(|t| t == peer)).map(|r| r.video.clone()).collect()
 }
 
 /// Notes du joueur (pas celles des coachs), plafonnées.
@@ -755,6 +779,15 @@ fn read_at(path: &std::path::Path, offset: u64, len: usize) -> std::io::Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_only_reach_their_coaches() {
+        let r = |video: &str, to: &[&str]| crate::notes::ReviewRequest { video: video.into(), question: "?".into(), created_ms: 0.0, to: to.iter().map(|s| s.to_string()).collect() };
+        let reqs = [r("tous", &[]), r("lea", &["lea"]), r("max-lea", &["max", "lea"])];
+        assert!(hidden_requests(&reqs, "lea").is_empty());
+        assert_eq!(hidden_requests(&reqs, "max"), ["lea".to_string()].into_iter().collect());
+        assert_eq!(hidden_requests(&reqs, "autre").len(), 2);
+    }
 
     #[test]
     fn versions() {

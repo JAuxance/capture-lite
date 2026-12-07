@@ -1156,7 +1156,7 @@ mod tests {
         wait("note retirée", 10, || db_note("n-1").is_none().then_some(()));
 
         // Demande de review du joueur, vue par le coach, close par l'analyse.
-        Db::open(&p.db).unwrap().set_review_request("vid-1", "Comment mieux farmer ?").unwrap();
+        Db::open(&p.db).unwrap().set_review_request("vid-1", "Comment mieux farmer ?", &[]).unwrap();
         Db::open(&p.db).unwrap().upsert_note(&Note { text: "Qu'aurais-je dû faire ?".into(), ..note("ask-1", NoteKind::Ask, "") }).unwrap();
         super::super::host::library_changed();
         wait("demande chez le coach", 10, || s2.has_request("vid-1").then_some(()));

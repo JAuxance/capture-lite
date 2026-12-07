@@ -70,6 +70,8 @@ enum View {
     Journal,
     /// Coach : boîte de réception de tous les joueurs suivis.
     Inbox,
+    /// Messagerie avec les coachs et les joueurs suivis.
+    Messages,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -156,6 +158,7 @@ pub struct App {
     journal: journal::JournalUi,
     coaching: coaching::CoachingUi,
     inbox: inbox::InboxUi,
+    messages: messages::MessagesUi,
 }
 
 struct YtDialog {
@@ -173,6 +176,7 @@ mod draw;
 mod export;
 mod inbox;
 mod journal;
+mod messages;
 mod live;
 mod notes_panel;
 
@@ -233,6 +237,7 @@ impl App {
             journal: Default::default(),
             coaching: Default::default(),
             inbox: Default::default(),
+            messages: Default::default(),
             shared,
         };
         window::init(cc);
@@ -267,6 +272,7 @@ impl App {
         }
         app.reload();
         app.coach_init();
+        app.messages_init();
         if app.settings.launch_at_startup {
             util::set_autostart(true);
         }
@@ -819,6 +825,7 @@ impl App {
                     self.close_player();
                     self.view = View::Journal;
                 }
+                self.messages_sidebar(ui);
                 if !games.is_empty() {
                     ui.add_space(12.0);
                     side_header(ui, "Jeux");
@@ -2549,6 +2556,7 @@ impl eframe::App for App {
                 View::Settings => self.settings_view(ui),
                 View::Journal => self.journal_view(ui),
                 View::Inbox => self.inbox_view(ui),
+                View::Messages => self.messages_view(ui),
             }
         });
         self.yt_dialog_ui(ctx);

@@ -55,6 +55,10 @@ pub struct ReviewRequest {
     pub video: String,
     pub question: String,
     pub created_ms: f64,
+    /// Coachs à qui la demande est adressée (identités) ; vide = tous. Jamais
+    /// envoyé aux coachs : chacun ne voit que les demandes qui le visent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub to: Vec<String>,
 }
 
 /// Retire les caractères de contrôle et d'inversion du sens d'écriture, et
