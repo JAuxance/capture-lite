@@ -161,6 +161,8 @@ pub struct Settings {
     /// Position du panneau Flash, en % de la fenêtre du jeu.
     pub overlay_panel_x_pct: f32,
     pub overlay_panel_y_pct: f32,
+    /// Annonce vocale quand le Flash d'un ennemi revient.
+    pub overlay_voice: bool,
 }
 
 impl Default for Settings {
@@ -231,6 +233,7 @@ impl Default for Settings {
             overlay_minimap_dy: 0,
             overlay_panel_x_pct: 1.0,
             overlay_panel_y_pct: 30.0,
+            overlay_voice: true,
         }
     }
 }

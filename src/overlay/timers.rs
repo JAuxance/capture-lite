@@ -156,9 +156,9 @@ pub fn fmt_clock(secs: f64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-/// Message à coller dans le chat : « mid flash 19:32 » = Flash revient à 19:32.
-pub fn flash_message(who: &str, back_at: f64) -> String {
-    format!("{who} flash {}", fmt_clock(back_at))
+/// Annonce vocale du retour d'un Flash : « Ahri, Flash disponible ».
+pub fn flash_back_message(champion: &str) -> String {
+    format!("{champion}, Flash disponible")
 }
 
 #[cfg(test)]
@@ -225,7 +225,7 @@ mod tests {
     fn messages() {
         assert_eq!(fmt_clock(872.2), "14:33");
         assert_eq!(fmt_clock(5.0), "0:05");
-        assert_eq!(flash_message("mid", 1172.0), "mid flash 19:32");
+        assert_eq!(flash_back_message("Ahri"), "Ahri, Flash disponible");
         assert_eq!(role_short("UTILITY"), Some("supp"));
         assert_eq!(role_short(""), None);
     }

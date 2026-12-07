@@ -39,19 +39,6 @@ pub fn copy_file(path: &Path) -> Result<(), String> {
     set_data(CF_HDROP, &hdrop_bytes(s))
 }
 
-/// Copie du texte (Ctrl+V dans le chat du jeu, par exemple).
-#[cfg(windows)]
-pub fn copy_text(text: &str) -> Result<(), String> {
-    const CF_UNICODETEXT: u32 = 13;
-    let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
-    set_data(CF_UNICODETEXT, &bytes)
-}
-
-#[cfg(not(windows))]
-pub fn copy_text(_text: &str) -> Result<(), String> {
-    Err("Presse-papiers indisponible".into())
-}
-
 /// Remplace le contenu du presse-papiers par `bytes` au format `format`.
 #[cfg(windows)]
 fn set_data(format: u32, bytes: &[u8]) -> Result<(), String> {

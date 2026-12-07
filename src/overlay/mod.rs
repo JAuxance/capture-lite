@@ -50,6 +50,7 @@ struct Cfg {
     minimap_dy: i32,
     panel_x_pct: f32,
     panel_y_pct: f32,
+    voice: bool,
 }
 
 impl Cfg {
@@ -64,6 +65,7 @@ impl Cfg {
             minimap_dy: s.overlay_minimap_dy,
             panel_x_pct: s.overlay_panel_x_pct,
             panel_y_pct: s.overlay_panel_y_pct,
+            voice: s.overlay_voice,
         }
     }
 }
@@ -127,15 +129,21 @@ fn role_order(p: &LivePlayer) -> usize {
     ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"].iter().position(|r| *r == p.position).unwrap_or(5)
 }
 
-/// Nom court d'un ennemi : son rôle s'il est connu, sinon son champion.
-fn who(p: &LivePlayer) -> String {
-    timers::role_short(&p.position).map(str::to_string).unwrap_or_else(|| p.champion.clone())
+/// Ligne non cliquable (titre, message) : clé vide.
+fn info_row(text: &str) -> PanelRow {
+    PanelRow { key: String::new(), left: text.into(), right: String::new(), down: false }
 }
 
+/// Lignes du panneau : un titre, puis un ennemi avec Flash par ligne. Le titre
+/// reste affiché sans ennemi (Entraînement) pour montrer que l'overlay tourne.
 fn flash_rows(snap: &LiveSnapshot, flashes: &HashMap<String, FlashState>, now: f64) -> Vec<PanelRow> {
     let mut enemies: Vec<&LivePlayer> = snap.enemies().filter(|p| p.has_flash).collect();
     enemies.sort_by_key(|p| role_order(p));
-    enemies
+    let mut rows = vec![info_row("FLASH ENNEMIS")];
+    if enemies.is_empty() {
+        rows.push(info_row("Aucun ennemi avec Flash"));
+    }
+    rows.extend(enemies
         .into_iter()
         .map(|p| {
             let st = flashes.get(&p.champion).copied().unwrap_or_default();
@@ -154,8 +162,8 @@ fn flash_rows(snap: &LiveSnapshot, flashes: &HashMap<String, FlashState>, now: f
                 right: left_time.map(timers::fmt_clock).unwrap_or_else(|| "flash".into()),
                 down: left_time.is_some(),
             }
-        })
-        .collect()
+        }));
+    rows
 }
 
 fn minimap_area(cfg: &Cfg, game: Area) -> Area {
@@ -192,6 +200,7 @@ fn preview_scene(cfg: &Cfg, game: Area) -> Scene {
     ];
     let row = |l: &str, r: &str, down| PanelRow { key: String::new(), left: l.into(), right: r.into(), down };
     let rows = vec![
+        info_row("FLASH ENNEMIS"),
         row("TOP Garen", "flash", false),
         row("JGL Lee Sin", "flash", false),
         row("MID Ahri ·B", "3:12", true),
@@ -216,17 +225,12 @@ fn game_scene(cfg: &Cfg, game: Area, snap: &LiveSnapshot, flashes: &HashMap<Stri
         let area = minimap_area(cfg, game);
         MinimapScene { area, labels: objective_labels(snap, area, now), outline: false }
     });
-    let panel = if cfg.flash {
-        let rows = flash_rows(snap, flashes, now);
-        (!rows.is_empty()).then(|| panel_pos(cfg, game, rows))
-    } else {
-        None
-    };
+    let panel = cfg.flash.then(|| panel_pos(cfg, game, flash_rows(snap, flashes, now)));
     Scene { minimap, panel }
 }
 
 /// Clic sur une ligne du panneau. Gauche : Flash utilisé maintenant (ou annulé
-/// s'il était déjà en cours) et message copié. Droit : Perspicacité cosmique.
+/// s'il était déjà en cours). Droit : Perspicacité cosmique.
 fn handle_click(snap: &LiveSnapshot, rows: &[PanelRow], flashes: &mut HashMap<String, FlashState>, row: usize, right: bool) {
     let Some(r) = rows.get(row) else { return };
     let Some(p) = snap.enemies().find(|p| p.champion == r.key) else { return };
@@ -245,9 +249,21 @@ fn handle_click(snap: &LiveSnapshot, rows: &[PanelRow], flashes: &mut HashMap<St
         st.back_at = None;
         return;
     }
-    let back = now + timers::flash_cooldown(p.ionian, st.cosmic);
-    st.back_at = Some(back);
-    let _ = crate::clipboard::copy_text(&timers::flash_message(&who(p), back));
+    st.back_at = Some(now + timers::flash_cooldown(p.ionian, st.cosmic));
+}
+
+/// Flash revenus depuis la dernière étape : remis à « disponible », et leurs
+/// champions renvoyés pour l'annonce vocale.
+fn take_returned(flashes: &mut HashMap<String, FlashState>, now: f64) -> Vec<String> {
+    let mut back: Vec<String> = Vec::new();
+    for (champion, st) in flashes.iter_mut() {
+        if st.back_at.is_some_and(|t| t <= now) {
+            st.back_at = None;
+            back.push(champion.clone());
+        }
+    }
+    back.sort();
+    back
 }
 
 /// Thread de l'overlay. Ne fait rien tant que LoL ne tourne pas.
@@ -296,6 +312,11 @@ impl Driver {
         for (row, right) in clicks {
             handle_click(&snap, &self.rows, &mut self.flashes, row, right);
         }
+        for champion in take_returned(&mut self.flashes, snap.now()) {
+            if cfg.enabled && cfg.voice {
+                crate::speech::say(timers::flash_back_message(&champion));
+            }
+        }
         if !cfg.enabled {
             return None;
         }
@@ -337,6 +358,7 @@ mod win {
         PANEL.store(panel as isize, Ordering::Relaxed);
         let mut driver = Driver::new();
         let mut shown: Option<Scene> = None;
+        let mut last_status = String::new();
         loop {
             unsafe {
                 let mut msg: MSG = std::mem::zeroed();
@@ -347,9 +369,21 @@ mod win {
             }
             let in_game = crate::lol::live().is_some() || previewing();
             let scene = if in_game {
-                let (game, foreground) = unsafe { game_area(map, panel) };
-                driver.step(&shared, game.filter(|_| foreground || previewing()), unsafe { screen_area() })
+                let gw = unsafe { game_window(map, panel) };
+                let scene = driver.step(&shared, gw.area.filter(|_| gw.foreground || previewing()), unsafe { screen_area() });
+                // Pas de valeur qui bouge chaque seconde dans la ligne d'état :
+                // une ligne de journal par changement réel.
+                let status = status_line(&gw, &scene);
+                if status != last_status && !previewing() {
+                    log(&status);
+                    last_status = status;
+                }
+                scene
             } else {
+                if !last_status.is_empty() {
+                    log("fin de partie");
+                    last_status.clear();
+                }
                 driver.step(&shared, None, unsafe { screen_area() })
             };
             unsafe { apply(map, panel, &scene, shown.as_ref()) };
@@ -410,22 +444,106 @@ mod win {
         Area { x: 0, y: 0, w: GetSystemMetrics(SM_CXSCREEN), h: GetSystemMetrics(SM_CYSCREEN) }
     }
 
-    /// Zone cliente de la fenêtre du jeu, et si elle est au premier plan.
-    unsafe fn game_area(map: HWND, panel: HWND) -> (Option<Area>, bool) {
-        let class = wide("RiotWindowClass");
-        let h = FindWindowW(class.as_ptr(), std::ptr::null());
-        if h.is_null() || IsIconic(h) != 0 {
-            return (None, false);
+    /// Recherche de la plus grande fenêtre visible d'un processus.
+    struct Search {
+        pid: u32,
+        best: HWND,
+        area: i64,
+    }
+
+    unsafe extern "system" fn enum_cb(h: HWND, lp: LPARAM) -> i32 {
+        let s = &mut *(lp as *mut Search);
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(h, &mut pid);
+        if pid == s.pid && IsWindowVisible(h) != 0 {
+            let mut r: RECT = std::mem::zeroed();
+            if GetClientRect(h, &mut r) != 0 {
+                let a = (r.right - r.left) as i64 * (r.bottom - r.top) as i64;
+                if a > s.area {
+                    s.area = a;
+                    s.best = h;
+                }
+            }
+        }
+        1
+    }
+
+    /// Ce que l'overlay sait de la fenêtre du jeu (aussi écrit dans le journal).
+    #[derive(Clone, PartialEq, Debug)]
+    pub struct GameWindow {
+        pub pid: Option<u32>,
+        pub area: Option<Area>,
+        pub foreground: bool,
+        pub minimized: bool,
+    }
+
+    /// Fenêtre du jeu (processus « League of Legends.exe ») : zone cliente à
+    /// l'écran, et si elle est au premier plan.
+    unsafe fn game_window(map: HWND, panel: HWND) -> GameWindow {
+        let mut gw = GameWindow { pid: None, area: None, foreground: false, minimized: false };
+        let Some(pid) = crate::games::pid_of("league of legends.exe") else { return gw };
+        gw.pid = Some(pid);
+        let mut s = Search { pid, best: std::ptr::null_mut(), area: 0 };
+        EnumWindows(Some(enum_cb), &mut s as *mut Search as LPARAM);
+        let h = s.best;
+        if h.is_null() {
+            return gw;
+        }
+        if IsIconic(h) != 0 {
+            gw.minimized = true;
+            return gw;
         }
         let mut r: RECT = std::mem::zeroed();
-        if GetClientRect(h, &mut r) == 0 {
-            return (None, false);
-        }
+        GetClientRect(h, &mut r);
         let mut pt = POINT { x: 0, y: 0 };
         ClientToScreen(h, &mut pt);
+        gw.area = Some(Area { x: pt.x, y: pt.y, w: r.right - r.left, h: r.bottom - r.top });
         let fg = GetForegroundWindow();
-        let foreground = fg == h || fg == map || fg == panel;
-        (Some(Area { x: pt.x, y: pt.y, w: r.right - r.left, h: r.bottom - r.top }), foreground)
+        let mut fg_pid = 0u32;
+        GetWindowThreadProcessId(fg, &mut fg_pid);
+        gw.foreground = fg_pid == pid || fg == map || fg == panel;
+        gw
+    }
+
+    /// Journal de diagnostic (`overlay.log`, à côté du journal de capture) :
+    /// une ligne à chaque changement d'état, pas à chaque image.
+    fn log(line: &str) {
+        use std::io::Write;
+        let path = crate::paths::get().capture_log.with_file_name("overlay.log");
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
+            let _ = std::fs::remove_file(&path);
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = writeln!(f, "{} {line}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+        }
+    }
+
+    fn status_line(gw: &GameWindow, scene: &Option<Scene>) -> String {
+        let snap = crate::lol::live();
+        let api = match &snap {
+            Some(s) => format!(
+                "API ok, équipe {:?}, {} joueurs, {} ennemis dont {} avec Flash, {} événements d'objectif",
+                s.my_team,
+                s.players.len(),
+                s.enemies().count(),
+                s.enemies().filter(|p| p.has_flash).count(),
+                s.events.len()
+            ),
+            None => "API muette".into(),
+        };
+        let shown = match scene {
+            Some(sc) => format!(
+                "affiché : minimap {} (timers {}), panneau {} lignes",
+                sc.minimap.is_some(),
+                sc.minimap.as_ref().map_or(0, |m| m.labels.len()),
+                sc.panel.as_ref().map_or(0, |p| p.2.len())
+            ),
+            None => "rien d'affiché".into(),
+        };
+        format!(
+            "jeu pid {:?}, fenêtre {:?}, premier plan {}, réduite {} | {api} | {shown}",
+            gw.pid, gw.area, gw.foreground, gw.minimized
+        )
     }
 
     unsafe fn apply(map: HWND, panel: HWND, scene: &Option<Scene>, shown: Option<&Scene>) {
@@ -580,7 +698,8 @@ mod win {
             let l = &l[..l.len() - 1];
             let sz = text_size(dc, l);
             let ty = top + (ROW_H - 2 - sz.cy) / 2;
-            text(dc, 10, ty, l, rgb(235, 235, 240));
+            let main_col = if r.key.is_empty() { rgb(150, 150, 160) } else { rgb(235, 235, 240) };
+            text(dc, 10, ty, l, main_col);
             let rt = wide(&r.right);
             let rt = &rt[..rt.len() - 1];
             let rs = text_size(dc, rt);
@@ -623,9 +742,22 @@ mod tests {
     fn rows_are_enemies_with_flash_in_role_order() {
         let rows = flash_rows(&snap(), &HashMap::new(), 600.0);
         let keys: Vec<_> = rows.iter().map(|r| r.key.as_str()).collect();
-        assert_eq!(keys, ["Garen", "Jinx"]);
-        assert_eq!(rows[0].left, "TOP Garen ·B");
-        assert!(!rows[0].down);
+        assert_eq!(keys, ["", "Garen", "Jinx"]); // titre d'abord
+        assert_eq!(rows[1].left, "TOP Garen ·B");
+        assert!(!rows[1].down);
+    }
+
+    #[test]
+    fn panel_shows_even_without_enemies() {
+        let mut s = snap();
+        s.players.retain(|p| p.team == "ORDER");
+        let rows = flash_rows(&s, &HashMap::new(), 600.0);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|r| r.key.is_empty()));
+        // Un clic sur le titre ne fait rien.
+        let mut flashes = HashMap::new();
+        handle_click(&s, &rows, &mut flashes, 0, false);
+        assert!(flashes.is_empty());
     }
 
     #[test]
@@ -633,12 +765,25 @@ mod tests {
         let s = snap();
         let mut flashes = HashMap::new();
         let rows = flash_rows(&s, &flashes, s.now());
-        handle_click(&s, &rows, &mut flashes, 1, false);
+        handle_click(&s, &rows, &mut flashes, 2, false);
         let back = flashes["Jinx"].back_at.unwrap();
         assert!((back - (s.now() + 300.0)).abs() < 1.0);
         let rows = flash_rows(&s, &flashes, s.now());
-        assert!(rows[1].down);
-        handle_click(&s, &rows, &mut flashes, 1, false);
+        assert!(rows[2].down);
+        handle_click(&s, &rows, &mut flashes, 2, false);
+        assert!(flashes["Jinx"].back_at.is_none());
+    }
+
+    #[test]
+    fn returned_flash_is_announced_once() {
+        let s = snap();
+        let mut flashes = HashMap::new();
+        let rows = flash_rows(&s, &flashes, s.now());
+        handle_click(&s, &rows, &mut flashes, 2, false);
+        let back = flashes["Jinx"].back_at.unwrap();
+        assert!(take_returned(&mut flashes, back - 1.0).is_empty());
+        assert_eq!(take_returned(&mut flashes, back + 0.1), ["Jinx"]);
+        assert!(take_returned(&mut flashes, back + 1.0).is_empty());
         assert!(flashes["Jinx"].back_at.is_none());
     }
 
@@ -647,9 +792,9 @@ mod tests {
         let s = snap();
         let mut flashes = HashMap::new();
         let rows = flash_rows(&s, &flashes, s.now());
-        handle_click(&s, &rows, &mut flashes, 0, false); // Garen, bottes ioniennes
+        handle_click(&s, &rows, &mut flashes, 1, false); // Garen, bottes ioniennes
         let before = flashes["Garen"].back_at.unwrap();
-        handle_click(&s, &rows, &mut flashes, 0, true);
+        handle_click(&s, &rows, &mut flashes, 1, true);
         let after = flashes["Garen"].back_at.unwrap();
         let expected = timers::flash_cooldown(true, false) - timers::flash_cooldown(true, true);
         assert!(((before - after) - expected).abs() < 0.01);

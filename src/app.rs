@@ -1932,7 +1932,7 @@ impl App {
                 theme::group(
                     ui,
                     "Assistant LoL",
-                    Some("L'overlay ne s'affiche qu'avec le jeu en mode « fenêtré sans bordure ». Clic sur un ennemi : son Flash est noté et « mid flash 19:32 » est copié, à coller dans le chat avec Ctrl+V. Clic droit : Perspicacité cosmique."),
+                    Some("L'overlay ne s'affiche qu'avec le jeu en mode « fenêtré sans bordure ». Clic sur un ennemi quand il utilise Flash : le délai est calculé (bottes ioniennes comprises) et une voix t'annonce son retour. Re-clic : annuler. Clic droit : Perspicacité cosmique."),
                     width,
                     |g| {
                         g.row("Bip minimap", Some("Rappel régulier de regarder la carte"), |ui| {
@@ -1958,6 +1958,12 @@ impl App {
                             });
                             g.row("Panneau des Flash ennemis", None, |ui| {
                                 theme::toggle(ui, &mut d.overlay_flash);
+                            });
+                            g.row("Annoncer le retour des Flash", Some("Voix de Windows : « Ahri, Flash disponible »"), |ui| {
+                                if theme::button(ui, Kind::Secondary, None, "Tester").clicked() {
+                                    crate::speech::say(crate::overlay::timers::flash_back_message("Ahri"));
+                                }
+                                theme::toggle(ui, &mut d.overlay_voice);
                             });
                             g.row("Taille de la minimap", Some("Réglage « Échelle de la minimap » du jeu"), |ui| {
                                 ui.add(egui::Slider::new(&mut d.overlay_minimap_pct, 10.0..=45.0).suffix(" %").fixed_decimals(1));
