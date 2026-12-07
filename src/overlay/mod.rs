@@ -363,7 +363,7 @@ mod win {
 
     unsafe fn create_windows() -> (HWND, HWND) {
         let hinst = GetModuleHandleW(std::ptr::null());
-        let class = wide("CaptureLiteOverlay");
+        let class = wide(&format!("{}Overlay", crate::util::APP_ID));
         let wc = WNDCLASSW {
             style: 0,
             lpfnWndProc: Some(wndproc),
