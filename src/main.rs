@@ -10,6 +10,7 @@ mod hotkeys;
 mod icon_px;
 mod lol;
 mod notes;
+mod overlay;
 mod paths;
 mod player;
 mod recorder;
@@ -70,6 +71,7 @@ fn main() -> eframe::Result<()> {
         });
     }
     lol::spawn();
+    overlay::spawn(shared.clone());
     // Détection des encodeurs en tâche de fond pour que le démarrage soit instantané.
     if let Some(ff) = shared.lock().unwrap().ffmpeg.clone() {
         std::thread::spawn(move || {

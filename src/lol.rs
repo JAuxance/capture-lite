@@ -6,8 +6,8 @@
 use crate::db::{Db, GameEvent};
 use crate::{paths, titles};
 use serde_json::Value;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const URL: &str = "https://127.0.0.1:2999/liveclientdata/allgamedata";
 
@@ -73,9 +73,161 @@ fn pretty_champion(id: &str) -> String {
     out
 }
 
+/// Un joueur de la partie, tel que l'overlay en a besoin.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LivePlayer {
+    pub champion: String,
+    /// « ORDER » (bleu) ou « CHAOS » (rouge).
+    pub team: String,
+    /// « TOP », « JUNGLE », « MIDDLE », « BOTTOM », « UTILITY », ou vide (partie sans rôles).
+    pub position: String,
+    pub has_flash: bool,
+    /// Bottes ioniennes de lucidité : réduisent le délai des sorts d'invocateur.
+    pub ionian: bool,
+}
+
+/// Événement d'objectif (dragon, Baron, inhibiteur) en temps de partie.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveEvent {
+    pub name: String,
+    pub time: f64,
+    /// Équipe du tueur, vide si inconnue (sbire, monstre…).
+    pub team: String,
+    /// « DragonType » ou « InhibKilled » selon l'événement.
+    pub detail: String,
+}
+
+/// Dernier état connu de la partie en cours.
+#[derive(Clone, Debug)]
+pub struct LiveSnapshot {
+    pub game_time: f64,
+    pub at: Instant,
+    pub my_team: String,
+    pub players: Vec<LivePlayer>,
+    pub events: Vec<LiveEvent>,
+}
+
+impl LiveSnapshot {
+    /// Temps de partie extrapolé depuis la dernière lecture de l'API.
+    pub fn now(&self) -> f64 {
+        self.game_time + self.at.elapsed().as_secs_f64()
+    }
+
+    pub fn enemies(&self) -> impl Iterator<Item = &LivePlayer> {
+        let mine = self.my_team.clone();
+        self.players.iter().filter(move |p| !mine.is_empty() && p.team != mine)
+    }
+}
+
+static LIVE: Mutex<Option<LiveSnapshot>> = Mutex::new(None);
+
+/// État de la partie en cours, `None` hors partie ou si l'API ne répond plus.
+pub fn live() -> Option<LiveSnapshot> {
+    LIVE.lock().ok()?.clone().filter(|s| s.at.elapsed() < Duration::from_secs(5))
+}
+
+fn set_live(s: Option<LiveSnapshot>) {
+    if let Ok(mut g) = LIVE.lock() {
+        *g = s;
+    }
+}
+
+const IONIAN_BOOTS: i64 = 3158;
+
+fn names_of(p: &Value) -> Vec<String> {
+    ["riotIdGameName", "summonerName", "riotId"].iter().map(|k| base_name(str_of(p, k))).filter(|s| !s.is_empty()).collect()
+}
+
+/// Extrait de `allgamedata` ce dont l'overlay a besoin.
+pub fn parse_snapshot(data: &Value) -> Option<LiveSnapshot> {
+    let game_time = data.pointer("/gameData/gameTime").and_then(Value::as_f64)?;
+    let me = data.get("activePlayer").map(names_of).unwrap_or_default();
+    let mut my_team = String::new();
+    let mut names: Vec<(Vec<String>, String)> = Vec::new();
+    let mut players = Vec::new();
+    for p in data.get("allPlayers").and_then(Value::as_array).into_iter().flatten() {
+        let team = str_of(p, "team").to_string();
+        let n = names_of(p);
+        if my_team.is_empty() && n.iter().any(|x| me.contains(x)) {
+            my_team = team.clone();
+        }
+        let spell = |k: &str| p.pointer(&format!("/summonerSpells/{k}/rawDisplayName")).and_then(Value::as_str).unwrap_or("").to_string();
+        let has_flash = [spell("summonerSpellOne"), spell("summonerSpellTwo")].iter().any(|s| s.contains("SummonerFlash"));
+        let ionian = p
+            .get("items")
+            .and_then(Value::as_array)
+            .is_some_and(|a| a.iter().any(|i| i.get("itemID").and_then(Value::as_i64) == Some(IONIAN_BOOTS)));
+        let position = match str_of(p, "position") {
+            "NONE" => "",
+            x => x,
+        }
+        .to_string();
+        players.push(LivePlayer { champion: champion_name(p), team: team.clone(), position, has_flash, ionian });
+        names.push((n, team));
+    }
+    let team_of = |n: &str| {
+        let b = base_name(n);
+        names.iter().find(|(ns, _)| ns.contains(&b)).map(|(_, t)| t.clone()).unwrap_or_default()
+    };
+    let mut events = Vec::new();
+    for e in data.pointer("/events/Events").and_then(Value::as_array).into_iter().flatten() {
+        let name = str_of(e, "EventName");
+        let detail = match name {
+            "DragonKill" => str_of(e, "DragonType"),
+            "InhibKilled" => str_of(e, "InhibKilled"),
+            "BaronKill" => "",
+            _ => continue,
+        };
+        events.push(LiveEvent {
+            name: name.to_string(),
+            time: e.get("EventTime").and_then(Value::as_f64).unwrap_or(0.0),
+            team: team_of(str_of(e, "KillerName")),
+            detail: detail.to_string(),
+        });
+    }
+    Some(LiveSnapshot { game_time, at: Instant::now(), my_team, players, events })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_reads_players_and_objectives() {
+        let data = serde_json::json!({
+            "gameData": { "gameTime": 812.5 },
+            "activePlayer": { "riotIdGameName": "Moi" },
+            "allPlayers": [
+                { "riotIdGameName": "Moi", "team": "ORDER", "position": "MIDDLE",
+                  "rawChampionName": "game_character_displayname_Ahri",
+                  "summonerSpells": { "summonerSpellOne": { "rawDisplayName": "GeneratedTip_SummonerSpell_SummonerFlash_DisplayName" },
+                                      "summonerSpellTwo": { "rawDisplayName": "GeneratedTip_SummonerSpell_SummonerDot_DisplayName" } },
+                  "items": [] },
+                { "riotIdGameName": "Eux", "team": "CHAOS", "position": "NONE",
+                  "rawChampionName": "game_character_displayname_KogMaw",
+                  "summonerSpells": { "summonerSpellOne": { "rawDisplayName": "GeneratedTip_SummonerSpell_SummonerHeal_DisplayName" },
+                                      "summonerSpellTwo": { "rawDisplayName": "GeneratedTip_SummonerSpell_SummonerFlash_DisplayName" } },
+                  "items": [ { "itemID": 3158 } ] }
+            ],
+            "events": { "Events": [
+                { "EventID": 0, "EventName": "GameStart", "EventTime": 0.0 },
+                { "EventID": 1, "EventName": "DragonKill", "EventTime": 400.0, "DragonType": "Fire", "KillerName": "Eux" },
+                { "EventID": 2, "EventName": "InhibKilled", "EventTime": 800.0, "InhibKilled": "Barracks_T2_C1", "KillerName": "Moi" }
+            ] }
+        });
+        let s = parse_snapshot(&data).unwrap();
+        assert_eq!(s.game_time, 812.5);
+        assert_eq!(s.my_team, "ORDER");
+        let e: Vec<_> = s.enemies().collect();
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].champion, "Kog'Maw");
+        assert!(e[0].has_flash && e[0].ionian);
+        assert_eq!(e[0].position, "");
+        assert_eq!(s.events.len(), 2);
+        assert_eq!(s.events[0].team, "CHAOS");
+        assert_eq!(s.events[0].detail, "Fire");
+        assert_eq!(s.events[1].detail, "Barracks_T2_C1");
+    }
 
     #[test]
     fn champion_names_are_readable() {
@@ -98,6 +250,7 @@ struct Poller {
 impl Poller {
     fn tick(&mut self) -> Option<Vec<GameEvent>> {
         let data: Value = self.agent.get(URL).call().ok()?.into_json().ok()?;
+        set_live(parse_snapshot(&data));
         let game_time = data.pointer("/gameData/gameTime").and_then(Value::as_f64)?;
         if game_time + 5.0 < self.last_game_time {
             self.last_id = -1; // nouvelle partie
@@ -222,6 +375,7 @@ pub fn spawn() {
                 poller.last_id = -1;
                 poller.last_game_time = 0.0;
                 poller.champion_saved = false;
+                set_live(None);
                 std::thread::sleep(Duration::from_secs(3));
                 continue;
             }
