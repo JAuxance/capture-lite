@@ -27,7 +27,7 @@ Enregistrement automatique des parties, capture 100 % GPU, bibliothèque de vid�
 | **Clip instantané** | **F8** pendant un enregistrement : les 30 dernières secondes partent en Replay, l'enregistrement continue. |
 | **Capture 100 % GPU** | Avec une carte NVIDIA, les images de l'écran vont directement de la Desktop Duplication à NVENC, sans passer par le processeur. |
 | **Résistant à l'alt-tab** | Quand Windows retire l'accès à l'écran (jeu en plein écran exclusif, écran de chargement, UAC), la capture repart en une seconde dans la même vidéo. |
-| **Son** | Son du système (loopback WASAPI) et micro, avec choix des périphériques, volumes et réduction de bruit, mixés dans la vidéo. Le son de certaines applis (Spotify, Discord…) peut être exclu de l'enregistrement, sans les couper chez toi (Windows 10 2004+). |
+| **Son** | Son du système (loopback WASAPI) et micro, avec choix des périphériques, volumes et réduction de bruit par IA intégrée (enlève aussi les clics du clavier), mixés dans la vidéo. Le son de certaines applis (Spotify, Discord…) peut être exclu de l'enregistrement, sans les couper chez toi (Windows 10 2004+). |
 | **Moments forts LoL** | Kills, morts, assists, multikills, dragons, barons… lus en direct via l'API locale du jeu, affichés sur la timeline et en K/D/A sur les miniatures. |
 | **Assistant LoL** (désactivé par défaut) | Bip de rappel de la minimap, timers des inhibiteurs et tourelles du Nexus sur la minimap, panneau des sorts d'invocateur ennemis (clic, ou lecture des signalements dans le chat par l'OCR de Windows). Rien n'est lu dans la mémoire du jeu ni tapé à sa place. Si LoL n'est pas en fenêtré sans bordure, les réglages le signalent ; Lookout ne change la config du jeu (ou n'installe un pack de langue Windows) que sur un clic. |
 | **Titres automatiques** | Champion, K/D/A, meilleur multikill et résultat de la partie. |
@@ -257,6 +257,6 @@ Lookout ne collecte rien. Les seules connexions réseau sont :
 
 Code source sous licence [MIT](LICENSE).
 
-L'installeur distribue [FFmpeg](https://ffmpeg.org) (build essentials de gyan.dev) sous licence GNU GPL v3, comme programme séparé et non modifié. Voir [`installer/payload/LICENCES.txt`](installer/payload/LICENCES.txt).
+L'installeur distribue [FFmpeg](https://ffmpeg.org) (build essentials de gyan.dev) sous licence GNU GPL v3, comme programme séparé et non modifié. Voir [`installer/payload/LICENCES.txt`](installer/payload/LICENCES.txt). Le modèle de réduction de bruit RNNoise intégré (`sh.rnnn`, [rnnoise-models](https://github.com/GregorR/rnnoise-models)) n'est pas soumis au droit d'auteur (domaine public).
 
 League of Legends est une marque de Riot Games, Inc. Ce projet n'est affilié ni à Riot Games ni aux éditeurs des autres jeux cités.

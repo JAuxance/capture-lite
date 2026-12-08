@@ -496,7 +496,7 @@ fn start_capture(sh: &Shared, resume: bool) -> Result<(), String> {
     if settings.mic {
         match AudioSource::start(false, &settings.mic_device, settings.mic_volume) {
             Ok(mut s) => {
-                s.filter = audio::denoise_filter(settings.mic_denoise);
+                s.filter = audio::denoise_filter(settings.mic_denoise, (settings.mic_denoise > 0).then(audio::rnnoise_model).flatten().as_deref());
                 sources.push(s);
                 labels.push("Micro");
             }

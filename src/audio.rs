@@ -8,6 +8,7 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
 use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
@@ -380,12 +381,43 @@ fn create_pipe(_: &str) -> Result<PipeHandle, String> {
 #[cfg(not(windows))]
 fn writer_loop(_: PipeHandle, _: &Rings, _: u32, _: usize, _: &AtomicBool) {}
 
+/// Modèle RNNoise embarqué (« somnolent-hogwash », domaine public, rnnoise-models).
+const RNNOISE_MODEL: &[u8] = include_bytes!("../assets/rnnoise/sh.rnnn");
+
+/// Extrait `models/sh.rnnn` s'il manque ou si sa taille diffère, et renvoie son chemin.
+/// En cas d'erreur disque, renvoie `None` pour retomber sur l'ancien filtre sans bloquer la capture.
+pub fn rnnoise_model() -> Option<PathBuf> {
+    let dir = &crate::paths::get().models;
+    std::fs::create_dir_all(dir).ok()?;
+    let path = dir.join("sh.rnnn");
+    let ok = std::fs::metadata(&path).map(|m| m.len() == RNNOISE_MODEL.len() as u64).unwrap_or(false);
+    if !ok {
+        std::fs::write(&path, RNNOISE_MODEL).ok()?;
+    }
+    Some(path)
+}
+
+/// Échappe un chemin de fichier pour une option de filtre FFmpeg (`arnndn=m=...`).
+/// FFmpeg analyse la chaîne en deux passes (graphe de filtres puis options du filtre) :
+/// `'...'` protège les espaces, `\:` protège le `:` du lecteur Windows à la 2e passe, et
+/// `'\\\''` ferme la citation, échappe l'apostrophe pour les deux passes, puis rouvre la citation.
+pub fn filter_path(p: &Path) -> String {
+    let s = p
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace('\'', r"'\\\''")
+        .replace(':', r"\:");
+    format!("'{s}'")
+}
+
 /// Filtre FFmpeg qui mixe les sources audio (entrées 1..=n) en une piste stéréo 48 kHz.
+/// Le filtre propre à une source (débruitage du micro) passe avant la conversion stéréo
+/// pour travailler en mono à 48 kHz (moitié moins de calcul pour RNNoise).
 pub fn mix_filter(sources: &[AudioSource]) -> String {
     let mut f = String::new();
     for (i, s) in sources.iter().enumerate() {
         f.push_str(&format!(
-            "[{}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,{}volume={:.2}[a{}];",
+            "[{}:a]aresample=48000,{}aformat=sample_fmts=fltp:channel_layouts=stereo,volume={:.2}[a{}];",
             i + 1,
             if s.filter.is_empty() { String::new() } else { format!("{},", s.filter) },
             s.volume,
@@ -403,12 +435,22 @@ pub fn mix_filter(sources: &[AudioSource]) -> String {
     f
 }
 
-/// Réduction de bruit du micro (0 = désactivée, 1 = légère, 2 = moyenne, 3 = forte) :
-/// passe-haut (souffle, vibrations), débruitage FFT adaptatif, puis noise gate
-/// qui coupe le fond (clavier, ventilo) quand tu ne parles pas.
-pub fn denoise_filter(level: u8) -> String {
+/// Réduction de bruit du micro (0 = désactivée, 1 = légère, 2 = moyenne, 3 = forte).
+/// Avec le modèle RNNoise (`arnndn`), les bruits non vocaux (clavier, clics, souffle) sont
+/// retirés ; sans modèle disponible (`None`), repli sur le débruitage FFT + noise gate.
+pub fn denoise_filter(level: u8, model: Option<&Path>) -> String {
+    if level == 0 {
+        return String::new();
+    }
+    if let Some(p) = model {
+        let m = filter_path(p);
+        return match level {
+            1 => format!("highpass=f=80,arnndn=m={m}:mix=0.7"),
+            2 => format!("highpass=f=90,arnndn=m={m}"),
+            _ => format!("highpass=f=100,arnndn=m={m},agate=threshold=0.01:ratio=4:attack=3:release=200"),
+        };
+    }
     match level {
-        0 => String::new(),
         1 => "highpass=f=80,afftdn=nr=8:nf=-45:tn=1".into(),
         2 => "highpass=f=90,afftdn=nr=14:nf=-40:tn=1,agate=threshold=0.008:ratio=3:attack=5:release=250".into(),
         _ => "highpass=f=100,afftdn=nr=24:nf=-35:tn=1,agate=threshold=0.015:ratio=6:attack=3:release=200".into(),
@@ -492,5 +534,123 @@ mod tests {
         println!("puissance 440 Hz : enregistré {p_with:.2e}, coupé {p_without:.2e}");
         assert!(p_with > 1e-4, "le son de l'appli n'est pas capturé");
         assert!(p_without < p_with / 100.0, "le son de l'appli coupée est encore là");
+    }
+
+    #[test]
+    fn filter_path_escapes_drive_spaces_and_apostrophes() {
+        assert_eq!(filter_path(Path::new(r"C:\Lookout\models\sh.rnnn")), r"'C\:/Lookout/models/sh.rnnn'");
+        assert_eq!(
+            filter_path(Path::new(r"C:\Users\Jean Dupont\AppData\Local\Lookout\models\sh.rnnn")),
+            r"'C\:/Users/Jean Dupont/AppData/Local/Lookout/models/sh.rnnn'"
+        );
+        assert_eq!(
+            filter_path(Path::new(r"C:\Users\O'Neil Test\Lookout\models\sh.rnnn")),
+            r"'C\:/Users/O'\\\''Neil Test/Lookout/models/sh.rnnn'"
+        );
+    }
+
+    #[test]
+    fn denoise_filter_levels_and_fallback() {
+        let model = Path::new(r"C:\Users\O'Neil Test\sh.rnnn");
+        let escaped = filter_path(model);
+        assert_eq!(denoise_filter(0, Some(model)), "");
+        assert_eq!(denoise_filter(0, None), "");
+        assert_eq!(denoise_filter(1, Some(model)), format!("highpass=f=80,arnndn=m={escaped}:mix=0.7"));
+        assert_eq!(denoise_filter(2, Some(model)), format!("highpass=f=90,arnndn=m={escaped}"));
+        assert_eq!(
+            denoise_filter(3, Some(model)),
+            format!("highpass=f=100,arnndn=m={escaped},agate=threshold=0.01:ratio=4:attack=3:release=200")
+        );
+        // Repli sans modèle : identique à l'ancien filtre.
+        assert_eq!(denoise_filter(1, None), "highpass=f=80,afftdn=nr=8:nf=-45:tn=1");
+        assert_eq!(
+            denoise_filter(2, None),
+            "highpass=f=90,afftdn=nr=14:nf=-40:tn=1,agate=threshold=0.008:ratio=3:attack=5:release=250"
+        );
+        assert_eq!(
+            denoise_filter(3, None),
+            "highpass=f=100,afftdn=nr=24:nf=-35:tn=1,agate=threshold=0.015:ratio=6:attack=3:release=200"
+        );
+    }
+
+    #[test]
+    fn mix_filter_places_denoise_before_stereo() {
+        let dummy = |filter: &str| AudioSource {
+            pipe: String::new(),
+            rate: 48_000,
+            channels: 1,
+            volume: 1.0,
+            filter: filter.into(),
+            stop: Arc::new(AtomicBool::new(true)),
+        };
+        let sys = dummy("");
+        let mic = dummy(&denoise_filter(2, Some(Path::new(r"C:\models\sh.rnnn"))));
+        let fg = mix_filter(&[sys, mic]);
+        assert!(
+            fg.contains("[1:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.00[a0];"),
+            "source sans filtre invalide : {fg}"
+        );
+        assert!(
+            fg.contains(r"[2:a]aresample=48000,highpass=f=90,arnndn=m='C\:/models/sh.rnnn',aformat=sample_fmts=fltp:channel_layouts=stereo,volume=1.00[a1];"),
+            "le filtre micro doit précéder la conversion stéréo : {fg}"
+        );
+        assert!(fg.ends_with("[a0][a1]amix=inputs=2:duration=longest:normalize=0[aout]"));
+    }
+
+    fn parse_mean_volume(stderr: &str) -> Option<f32> {
+        for line in stderr.lines() {
+            if let Some(rest) = line.split("mean_volume:").nth(1) {
+                let num = rest.trim().strip_suffix("dB")?.trim();
+                return num.parse::<f32>().ok();
+            }
+        }
+        None
+    }
+
+    /// Vérifie que `arnndn` fonctionne avec le FFmpeg livré (chemin avec espace et apostrophe)
+    /// et abaisse un bruit blanc d'au moins 10 dB.
+    /// `cargo test --release arnndn_reduces_noise -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn arnndn_reduces_noise() {
+        let ff = [
+            Some(PathBuf::from("installer/payload/ffmpeg.exe")),
+            std::env::var_os("LOOKOUT_TEST_FFMPEG").map(PathBuf::from),
+            crate::ffmpeg::find_ffmpeg(""),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|p| p.exists());
+        let Some(ff) = ff else {
+            println!("ffmpeg.exe introuvable, test ignoré");
+            return;
+        };
+
+        let tmp = std::env::temp_dir().join(format!("lookout O'Neil Test {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let model_path = tmp.join("sh.rnnn");
+        std::fs::write(&model_path, RNNOISE_MODEL).unwrap();
+
+        let run_ff = |af: &str| -> (bool, String) {
+            let out = crate::ffmpeg::command(&ff)
+                .args(["-hide_banner", "-f", "lavfi", "-i", "anoisesrc=d=2:a=0.3:r=48000:seed=1", "-af", af, "-f", "null", "-"])
+                .output()
+                .expect("lancement de ffmpeg");
+            (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+        };
+
+        let (ok_raw, err_raw) = run_ff("volumedetect");
+        let af_filtered = format!("{},volumedetect", denoise_filter(2, Some(&model_path)));
+        let (ok_den, err_den) = run_ff(&af_filtered);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        assert!(ok_raw, "ffmpeg sans filtre a échoué : {err_raw}");
+        assert!(ok_den, "ffmpeg avec arnndn a échoué : {err_den}");
+        let raw_db = parse_mean_volume(&err_raw).expect("mean_volume brut introuvable");
+        let den_db = parse_mean_volume(&err_den).expect("mean_volume filtré introuvable");
+        let drop_db = raw_db - den_db;
+        println!("arnndn : brut {raw_db:.1} dB -> filtré {den_db:.1} dB (baisse de {drop_db:.1} dB)");
+        assert!(drop_db >= 10.0, "baisse insuffisante : {drop_db:.1} dB (attendu >= 10 dB)");
     }
 }

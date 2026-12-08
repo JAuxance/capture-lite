@@ -1830,7 +1830,7 @@ impl App {
                                 ui.label(theme::secondary(format!("{:.0} %", d.mic_volume * 100.0), 12.0));
                                 ui.add(egui::Slider::new(&mut d.mic_volume, 0.0..=2.0).show_value(false));
                             });
-                            g.row("Réduction de bruit", None, |ui| {
+                            g.row("Réduction de bruit", Some("Moyenne et Forte enlèvent aussi les clics du clavier (IA intégrée, rien n'est envoyé en ligne)"), |ui| {
                                 theme::segmented(ui, &mut d.mic_denoise, &[(0, "Non"), (1, "Légère"), (2, "Moyenne"), (3, "Forte")]);
                             });
                         }

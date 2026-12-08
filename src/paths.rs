@@ -26,6 +26,8 @@ pub struct Paths {
     pub identity: PathBuf,
     /// Miniatures des joueurs suivis en tant que coach (cache, vidé à la déconnexion).
     pub remote_cache: PathBuf,
+    /// Modèles audio locaux extraits à la demande (RNNoise).
+    pub models: PathBuf,
 }
 
 static PATHS: OnceLock<Paths> = OnceLock::new();
@@ -48,6 +50,7 @@ pub fn get() -> &'static Paths {
             capture_log: local.join("capture.log"),
             identity: data.join("identity.key"),
             remote_cache: local.join("remote"),
+            models: local.join("models"),
         };
         for d in [&data, &p.thumbs, &p.segments, &p.jobs] {
             let _ = std::fs::create_dir_all(d);
