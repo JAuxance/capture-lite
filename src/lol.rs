@@ -81,13 +81,27 @@ pub struct LivePlayer {
     pub team: String,
     /// « TOP », « JUNGLE », « MIDDLE », « BOTTOM », « UTILITY », ou vide (partie sans rôles).
     pub position: String,
-    pub has_flash: bool,
+    /// Sorts d'invocateur, dans l'ordre du jeu (D puis F).
+    pub spells: Vec<LiveSpell>,
     /// Bottes ioniennes de lucidité : réduisent le délai des sorts d'invocateur.
     pub ionian: bool,
+    /// Arbre de runes Inspiration (primaire ou secondaire) : la Perspicacité
+    /// cosmique est probable (la rune elle-même n'est pas dans l'API).
+    pub inspiration: bool,
+    pub level: u32,
     /// Identifiant interne (« MonkeyKing ») : nom des images Data Dragon.
     pub champ_id: String,
     /// Nom dans la langue du jeu (« 飞斯 ») : celui des messages du chat.
     pub local_name: String,
+}
+
+/// Sort d'invocateur d'un joueur.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LiveSpell {
+    /// Clé du jeu : « SummonerFlash », « SummonerDot »…
+    pub key: String,
+    /// Nom dans la langue du jeu (« 闪现 ») : celui des messages du chat.
+    pub name: String,
 }
 
 /// Événement d'objectif (dragon, Baron, inhibiteur) en temps de partie.
@@ -109,8 +123,6 @@ pub struct LiveSnapshot {
     pub my_team: String,
     pub players: Vec<LivePlayer>,
     pub events: Vec<LiveEvent>,
-    /// « Flash » dans la langue du jeu (« 闪现 »), vide si inconnu.
-    pub flash_word: String,
 }
 
 impl LiveSnapshot {
@@ -139,6 +151,8 @@ fn set_live(s: Option<LiveSnapshot>) {
 }
 
 const IONIAN_BOOTS: i64 = 3158;
+/// Arbre de runes Inspiration (Perspicacité cosmique).
+const INSPIRATION: i64 = 8300;
 
 fn names_of(p: &Value) -> Vec<String> {
     ["riotIdGameName", "summonerName", "riotId"].iter().map(|k| base_name(str_of(p, k))).filter(|s| !s.is_empty()).collect()
@@ -151,23 +165,24 @@ pub fn parse_snapshot(data: &Value) -> Option<LiveSnapshot> {
     let mut my_team = String::new();
     let mut names: Vec<(Vec<String>, String)> = Vec::new();
     let mut players = Vec::new();
-    let mut flash_word = String::new();
     for p in data.get("allPlayers").and_then(Value::as_array).into_iter().flatten() {
         let team = str_of(p, "team").to_string();
         let n = names_of(p);
         if my_team.is_empty() && n.iter().any(|x| me.contains(x)) {
             my_team = team.clone();
         }
-        let mut has_flash = false;
-        for k in ["summonerSpellOne", "summonerSpellTwo"] {
-            let s = p.pointer(&format!("/summonerSpells/{k}")).unwrap_or(&Value::Null);
-            if str_of(s, "rawDisplayName").contains("SummonerFlash") {
-                has_flash = true;
-                if flash_word.is_empty() {
-                    flash_word = str_of(s, "displayName").to_string();
-                }
-            }
-        }
+        let spells = ["summonerSpellOne", "summonerSpellTwo"]
+            .iter()
+            .filter_map(|k| {
+                let s = p.pointer(&format!("/summonerSpells/{k}"))?;
+                let key = spell_key(str_of(s, "rawDisplayName"))?;
+                Some(LiveSpell { key, name: str_of(s, "displayName").to_string() })
+            })
+            .collect();
+        let inspiration = ["primaryRuneTree", "secondaryRuneTree"]
+            .iter()
+            .any(|t| p.pointer(&format!("/runes/{t}/id")).and_then(Value::as_i64) == Some(INSPIRATION));
+        let level = p.get("level").and_then(Value::as_u64).unwrap_or(1) as u32;
         let ionian = p
             .get("items")
             .and_then(Value::as_array)
@@ -179,7 +194,17 @@ pub fn parse_snapshot(data: &Value) -> Option<LiveSnapshot> {
         .to_string();
         let champ_id = str_of(p, "rawChampionName").strip_prefix("game_character_displayname_").unwrap_or("").to_string();
         let local_name = str_of(p, "championName").to_string();
-        players.push(LivePlayer { champion: champion_name(p), team: team.clone(), position, has_flash, ionian, champ_id, local_name });
+        players.push(LivePlayer {
+            champion: champion_name(p),
+            team: team.clone(),
+            position,
+            spells,
+            ionian,
+            inspiration,
+            level,
+            champ_id,
+            local_name,
+        });
         names.push((n, team));
     }
     let team_of = |n: &str| {
@@ -201,7 +226,14 @@ pub fn parse_snapshot(data: &Value) -> Option<LiveSnapshot> {
             detail: detail.to_string(),
         });
     }
-    Some(LiveSnapshot { game_time, at: Instant::now(), my_team, players, events, flash_word })
+    Some(LiveSnapshot { game_time, at: Instant::now(), my_team, players, events })
+}
+
+/// « GeneratedTip_SummonerSpell_SummonerFlash_DisplayName » → « SummonerFlash ».
+fn spell_key(raw: &str) -> Option<String> {
+    let k = raw.strip_prefix("GeneratedTip_SummonerSpell_")?;
+    let k = k.strip_suffix("_DisplayName").unwrap_or(k);
+    (!k.is_empty()).then(|| k.to_string())
 }
 
 #[cfg(test)]
@@ -223,6 +255,8 @@ mod tests {
                   "rawChampionName": "game_character_displayname_KogMaw", "championName": "大嘴",
                   "summonerSpells": { "summonerSpellOne": { "rawDisplayName": "GeneratedTip_SummonerSpell_SummonerHeal_DisplayName" },
                                       "summonerSpellTwo": { "rawDisplayName": "GeneratedTip_SummonerSpell_SummonerFlash_DisplayName", "displayName": "闪现" } },
+                  "runes": { "keystone": { "id": 8005 }, "primaryRuneTree": { "id": 8000 }, "secondaryRuneTree": { "id": 8300 } },
+                  "level": 7,
                   "items": [ { "itemID": 3158 } ] }
             ],
             "events": { "Events": [
@@ -238,8 +272,14 @@ mod tests {
         assert_eq!(e.len(), 1);
         assert_eq!(e[0].champion, "Kog'Maw");
         assert_eq!((e[0].champ_id.as_str(), e[0].local_name.as_str()), ("KogMaw", "大嘴"));
-        assert_eq!(s.flash_word, "闪现");
-        assert!(e[0].has_flash && e[0].ionian);
+        assert!(e[0].ionian && e[0].inspiration);
+        assert_eq!(e[0].level, 7);
+        let keys: Vec<_> = e[0].spells.iter().map(|s| (s.key.as_str(), s.name.as_str())).collect();
+        assert_eq!(keys, [("SummonerHeal", ""), ("SummonerFlash", "闪现")]);
+        let me = s.players.iter().find(|p| p.team == "ORDER").unwrap();
+        assert!(!me.inspiration && me.level == 1);
+        assert_eq!(spell_key("GeneratedTip_SummonerSpell_S12_SummonerTeleportUpgrade_DisplayName").as_deref(), Some("S12_SummonerTeleportUpgrade"));
+        assert_eq!(spell_key(""), None);
         assert_eq!(e[0].position, "");
         assert_eq!(s.events.len(), 2);
         assert_eq!(s.events[0].team, "CHAOS");

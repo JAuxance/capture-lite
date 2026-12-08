@@ -9,10 +9,86 @@ use crate::lol::LiveEvent;
 pub const INHIB_RESPAWN: f64 = 300.0;
 /// Tourelles du Nexus : réapparition 3 min après destruction (saison 2025).
 pub const NEXUS_TURRET_RESPAWN: f64 = 180.0;
-pub const FLASH_BASE: f64 = 300.0;
-/// Accélération des sorts d'invocateur.
+/// Accélération des sorts d'invocateur (wiki LoL, V14.15+).
 pub const IONIAN_HASTE: f64 = 10.0;
 pub const COSMIC_HASTE: f64 = 18.0;
+/// La Téléportation devient « déchaînée » à 10:00.
+pub const UNLEASHED_TP_AT: f64 = 600.0;
+/// Plus long délai possible : au-delà, un nombre lu n'est pas un délai.
+pub const MAX_COOLDOWN: f64 = 360.0;
+
+/// Sort d'invocateur suivi par l'overlay (Châtiment, Clarté, Marque : non).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Spell {
+    Flash,
+    Ignite,
+    Teleport,
+    Ghost,
+    Heal,
+    Barrier,
+    Exhaust,
+    Cleanse,
+}
+
+impl Spell {
+    /// Clé du jeu (`LiveSpell::key`) → sort suivi.
+    pub fn from_key(key: &str) -> Option<Self> {
+        Some(match key {
+            "SummonerFlash" => Spell::Flash,
+            "SummonerDot" => Spell::Ignite,
+            "SummonerTeleport" | "S12_SummonerTeleportUpgrade" => Spell::Teleport,
+            "SummonerHaste" => Spell::Ghost,
+            "SummonerHeal" => Spell::Heal,
+            "SummonerBarrier" => Spell::Barrier,
+            "SummonerExhaust" => Spell::Exhaust,
+            "SummonerBoost" => Spell::Cleanse,
+            _ => return None,
+        })
+    }
+
+    /// Nom anglais, toujours accepté dans le chat quelle que soit la langue.
+    pub fn english_name(self) -> &'static str {
+        match self {
+            Spell::Flash => "Flash",
+            Spell::Ignite => "Ignite",
+            Spell::Teleport => "Teleport",
+            Spell::Ghost => "Ghost",
+            Spell::Heal => "Heal",
+            Spell::Barrier => "Barrier",
+            Spell::Exhaust => "Exhaust",
+            Spell::Cleanse => "Cleanse",
+        }
+    }
+
+    /// Image Data Dragon (nom de cache de `icons`).
+    pub fn icon(self) -> &'static str {
+        match self {
+            Spell::Flash => "spell-SummonerFlash",
+            Spell::Ignite => "spell-SummonerDot",
+            Spell::Teleport => "spell-SummonerTeleport",
+            Spell::Ghost => "spell-SummonerHaste",
+            Spell::Heal => "spell-SummonerHeal",
+            Spell::Barrier => "spell-SummonerBarrier",
+            Spell::Exhaust => "spell-SummonerExhaust",
+            Spell::Cleanse => "spell-SummonerBoost",
+        }
+    }
+
+    /// Délai de base en secondes (wiki LoL). La Téléportation déchaînée
+    /// (après 10:00) va de 330 s au niveau 1 à 240 s au niveau 18.
+    pub fn base_cooldown(self, game_time: f64, level: u32) -> f64 {
+        match self {
+            Spell::Flash => 300.0,
+            Spell::Ignite | Spell::Barrier => 180.0,
+            Spell::Teleport if game_time >= UNLEASHED_TP_AT => {
+                let l = level.clamp(1, 18) as f64;
+                330.0 - 90.0 * (l - 1.0) / 17.0
+            }
+            Spell::Teleport => 300.0,
+            Spell::Ghost | Spell::Heal | Spell::Exhaust | Spell::Cleanse => 240.0,
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lane {
@@ -133,10 +209,10 @@ pub fn objective_timers(events: &[LiveEvent], now: f64) -> Vec<ObjTimer> {
     out
 }
 
-/// Délai de Flash en secondes selon l'accélération des sorts d'invocateur.
-pub fn flash_cooldown(ionian: bool, cosmic: bool) -> f64 {
+/// Délai réel d'un sort selon l'accélération des sorts d'invocateur.
+pub fn spell_cooldown(base: f64, ionian: bool, cosmic: bool) -> f64 {
     let haste = if ionian { IONIAN_HASTE } else { 0.0 } + if cosmic { COSMIC_HASTE } else { 0.0 };
-    FLASH_BASE * 100.0 / (100.0 + haste)
+    base * 100.0 / (100.0 + haste)
 }
 
 /// Rôle court pour le chat, `None` si la partie n'a pas de rôles.
@@ -157,19 +233,46 @@ pub fn fmt_clock(secs: f64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
+/// Mot « prêt » des messages du jeu (`game_ping_[summoner]_allyready`) dans
+/// toutes les langues du client, déjà normalisé (voir `normalize`).
+const READY_WORDS: &[&str] = &[
+    "ready", "prêt", "pret", "bereit", "listo", "lista", "pronto", "připraveno", "έτοιμος", "kész", "siap", "gotowe",
+    "pregătită", "готово", "готовo", "hazır", "sẵnsàng", "พร้อม", "جاهز", "準備完了", "준비됨", "准备就绪", "準備就緒",
+];
 
+/// Mots qui désignent un ennemi et ses sorts dans le chat.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EnemyWords {
+    /// Nom du champion dans la langue du jeu, et en anglais.
+    pub names: Vec<String>,
+    /// Pour chaque sort suivi : (emplacement 0 ou 1, noms possibles).
+    pub spells: Vec<(usize, Vec<String>)>,
+}
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PingKind {
+    /// « Vi used Flash », « Vi a utilisé Flash », « 蔚使用了闪现 », ou ping
+    /// simple « Vi Flash » : utilisé à l'heure du message.
+    Used,
+    /// « Vi Flash - 298s » : délai restant donné par le jeu.
+    Remaining(f64),
+    /// « vi flash 14:32 » tapé par un joueur : heure de retour.
+    BackAt(f64),
+    /// « Vi Flash - Ready ».
+    Ready,
+}
 
-/// Ping d'un Flash ennemi lu dans le chat.
-#[derive(Clone, Debug, PartialEq)]
-pub struct FlashPing {
-    /// Temps de partie du message (« 03:12 » en début de ligne).
-    pub said_at: f64,
-    /// Indice de l'ennemi dans la liste passée à `parse_flash_ping`.
+/// Message du chat sur un sort ennemi.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpellPing {
+    /// Temps de partie du message (heure du chat), `None` si le chat n'affiche
+    /// pas l'heure.
+    pub said_at: Option<f64>,
+    /// Indice de l'ennemi dans la liste passée à `parse_spell_ping`.
     pub enemy: usize,
-    /// Délai restant écrit dans le message (« 298秒 »), sinon `None` : le
-    /// Flash vient d'être utilisé, le délai se calcule.
-    pub remaining: Option<f64>,
+    /// Emplacement du sort (0 ou 1).
+    pub slot: usize,
+    pub kind: PingKind,
 }
 
 /// Texte comparable : sans espaces (l'OCR en ajoute entre les caractères
@@ -181,6 +284,8 @@ pub fn normalize(s: &str) -> String {
             '：' => ':',
             '（' => '(',
             '）' => ')',
+            '［' | '【' => '[',
+            '］' | '】' => ']',
             '－' | '—' | '–' => '-',
             c => c,
         })
@@ -201,44 +306,124 @@ fn leading_clock(s: &str) -> Option<(f64, &str)> {
     Some((m.parse::<f64>().ok()? * 60.0 + sec.parse::<f64>().ok()?, &rest[2..]))
 }
 
-/// Premier délai après le mot Flash : « 298秒 », « 298s » ou « 4:58 ».
-/// Sans nombre, le ping dit seulement « Flash disponible ».
-fn remaining_after(s: &str) -> Option<f64> {
-    let start = s.find(|c: char| c.is_ascii_digit())?;
-    let tail = &s[start..];
-    if let Some((v, _)) = leading_clock(tail) {
-        return Some(v);
+/// Heure du chat en tête de ligne : « 03:12 », « [03:12] ».
+fn find_clock(text: &str) -> Option<(f64, &str)> {
+    let mut prev_digit = false;
+    for (n, (i, c)) in text.char_indices().enumerate() {
+        if n > 6 {
+            break;
+        }
+        if c.is_ascii_digit() && !prev_digit {
+            if let Some((t, rest)) = leading_clock(&text[i..]) {
+                return Some((t, rest.strip_prefix(']').unwrap_or(rest)));
+            }
+        }
+        prev_digit = c.is_ascii_digit();
     }
-    let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse().ok()
+    None
 }
 
-/// Reconnaît un ping « Flash utilisé » d'un ennemi dans une ligne du chat,
-/// par exemple « 00:39 Pseudo (伊泽瑞尔): 飞斯 闪现 » ou, avec le délai
-/// restant, « 03:12 Pseudo (伊泽瑞尔): 飞斯 闪现 - 298秒 ».
-/// `enemies` : noms possibles de chaque ennemi (langue du jeu, anglais).
-/// `flash_words` : « Flash » dans la langue du jeu, et ses variantes.
-pub fn parse_flash_ping(line: &str, enemies: &[Vec<String>], flash_words: &[String]) -> Option<FlashPing> {
-    let text = normalize(line);
-    let (said_at, rest) = leading_clock(&text)?;
-    // Après « Pseudo (Champion): » : le champion de l'auteur ne compte pas.
-    let content = match rest.find("):") {
-        Some(i) => &rest[i + 2..],
-        None => rest.split_once(':').map(|(_, c)| c).unwrap_or(rest),
-    };
-    let (fpos, flen) = flash_words
+/// Texte du message, sans « [Équipe] Pseudo (Champion): » : le champion de
+/// l'auteur ne doit pas compter.
+fn message_body(rest: &str) -> &str {
+    if let Some(i) = rest.find("):") {
+        return &rest[i + 2..];
+    }
+    if let Some(i) = rest.find(')') {
+        return &rest[i + 1..];
+    }
+    rest.split_once(':').map(|(_, c)| c).unwrap_or(rest)
+}
+
+/// Mot le plus long de `words` présent dans `hay` : (position, longueur).
+fn find_any(hay: &str, words: &[String]) -> Option<(usize, usize)> {
+    words
         .iter()
         .map(|w| normalize(w))
         .filter(|w| !w.is_empty())
-        .find_map(|w| content.find(&w).map(|i| (i, w.len())))?;
-    let enemy = enemies.iter().position(|names| {
-        names.iter().map(|n| normalize(n)).any(|n| !n.is_empty() && content.contains(&n))
-    })?;
-    let remaining = remaining_after(&content[fpos + flen..]);
-    if remaining.is_some_and(|r| !(1.0..=FLASH_BASE).contains(&r)) {
-        return None;
+        .filter_map(|w| hay.find(&w).map(|p| (p, w.len())))
+        .max_by_key(|(_, len)| *len)
+}
+
+enum Number {
+    Clock(f64),
+    Seconds(f64),
+}
+
+/// Premier nombre de `s` : « 4:58 » ou « 298 » (de « 298s », « 298秒 »…).
+fn first_number(s: &str) -> Option<Number> {
+    let start = s.find(|c: char| c.is_ascii_digit())?;
+    let tail = &s[start..];
+    if let Some((v, _)) = leading_clock(tail) {
+        return Some(Number::Clock(v));
     }
-    Some(FlashPing { said_at, enemy, remaining })
+    let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok().map(Number::Seconds)
+}
+
+/// Reconnaît un message sur un sort ennemi dans une ligne du chat, quelle
+/// que soit la langue : il suffit que le nom de l'ennemi et le nom d'un de ses
+/// sorts y figurent (le verbe « used », « a utilisé », « 使用了 » n'importe
+/// pas). Ce qui suit le sort dit s'il est prêt, son délai restant, ou rien
+/// (il vient d'être utilisé).
+pub fn parse_spell_ping(line: &str, enemies: &[EnemyWords]) -> Option<SpellPing> {
+    let text = normalize(line);
+    let (said_at, rest) = match find_clock(&text) {
+        Some((t, rest)) => (Some(t), rest),
+        None => (None, text.as_str()),
+    };
+    let body = message_body(rest);
+    // Ennemi nommé avec un de ses sorts ; à égalité, le nom le plus long
+    // (« 蔚 » ne doit pas l'emporter sur un nom qui le contient).
+    let mut best: Option<(usize, usize, usize, usize)> = None; // (longueur du nom, ennemi, emplacement, fin du sort)
+    for (e, w) in enemies.iter().enumerate() {
+        let Some((_, name_len)) = find_any(body, &w.names) else { continue };
+        let spell = w
+            .spells
+            .iter()
+            .filter_map(|(slot, words)| find_any(body, words).map(|(p, l)| (*slot, p + l)))
+            .min_by_key(|(_, end)| *end);
+        let Some((slot, end)) = spell else { continue };
+        if best.is_none_or(|b| name_len > b.0) {
+            best = Some((name_len, e, slot, end));
+        }
+    }
+    let (_, enemy, slot, end) = best?;
+    let tail = &body[end..];
+    let kind = if READY_WORDS.iter().any(|w| tail.contains(w)) {
+        PingKind::Ready
+    } else {
+        match first_number(tail) {
+            None => PingKind::Used,
+            // Heure plus tardive que le message : heure de retour tapée.
+            Some(Number::Clock(v)) if said_at.map_or(v > MAX_COOLDOWN, |s| v > s) => PingKind::BackAt(v),
+            Some(Number::Clock(v) | Number::Seconds(v)) if (1.0..=MAX_COOLDOWN).contains(&v) => PingKind::Remaining(v),
+            Some(_) => return None,
+        }
+    };
+    Some(SpellPing { said_at, enemy, slot, kind })
+}
+
+/// Recolle les messages coupés en plusieurs lignes par l'OCR : une ligne sans
+/// heure ni « Pseudo (Champion): » continue la précédente.
+pub fn join_wrapped(lines: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for l in lines {
+        let l = l.trim();
+        if l.is_empty() {
+            continue;
+        }
+        let n = normalize(l);
+        let starts = find_clock(&n).is_some() || n.contains(')');
+        match out.last_mut() {
+            Some(prev) if !starts => {
+                prev.push(' ');
+                prev.push_str(l);
+            }
+            _ => out.push(l.to_string()),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -297,11 +482,21 @@ mod tests {
     }
 
     #[test]
-    fn flash_cooldowns() {
-        assert_eq!(flash_cooldown(false, false), 300.0);
-        assert!((flash_cooldown(true, false) - 272.727).abs() < 0.01);
-        assert!((flash_cooldown(false, true) - 254.237).abs() < 0.01);
-        assert!((flash_cooldown(true, true) - 234.375).abs() < 0.01);
+    fn spell_cooldowns() {
+        let flash = Spell::Flash.base_cooldown(100.0, 1);
+        assert_eq!(spell_cooldown(flash, false, false), 300.0);
+        assert!((spell_cooldown(flash, true, false) - 272.727).abs() < 0.01);
+        assert!((spell_cooldown(flash, false, true) - 254.237).abs() < 0.01);
+        assert!((spell_cooldown(flash, true, true) - 234.375).abs() < 0.01);
+        assert_eq!(Spell::Ignite.base_cooldown(100.0, 1), 180.0);
+        assert_eq!(Spell::Ghost.base_cooldown(100.0, 1), 240.0);
+        // Téléportation : 300 s, puis déchaînée à 10:00 (330 → 240 s selon le niveau).
+        assert_eq!(Spell::Teleport.base_cooldown(599.0, 9), 300.0);
+        assert_eq!(Spell::Teleport.base_cooldown(600.0, 1), 330.0);
+        assert_eq!(Spell::Teleport.base_cooldown(900.0, 18), 240.0);
+        assert_eq!(Spell::from_key("S12_SummonerTeleportUpgrade"), Some(Spell::Teleport));
+        assert_eq!(Spell::from_key("SummonerBoost"), Some(Spell::Cleanse));
+        assert_eq!(Spell::from_key("SummonerSmite"), None);
     }
 
     #[test]
@@ -312,34 +507,69 @@ mod tests {
         assert_eq!(role_short(""), None);
     }
 
-    fn names(v: &[&[&str]]) -> Vec<Vec<String>> {
-        v.iter().map(|n| n.iter().map(|s| s.to_string()).collect()).collect()
+    fn w(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Vi (Flash, Châtiment) et Ezreal (Soins, Flash), noms en chinois,
+    /// français et anglais comme les donne l'API selon la langue du jeu.
+    fn enemies() -> Vec<EnemyWords> {
+        vec![
+            EnemyWords { names: w(&["蔚", "Vi"]), spells: vec![(0, w(&["闪现", "Saut éclair", "Flash"]))] },
+            EnemyWords {
+                names: w(&["伊泽瑞尔", "Ezreal"]),
+                spells: vec![(0, w(&["治疗术", "Soins", "Heal"])), (1, w(&["闪现", "Saut éclair", "Flash"]))],
+            },
+        ]
+    }
+
+    fn ping(line: &str) -> Option<SpellPing> {
+        parse_spell_ping(line, &enemies())
     }
 
     #[test]
-    fn flash_ping_from_chinese_chat() {
-        let enemies = names(&[&["飞斯", "Fizz"], &["伊泽瑞尔", "Ezreal"]]);
-        let flash = vec!["闪现".to_string(), "Flash".to_string()];
-        // L'OCR ajoute des espaces entre les caractères.
-        let p = parse_flash_ping("03:12 Wushuang (伊 泽 瑞 尔): 飞 斯 闪 现 - 298秒", &enemies, &flash).unwrap();
-        assert_eq!(p, FlashPing { said_at: 192.0, enemy: 0, remaining: Some(298.0) });
-        // Ping simple, sans délai : Flash qui vient d'être utilisé.
-        assert_eq!(parse_flash_ping("00:39 Wushuang (伊泽瑞尔): 飞斯 闪现", &enemies, &flash), Some(FlashPing { said_at: 39.0, enemy: 0, remaining: None }));
-        // Le champion de l'auteur du message ne compte pas.
-        assert_eq!(parse_flash_ping("01:42 Wushuang (伊泽瑞尔): 等待闪现 - 298秒", &enemies, &flash), None);
-        // Pas d'heure en début de ligne : ligne coupée par l'OCR.
-        assert_eq!(parse_flash_ping("Wushuang (伊泽瑞尔): 飞斯 闪现 - 298秒", &enemies, &flash), None);
+    fn game_messages_in_three_languages() {
+        let used = |said_at, enemy, slot| Some(SpellPing { said_at, enemy, slot, kind: PingKind::Used });
+        // Message du jeu quand un allié clique sur le sort d'un ennemi.
+        assert_eq!(ping("12:05 Moi (Ahri): Vi used Flash"), used(Some(725.0), 0, 0));
+        assert_eq!(ping("[12:05] [Équipe] Moi (Ahri) : Vi a utilisé Saut éclair"), used(Some(725.0), 0, 0));
+        assert_eq!(ping("00:39 Wushuang (伊 泽 瑞 尔): 蔚 使 用 了 闪 现"), used(Some(39.0), 0, 0));
+        assert_eq!(ping("00:41 Wushuang (阿狸)：伊泽瑞尔使用了治疗术"), used(Some(41.0), 1, 0));
+        // Ping simple, sans verbe.
+        assert_eq!(ping("03:10 Moi (Ahri): Ezreal Flash"), used(Some(190.0), 1, 1));
+        // Chat sans heure.
+        assert_eq!(ping("Moi (Ahri): Ezreal used Heal"), used(None, 1, 0));
+        // Délai restant donné par le jeu.
+        let rem = |l| ping(l).map(|p| p.kind);
+        assert_eq!(rem("03:12 Moi (Ahri): Vi Flash - 298s"), Some(PingKind::Remaining(298.0)));
+        assert_eq!(rem("03:12 Moi (Ahri): Vi Saut éclair - 298 sec"), Some(PingKind::Remaining(298.0)));
+        assert_eq!(rem("03:12 Wushuang (阿狸): 蔚 闪现 - 298秒"), Some(PingKind::Remaining(298.0)));
+        // Prêt.
+        assert_eq!(rem("15:00 Moi (Ahri): Vi Flash - Ready"), Some(PingKind::Ready));
+        assert_eq!(rem("15:00 Moi (Ahri): Vi Saut éclair - Prêt"), Some(PingKind::Ready));
+        assert_eq!(rem("15:00 Wushuang (阿狸): 蔚 闪现 - 准备就绪"), Some(PingKind::Ready));
+        // Heure de retour tapée à la main.
+        assert_eq!(rem("09:40 Moi (Ahri): vi flash 14:32"), Some(PingKind::BackAt(872.0)));
     }
 
     #[test]
-    fn flash_ping_other_formats() {
-        let enemies = names(&[&["Fizz"], &["Miss Fortune"]]);
-        let flash = vec!["Flash".to_string()];
-        let p = parse_flash_ping("12:05 Moi (Ahri)：Miss Fortune Flash - 4:58", &enemies, &flash).unwrap();
-        assert_eq!((p.enemy, p.remaining), (1, Some(298.0)));
-        let p = parse_flash_ping("12:05 Moi (Ahri): fizz flash 120s", &enemies, &flash).unwrap();
-        assert_eq!(p.remaining, Some(120.0));
-        // Délai impossible : ignoré.
-        assert_eq!(parse_flash_ping("12:05 Moi (Ahri): Fizz Flash - 900秒", &enemies, &flash), None);
+    fn unrelated_lines_are_ignored() {
+        // Sort que l'ennemi n'a pas.
+        assert_eq!(ping("12:05 Moi (Ahri): Vi used Heal"), None);
+        // Le champion de l'auteur ne compte pas.
+        assert_eq!(ping("01:42 Wushuang (蔚): 闪现 - 120秒"), None);
+        // Sort d'un allié.
+        assert_eq!(ping("01:42 Moi (Ahri): Wait For Ahri Flash - 120s"), None);
+        assert_eq!(ping("01:42 Moi (Ahri): gg"), None);
+        // Délai impossible.
+        assert_eq!(ping("12:05 Moi (Ahri): Vi Flash - 900s"), None);
+    }
+
+    #[test]
+    fn wrapped_lines_are_joined() {
+        let lines = w(&["12:05 Moi (Ahri): Vi a", "utilisé Saut éclair", "12:06 Toi (Jinx): ok", "  "]);
+        let j = join_wrapped(&lines);
+        assert_eq!(j, w(&["12:05 Moi (Ahri): Vi a utilisé Saut éclair", "12:06 Toi (Jinx): ok"]));
+        assert_eq!(ping(&j[0]).map(|p| (p.enemy, p.kind)), Some((0, PingKind::Used)));
     }
 }

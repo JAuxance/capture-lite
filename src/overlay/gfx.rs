@@ -62,7 +62,6 @@ impl Image {
 pub enum Align {
     Left,
     Center,
-    Right,
 }
 
 /// Toile de dessin d'une fenêtre.
@@ -74,6 +73,7 @@ pub struct Canvas {
     old: HGDIOBJ,
     bmp: *mut GpBitmap,
     g: *mut GpGraphics,
+    bits: *const u8,
 }
 
 impl Canvas {
@@ -114,7 +114,16 @@ impl Canvas {
             GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
             GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
             GdipGraphicsClear(g, 0);
-            Some(Self { w, h, dc, dib, old, bmp, g })
+            Some(Self { w, h, dc, dib, old, bmp, g, bits: bits as *const u8 })
+        }
+    }
+
+    /// Pixels BGRA prémultipliés (essais visuels).
+    #[cfg(test)]
+    pub fn pixels(&self) -> Vec<u8> {
+        unsafe {
+            GdipFlush(self.g, FlushIntentionSync);
+            std::slice::from_raw_parts(self.bits, (self.w * self.h * 4) as usize).to_vec()
         }
     }
 
@@ -221,20 +230,6 @@ impl Canvas {
         }
     }
 
-    /// Arc de cercle depuis midi, dans le sens horaire (`fraction` de 0 à 1).
-    pub fn arc(&self, cx: f32, cy: f32, r: f32, width: f32, fraction: f32, color: u32) {
-        if fraction <= 0.0 {
-            return;
-        }
-        unsafe {
-            let mut pen = std::ptr::null_mut();
-            GdipCreatePen1(color, width, UnitPixel, &mut pen);
-            GdipSetPenStartCap(pen, LineCapRound);
-            GdipSetPenEndCap(pen, LineCapRound);
-            GdipDrawArc(self.g, pen, cx - r, cy - r, r * 2.0, r * 2.0, -90.0, 360.0 * fraction.min(1.0));
-            GdipDeletePen(pen);
-        }
-    }
 
     /// Losange plein (motif de l'interface de LoL).
     pub fn diamond(&self, cx: f32, cy: f32, r: f32, color: u32) {
@@ -331,7 +326,6 @@ impl Canvas {
             let a = match align {
                 Align::Left => StringAlignmentNear,
                 Align::Center => StringAlignmentCenter,
-                Align::Right => StringAlignmentFar,
             };
             GdipSetStringFormatAlign(f, a);
             GdipSetStringFormatLineAlign(f, StringAlignmentCenter);

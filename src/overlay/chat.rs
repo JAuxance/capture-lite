@@ -1,5 +1,6 @@
-//! Lecture du chat de LoL à l'écran (OCR intégré à Windows) pour compter les
-//! Flash annoncés par les alliés, et passage du jeu en fenêtré sans bordure.
+//! Lecture du chat de LoL à l'écran (OCR intégré à Windows) pour suivre les
+//! sorts ennemis signalés par les alliés, et réglages du jeu utiles à l'overlay
+//! (fenêtré sans bordure, heure dans le chat).
 //! Rien n'est lu dans la mémoire du jeu, rien n'est tapé à sa place.
 
 use super::CHAT_LINES;
@@ -93,6 +94,32 @@ fn first_install_attempt(capability: &str) -> bool {
     std::fs::write(&path, format!("{tried}{capability}\n")).is_ok()
 }
 
+/// Journal de diagnostic du chat (`chat.log`, à côté de `overlay.log`) :
+/// chaque message lu et ce que l'overlay en a compris.
+pub fn log(line: &str) {
+    use std::io::Write;
+    let path = crate::paths::get().capture_log.with_file_name("chat.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 512 * 1024) {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{} {line}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+    }
+}
+
+/// Image de la zone lue (`chat-zone.png`), pour vérifier qu'elle couvre le chat.
+fn save_zone(img: &chat_ocr::Bgra) {
+    let mut rgba = img.px.clone();
+    for p in rgba.chunks_exact_mut(4) {
+        p.swap(0, 2);
+        p[3] = 255;
+    }
+    let path = crate::paths::get().capture_log.with_file_name("chat-zone.png");
+    if let Some(im) = image::RgbaImage::from_raw(img.w, img.h, rgba) {
+        let _ = im.save(path);
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Wanted {
     read_chat: bool,
@@ -106,6 +133,8 @@ fn run(shared: Shared) {
     let mut lang_checked_at = Instant::now();
     let mut last_hash = 0u64;
     let mut last_error = String::new();
+    let mut zone_saved = false;
+    let mut timestamps_checked = false;
     let started = Instant::now();
     loop {
         if let Ok(r) = shared.try_lock() {
@@ -119,6 +148,7 @@ fn run(shared: Shared) {
         if !live {
             game_lang = None;
             last_hash = 0;
+            zone_saved = false;
             // Jeu fermé : on peut toucher à sa config (il la relit au lancement).
             let game_closed = crate::games::pid_of("league of legends.exe").is_none();
             if wanted.borderless && !borderless_checked && game_closed {
@@ -127,6 +157,16 @@ fn run(shared: Shared) {
                     Ok(true) => super::win::log("config LoL : passée en fenêtré sans bordure"),
                     Ok(false) => {}
                     Err(e) => super::win::log(&format!("config LoL : sans bordure impossible ({e})")),
+                }
+            }
+            // Heure dans le chat : date chaque message lu (sinon, l'heure de
+            // lecture fait foi).
+            if wanted.read_chat && !timestamps_checked && game_closed {
+                timestamps_checked = true;
+                match crate::lol_config::ensure_timestamps() {
+                    Ok(true) => super::win::log("config LoL : heure affichée dans le chat"),
+                    Ok(false) => {}
+                    Err(e) => super::win::log(&format!("config LoL : heure du chat impossible ({e})")),
                 }
             }
             // Pack de lecture de la langue du jeu : vérifié toutes les 30 s
@@ -145,6 +185,7 @@ fn run(shared: Shared) {
         }
         // Une vérification par fin de partie (le jeu peut réécrire sa config).
         borderless_checked = false;
+        timestamps_checked = false;
 
         let area = super::win::CHAT_AREA.lock().ok().and_then(|a| *a);
         let Some(area) = area.filter(|_| wanted.read_chat) else {
@@ -172,6 +213,11 @@ fn run(shared: Shared) {
 
         let started = Instant::now();
         if let Some(img) = chat_ocr::capture(area.x, area.y, area.w, area.h) {
+            if !zone_saved {
+                zone_saved = true;
+                save_zone(&img);
+                log(&format!("zone lue {area:?} (chat-zone.png), langue {tag}"));
+            }
             let mut h = std::collections::hash_map::DefaultHasher::new();
             img.px.hash(&mut h);
             let hash = h.finish();
@@ -180,12 +226,10 @@ fn run(shared: Shared) {
                 match chat_ocr::recognize(&chat_ocr::upscale(&img, 2), &tag) {
                     Ok(lines) => {
                         last_error.clear();
+                        // État complet du chat : l'overlay compare avec le
+                        // précédent pour ne traiter que les nouveaux messages.
                         if let Ok(mut c) = CHAT_LINES.lock() {
-                            c.extend(lines.into_iter().filter(|l| l.chars().any(|c| c.is_ascii_digit())));
-                            let n = c.len();
-                            if n > 200 {
-                                c.drain(..n - 200);
-                            }
+                            *c = Some(super::timers::join_wrapped(&lines));
                         }
                     }
                     Err(e) if e != last_error => {

@@ -1,5 +1,6 @@
 //! Overlay en partie (League of Legends) : timers des bâtiments posés sur la
-//! minimap et panneau des Flash ennemis, au style de l'interface du jeu.
+//! minimap et panneau des sorts d'invocateur ennemis, au style de l'interface
+//! du jeu.
 //!
 //! Deux fenêtres Win32 « layered » à transparence par pixel (dessin lissé
 //! GDI+, voir `gfx`), toujours au premier plan, gérées par leur propre thread :
@@ -7,12 +8,12 @@
 //! plus, l'overlay ne peut donc pas en dépendre.
 //! - Minimap : transparente aux clics (`WS_EX_TRANSPARENT`), calée sur la
 //!   minimap du jeu d'après sa config (`lol_config`).
-//! - Panneau Flash : cliquable mais sans jamais prendre le focus
+//! - Panneau des sorts : cliquable mais sans jamais prendre le focus
 //!   (`WS_EX_NOACTIVATE`), le jeu garde le clavier. Se déplace en glissant son
 //!   en-tête ; le bouton S/M/L change la taille de tout l'overlay.
 //!
-//! Les Flash ennemis se lancent au clic, ou tout seuls quand un allié les
-//! « pinge » dans le chat (lu à l'écran par `chat`).
+//! Les timers des sorts ennemis se lancent au clic sur leur icône, ou tout
+//! seuls quand un allié les signale dans le chat (lu à l'écran par `chat`).
 //!
 //! Le jeu doit être en mode « fenêtré sans bordure » : en plein écran
 //! exclusif, aucune fenêtre ne peut s'afficher par-dessus.
@@ -28,23 +29,24 @@ use crate::lol::{LivePlayer, LiveSnapshot};
 use crate::recorder::Shared;
 use crate::settings::Settings;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use timers::{Lane, Obj};
+use timers::{Lane, Obj, PingKind, Spell};
 
 static PREVIEW_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 /// Actions reçues par le panneau, traitées à l'étape suivante.
 static INPUT: Mutex<Vec<Input>> = Mutex::new(Vec::new());
 /// Ce qui est à l'écran, lu par la procédure de fenêtre.
 static SCENE: Mutex<Option<Scene>> = Mutex::new(None);
-/// Lignes du chat lues à l'écran, pas encore traitées.
-pub static CHAT_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Dernier état du chat lu à l'écran (messages recollés), pas encore traité.
+pub static CHAT_LINES: Mutex<Option<Vec<String>>> = Mutex::new(None);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Input {
-    /// Clic sur une ligne ennemie (clic droit = Perspicacité cosmique).
-    Row(usize, bool),
+    /// Clic sur une ligne ennemie : sur l'icône d'un sort (emplacement), ou
+    /// clic droit n'importe où sur la ligne (Perspicacité cosmique).
+    Row(usize, Option<usize>, bool),
     /// Bouton S/M/L.
     CycleSize,
     /// Panneau lâché à cette position (écran).
@@ -158,9 +160,23 @@ pub struct MinimapScene {
     pub scale: f32,
 }
 
+/// Case d'un sort d'invocateur dans une ligne du panneau.
+#[derive(Clone, PartialEq, Debug)]
+pub struct SpellCell {
+    /// Nom d'image (`icons`).
+    pub icon: String,
+    /// Sort suivi (cliquable) ; Châtiment et autres : icône seule.
+    pub tracked: bool,
+    /// Heure de retour en temps de jeu (« 19:32 »), vide si disponible.
+    pub right: String,
+    pub down: bool,
+    /// Part du délai restant, de 1 (vient d'être utilisé) à 0.
+    pub progress: f32,
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct PanelRow {
-    /// Champion ennemi (clé des timers Flash), vide pour une ligne d'info.
+    /// Champion ennemi (clé des timers), vide pour une ligne d'info.
     pub key: String,
     /// Identifiant Data Dragon du portrait.
     pub champ_id: String,
@@ -170,13 +186,14 @@ pub struct PanelRow {
     /// Bottes ioniennes, Perspicacité cosmique.
     pub ionian: bool,
     pub cosmic: bool,
-    /// Heure de retour en temps de jeu (« 19:32 »), vide si disponible.
-    pub right: String,
-    /// Temps restant (« dans 4:12 »), vide si disponible.
-    pub remaining: String,
-    pub down: bool,
-    /// Part du délai restant, de 1 (vient d'être utilisé) à 0.
-    pub progress: f32,
+    /// Ses deux sorts, dans l'ordre du jeu.
+    pub spells: Vec<SpellCell>,
+}
+
+impl PanelRow {
+    fn down(&self) -> bool {
+        self.spells.iter().any(|c| c.down)
+    }
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -189,7 +206,10 @@ pub struct Panel {
 }
 
 /// Dimensions du panneau à l'échelle 1 (1080p, taille moyenne).
-pub const PANEL_W: i32 = 236;
+pub const PANEL_W: i32 = 270;
+/// Cases des deux sorts, à droite de chaque ligne.
+pub const CELL_W: i32 = 48;
+pub const CELLS_RIGHT: i32 = 8;
 pub const HEADER_H: i32 = 30;
 pub const ROW_H: i32 = 44;
 pub const INFO_ROW_H: i32 = 30;
@@ -203,6 +223,11 @@ fn px(v: i32, scale: f32) -> i32 {
 
 fn row_h(info: bool, scale: f32) -> i32 {
     px(if info { INFO_ROW_H } else { ROW_H }, scale)
+}
+
+/// Bord gauche de la case du sort `slot` (0 ou 1), à l'échelle 1.
+fn cell_x(slot: usize) -> i32 {
+    PANEL_W - CELLS_RIGHT - (2 - slot.min(1) as i32) * CELL_W
 }
 
 impl Panel {
@@ -222,6 +247,8 @@ pub enum Hit {
     /// En-tête : poignée de déplacement.
     Drag,
     SizeButton,
+    /// Icône d'un sort suivi : (ligne, emplacement).
+    Spell(usize, usize),
     Row(usize),
     Nothing,
 }
@@ -235,7 +262,11 @@ pub fn hit_test(p: &Panel, x: i32, y: i32) -> Hit {
     for (i, r) in p.rows.iter().enumerate() {
         let h = row_h(r.key.is_empty(), p.scale);
         if y < top + h {
-            return Hit::Row(i);
+            let slot = (0..r.spells.len().min(2)).find(|&s| x >= px(cell_x(s), p.scale) && x < px(cell_x(s) + CELL_W, p.scale));
+            return match slot {
+                Some(s) if r.spells[s].tracked => Hit::Spell(i, s),
+                _ => Hit::Row(i),
+            };
         }
         top += h;
     }
@@ -250,15 +281,52 @@ pub struct Scene {
     pub icons: u32,
 }
 
-/// Flash utilisé par un ennemi.
+/// Sort utilisé par un ennemi.
 #[derive(Clone, Copy, Debug, Default)]
-struct FlashState {
+struct SpellState {
     /// Temps de partie du retour, `None` si disponible.
     back_at: Option<f64>,
-    /// Délai complet du Flash en cours (pour la jauge).
+    /// Délai complet en cours (pour la jauge).
     total: f64,
-    /// Perspicacité cosmique (rune invisible dans l'API, réglée au clic droit).
-    cosmic: bool,
+    /// Délai donné par le jeu ou un joueur : pas recalculé si la rune change.
+    exact: bool,
+}
+
+/// Timers des sorts ennemis de la partie en cours.
+#[derive(Default)]
+struct Tracker {
+    spells: HashMap<(String, Spell), SpellState>,
+    /// Perspicacité cosmique par champion, corrigée au clic droit ; sinon
+    /// supposée d'après l'arbre Inspiration.
+    cosmic: HashMap<String, bool>,
+    /// Messages sans heure déjà traités (texte normalisé → temps de partie) :
+    /// le chat rouvert les réaffiche.
+    chat_seen: HashMap<String, f64>,
+}
+
+impl Tracker {
+    fn cosmic(&self, p: &LivePlayer) -> bool {
+        self.cosmic.get(&p.champion).copied().unwrap_or(p.inspiration)
+    }
+
+    /// Délai du sort de `p` utilisé au temps `used_at`.
+    fn cooldown(&self, p: &LivePlayer, spell: Spell, used_at: f64) -> f64 {
+        timers::spell_cooldown(spell.base_cooldown(used_at, p.level), p.ionian, self.cosmic(p))
+    }
+
+    fn running(&self, champion: &str, spell: Spell, now: f64) -> bool {
+        self.spells.get(&(champion.to_string(), spell)).is_some_and(|s| s.back_at.is_some_and(|t| t > now))
+    }
+
+    fn start(&mut self, p: &LivePlayer, spell: Spell, used_at: f64) {
+        let total = self.cooldown(p, spell, used_at);
+        self.spells.insert((p.champion.clone(), spell), SpellState { back_at: Some(used_at + total), total, exact: false });
+    }
+}
+
+/// Sorts suivis d'un joueur : (emplacement, sort).
+fn tracked_spells(p: &LivePlayer) -> Vec<(usize, Spell)> {
+    p.spells.iter().take(2).enumerate().filter_map(|(slot, s)| Spell::from_key(&s.key).map(|sp| (slot, sp))).collect()
 }
 
 fn role_order(p: &LivePlayer) -> usize {
@@ -274,38 +342,49 @@ fn info_row(text: &str) -> PanelRow {
         name: text.into(),
         ionian: false,
         cosmic: false,
-        right: String::new(),
-        remaining: String::new(),
-        down: false,
-        progress: 0.0,
+        spells: Vec::new(),
     }
 }
 
-/// Lignes du panneau : un ennemi avec Flash par ligne, ou un message sans
-/// ennemi (Entraînement) pour montrer que l'overlay tourne.
-fn flash_rows(snap: &LiveSnapshot, flashes: &HashMap<String, FlashState>, now: f64) -> Vec<PanelRow> {
-    let mut enemies: Vec<&LivePlayer> = snap.enemies().filter(|p| p.has_flash).collect();
+/// Case d'un sort, d'après son timer.
+fn spell_cell(spell: Spell, st: Option<&SpellState>, now: f64) -> SpellCell {
+    let st = st.copied().unwrap_or_default();
+    let left = st.back_at.map(|t| t - now).filter(|r| *r > 0.0);
+    SpellCell {
+        icon: spell.icon().into(),
+        tracked: true,
+        right: st.back_at.filter(|_| left.is_some()).map(timers::fmt_clock).unwrap_or_default(),
+        down: left.is_some(),
+        progress: left.map(|l| (l / st.total.max(1.0)) as f32).unwrap_or(0.0).clamp(0.0, 1.0),
+    }
+}
+
+/// Lignes du panneau : un ennemi par ligne avec ses deux sorts, ou un message
+/// sans ennemi (Entraînement) pour montrer que l'overlay tourne.
+fn spell_rows(snap: &LiveSnapshot, tr: &Tracker, now: f64) -> Vec<PanelRow> {
+    let mut enemies: Vec<&LivePlayer> = snap.enemies().collect();
     enemies.sort_by_key(|p| role_order(p));
     if enemies.is_empty() {
-        return vec![info_row("Aucun ennemi avec Flash")];
+        return vec![info_row("Aucun ennemi dans la partie")];
     }
     enemies
         .into_iter()
-        .map(|p| {
-            let st = flashes.get(&p.champion).copied().unwrap_or_default();
-            let left_time = st.back_at.map(|t| t - now).filter(|r| *r > 0.0);
-            PanelRow {
-                key: p.champion.clone(),
-                champ_id: p.champ_id.clone(),
-                role: timers::role_short(&p.position).map(|r| r.to_uppercase()).unwrap_or_default(),
-                name: p.champion.clone(),
-                ionian: p.ionian,
-                cosmic: st.cosmic,
-                right: st.back_at.filter(|_| left_time.is_some()).map(timers::fmt_clock).unwrap_or_default(),
-                remaining: left_time.map(|l| format!("dans {}", timers::fmt_clock(l))).unwrap_or_default(),
-                down: left_time.is_some(),
-                progress: left_time.map(|l| (l / st.total.max(1.0)) as f32).unwrap_or(0.0).clamp(0.0, 1.0),
-            }
+        .map(|p| PanelRow {
+            key: p.champion.clone(),
+            champ_id: p.champ_id.clone(),
+            role: timers::role_short(&p.position).map(|r| r.to_uppercase()).unwrap_or_default(),
+            name: p.champion.clone(),
+            ionian: p.ionian,
+            cosmic: tr.cosmic(p),
+            spells: p
+                .spells
+                .iter()
+                .take(2)
+                .map(|s| match Spell::from_key(&s.key) {
+                    Some(sp) => spell_cell(sp, tr.spells.get(&(p.champion.clone(), sp)), now),
+                    None => SpellCell { icon: format!("spell-{}", s.key), tracked: false, right: String::new(), down: false, progress: 0.0 },
+                })
+                .collect(),
         })
         .collect()
 }
@@ -389,24 +468,30 @@ fn preview_scene(layout: &Layout, hud: MinimapHud, game: Area) -> Scene {
         label_at(area, Obj::Inhib { blue: false, lane: Lane::Bot }, "0:21".into(), true),
         label_at(area, Obj::NexusTurret { blue: false }, "1:48 · 2:05".into(), false),
     ];
-    let row = |role: &str, id: &str, name: &str, ionian, cosmic, right: &str, left: &str, progress: f32| PanelRow {
+    // (sort, heure de retour, part restante) ; heure vide = disponible.
+    let cell = |spell: Spell, right: &str, progress: f32| SpellCell {
+        icon: spell.icon().into(),
+        tracked: true,
+        right: right.into(),
+        down: !right.is_empty(),
+        progress,
+    };
+    let row = |role: &str, id: &str, name: &str, ionian, cosmic, spells: Vec<SpellCell>| PanelRow {
         key: name.into(),
         champ_id: id.into(),
         role: role.into(),
         name: name.into(),
         ionian,
         cosmic,
-        right: right.into(),
-        remaining: if left.is_empty() { String::new() } else { format!("dans {left}") },
-        down: !right.is_empty(),
-        progress,
+        spells,
     };
+    let smite = SpellCell { icon: "spell-SummonerSmite".into(), tracked: false, right: String::new(), down: false, progress: 0.0 };
     let rows = vec![
-        row("TOP", "Garen", "Garen", false, false, "", "", 0.0),
-        row("JGL", "LeeSin", "Lee Sin", false, false, "", "", 0.0),
-        row("MID", "Ahri", "Ahri", true, false, "14:32", "3:12", 0.7),
-        row("ADC", "Jinx", "Jinx", false, false, "", "", 0.0),
-        row("SUPP", "Thresh", "Thresh", false, true, "12:08", "0:48", 0.19),
+        row("TOP", "Garen", "Garen", false, false, vec![cell(Spell::Flash, "", 0.0), cell(Spell::Teleport, "16:05", 0.85)]),
+        row("JGL", "LeeSin", "Lee Sin", false, true, vec![cell(Spell::Flash, "", 0.0), smite]),
+        row("MID", "Ahri", "Ahri", true, false, vec![cell(Spell::Flash, "14:32", 0.7), cell(Spell::Ignite, "", 0.0)]),
+        row("ADC", "Jinx", "Jinx", false, false, vec![cell(Spell::Flash, "", 0.0), cell(Spell::Heal, "", 0.0)]),
+        row("SUPP", "Thresh", "Thresh", false, true, vec![cell(Spell::Flash, "12:08", 0.19), cell(Spell::Ignite, "13:40", 0.6)]),
     ];
     Scene {
         minimap: Some(MinimapScene { area, labels, outline: true, scale: layout.scale() }),
@@ -415,103 +500,134 @@ fn preview_scene(layout: &Layout, hud: MinimapHud, game: Area) -> Scene {
     }
 }
 
-fn game_scene(cfg: &Cfg, layout: &Layout, hud: MinimapHud, game: Area, snap: &LiveSnapshot, flashes: &HashMap<String, FlashState>) -> Scene {
+fn game_scene(cfg: &Cfg, layout: &Layout, hud: MinimapHud, game: Area, snap: &LiveSnapshot, tr: &Tracker) -> Scene {
     let now = snap.now();
     let minimap = cfg.objectives.then(|| {
         let area = minimap_area(hud, game);
         MinimapScene { area, labels: objective_labels(snap, area, now), outline: false, scale: layout.scale() }
     });
-    let panel = cfg.flash.then(|| panel_at(layout, game, flash_rows(snap, flashes, now)));
+    let panel = cfg.flash.then(|| panel_at(layout, game, spell_rows(snap, tr, now)));
     Scene { minimap, panel, icons: icons::generation() }
 }
 
-/// Démarre le Flash de `champion`, utilisé au temps `used_at`.
-fn start_flash(snap: &LiveSnapshot, flashes: &mut HashMap<String, FlashState>, champion: &str, used_at: f64) {
-    let Some(p) = snap.enemies().find(|p| p.champion == champion) else { return };
-    let st = flashes.entry(champion.to_string()).or_default();
-    st.total = timers::flash_cooldown(p.ionian, st.cosmic);
-    st.back_at = Some(used_at + st.total);
-}
-
-/// Clic sur une ligne du panneau. Gauche : Flash utilisé maintenant (ou annulé
-/// s'il était déjà en cours). Droit : Perspicacité cosmique.
-fn handle_click(snap: &LiveSnapshot, rows: &[PanelRow], flashes: &mut HashMap<String, FlashState>, row: usize, right: bool) {
+/// Clic sur une ligne du panneau. Gauche sur une icône : sort utilisé
+/// maintenant (ou annulé s'il était déjà en cours). Droit : Perspicacité
+/// cosmique, qui recalcule les timers en cours de cet ennemi.
+fn handle_click(snap: &LiveSnapshot, rows: &[PanelRow], tr: &mut Tracker, row: usize, slot: Option<usize>, right: bool) {
     let Some(r) = rows.get(row) else { return };
     let Some(p) = snap.enemies().find(|p| p.champion == r.key) else { return };
     let now = snap.now();
-    let st = flashes.entry(r.key.clone()).or_default();
     if right {
-        st.cosmic = !st.cosmic;
-        // Recalcule un timer en cours avec le nouveau délai.
-        if let Some(back) = st.back_at.filter(|t| *t > now) {
-            let used = back - timers::flash_cooldown(p.ionian, !st.cosmic);
-            st.total = timers::flash_cooldown(p.ionian, st.cosmic);
-            st.back_at = Some(used + st.total);
+        let cosmic = !tr.cosmic(p);
+        tr.cosmic.insert(p.champion.clone(), cosmic);
+        for (_, spell) in tracked_spells(p) {
+            let key = (p.champion.clone(), spell);
+            let Some(st) = tr.spells.get(&key).copied() else { continue };
+            let Some(back) = st.back_at.filter(|t| *t > now && !st.exact) else { continue };
+            let used = back - st.total;
+            let total = tr.cooldown(p, spell, used);
+            tr.spells.insert(key, SpellState { back_at: Some(used + total), total, exact: false });
         }
         return;
     }
-    if st.back_at.is_some_and(|t| t > now) {
-        st.back_at = None;
+    let Some(spell) = slot.and_then(|s| tracked_spells(p).into_iter().find(|(i, _)| *i == s)).map(|(_, sp)| sp) else { return };
+    if tr.running(&p.champion, spell, now) {
+        tr.spells.remove(&(p.champion.clone(), spell));
         return;
     }
-    start_flash(snap, flashes, &r.key, now);
+    tr.start(p, spell, now);
 }
 
-/// Pings Flash lus dans le chat. Dans une partie on pinge souvent plusieurs
-/// fois le même Flash : seul le premier compte, les suivants sont ignorés tant
-/// que le Flash n'est pas revenu.
-fn apply_chat(snap: &LiveSnapshot, flashes: &mut HashMap<String, FlashState>, seen: &mut HashSet<String>, lines: &[String]) {
-    let enemies: Vec<&LivePlayer> = snap.enemies().filter(|p| p.has_flash).collect();
-    if enemies.is_empty() || lines.is_empty() {
-        return;
+/// Lignes apparues dans le chat depuis la lecture précédente (une ligne
+/// répétée compte autant de fois qu'elle apparaît en plus).
+fn fresh_lines(prev: &[String], current: &[String]) -> Vec<String> {
+    let mut left: HashMap<String, usize> = HashMap::new();
+    for l in prev {
+        *left.entry(timers::normalize(l)).or_default() += 1;
     }
-    let names: Vec<Vec<String>> = enemies.iter().map(|p| vec![p.local_name.clone(), p.champion.clone()]).collect();
-    let mut words = vec!["Flash".to_string(), "Éclair".to_string()];
-    if !snap.flash_word.is_empty() {
-        words.insert(0, snap.flash_word.clone());
-    }
-    let now = snap.now();
-    for line in lines {
-        // L'OCR relit la même ligne tant qu'elle reste à l'écran.
-        if !seen.insert(timers::normalize(line)) {
-            continue;
-        }
-        let Some(ping) = timers::parse_flash_ping(line, &names, &words) else { continue };
-        let enemy = enemies[ping.enemy];
-        let st = flashes.entry(enemy.champion.clone()).or_default();
-        // Délai écrit dans le message, sinon celui du Flash de cet ennemi
-        // (bottes ioniennes, Perspicacité cosmique) depuis l'heure du message.
-        let (total, back_at) = match ping.remaining {
-            Some(r) => (timers::FLASH_BASE, ping.said_at + r),
-            None => {
-                let cd = timers::flash_cooldown(enemy.ionian, st.cosmic);
-                (cd, ping.said_at + cd)
+    current
+        .iter()
+        .filter(|l| match left.get_mut(&timers::normalize(l)) {
+            Some(n) if *n > 0 => {
+                *n -= 1;
+                false
             }
-        };
-        // Message d'une autre partie ou mal lu : heure dans le futur.
-        if ping.said_at > now + 5.0 || back_at <= now {
-            continue;
-        }
-        if st.back_at.is_some_and(|t| t > now) {
-            continue; // déjà en cours : on garde le premier ping
-        }
-        st.total = total;
-        st.back_at = Some(back_at);
-    }
+            _ => true,
+        })
+        .cloned()
+        .collect()
 }
 
-/// Flash revenus depuis la dernière étape : remis à « disponible », et leurs
-/// champions renvoyés pour l'annonce vocale.
-fn take_returned(flashes: &mut HashMap<String, FlashState>, now: f64) -> Vec<String> {
-    let mut back: Vec<String> = Vec::new();
-    for (champion, st) in flashes.iter_mut() {
-        if st.back_at.is_some_and(|t| t <= now) {
-            st.back_at = None;
-            back.push(champion.clone());
+/// Messages du chat sur les sorts ennemis. On signale souvent plusieurs fois
+/// le même sort : seul le premier message compte tant que le timer tourne.
+/// Renvoie une ligne de journal par message lu (`chat.log`).
+fn apply_chat(snap: &LiveSnapshot, tr: &mut Tracker, lines: &[String]) -> Vec<String> {
+    let enemies: Vec<&LivePlayer> = snap.enemies().collect();
+    let words: Vec<timers::EnemyWords> = enemies
+        .iter()
+        .map(|p| timers::EnemyWords {
+            names: vec![p.local_name.clone(), p.champion.clone()],
+            spells: tracked_spells(p).into_iter().map(|(slot, sp)| (slot, vec![p.spells[slot].name.clone(), sp.english_name().to_string()])).collect(),
+        })
+        .collect();
+    let now = snap.now();
+    let mut log = Vec::new();
+    for line in lines {
+        let Some(ping) = timers::parse_spell_ping(line, &words) else {
+            log.push(format!("{line}  ·"));
+            continue;
+        };
+        let p = enemies[ping.enemy];
+        let Some(spell) = Spell::from_key(&p.spells[ping.slot].key) else { continue };
+        let what = format!("{} {}", p.champion, spell.english_name());
+        let mut note = |s: String| log.push(format!("{line}  →  {what} : {s}"));
+        // Sans heure dans le chat : le message vient d'apparaître, sauf s'il
+        // a déjà été lu (chat rouvert).
+        if ping.said_at.is_none() {
+            let key = timers::normalize(line);
+            if tr.chat_seen.get(&key).is_some_and(|t| now - t < timers::MAX_COOLDOWN) {
+                note("déjà lu".into());
+                continue;
+            }
+            tr.chat_seen.insert(key, now);
         }
+        let said = ping.said_at.unwrap_or(now);
+        // Message d'une autre partie ou mal lu : heure dans le futur.
+        if said > now + 5.0 {
+            note("heure dans le futur, ignoré".into());
+            continue;
+        }
+        let key = (p.champion.clone(), spell);
+        let (back, total, exact) = match ping.kind {
+            PingKind::Ready => {
+                tr.spells.remove(&key);
+                note("prêt".into());
+                continue;
+            }
+            _ if tr.running(&p.champion, spell, now) => {
+                note("déjà en cours, ignoré".into());
+                continue;
+            }
+            PingKind::Used => {
+                let cd = tr.cooldown(p, spell, said);
+                (said + cd, cd, false)
+            }
+            PingKind::Remaining(r) => (said + r, tr.cooldown(p, spell, said).max(r), true),
+            PingKind::BackAt(t) => (t, tr.cooldown(p, spell, said).max(t - said), true),
+        };
+        if back <= now {
+            note(format!("revenu à {}, ignoré", timers::fmt_clock(back)));
+            continue;
+        }
+        tr.spells.insert(key, SpellState { back_at: Some(back), total, exact });
+        note(format!("retour à {}", timers::fmt_clock(back)));
     }
-    back.sort();
-    back
+    log
+}
+
+/// Timers arrivés au bout : remis à « disponible ».
+fn take_returned(tr: &mut Tracker, now: f64) {
+    tr.spells.retain(|_, st| st.back_at.is_some_and(|t| t > now));
 }
 
 /// Position du panneau lâché en (x, y) écran, en % de la fenêtre du jeu.
@@ -541,9 +657,11 @@ struct Driver {
     cfg: Option<Cfg>,
     layout: Layout,
     hud: Option<MinimapHud>,
-    flashes: HashMap<String, FlashState>,
-    /// Lignes du chat déjà traitées.
-    seen: HashSet<String>,
+    tracker: Tracker,
+    /// Dernier état du chat traité.
+    prev_chat: Vec<String>,
+    /// Lignes écrites dans `chat.log` pour cette partie.
+    chat_logged: usize,
     last_time: f64,
     /// Dernière zone de jeu connue (conversion des déplacements en %).
     last_game: Option<Area>,
@@ -552,19 +670,29 @@ struct Driver {
     chat_area: Option<Area>,
 }
 
+/// Lignes de `chat.log` par partie, au plus.
+const CHAT_LOG_MAX: usize = 300;
+
 impl Driver {
     fn new() -> Self {
         Self {
             cfg: None,
             layout: Layout::load(),
             hud: None,
-            flashes: HashMap::new(),
-            seen: HashSet::new(),
+            tracker: Tracker::default(),
+            prev_chat: Vec::new(),
+            chat_logged: 0,
             last_time: 0.0,
             last_game: None,
             rows: Vec::new(),
             chat_area: None,
         }
+    }
+
+    fn new_game(&mut self) {
+        self.tracker = Tracker::default();
+        self.prev_chat.clear();
+        self.chat_logged = 0;
     }
 
     /// `game` : zone du jeu à l'écran, `None` si le jeu n'est pas visible.
@@ -575,7 +703,7 @@ impl Driver {
         }
         let cfg = self.cfg.clone()?;
         let inputs: Vec<Input> = INPUT.lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default();
-        let chat: Vec<String> = CHAT_LINES.lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default();
+        let chat: Option<Vec<String>> = CHAT_LINES.lock().ok().and_then(|mut c| c.take());
         let area = game.unwrap_or(screen);
         let mut clicks = Vec::new();
         for i in inputs {
@@ -588,7 +716,7 @@ impl Driver {
                     self.layout = moved_layout(self.layout, self.last_game.unwrap_or(area), x, y);
                     self.layout.save();
                 }
-                Input::Row(row, right) => clicks.push((row, right)),
+                Input::Row(row, slot, right) => clicks.push((row, slot, right)),
             }
         }
         self.last_game = Some(area);
@@ -599,22 +727,31 @@ impl Driver {
             return Some(preview_scene(&self.layout, hud, area));
         }
         let Some(snap) = crate::lol::live() else {
-            self.flashes.clear();
-            self.seen.clear();
+            self.new_game();
             self.last_time = 0.0;
             self.hud = None; // relue à la prochaine partie
             return None;
         };
         if snap.game_time + 5.0 < self.last_time {
-            self.flashes.clear(); // nouvelle partie
-            self.seen.clear();
+            self.new_game();
         }
         self.last_time = snap.game_time;
-        for (row, right) in clicks {
-            handle_click(&snap, &self.rows, &mut self.flashes, row, right);
+        for (row, slot, right) in clicks {
+            handle_click(&snap, &self.rows, &mut self.tracker, row, slot, right);
         }
-        apply_chat(&snap, &mut self.flashes, &mut self.seen, &chat);
-        take_returned(&mut self.flashes, snap.now());
+        if let Some(lines) = chat {
+            let fresh = fresh_lines(&self.prev_chat, &lines);
+            self.prev_chat = lines;
+            let log = apply_chat(&snap, &mut self.tracker, &fresh);
+            for l in log.iter().take(CHAT_LOG_MAX.saturating_sub(self.chat_logged)) {
+                #[cfg(windows)]
+                chat::log(&format!("{} {l}", timers::fmt_clock(snap.now())));
+                #[cfg(not(windows))]
+                let _ = l;
+            }
+            self.chat_logged += log.len();
+        }
+        take_returned(&mut self.tracker, snap.now());
         let hud = *self.hud.get_or_insert_with(read_hud);
         self.chat_area = game.map(|g| chat_area(g, hud.chat));
         if !cfg.enabled {
@@ -623,7 +760,7 @@ impl Driver {
         let mut cfg = cfg;
         // Comme le tableau des scores : visible tant que Tab est enfoncé.
         cfg.flash &= !cfg.tab_only || tab;
-        let scene = game_scene(&cfg, &self.layout, hud, game?, &snap, &self.flashes);
+        let scene = game_scene(&cfg, &self.layout, hud, game?, &snap, &self.tracker);
         self.rows = scene.panel.as_ref().map(|p| p.rows.clone()).unwrap_or_default();
         Some(scene)
     }
@@ -859,11 +996,10 @@ mod win {
         let snap = crate::lol::live();
         let api = match &snap {
             Some(s) => format!(
-                "API ok, équipe {:?}, {} joueurs, {} ennemis dont {} avec Flash, {} événements de bâtiment",
+                "API ok, équipe {:?}, {} joueurs, {} ennemis, {} événements de bâtiment",
                 s.my_team,
                 s.players.len(),
                 s.enemies().count(),
-                s.enemies().filter(|p| p.has_flash).count(),
                 s.events.len()
             ),
             None => "API muette".into(),
@@ -978,7 +1114,7 @@ mod win {
         // En-tête : losange, titre, bouton de taille.
         let header = px(HEADER_H, s) as f32;
         c.diamond(u(15.0), header / 2.0, u(4.0), GOLD);
-        c.text("FLASH ENNEMIS", u(25.0), 0.0, wf, header, FONT, u(12.0), false, Align::Left, GOLD);
+        c.text("SORTS ENNEMIS", u(25.0), 0.0, wf, header, FONT, u(12.0), false, Align::Left, GOLD);
         let (bw, bh) = (u(24.0), u(17.0));
         let (bx, by) = (wf - u(10.0) - bw, (header - bh) / 2.0);
         c.fill_round(bx, by, bw, bh, u(4.0), argb(90, 0, 0, 0));
@@ -997,10 +1133,11 @@ mod win {
             if i > 0 {
                 c.hline_fade(u(12.0), top, wf - u(24.0), 1.0, argb(28, 255, 255, 255));
             }
-            if r.down {
-                c.fill_rect(u(3.0), top + 1.0, wf - u(6.0), rh - 2.0, argb(60, 200, 170, 110));
+            let down = r.down();
+            if down {
+                c.fill_rect(u(3.0), top + 1.0, wf - u(6.0), rh - 2.0, argb(45, 200, 170, 110));
             }
-            // Portrait rond, anneau turquoise (prêt) ou jauge dorée (recharge).
+            // Portrait rond, liseré doré.
             let rad = u(15.5);
             let (cx, cy) = (u(14.0) + rad, top + rh / 2.0);
             c.fill_circle(cx, cy, rad, argb(255, 20, 28, 40));
@@ -1011,19 +1148,12 @@ mod win {
                     c.text(&initial, cx - rad, cy - rad, rad * 2.0, rad * 2.0, FONT, u(14.0), false, Align::Center, GREY);
                 }
             }
-            if r.down {
-                c.fill_circle(cx, cy, rad, argb(120, 0, 0, 0));
-                c.pie(cx, cy, rad, r.progress, argb(110, 0, 0, 0));
-                c.stroke_circle(cx, cy, rad + u(1.5), u(2.0), argb(255, 40, 40, 45));
-                c.arc(cx, cy, rad + u(1.5), u(2.2), r.progress, GOLD);
-            } else {
-                c.stroke_circle(cx, cy, rad + u(1.5), u(1.8), TEAL);
-            }
+            c.stroke_circle(cx, cy, rad + u(1.5), u(1.6), GOLD_DIM);
 
-            // Nom et détails.
-            let tx = cx + rad + u(11.0);
-            let right_w = u(58.0);
-            c.text(&r.name, tx, top + u(5.0), wf - tx - right_w, u(19.0), FONT_BODY, u(13.5), false, Align::Left, if r.down { GREY } else { CREAM });
+            // Nom et détails, jusqu'aux cases des sorts.
+            let tx = cx + rad + u(10.0);
+            let text_w = px(cell_x(0), s) as f32 - tx - u(4.0);
+            c.text(&r.name, tx, top + u(5.0), text_w, u(19.0), FONT_BODY, u(13.5), false, Align::Left, CREAM);
             let mut sub = r.role.clone();
             for (on, label) in [(r.ionian, "Lucidité"), (r.cosmic, "Cosmique")] {
                 if on {
@@ -1033,22 +1163,29 @@ mod win {
                     sub.push_str(label);
                 }
             }
-            c.text(&sub, tx, top + u(23.0), wf - tx - right_w, u(15.0), FONT, u(10.0), false, Align::Left, GREY_DARK);
+            c.text(&sub, tx, top + u(23.0), text_w, u(15.0), FONT, u(10.0), false, Align::Left, GREY_DARK);
 
-            // À droite : icône Flash (prêt), ou heure de retour en temps de jeu
-            // (à recopier dans le chat) avec le temps restant dessous.
-            let isz = u(22.0);
-            let ix = wf - u(14.0) - isz;
-            if r.down {
-                c.text(&r.right, ix - u(30.0), top + u(3.0), isz + u(30.0), u(21.0), FONT, u(17.0), false, Align::Right, GOLD);
-                c.text(&r.remaining, ix - u(30.0), top + u(23.0), isz + u(30.0), u(15.0), FONT, u(10.0), false, Align::Right, GREY_DARK);
-            } else {
-                match images.get(icons::FLASH) {
-                    Some(img) => {
-                        c.image_round(img, ix, cy - isz / 2.0, isz, u(4.0));
-                        c.stroke_round(ix, cy - isz / 2.0, isz, isz, u(4.0), 1.2, alpha(TEAL, 220));
-                    }
-                    None => c.text("PRÊT", ix - u(20.0), top, isz + u(20.0), rh, FONT, u(10.5), false, Align::Right, TEAL),
+            // Les deux sorts : icône (liseré turquoise = prêt), ou icône
+            // assombrie avec la recharge et l'heure de retour en temps de jeu
+            // dessous (à recopier dans le chat).
+            for (slot, cell) in r.spells.iter().take(2).enumerate() {
+                let (x0, cw) = (px(cell_x(slot), s) as f32, px(CELL_W, s) as f32);
+                let isz = u(24.0);
+                let (ix, iy) = (x0 + (cw - isz) / 2.0, top + u(3.0));
+                match images.get(&cell.icon) {
+                    Some(img) => c.image_round(img, ix, iy, isz, u(4.0)),
+                    None => c.fill_round(ix, iy, isz, isz, u(4.0), argb(255, 30, 36, 48)),
+                }
+                if !cell.tracked {
+                    c.fill_round(ix, iy, isz, isz, u(4.0), argb(150, 0, 0, 0));
+                    c.stroke_round(ix, iy, isz, isz, u(4.0), 1.0, argb(255, 60, 60, 60));
+                } else if cell.down {
+                    c.fill_round(ix, iy, isz, isz, u(4.0), argb(150, 0, 0, 0));
+                    c.pie(ix + isz / 2.0, iy + isz / 2.0, isz * 0.42, cell.progress, argb(120, 200, 170, 110));
+                    c.stroke_round(ix, iy, isz, isz, u(4.0), 1.2, alpha(GOLD, 220));
+                    c.text(&cell.right, x0, iy + isz + u(1.0), cw, u(14.0), FONT, u(11.5), false, Align::Center, GOLD);
+                } else {
+                    c.stroke_round(ix, iy, isz, isz, u(4.0), 1.2, alpha(TEAL, 220));
                 }
             }
             top += rh;
@@ -1105,7 +1242,8 @@ mod win {
                         SetCapture(h);
                     }
                     Hit::SizeButton if msg == WM_LBUTTONDOWN => push_input(Input::CycleSize),
-                    Hit::Row(row) => push_input(Input::Row(row, msg == WM_RBUTTONDOWN)),
+                    Hit::Spell(row, slot) => push_input(Input::Row(row, Some(slot), msg == WM_RBUTTONDOWN)),
+                    Hit::Row(row) if msg == WM_RBUTTONDOWN => push_input(Input::Row(row, None, true)),
                     _ => {}
                 }
                 0
@@ -1131,6 +1269,36 @@ mod win {
                 0
             }
             _ => DefWindowProcW(h, msg, wp, lp),
+        }
+    }
+
+    /// Essai visuel sans écran : dessine l'aperçu du panneau en PNG, aux trois
+    /// tailles, sur fond sombre (`cargo test --release panel_png -- --ignored`,
+    /// dossier `LOOKOUT_PNG_DIR`).
+    #[test]
+    #[ignore]
+    fn panel_png() {
+        let dir = std::path::PathBuf::from(std::env::var("LOOKOUT_PNG_DIR").unwrap_or_else(|_| ".".into()));
+        // Icônes : téléchargées au premier passage.
+        for n in ["Garen", "LeeSin", "Ahri", "Jinx", "Thresh", "spell-SummonerFlash", "spell-SummonerTeleport", "spell-SummonerSmite", "spell-SummonerDot", "spell-SummonerHeal"] {
+            let _ = icons::path(n);
+        }
+        std::thread::sleep(Duration::from_secs(4));
+        let game = Area { x: 0, y: 0, w: 2560, h: 1440 };
+        for size in 0..3 {
+            let layout = Layout { size, ..Layout::default() };
+            let scene = preview_scene(&layout, FALLBACK_HUD, game);
+            let p = scene.panel.unwrap();
+            let c = draw_panel(&p, &mut Images::default()).unwrap();
+            let mut px = c.pixels();
+            for q in px.chunks_exact_mut(4) {
+                // Composé sur un fond gris-vert proche de la carte.
+                let a = q[3] as u32;
+                let bg = [40u32, 60, 50];
+                let out = [q[2] as u32 + bg[0] * (255 - a) / 255, q[1] as u32 + bg[1] * (255 - a) / 255, q[0] as u32 + bg[2] * (255 - a) / 255];
+                q.copy_from_slice(&[out[0].min(255) as u8, out[1].min(255) as u8, out[2].min(255) as u8, 255]);
+            }
+            image::RgbaImage::from_raw(c.w as u32, c.h as u32, px).unwrap().save(dir.join(format!("panel-{}.png", SIZE_NAMES[size]))).unwrap();
         }
     }
 
@@ -1176,12 +1344,14 @@ mod tests {
     use crate::lol::LiveEvent;
 
     fn snap() -> LiveSnapshot {
-        let p = |c: &str, local: &str, team: &str, pos: &str, flash: bool, ionian: bool| LivePlayer {
+        let p = |c: &str, local: &str, team: &str, pos: &str, sp: [(&str, &str); 2], ionian: bool, inspiration: bool| LivePlayer {
             champion: c.into(),
             team: team.into(),
             position: pos.into(),
-            has_flash: flash,
+            spells: sp.iter().map(|(k, n)| crate::lol::LiveSpell { key: k.to_string(), name: n.to_string() }).collect(),
             ionian,
+            inspiration,
+            level: 9,
             champ_id: c.replace(' ', ""),
             local_name: local.into(),
         };
@@ -1190,13 +1360,12 @@ mod tests {
             at: Instant::now(),
             my_team: "ORDER".into(),
             players: vec![
-                p("Ahri", "阿狸", "ORDER", "MIDDLE", true, false),
-                p("Jinx", "金克丝", "CHAOS", "BOTTOM", true, false),
-                p("Garen", "盖伦", "CHAOS", "TOP", true, true),
-                p("Lee Sin", "李青", "CHAOS", "JUNGLE", false, false),
+                p("Ahri", "阿狸", "ORDER", "MIDDLE", [("SummonerFlash", "闪现"), ("SummonerDot", "引燃")], false, false),
+                p("Jinx", "金克丝", "CHAOS", "BOTTOM", [("SummonerFlash", "闪现"), ("SummonerHeal", "治疗术")], false, false),
+                p("Garen", "盖伦", "CHAOS", "TOP", [("SummonerFlash", "闪现"), ("SummonerTeleport", "传送")], true, false),
+                p("Lee Sin", "李青", "CHAOS", "JUNGLE", [("SummonerSmite", "惩戒"), ("SummonerFlash", "闪现")], false, true),
             ],
             events: vec![LiveEvent { name: "InhibKilled".into(), time: 500.0, team: "ORDER".into(), detail: "Barracks_T2_C1".into() }],
-            flash_word: "闪现".into(),
         }
     }
 
@@ -1204,92 +1373,127 @@ mod tests {
         Cfg::from(&Settings::default())
     }
 
+    fn back(tr: &Tracker, champion: &str, spell: Spell) -> Option<f64> {
+        tr.spells.get(&(champion.to_string(), spell)).and_then(|s| s.back_at)
+    }
+
     #[test]
-    fn rows_are_enemies_with_flash_in_role_order() {
-        let rows = flash_rows(&snap(), &HashMap::new(), 600.0);
+    fn rows_are_all_enemies_in_role_order() {
+        let rows = spell_rows(&snap(), &Tracker::default(), 600.0);
         let keys: Vec<_> = rows.iter().map(|r| r.key.as_str()).collect();
-        assert_eq!(keys, ["Garen", "Jinx"]);
-        assert_eq!((rows[0].role.as_str(), rows[0].name.as_str(), rows[0].ionian), ("TOP", "Garen", true));
-        assert_eq!(rows[0].champ_id, "Garen");
-        assert!(rows[0].right.is_empty() && !rows[0].down);
+        assert_eq!(keys, ["Garen", "Lee Sin", "Jinx"]);
+        assert_eq!((rows[0].role.as_str(), rows[0].ionian), ("TOP", true));
+        assert_eq!(rows[0].spells.iter().map(|c| c.icon.as_str()).collect::<Vec<_>>(), ["spell-SummonerFlash", "spell-SummonerTeleport"]);
+        // Châtiment : affiché, pas suivi. Arbre Inspiration : rune supposée.
+        assert!(!rows[1].spells[0].tracked && rows[1].spells[1].tracked);
+        assert!(rows[1].cosmic && !rows[0].cosmic);
+        assert!(!rows[2].down());
     }
 
     #[test]
     fn panel_shows_even_without_enemies() {
         let mut s = snap();
         s.players.retain(|p| p.team == "ORDER");
-        let rows = flash_rows(&s, &HashMap::new(), 600.0);
+        let rows = spell_rows(&s, &Tracker::default(), 600.0);
         assert_eq!(rows.len(), 1);
         assert!(rows[0].key.is_empty());
         // Un clic sur le message ne fait rien.
-        let mut flashes = HashMap::new();
-        handle_click(&s, &rows, &mut flashes, 0, false);
-        assert!(flashes.is_empty());
+        let mut tr = Tracker::default();
+        handle_click(&s, &rows, &mut tr, 0, Some(0), false);
+        assert!(tr.spells.is_empty());
     }
 
     #[test]
-    fn click_starts_then_cancels_flash() {
+    fn click_starts_then_cancels_spell() {
         let s = snap();
-        let mut flashes = HashMap::new();
-        let rows = flash_rows(&s, &flashes, s.now());
-        handle_click(&s, &rows, &mut flashes, 1, false);
-        let back = flashes["Jinx"].back_at.unwrap();
-        assert!((back - (s.now() + 300.0)).abs() < 1.0);
-        let rows = flash_rows(&s, &flashes, s.now());
-        assert!(rows[1].down);
-        assert!(rows[1].progress > 0.95);
+        let mut tr = Tracker::default();
+        let rows = spell_rows(&s, &tr, s.now());
+        handle_click(&s, &rows, &mut tr, 2, Some(1), false); // Soins de Jinx
+        let b = back(&tr, "Jinx", Spell::Heal).unwrap();
+        assert!((b - (s.now() + 240.0)).abs() < 1.0);
+        let rows = spell_rows(&s, &tr, s.now());
+        assert!(rows[2].spells[1].down && !rows[2].spells[0].down);
+        assert!(rows[2].spells[1].progress > 0.95);
         // Heure de retour en temps de jeu, à recopier dans le chat.
-        assert_eq!(rows[1].right, timers::fmt_clock(back));
-        assert_eq!(rows[1].remaining, "dans 5:00");
-        handle_click(&s, &rows, &mut flashes, 1, false);
-        assert!(flashes["Jinx"].back_at.is_none());
+        assert_eq!(rows[2].spells[1].right, timers::fmt_clock(b));
+        handle_click(&s, &rows, &mut tr, 2, Some(1), false);
+        assert_eq!(back(&tr, "Jinx", Spell::Heal), None);
+        // Clic gauche hors des icônes, ou sur Châtiment : rien.
+        handle_click(&s, &rows, &mut tr, 1, None, false);
+        handle_click(&s, &rows, &mut tr, 1, Some(0), false);
+        assert!(tr.spells.is_empty());
     }
 
     #[test]
-    fn returned_flash_is_cleared() {
+    fn returned_spell_is_cleared() {
         let s = snap();
-        let mut flashes = HashMap::new();
-        let rows = flash_rows(&s, &flashes, s.now());
-        handle_click(&s, &rows, &mut flashes, 1, false);
-        let back = flashes["Jinx"].back_at.unwrap();
-        assert!(take_returned(&mut flashes, back - 1.0).is_empty());
-        assert_eq!(take_returned(&mut flashes, back + 0.1), ["Jinx"]);
-        assert!(take_returned(&mut flashes, back + 1.0).is_empty());
-        assert!(flashes["Jinx"].back_at.is_none());
+        let mut tr = Tracker::default();
+        let rows = spell_rows(&s, &tr, s.now());
+        handle_click(&s, &rows, &mut tr, 2, Some(0), false);
+        let b = back(&tr, "Jinx", Spell::Flash).unwrap();
+        take_returned(&mut tr, b - 1.0);
+        assert!(back(&tr, "Jinx", Spell::Flash).is_some());
+        take_returned(&mut tr, b + 0.1);
+        assert!(tr.spells.is_empty());
     }
 
     #[test]
-    fn cosmic_shortens_running_timer() {
+    fn cosmic_is_guessed_then_toggled() {
         let s = snap();
-        let mut flashes = HashMap::new();
-        let rows = flash_rows(&s, &flashes, s.now());
-        handle_click(&s, &rows, &mut flashes, 0, false); // Garen, bottes ioniennes
-        let before = flashes["Garen"].back_at.unwrap();
-        handle_click(&s, &rows, &mut flashes, 0, true);
-        let after = flashes["Garen"].back_at.unwrap();
-        let expected = timers::flash_cooldown(true, false) - timers::flash_cooldown(true, true);
+        let mut tr = Tracker::default();
+        let rows = spell_rows(&s, &tr, s.now());
+        // Lee Sin (Inspiration) : Flash à 300 × 100 / 118.
+        handle_click(&s, &rows, &mut tr, 1, Some(1), false);
+        let b = back(&tr, "Lee Sin", Spell::Flash).unwrap();
+        assert!((b - s.now() - timers::spell_cooldown(300.0, false, true)).abs() < 0.5);
+        // Garen (bottes ioniennes) : clic droit = rune ajoutée, timer raccourci.
+        handle_click(&s, &rows, &mut tr, 0, Some(0), false);
+        let before = back(&tr, "Garen", Spell::Flash).unwrap();
+        handle_click(&s, &rows, &mut tr, 0, None, true);
+        let after = back(&tr, "Garen", Spell::Flash).unwrap();
+        let expected = timers::spell_cooldown(300.0, true, false) - timers::spell_cooldown(300.0, true, true);
         assert!(((before - after) - expected).abs() < 0.01);
+        assert!(spell_rows(&s, &tr, s.now())[0].cosmic);
     }
 
     #[test]
-    fn chat_ping_starts_flash_only_once() {
+    fn chat_messages_start_spells() {
         let s = snap();
-        let mut flashes = HashMap::new();
-        let mut seen = HashSet::new();
-        let lines = vec!["09:50 Ami (阿狸): 金 克 丝 闪 现 - 290秒".to_string()];
-        apply_chat(&s, &mut flashes, &mut seen, &lines);
-        assert_eq!(flashes["Jinx"].back_at, Some(590.0 + 290.0));
-        // Même ligne relue, puis un second ping plus tard : on garde le premier.
-        let again = vec![lines[0].clone(), "09:58 Ami (阿狸): 金克丝 闪现 - 282秒".to_string(), "09:59 Autre (盖伦): Jinx Flash - 4:40".to_string()];
-        apply_chat(&s, &mut flashes, &mut seen, &again);
-        assert_eq!(flashes["Jinx"].back_at, Some(880.0));
-        // Ping simple d'un autre ennemi : Flash utilisé à l'heure du message,
-        // délai calculé avec ses bottes ioniennes.
-        apply_chat(&s, &mut flashes, &mut seen, &["09:59 Ami (阿狸): 盖伦 闪现".to_string()]);
-        assert_eq!(flashes["Garen"].back_at, Some(599.0 + timers::flash_cooldown(true, false)));
-        // Re-pings du même Flash : ignorés.
-        apply_chat(&s, &mut flashes, &mut seen, &["10:03 Autre (盖伦): 盖伦 闪现".to_string()]);
-        assert_eq!(flashes["Garen"].back_at, Some(599.0 + timers::flash_cooldown(true, false)));
+        let mut tr = Tracker::default();
+        let lines = |v: &[&str]| v.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        // Message du jeu « Jinx a utilisé Flash », en chinois avec l'OCR qui espace.
+        let log = apply_chat(&s, &mut tr, &lines(&["09:50 Ami (阿狸): 金 克 丝 使 用 了 闪 现", "09:50 Ami (阿狸): gg"]));
+        assert_eq!(back(&tr, "Jinx", Spell::Flash), Some(890.0));
+        assert_eq!(log.len(), 2);
+        assert!(log[0].contains("Jinx Flash") && log[0].contains("14:50"), "{log:?}");
+        // Second signalement : on garde le premier.
+        apply_chat(&s, &mut tr, &lines(&["09:58 Ami (阿狸): 金克丝 闪现 - 282秒"]));
+        assert_eq!(back(&tr, "Jinx", Spell::Flash), Some(890.0));
+        // En anglais : Téléportation de Garen (avant 10:00 : 300 s, bottes ioniennes).
+        apply_chat(&s, &mut tr, &lines(&["09:51 Ami (Ahri): Garen used Teleport"]));
+        assert_eq!(back(&tr, "Garen", Spell::Teleport), Some(591.0 + timers::spell_cooldown(300.0, true, false)));
+        // Prêt : timer effacé.
+        apply_chat(&s, &mut tr, &lines(&["09:59 Ami (阿狸): 金克丝 闪现 - 准备就绪"]));
+        assert_eq!(back(&tr, "Jinx", Spell::Flash), None);
+        // Sans heure dans le chat : délai depuis la lecture ; relu plus tard (chat rouvert) : ignoré.
+        let no_clock = lines(&["Ami (阿狸): 金克丝 治疗术 - 120秒"]);
+        apply_chat(&s, &mut tr, &no_clock);
+        let b = back(&tr, "Jinx", Spell::Heal).unwrap();
+        assert!((b - (s.now() + 120.0)).abs() < 1.0);
+        tr.spells.clear();
+        let log = apply_chat(&s, &mut tr, &no_clock);
+        assert!(tr.spells.is_empty() && log[0].contains("déjà lu"), "{log:?}");
+        // Message d'une autre partie (heure dans le futur) : ignoré.
+        apply_chat(&s, &mut tr, &lines(&["25:00 Ami (阿狸): 盖伦 闪现"]));
+        assert_eq!(back(&tr, "Garen", Spell::Flash), None);
+    }
+
+    #[test]
+    fn only_new_chat_lines_are_read() {
+        let v = |x: &[&str]| x.iter().map(|l| l.to_string()).collect::<Vec<_>>();
+        assert_eq!(fresh_lines(&v(&["a", "b"]), &v(&["a", "b", "c", "b"])), v(&["c", "b"]));
+        assert_eq!(fresh_lines(&v(&["a b"]), &v(&["ab"])), Vec::<String>::new());
+        assert_eq!(fresh_lines(&[], &v(&["a"])), v(&["a"]));
     }
 
     #[test]
@@ -1320,7 +1524,7 @@ mod tests {
     fn building_label_on_minimap() {
         let s = snap();
         let game = Area { x: 0, y: 0, w: 1920, h: 1080 };
-        let scene = game_scene(&cfg(), &Layout::default(), FALLBACK_HUD, game, &s, &HashMap::new());
+        let scene = game_scene(&cfg(), &Layout::default(), FALLBACK_HUD, game, &s, &Tracker::default());
         let labels = scene.minimap.unwrap().labels;
         assert_eq!(labels.len(), 1);
         assert!(labels[0].text.starts_with("3:"), "{labels:?}"); // inhib tué à 500 s, revient à 800 s
@@ -1331,14 +1535,18 @@ mod tests {
         let game = Area { x: 0, y: 0, w: 1920, h: 1080 };
         for size in 0..3 {
             let layout = Layout { size, ..Layout::default() };
-            let p = panel_at(&layout, game, flash_rows(&snap(), &HashMap::new(), 600.0));
+            let p = panel_at(&layout, game, spell_rows(&snap(), &Tracker::default(), 600.0));
             let s = p.scale;
             let header = px(HEADER_H, s);
             assert_eq!(hit_test(&p, 5, 2), Hit::Drag);
             assert_eq!(hit_test(&p, p.width() - 4, 2), Hit::SizeButton);
             assert_eq!(hit_test(&p, 20, header + 1), Hit::Row(0));
             assert_eq!(hit_test(&p, 20, header + px(ROW_H, s) + 1), Hit::Row(1));
-            assert_eq!(hit_test(&p, 20, header + px(ROW_H, s) * 2 + 1), Hit::Nothing);
+            assert_eq!(hit_test(&p, px(cell_x(1) + 5, s), header + 1), Hit::Spell(0, 1));
+            assert_eq!(hit_test(&p, px(cell_x(0) + 5, s), header + 1), Hit::Spell(0, 0));
+            // Châtiment de Lee Sin : pas suivi, la ligne seulement.
+            assert_eq!(hit_test(&p, px(cell_x(0) + 5, s), header + px(ROW_H, s) + 1), Hit::Row(1));
+            assert_eq!(hit_test(&p, 20, header + px(ROW_H, s) * 3 + 1), Hit::Nothing);
         }
     }
 

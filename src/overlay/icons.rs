@@ -1,4 +1,4 @@
-//! Portraits des champions et icône de Flash (Data Dragon, images publiques de
+//! Portraits des champions et icônes des sorts (Data Dragon, images publiques de
 //! Riot), téléchargés en arrière-plan une seule fois puis gardés en cache dans
 //! `%LOCALAPPDATA%\Lookout\ddragon`.
 
@@ -10,8 +10,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 const CDN: &str = "https://ddragon.leagueoflegends.com";
-/// Nom de cache de l'icône de Flash.
-pub const FLASH: &str = "spell-SummonerFlash";
 
 /// Augmente à chaque image téléchargée : l'overlay se redessine.
 static GENERATION: AtomicU32 = AtomicU32::new(0);
@@ -30,7 +28,7 @@ fn cache_path(name: &str) -> PathBuf {
     dir().join(format!("{name}.png"))
 }
 
-/// Image en cache (`name` : identifiant de champion « MonkeyKing », ou `FLASH`).
+/// Image en cache (`name` : identifiant de champion « MonkeyKing », ou sort « spell-SummonerFlash »).
 /// Absente : téléchargement lancé en arrière-plan, `None` en attendant.
 pub fn path(name: &str) -> Option<PathBuf> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
@@ -122,7 +120,7 @@ mod tests {
     #[test]
     #[ignore]
     fn downloads_icons() {
-        for n in ["FiddleSticks", super::FLASH] {
+        for n in ["FiddleSticks", "spell-SummonerFlash", "spell-SummonerDot"] {
             super::download(n).unwrap();
             assert!(super::cache_path(n).is_file());
         }

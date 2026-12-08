@@ -146,15 +146,15 @@ pub struct Settings {
     pub map_beep_interval_s: u32,
     pub map_beep_volume: f32,
     // Assistant LoL : overlay en partie
-    /// Overlay au-dessus du jeu (timers et panneau Flash).
+    /// Overlay au-dessus du jeu (timers et panneau des sorts ennemis).
     pub overlay_enabled: bool,
     /// Timers de réapparition (inhibiteurs, tourelles du Nexus) sur la minimap.
     pub overlay_objectives: bool,
-    /// Panneau cliquable des Flash ennemis.
+    /// Panneau cliquable des sorts ennemis.
     pub overlay_flash: bool,
-    /// Compte les Flash annoncés dans le chat (lecture de l'écran).
+    /// Suit les sorts ennemis signalés dans le chat (lecture de l'écran).
     pub overlay_chat: bool,
-    /// Panneau Flash visible seulement en maintenant Tab.
+    /// Panneau des sorts visible seulement en maintenant Tab.
     pub overlay_flash_tab_only: bool,
     /// Met LoL en fenêtré sans bordure (seul mode où l'overlay s'affiche).
     pub lol_force_borderless: bool,

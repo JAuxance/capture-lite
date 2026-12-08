@@ -1931,7 +1931,7 @@ impl App {
                 theme::group(
                     ui,
                     "Assistant LoL",
-                    Some("L'overlay ne s'affiche qu'avec le jeu en mode « fenêtré sans bordure ». Maintiens Tab pour voir le panneau des Flash, clic sur un ennemi quand il utilise Flash (ou ping-le dans le chat) : l'heure de son retour en temps de jeu s'affiche, prête à noter dans le chat (bottes ioniennes comprises). Re-clic : annuler. Clic droit : Perspicacité cosmique. En jeu, glisse le titre du panneau pour le déplacer ; S/M/L change la taille."),
+                    Some("L'overlay ne s'affiche qu'avec le jeu en mode « fenêtré sans bordure ». Maintiens Tab pour voir les sorts d'invocateur ennemis. Clic sur l'icône d'un sort quand l'ennemi l'utilise (ou quand un allié le signale dans le chat) : l'heure de son retour en temps de jeu s'affiche, prête à noter dans le chat (bottes ioniennes comprises, Perspicacité cosmique supposée si l'ennemi joue Inspiration). Re-clic : annuler. Clic droit sur la ligne : Perspicacité cosmique oui / non. En jeu, glisse le titre du panneau pour le déplacer ; S/M/L change la taille."),
                     width,
                     |g| {
                         g.row("Bip minimap", Some("Rappel régulier de regarder la carte"), |ui| {
@@ -1955,7 +1955,7 @@ impl App {
                             g.row("Timers inhibiteurs et tourelles du Nexus", Some("Affichés sur la minimap, calée tout seule d'après les options du jeu"), |ui| {
                                 theme::toggle(ui, &mut d.overlay_objectives);
                             });
-                            g.row("Panneau des Flash ennemis", None, |ui| {
+                            g.row("Panneau des sorts ennemis", None, |ui| {
                                 theme::toggle(ui, &mut d.overlay_flash);
                             });
                             if d.overlay_flash {
@@ -1973,9 +1973,9 @@ impl App {
                                     #[cfg(windows)]
                                     Some(l) => format!("Pack de lecture « {} » manquant : Lookout le demande à Windows, accepte sa fenêtre de confirmation (ou clique Installer)", l.wanted),
                                     #[allow(unreachable_patterns)]
-                                    _ => "Quand un allié annonce un Flash ennemi dans le chat, le délai démarre tout seul (la 1re annonce compte)".to_string(),
+                                    _ => "Quand un allié signale un sort ennemi dans le chat (clic sur le sort au tableau des scores), le délai démarre tout seul (le 1er message compte)".to_string(),
                                 };
-                                g.row("Flash annoncés dans le chat", Some(&hint), |ui| {
+                                g.row("Sorts signalés dans le chat", Some(&hint), |ui| {
                                     #[cfg(windows)]
                                     if let Some(l) = &missing {
                                         if theme::button(ui, Kind::Secondary, None, "Installer").clicked() {

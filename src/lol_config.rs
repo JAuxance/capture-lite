@@ -254,8 +254,14 @@ fn parse_game_cfg(text: &str) -> Option<LolHud> {
 /// de section `[General]` si la clé est absente. Conserve exactement le reste du
 /// texte et le style de fin de ligne (`\r\n` ou `\n`). Renvoie `None` si rien ne change.
 fn set_window_mode_cfg(text: &str, mode: u8) -> Option<String> {
+    set_cfg_value(text, "General", "WindowMode", &mode.to_string())
+}
+
+/// Modifie `key=` dans la section `[section]` de `game.cfg` (même règles que
+/// `set_window_mode_cfg`).
+fn set_cfg_value(text: &str, section: &str, key_name: &str, target: &str) -> Option<String> {
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
-    let target = mode.to_string();
+    let target = target.to_string();
     let bytes = text.as_bytes();
 
     let mut pos = 0usize;
@@ -298,7 +304,7 @@ fn set_window_mode_cfg(text: &str, mode: u8) -> Option<String> {
 
         if trimmed.starts_with('[') && trimmed.ends_with(']') {
             let sec = trimmed[1..trimmed.len() - 1].trim();
-            in_general = sec.eq_ignore_ascii_case("General");
+            in_general = sec.eq_ignore_ascii_case(section);
             if in_general && general_insert.is_none() {
                 general_insert = Some((line_end_with_eol, has_eol));
             }
@@ -308,7 +314,7 @@ fn set_window_mode_cfg(text: &str, mode: u8) -> Option<String> {
             }
             if !trimmed.starts_with(';') && !trimmed.starts_with('#') {
                 if let Some((key, _)) = trimmed.split_once('=') {
-                    if key.trim().eq_ignore_ascii_case("WindowMode") {
+                    if key.trim().eq_ignore_ascii_case(key_name) {
                         let eq_idx = raw.find('=')?;
                         let after_eq = &raw[eq_idx + 1..];
                         if after_eq.trim() == target {
@@ -341,12 +347,14 @@ fn set_window_mode_cfg(text: &str, mode: u8) -> Option<String> {
         let mut out = String::with_capacity(text.len() + 20);
         out.push_str(&text[..insert_pos]);
         if has_eol {
-            out.push_str("WindowMode=");
+            out.push_str(key_name);
+            out.push('=');
             out.push_str(&target);
             out.push_str(eol);
         } else {
             out.push_str(eol);
-            out.push_str("WindowMode=");
+            out.push_str(key_name);
+            out.push('=');
             out.push_str(&target);
         }
         out.push_str(&text[insert_pos..]);
@@ -358,9 +366,12 @@ fn set_window_mode_cfg(text: &str, mode: u8) -> Option<String> {
     if !text.is_empty() && !text.ends_with('\n') && !text.ends_with('\r') {
         out.push_str(eol);
     }
-    out.push_str("[General]");
+    out.push('[');
+    out.push_str(section);
+    out.push(']');
     out.push_str(eol);
-    out.push_str("WindowMode=");
+    out.push_str(key_name);
+    out.push('=');
     out.push_str(&target);
     out.push_str(eol);
     Some(out)
@@ -370,16 +381,20 @@ fn set_window_mode_cfg(text: &str, mode: u8) -> Option<String> {
 /// de `PersistedSettings.json` par remplacement de texte ciblé, sans réécrire le reste
 /// du fichier. Renvoie `None` si le réglage est absent ou a déjà la bonne valeur.
 fn set_window_mode_persisted(json: &str, mode: u8) -> Option<String> {
-    let (val_start, val_end) = find_persisted_window_mode_span(json)?;
+    set_persisted_value(json, "General", "WindowMode", &mode.to_string())
+}
+
+/// Même chose pour n'importe quel réglage de `Game.cfg`.
+fn set_persisted_value(json: &str, section: &str, setting: &str, target: &str) -> Option<String> {
+    let (val_start, val_end) = find_persisted_span(json, section, setting)?;
     let current: String = serde_json::from_str(&json[val_start..val_end]).ok()?;
-    let target = mode.to_string();
     if current == target {
         return None;
     }
     let mut out = String::with_capacity(json.len() + target.len());
     out.push_str(&json[..val_start]);
     out.push('"');
-    out.push_str(&target);
+    out.push_str(target);
     out.push('"');
     out.push_str(&json[val_end..]);
     Some(out)
@@ -549,7 +564,10 @@ impl<'a> JsonScanner<'a> {
     }
 }
 
-fn find_persisted_window_mode_span(json: &str) -> Option<(usize, usize)> {
+
+/// Valeur du réglage `key` de la section `section` de `Game.cfg` dans
+/// `PersistedSettings.json` (position de la chaîne JSON, guillemets compris).
+fn find_persisted_span(json: &str, section: &str, setting: &str) -> Option<(usize, usize)> {
     let start_pos = if json.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
     let mut sc = JsonScanner::new(json, start_pos);
     let mut files_pos = None;
@@ -583,7 +601,7 @@ fn find_persisted_window_mode_span(json: &str) -> Option<(usize, usize)> {
 
         if file_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("Game.cfg")) {
             if let Some(sp) = sections_pos {
-                found = find_general_window_mode_in_sections(json, sp);
+                found = find_setting_in_sections(json, sp, section, setting);
             }
         }
         Some(())
@@ -592,7 +610,7 @@ fn find_persisted_window_mode_span(json: &str) -> Option<(usize, usize)> {
     found
 }
 
-fn find_general_window_mode_in_sections(json: &str, sections_pos: usize) -> Option<(usize, usize)> {
+fn find_setting_in_sections(json: &str, sections_pos: usize, section: &str, setting: &str) -> Option<(usize, usize)> {
     let mut found = None;
     let mut sec_sc = JsonScanner::new(json, sections_pos);
     sec_sc.visit_array(|sc| {
@@ -613,9 +631,9 @@ fn find_general_window_mode_in_sections(json: &str, sections_pos: usize) -> Opti
             }
         })?;
 
-        if sec_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("General")) {
+        if sec_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(section)) {
             if let Some(stp) = settings_pos {
-                found = find_window_mode_in_settings(json, stp);
+                found = find_setting(json, stp, setting);
             }
         }
         Some(())
@@ -623,7 +641,7 @@ fn find_general_window_mode_in_sections(json: &str, sections_pos: usize) -> Opti
     found
 }
 
-fn find_window_mode_in_settings(json: &str, settings_pos: usize) -> Option<(usize, usize)> {
+fn find_setting(json: &str, settings_pos: usize, wanted: &str) -> Option<(usize, usize)> {
     let mut found = None;
     let mut set_sc = JsonScanner::new(json, settings_pos);
     set_sc.visit_array(|sc| {
@@ -644,7 +662,7 @@ fn find_window_mode_in_settings(json: &str, settings_pos: usize) -> Option<(usiz
             }
         })?;
 
-        if setting_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("WindowMode")) {
+        if setting_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(wanted)) {
             if let Some(span) = value_span {
                 found = Some(span);
             }
@@ -661,11 +679,35 @@ enum FileUpdate {
 }
 
 fn ensure_borderless_in(dir: &Path) -> Result<bool, String> {
+    ensure_in(dir, |text| set_window_mode_cfg(text, 2), |text| set_window_mode_persisted(text, 2))
+}
+
+/// Affiche l'heure devant chaque message du chat (`ShowTimestamps=1`, section
+/// `HUD`) : l'overlay sait alors quand un sort ennemi a été signalé.
+pub fn ensure_timestamps() -> Result<bool, String> {
+    let dir = config_dir().ok_or_else(|| "Dossier de configuration League of Legends introuvable.".to_string())?;
+    ensure_timestamps_in(&dir)
+}
+
+fn ensure_timestamps_in(dir: &Path) -> Result<bool, String> {
+    ensure_in(
+        dir,
+        |text| set_cfg_value(text, "HUD", "ShowTimestamps", "1"),
+        |text| set_persisted_value(text, "HUD", "ShowTimestamps", "1"),
+    )
+}
+
+/// Applique une modification à `game.cfg` et `PersistedSettings.json`.
+fn ensure_in(
+    dir: &Path,
+    cfg: impl FnOnce(&str) -> Option<String>,
+    persisted: impl FnOnce(&str) -> Option<String>,
+) -> Result<bool, String> {
     let mut found_any = false;
     let mut changed = false;
 
     let cfg_path = dir.join("game.cfg");
-    match update_config_file(&cfg_path, |text| set_window_mode_cfg(text, 2))? {
+    match update_config_file(&cfg_path, cfg)? {
         FileUpdate::Missing => {}
         FileUpdate::Unchanged => found_any = true,
         FileUpdate::Updated => {
@@ -675,7 +717,7 @@ fn ensure_borderless_in(dir: &Path) -> Result<bool, String> {
     }
 
     let persisted_path = dir.join("PersistedSettings.json");
-    match update_config_file(&persisted_path, |text| set_window_mode_persisted(text, 2))? {
+    match update_config_file(&persisted_path, persisted)? {
         FileUpdate::Missing => {}
         FileUpdate::Unchanged => found_any = true,
         FileUpdate::Updated => {
@@ -1104,6 +1146,37 @@ mod tests {
         // Nettoyage.
         let _ = set_readonly(&cfg_path, false);
         let _ = set_readonly(&persisted_path, false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_timestamps_in_temp_dir() {
+        let dir = std::env::temp_dir().join(format!("lookout-timestamps-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("game.cfg");
+        let persisted_path = dir.join("PersistedSettings.json");
+        std::fs::write(&cfg_path, "[General]\r\nWindowMode=2\r\n\r\n[HUD]\r\nShowTimestamps=0\r\nChatScale=100\r\n").unwrap();
+        let persisted = r#"{"files":[{"name":"Game.cfg","sections":[
+            {"name":"General","settings":[{"name":"ShowTimestamps","value":"0"}]},
+            {"name":"HUD","settings":[{"name":"ChatScale","value":"100"},{"name":"ShowTimestamps","value":"0"}]}]}]}"#;
+        std::fs::write(&persisted_path, persisted).unwrap();
+        set_readonly(&cfg_path, true).unwrap();
+
+        assert_eq!(ensure_timestamps_in(&dir), Ok(true));
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).unwrap(),
+            "[General]\r\nWindowMode=2\r\n\r\n[HUD]\r\nShowTimestamps=1\r\nChatScale=100\r\n"
+        );
+        assert!(std::fs::metadata(&cfg_path).unwrap().permissions().readonly());
+        // Seul le réglage de la section HUD change.
+        let after = std::fs::read_to_string(&persisted_path).unwrap();
+        assert_eq!(after, persisted.replacen(r#""ShowTimestamps","value":"0"}]}]"#, r#""ShowTimestamps","value":"1"}]}]"#, 1));
+        assert_eq!(ensure_timestamps_in(&dir), Ok(false));
+        // Clé absente de game.cfg : ajoutée dans [HUD].
+        assert_eq!(set_cfg_value("[HUD]\nChatScale=100\n", "HUD", "ShowTimestamps", "1").as_deref(), Some("[HUD]\nChatScale=100\nShowTimestamps=1\n"));
+
+        let _ = set_readonly(&cfg_path, false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
