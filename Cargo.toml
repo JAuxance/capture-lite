@@ -1,6 +1,6 @@
 [package]
 name = "lookout"
-version = "1.7.2"
+version = "1.7.3"
 edition = "2021"
 description = "Enregistreur de parties minimaliste : enregistrement auto, bibliothèque, clips, YouTube."
 
