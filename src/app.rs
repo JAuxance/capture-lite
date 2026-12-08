@@ -195,6 +195,8 @@ pub struct App {
     live_requests: Vec<(String, String, String)>,
     /// Panneau latéral du lecteur (notes, coaching) ouvert.
     panel_open: bool,
+    /// Dernière page affichée et instant du changement (animation d'entrée).
+    page: Option<((View, Coll, SettingsTab), f64)>,
     // 1.6.0 : un état par module, chacun propriétaire de son fichier.
     export: export::ExportUi,
     notes: notes_panel::NotesUi,
@@ -271,7 +273,8 @@ impl App {
             ann: draw::AnnUi::default(),
             live: None,
             live_requests: Vec::new(),
-            panel_open: true,
+            panel_open: false,
+            page: None,
             export: Default::default(),
             notes: Default::default(),
             coaching: Default::default(),
@@ -1209,6 +1212,7 @@ impl App {
                 self.player_video = Some(v);
                 self.ann.drawing = None;
                 self.load_annotations();
+                self.panel_open = false;
                 self.view = View::Player;
                 self.trim = None;
                 self.rename = None;
@@ -2776,11 +2780,27 @@ impl eframe::App for App {
                 let r = ui.max_rect();
                 ui.painter().vline(r.left(), r.top()..=r.bottom(), Stroke::new(0.5_f32, c.separator));
             }
-            match self.view {
-                View::Library => self.library(ui),
-                View::Player => self.player_view(ui),
-                View::Settings => self.settings_view(ui),
+            // Entrée de page : fondu et léger glissement vers le haut (220 ms).
+            let key = (self.view, self.coll.clone(), self.settings_tab);
+            let now = ui.input(|i| i.time);
+            if self.page.as_ref().map_or(true, |(k, _)| *k != key) {
+                let first = self.page.is_none();
+                self.page = Some((key, if first { now - 1.0 } else { now }));
             }
+            let t = ((now - self.page.as_ref().map_or(now, |p| p.1)) / 0.22).clamp(0.0, 1.0) as f32;
+            let e = 1.0 - (1.0 - t).powi(3);
+            if t < 1.0 {
+                ctx.request_repaint();
+            }
+            let shift = egui::emath::TSTransform::from_translation(vec2(0.0, (1.0 - e) * 14.0));
+            ui.with_visual_transform(shift, |ui| {
+                ui.multiply_opacity(0.15 + 0.85 * e);
+                match self.view {
+                    View::Library => self.library(ui),
+                    View::Player => self.player_view(ui),
+                    View::Settings => self.settings_view(ui),
+                }
+            });
         });
         self.yt_dialog_ui(ctx);
         self.stats_dialog_ui(ctx);
