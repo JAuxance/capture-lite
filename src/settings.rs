@@ -154,8 +154,6 @@ pub struct Settings {
     pub overlay_chat: bool,
     /// Panneau des sorts visible seulement en maintenant Tab.
     pub overlay_flash_tab_only: bool,
-    /// Met LoL en fenêtré sans bordure (seul mode où l'overlay s'affiche).
-    pub lol_force_borderless: bool,
 }
 
 impl Default for Settings {
@@ -221,7 +219,6 @@ impl Default for Settings {
             overlay_flash: true,
             overlay_chat: true,
             overlay_flash_tab_only: true,
-            lol_force_borderless: true,
         }
     }
 }
@@ -252,5 +249,20 @@ impl Settings {
     pub fn estimate_gb_per_hour_at(&self, kbps: u32) -> f64 {
         let audio = if self.has_audio() { 192 } else { 0 };
         (kbps + audio) as f64 * 1000.0 / 8.0 * 3600.0 / 1e9
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Réglages enregistrés par une ancienne version (champs retirés depuis) :
+    /// ils se chargent toujours, le reste garde sa valeur.
+    #[test]
+    fn old_settings_still_load() {
+        let json = r#"{"lol_force_borderless": true, "goal": "farm", "overlay_enabled": true}"#;
+        let s: Settings = serde_json::from_str(json).unwrap();
+        assert!(s.overlay_enabled);
+        assert_eq!(s.overlay_chat, Settings::default().overlay_chat);
     }
 }

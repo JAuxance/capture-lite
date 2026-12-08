@@ -18,25 +18,73 @@ pub struct LolHud {
     pub chat_scale: f32,
 }
 
-/// Recherche le dossier `Config` de League of Legends.
-///
-/// Vérifie d'abord l'installation du jeu en cours d'exécution, puis les lecteurs `C:` à `H:`.
-/// Renvoie le premier dossier qui contient `game.cfg` ou `PersistedSettings.json`.
+/// Recherche le dossier `Config` de League of Legends : celui du jeu en cours
+/// d'exécution, sinon celui déclaré par le client Riot. Aucun disque n'est
+/// parcouru. Renvoie le premier dossier qui contient `game.cfg` ou
+/// `PersistedSettings.json`.
 pub fn config_dir() -> Option<PathBuf> {
     if let Some(dir) = running_config_dir() {
         if has_config_file(&dir) {
             return Some(dir);
         }
     }
-    if let Some(dir) = riot_metadata_config_dir() {
-        if has_config_file(&dir) {
-            return Some(dir);
-        }
+    riot_metadata_config_dir().filter(|dir| has_config_file(dir))
+}
+
+/// Réglages du jeu dont dépend l'overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LolCfgStatus {
+    /// Fenêtré sans bordure (`WindowMode=2`) : seul mode où l'overlay s'affiche.
+    pub borderless: bool,
+    /// Heure devant chaque message du chat (`ShowTimestamps=1`).
+    pub timestamps: bool,
+}
+
+/// État actuel de la config du jeu, sans rien écrire. `None` si introuvable.
+pub fn status() -> Option<LolCfgStatus> {
+    status_in(&config_dir()?)
+}
+
+fn status_in(dir: &Path) -> Option<LolCfgStatus> {
+    let persisted = std::fs::read_to_string(dir.join("PersistedSettings.json")).ok();
+    let cfg = std::fs::read_to_string(dir.join("game.cfg")).ok();
+    if persisted.is_none() && cfg.is_none() {
+        return None;
     }
-    for drive in 'C'..='H' {
-        let dir = PathBuf::from(format!("{drive}:\\Riot Games\\League of Legends\\Config"));
-        if has_config_file(&dir) {
-            return Some(dir);
+    // `PersistedSettings.json` fait foi (le jeu le relit en priorité).
+    let get = |section: &str, key: &str| {
+        persisted
+            .as_deref()
+            .and_then(|j| persisted_value(j, section, key))
+            .or_else(|| cfg.as_deref().and_then(|c| cfg_value(c, section, key)))
+    };
+    Some(LolCfgStatus {
+        borderless: get("General", "WindowMode").is_some_and(|v| v.trim() == "2"),
+        timestamps: get("HUD", "ShowTimestamps").is_some_and(|v| parse_bool(&v)),
+    })
+}
+
+/// Valeur d'un réglage de `Game.cfg` dans `PersistedSettings.json`.
+fn persisted_value(json: &str, section: &str, setting: &str) -> Option<String> {
+    let (a, b) = find_persisted_span(json, section, setting)?;
+    serde_json::from_str(&json[a..b]).ok()
+}
+
+/// Valeur de `key` dans la section `[section]` de `game.cfg`.
+fn cfg_value(text: &str, section: &str, key: &str) -> Option<String> {
+    let mut inside = false;
+    for raw in text.trim_start_matches('\u{feff}').lines() {
+        let line = raw.trim();
+        if line.starts_with('[') && line.ends_with(']') {
+            inside = line[1..line.len() - 1].trim().eq_ignore_ascii_case(section);
+            continue;
+        }
+        if inside {
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim().eq_ignore_ascii_case(key) {
+                    return Some(v.trim().to_string());
+                }
+            }
         }
     }
     None
@@ -706,6 +754,14 @@ fn ensure_in(
     let mut found_any = false;
     let mut changed = false;
 
+    // Rien n'est écrit si l'un des deux fichiers est en lecture seule : le
+    // jeu ne doit pas garder des réglages à moitié changés.
+    for p in [dir.join("game.cfg"), dir.join("PersistedSettings.json")] {
+        if is_readonly(&p) {
+            return Err(readonly_error(&p));
+        }
+    }
+
     let cfg_path = dir.join("game.cfg");
     match update_config_file(&cfg_path, cfg)? {
         FileUpdate::Missing => {}
@@ -751,10 +807,11 @@ fn update_config_file(
     let Some(updated) = transform(&original) else {
         return Ok(FileUpdate::Unchanged);
     };
-
-    let meta = std::fs::metadata(path)
-        .map_err(|e| format!("Impossible de lire les attributs de {} : {e}", path.display()))?;
-    let was_readonly = meta.permissions().readonly();
+    // Lecture seule : un choix du joueur (souvent pour figer ses réglages).
+    // Lookout ne le contourne pas.
+    if is_readonly(path) {
+        return Err(readonly_error(path));
+    }
 
     let backup_path = append_filename_suffix(path, ".lookout-backup");
     match std::fs::OpenOptions::new().write(true).create_new(true).open(&backup_path) {
@@ -777,29 +834,27 @@ fn update_config_file(
         }
     }
 
-    if was_readonly {
-        set_readonly(path, false)?;
-    }
-
-    let write_result = write_atomic(path, updated.as_bytes());
-
-    if was_readonly {
-        let restore_result = set_readonly(path, true);
-        write_result?;
-        restore_result?;
-    } else {
-        write_result?;
-    }
+    write_atomic(path, updated.as_bytes())?;
 
     Ok(FileUpdate::Updated)
 }
 
+
+fn is_readonly(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly())
+}
+
+fn readonly_error(path: &Path) -> String {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    format!("{name} est en lecture seule : Lookout ne le modifie pas. Change ce réglage dans les options de LoL.")
+}
 fn append_filename_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(suffix);
     PathBuf::from(os)
 }
 
+#[cfg(test)]
 fn set_readonly(path: &Path, readonly: bool) -> Result<(), String> {
     let mut perms = std::fs::metadata(path)
         .map_err(|e| format!("Impossible de lire les permissions de {} : {e}", path.display()))?
@@ -1072,7 +1127,7 @@ mod tests {
     }
 
     #[test]
-    fn ensure_borderless_in_readonly_temp_dir() {
+    fn ensure_borderless_refuses_readonly_files() {
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let stamp = SystemTime::now()
@@ -1111,41 +1166,37 @@ mod tests {
         let persisted_path = dir.join("PersistedSettings.json");
         std::fs::write(&cfg_path, cfg_orig).unwrap();
         std::fs::write(&persisted_path, persisted_orig).unwrap();
-        set_readonly(&cfg_path, true).unwrap();
-        set_readonly(&persisted_path, true).unwrap();
-
-        // Premier appel : modifie les deux fichiers, conserve la lecture seule, crée les sauvegardes.
-        assert_eq!(ensure_borderless_in(&dir), Ok(true));
-        assert!(std::fs::metadata(&cfg_path).unwrap().permissions().readonly());
-        assert!(std::fs::metadata(&persisted_path).unwrap().permissions().readonly());
-
-        let cfg_after = std::fs::read_to_string(&cfg_path).unwrap();
-        let persisted_after = std::fs::read_to_string(&persisted_path).unwrap();
-        assert_eq!(cfg_after, "[General]\r\nWidth=1920\r\nWindowMode=2\r\nHeight=1080\r\n");
-        assert!(persisted_after.contains("\"value\": \"2\""));
-
         let cfg_backup = dir.join("game.cfg.lookout-backup");
         let persisted_backup = dir.join("PersistedSettings.json.lookout-backup");
+
+        // Un seul fichier en lecture seule : rien n'est modifié, ni sauvegardé.
+        set_readonly(&persisted_path, true).unwrap();
+        let err = ensure_borderless_in(&dir).unwrap_err();
+        assert!(err.contains("lecture seule"), "{err}");
+        assert!(std::fs::metadata(&persisted_path).unwrap().permissions().readonly());
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), cfg_orig);
+        assert_eq!(std::fs::read_to_string(&persisted_path).unwrap(), persisted_orig);
+        assert!(!cfg_backup.exists() && !persisted_backup.exists());
+        assert_eq!(status_in(&dir), Some(LolCfgStatus { borderless: false, timestamps: false }));
+
+        // Fichiers modifiables : les deux passent en sans bordure, avec sauvegardes.
+        set_readonly(&persisted_path, false).unwrap();
+        assert_eq!(ensure_borderless_in(&dir), Ok(true));
+        assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "[General]\r\nWidth=1920\r\nWindowMode=2\r\nHeight=1080\r\n");
+        assert!(std::fs::read_to_string(&persisted_path).unwrap().contains("\"value\": \"2\""));
         assert_eq!(std::fs::read_to_string(&cfg_backup).unwrap(), cfg_orig);
         assert_eq!(std::fs::read_to_string(&persisted_backup).unwrap(), persisted_orig);
+        assert_eq!(status_in(&dir).map(|s| s.borderless), Some(true));
 
-        // Second appel : déjà en sans bordure -> Ok(false), toujours en lecture seule.
+        // Déjà en sans bordure : rien à faire.
         assert_eq!(ensure_borderless_in(&dir), Ok(false));
-        assert!(std::fs::metadata(&cfg_path).unwrap().permissions().readonly());
-        assert!(std::fs::metadata(&persisted_path).unwrap().permissions().readonly());
 
-        // Si le fichier repasse en mode 1, un nouvel appel ne doit pas écraser la sauvegarde initiale.
-        set_readonly(&cfg_path, false).unwrap();
-        std::fs::write(&cfg_path, "[General]\r\nWidth=1920\r\nWindowMode=1\r\nHeight=1080\r\n")
-            .unwrap();
-        set_readonly(&cfg_path, true).unwrap();
+        // Repassé en mode 1 : la sauvegarde initiale n'est pas écrasée.
+        std::fs::write(&cfg_path, "[General]\r\nWidth=1920\r\nWindowMode=1\r\nHeight=1080\r\n").unwrap();
         assert_eq!(ensure_borderless_in(&dir), Ok(true));
-        assert!(std::fs::metadata(&cfg_path).unwrap().permissions().readonly());
         assert_eq!(std::fs::read_to_string(&cfg_backup).unwrap(), cfg_orig);
 
         // Nettoyage.
-        let _ = set_readonly(&cfg_path, false);
-        let _ = set_readonly(&persisted_path, false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1161,22 +1212,23 @@ mod tests {
             {"name":"General","settings":[{"name":"ShowTimestamps","value":"0"}]},
             {"name":"HUD","settings":[{"name":"ChatScale","value":"100"},{"name":"ShowTimestamps","value":"0"}]}]}]}"#;
         std::fs::write(&persisted_path, persisted).unwrap();
-        set_readonly(&cfg_path, true).unwrap();
+        // Section General : même nom de réglage, ignorée ; WindowMode absent du
+        // JSON, lu dans game.cfg.
+        assert_eq!(status_in(&dir), Some(LolCfgStatus { borderless: true, timestamps: false }));
 
         assert_eq!(ensure_timestamps_in(&dir), Ok(true));
         assert_eq!(
             std::fs::read_to_string(&cfg_path).unwrap(),
             "[General]\r\nWindowMode=2\r\n\r\n[HUD]\r\nShowTimestamps=1\r\nChatScale=100\r\n"
         );
-        assert!(std::fs::metadata(&cfg_path).unwrap().permissions().readonly());
         // Seul le réglage de la section HUD change.
         let after = std::fs::read_to_string(&persisted_path).unwrap();
         assert_eq!(after, persisted.replacen(r#""ShowTimestamps","value":"0"}]}]"#, r#""ShowTimestamps","value":"1"}]}]"#, 1));
         assert_eq!(ensure_timestamps_in(&dir), Ok(false));
+        assert_eq!(status_in(&dir).map(|s| s.timestamps), Some(true));
         // Clé absente de game.cfg : ajoutée dans [HUD].
         assert_eq!(set_cfg_value("[HUD]\nChatScale=100\n", "HUD", "ShowTimestamps", "1").as_deref(), Some("[HUD]\nChatScale=100\nShowTimestamps=1\n"));
 
-        let _ = set_readonly(&cfg_path, false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

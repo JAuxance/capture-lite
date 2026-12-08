@@ -1,7 +1,9 @@
 //! Lecture du chat de LoL à l'écran (OCR intégré à Windows) pour suivre les
-//! sorts ennemis signalés par les alliés, et réglages du jeu utiles à l'overlay
-//! (fenêtré sans bordure, heure dans le chat).
-//! Rien n'est lu dans la mémoire du jeu, rien n'est tapé à sa place.
+//! sorts ennemis signalés par les alliés, et état des réglages du jeu utiles à
+//! l'overlay (fenêtré sans bordure, heure dans le chat).
+//! Rien n'est lu dans la mémoire du jeu, rien n'est tapé à sa place, et rien
+//! n'est modifié (config du jeu, langues de Windows) sans un clic de
+//! l'utilisateur dans les réglages.
 
 use super::CHAT_LINES;
 use crate::chat_ocr;
@@ -35,6 +37,41 @@ pub fn refresh_lang() -> OcrLang {
         *g = Some(l.clone());
     }
     l
+}
+
+static CFG: Mutex<Option<crate::lol_config::LolCfgStatus>> = Mutex::new(None);
+static FIX: Mutex<Option<(String, Instant)>> = Mutex::new(None);
+
+/// Dernier état connu de la config du jeu (`None` : pas encore lu ou introuvable).
+/// Relu par le thread du chat toutes les ~5 s hors partie : jamais à chaque image.
+pub fn cfg_status() -> Option<crate::lol_config::LolCfgStatus> {
+    CFG.lock().ok().and_then(|c| *c)
+}
+
+/// Relit tout de suite la config du jeu (après un clic « Corriger »).
+pub fn refresh_cfg_status() {
+    let s = crate::lol_config::status();
+    if let Ok(mut c) = CFG.lock() {
+        *c = s;
+    }
+}
+
+/// Résultat du dernier « Corriger » des réglages, pendant 10 s.
+pub fn fix_result() -> Option<String> {
+    FIX.lock().ok().and_then(|f| f.clone()).filter(|(_, at)| at.elapsed() < Duration::from_secs(10)).map(|(m, _)| m)
+}
+
+/// Corrige un réglage du jeu à la demande de l'utilisateur (jamais tout seul),
+/// puis relit l'état.
+pub fn fix(apply: fn() -> Result<bool, String>) {
+    let msg = match apply() {
+        Ok(_) => "Réglage corrigé".to_string(),
+        Err(e) => e,
+    };
+    if let Ok(mut f) = FIX.lock() {
+        *f = Some((msg, Instant::now()));
+    }
+    refresh_cfg_status();
 }
 
 fn detect_lang() -> OcrLang {
@@ -78,20 +115,10 @@ pub fn pick_language(available: &[String], wanted: &str) -> Option<String> {
         .cloned()
 }
 
-/// Thread : lit le chat pendant les parties, met LoL en sans bordure entre deux.
+/// Thread : lit le chat pendant les parties ; entre deux, relit seulement
+/// l'état de la config du jeu et la langue de lecture.
 pub fn spawn(shared: Shared) {
     let _ = std::thread::Builder::new().name("lookout-chat".into()).spawn(move || run(shared));
-}
-
-/// Vrai la première fois qu'on propose d'installer `capability` : on ne
-/// redemande pas si l'utilisateur a refusé (le bouton reste dans les réglages).
-fn first_install_attempt(capability: &str) -> bool {
-    let path = crate::paths::get().capture_log.with_file_name("ocr-install-tried.txt");
-    let tried = std::fs::read_to_string(&path).unwrap_or_default();
-    if tried.lines().any(|l| l.trim() == capability) {
-        return false;
-    }
-    std::fs::write(&path, format!("{tried}{capability}\n")).is_ok()
 }
 
 /// Journal de diagnostic du chat (`chat.log`, à côté de `overlay.log`) :
@@ -120,75 +147,45 @@ fn save_zone(img: &chat_ocr::Bgra) {
     }
 }
 
-#[derive(Clone, Copy)]
-struct Wanted {
-    read_chat: bool,
-    borderless: bool,
-}
-
 fn run(shared: Shared) {
-    let mut wanted = Wanted { read_chat: false, borderless: false };
-    let mut borderless_checked = false;
+    let mut read_chat = false;
+    let mut overlay = false;
     let mut game_lang: Option<OcrLang> = None;
     let mut lang_checked_at = Instant::now();
+    let mut cfg_checked_at: Option<Instant> = None;
     let mut last_hash = 0u64;
     let mut last_error = String::new();
     let mut zone_saved = false;
-    let mut timestamps_checked = false;
     let started = Instant::now();
     loop {
         if let Ok(r) = shared.try_lock() {
             let s = &r.settings;
-            wanted = Wanted {
-                read_chat: s.overlay_enabled && s.overlay_flash && s.overlay_chat,
-                borderless: s.overlay_enabled && s.lol_force_borderless,
-            };
+            overlay = s.overlay_enabled;
+            read_chat = s.overlay_enabled && s.overlay_flash && s.overlay_chat;
         }
         let live = crate::lol::live().is_some();
         if !live {
             game_lang = None;
             last_hash = 0;
             zone_saved = false;
-            // Jeu fermé : on peut toucher à sa config (il la relit au lancement).
-            let game_closed = crate::games::pid_of("league of legends.exe").is_none();
-            if wanted.borderless && !borderless_checked && game_closed {
-                borderless_checked = true;
-                match crate::lol_config::ensure_borderless() {
-                    Ok(true) => super::win::log("config LoL : passée en fenêtré sans bordure"),
-                    Ok(false) => {}
-                    Err(e) => super::win::log(&format!("config LoL : sans bordure impossible ({e})")),
-                }
+            // Réglages du jeu (sans bordure, heure du chat) : seulement lus,
+            // pour les avertissements des réglages. Rien n'est écrit ici.
+            if overlay && cfg_checked_at.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) {
+                cfg_checked_at = Some(Instant::now());
+                refresh_cfg_status();
             }
-            // Heure dans le chat : date chaque message lu (sinon, l'heure de
-            // lecture fait foi).
-            if wanted.read_chat && !timestamps_checked && game_closed {
-                timestamps_checked = true;
-                match crate::lol_config::ensure_timestamps() {
-                    Ok(true) => super::win::log("config LoL : heure affichée dans le chat"),
-                    Ok(false) => {}
-                    Err(e) => super::win::log(&format!("config LoL : heure du chat impossible ({e})")),
-                }
-            }
-            // Pack de lecture de la langue du jeu : vérifié toutes les 30 s
-            // hors partie, installé tout seul s'il manque (jamais en partie :
-            // la fenêtre de confirmation de Windows ferait sortir du jeu).
-            if wanted.read_chat && game_closed && started.elapsed() > Duration::from_secs(20) && lang_checked_at.elapsed() > Duration::from_secs(30) {
+            // Langue de lecture : vérifiée toutes les 30 s hors partie. Si elle
+            // manque, les réglages proposent de l'installer (jamais tout seul).
+            if read_chat && started.elapsed() > Duration::from_secs(20) && lang_checked_at.elapsed() > Duration::from_secs(30) {
                 lang_checked_at = Instant::now();
-                let l = refresh_lang();
-                if l.usable.is_none() && first_install_attempt(&l.capability) {
-                    super::win::log(&format!("chat : installation du pack de lecture {} lancée", l.wanted));
-                    chat_ocr::install_language(&l.capability);
-                }
+                refresh_lang();
             }
             std::thread::sleep(Duration::from_secs(2));
             continue;
         }
-        // Une vérification par fin de partie (le jeu peut réécrire sa config).
-        borderless_checked = false;
-        timestamps_checked = false;
 
         let area = super::win::CHAT_AREA.lock().ok().and_then(|a| *a);
-        let Some(area) = area.filter(|_| wanted.read_chat) else {
+        let Some(area) = area.filter(|_| read_chat) else {
             std::thread::sleep(Duration::from_millis(500));
             continue;
         };

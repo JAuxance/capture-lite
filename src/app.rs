@@ -1953,7 +1953,7 @@ impl App {
                                 let missing: Option<()> = None;
                                 let hint = match &missing {
                                     #[cfg(windows)]
-                                    Some(l) => format!("Pack de lecture « {} » manquant : Lookout le demande à Windows, accepte sa fenêtre de confirmation (ou clique Installer)", l.wanted),
+                                    Some(l) => format!("Pour lire le chat, Windows doit installer le pack de lecture « {} ». Clique Installer : Windows demandera une confirmation.", l.wanted),
                                     #[allow(unreachable_patterns)]
                                     _ => "Quand un allié signale un sort ennemi dans le chat (clic sur le sort au tableau des scores), le délai démarre tout seul (le 1er message compte)".to_string(),
                                 };
@@ -1967,9 +1967,36 @@ impl App {
                                     theme::toggle(ui, &mut d.overlay_chat);
                                 });
                             }
-                            g.row("Mettre LoL en fenêtré sans bordure", Some("Seul mode où l'overlay s'affiche ; appliqué quand le jeu est fermé"), |ui| {
-                                theme::toggle(ui, &mut d.lol_force_borderless);
-                            });
+                            // Réglages du jeu : seulement signalés. Lookout ne les
+                            // change que sur un clic, jeu fermé.
+                            #[cfg(windows)]
+                            {
+                                use crate::overlay::chat;
+                                let game_open = crate::games::pid_of("league of legends.exe").is_some();
+                                let hint = |base: &str| if game_open { format!("{base} Ferme la partie pour que Lookout corrige ce réglage.") } else { base.to_string() };
+                                let fix_button = |ui: &mut Ui| ui.add_enabled_ui(!game_open, |ui| theme::button(ui, Kind::Secondary, None, "Corriger")).inner.clicked();
+                                if let Some(s) = chat::cfg_status() {
+                                    if !s.borderless {
+                                        let h = hint("L'overlay ne s'affiche que dans ce mode. Dans LoL : Options › Vidéo › Mode d'affichage › Fenêtré sans bordure.");
+                                        g.row("LoL n'est pas en fenêtré sans bordure", Some(&h), |ui| {
+                                            if fix_button(ui) {
+                                                chat::fix(crate::lol_config::ensure_borderless);
+                                            }
+                                        });
+                                    }
+                                    if d.overlay_flash && d.overlay_chat && !s.timestamps {
+                                        let h = hint("Sans elle, l'heure des sorts signalés est moins précise.");
+                                        g.row("L'heure n'est pas affichée dans le chat de LoL", Some(&h), |ui| {
+                                            if fix_button(ui) {
+                                                chat::fix(crate::lol_config::ensure_timestamps);
+                                            }
+                                        });
+                                    }
+                                }
+                                if let Some(msg) = chat::fix_result() {
+                                    g.row("Réglages de LoL", Some(&msg), |_| {});
+                                }
+                            }
                             g.row("Voir l'overlay", Some("Aperçu de 15 s par-dessus le jeu ou l'écran"), |ui| {
                                 if theme::button(ui, Kind::Secondary, None, "Aperçu").clicked() {
                                     crate::overlay::preview();

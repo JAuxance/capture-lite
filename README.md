@@ -29,6 +29,7 @@ Enregistrement automatique des parties, capture 100 % GPU, bibliothèque de vid�
 | **Résistant à l'alt-tab** | Quand Windows retire l'accès à l'écran (jeu en plein écran exclusif, écran de chargement, UAC), la capture repart en une seconde dans la même vidéo. |
 | **Son** | Son du système (loopback WASAPI) et micro, avec choix des périphériques, volumes et réduction de bruit, mixés dans la vidéo. Le son de certaines applis (Spotify, Discord…) peut être exclu de l'enregistrement, sans les couper chez toi (Windows 10 2004+). |
 | **Moments forts LoL** | Kills, morts, assists, multikills, dragons, barons… lus en direct via l'API locale du jeu, affichés sur la timeline et en K/D/A sur les miniatures. |
+| **Assistant LoL** (désactivé par défaut) | Bip de rappel de la minimap, timers des inhibiteurs et tourelles du Nexus sur la minimap, panneau des sorts d'invocateur ennemis (clic, ou lecture des signalements dans le chat par l'OCR de Windows). Rien n'est lu dans la mémoire du jeu ni tapé à sa place. Si LoL n'est pas en fenêtré sans bordure, les réglages le signalent ; Lookout ne change la config du jeu (ou n'installe un pack de langue Windows) que sur un clic. |
 | **Titres automatiques** | Champion, K/D/A, meilleur multikill et résultat de la partie. |
 | **Bibliothèque** | Filtres par type et par jeu, recherche, favoris, renommage, corbeille. |
 | **Lecteur intégré** | Lecture avec son, plein écran, saut vers chaque moment fort. Sauts en ~0,2 s, aperçu instantané en glissant sur la timeline, image par image (`,` `.`), ← → 5 s, Maj + ← → 1 s. |
@@ -248,6 +249,7 @@ Lookout ne collecte rien. Les seules connexions réseau sont :
 - l'API locale de League of Legends (`127.0.0.1`), pendant une partie ;
 - l'API GitHub, pour les mises à jour (désactivable) ;
 - Google / YouTube, uniquement si tu connectes un compte ;
+- Data Dragon (images publiques de Riot), pour les portraits et icônes de l'assistant LoL ;
 - le site de stats choisi, pour afficher son logo ;
 - en mode Coach seulement : les relais et l'annuaire de n0 (iroh) et la connexion chiffrée avec le coach ou le joueur.
 
