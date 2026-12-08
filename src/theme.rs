@@ -201,7 +201,8 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     v.extreme_bg_color = c.control;
     v.faint_bg_color = c.group;
     v.code_bg_color = c.control;
-    v.override_text_color = Some(c.text);
+    v.override_text_color = None;
+    v.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, c.text);
     v.selection.bg_fill = c.accent.gamma_multiply(0.45);
     v.selection.stroke = Stroke::new(1.0_f32, c.accent);
     v.hyperlink_color = c.accent;
