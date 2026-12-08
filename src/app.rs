@@ -33,6 +33,20 @@ enum Coll {
 }
 
 impl Coll {
+    /// Icône (pleine) du titre de page.
+    fn icon(&self) -> &'static str {
+        match self {
+            Coll::All => icf::SQUARES_FOUR,
+            Coll::Replays => icf::ARROW_COUNTER_CLOCKWISE,
+            Coll::Recordings => icf::VIDEO_CAMERA,
+            Coll::Clips => icf::SCISSORS,
+            Coll::Favorites => icf::STAR,
+            Coll::Trash => icf::TRASH,
+            Coll::Game(_) => icf::GAME_CONTROLLER,
+            Coll::Remote => icf::USER,
+        }
+    }
+
     fn title(&self) -> String {
         match self {
             Coll::All => "Toutes les vidéos".into(),
@@ -68,6 +82,38 @@ enum View {
     Settings,
 }
 
+/// Onglets des réglages.
+#[derive(Clone, Copy, PartialEq, Default)]
+enum SettingsTab {
+    #[default]
+    General,
+    Capture,
+    Lol,
+    Coach,
+    Advanced,
+}
+
+impl SettingsTab {
+    const ALL: [(SettingsTab, &'static str, &'static str); 5] = [
+        (SettingsTab::General, ic::SLIDERS_HORIZONTAL, "Général"),
+        (SettingsTab::Capture, ic::VIDEO_CAMERA, "Capture"),
+        (SettingsTab::Lol, ic::CROSSHAIR, "Assistant LoL"),
+        (SettingsTab::Coach, ic::CHALKBOARD_TEACHER, "Coach"),
+        (SettingsTab::Advanced, ic::WRENCH, "Comptes et avancé"),
+    ];
+
+    /// Nom court utilisé par le mode photos (`reglages-<nom>`).
+    fn from_snapshot(name: &str) -> Self {
+        match name {
+            "capture" | "video" | "audio" => Self::Capture,
+            "lol" => Self::Lol,
+            "coach" => Self::Coach,
+            "avance" => Self::Advanced,
+            _ => Self::General,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum TrimHandle {
     Start,
@@ -87,6 +133,9 @@ struct Status {
 }
 
 pub struct App {
+    /// Mode photos (`LOOKOUT_SNAPSHOT`) : voir `snapshot.rs`.
+    snap: Option<crate::snapshot::State>,
+    settings_tab: SettingsTab,
     ctx: egui::Context,
     db: Db,
     shared: Shared,
@@ -169,6 +218,7 @@ mod export;
 mod inbox;
 mod live;
 mod notes_panel;
+mod snap;
 
 impl App {
     pub fn new(cc: &eframe::CreationContext, db: Db, shared: Shared, rx: Receiver<AppEvent>, settings: Settings) -> Self {
@@ -227,8 +277,14 @@ impl App {
             coaching: Default::default(),
             inbox: Default::default(),
             shared,
+            snap: crate::snapshot::active().then(Default::default),
+            settings_tab: SettingsTab::General,
         };
         window::init(cc);
+        if app.snap.is_some() {
+            app.reload();
+            return app;
+        }
         match window::create_tray(app.shared.clone()) {
             Ok(t) => app.tray = Some(t),
             Err(e) => app.toast(format!("Icône de la zone de notification indisponible : {e}"), true),
@@ -779,7 +835,8 @@ impl App {
             .frame(egui::Frame::none().fill(c.sidebar).inner_margin(Margin { left: 10.0, right: 10.0, top: 16.0, bottom: 12.0 }))
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.add_space(8.0);
+                brand(ui);
+                ui.add_space(18.0);
 
                 let items: [(Coll, &str, &str, usize); 4] = [
                     (Coll::All, ic::SQUARES_FOUR, "Toutes les vidéos", counts[0]),
@@ -831,39 +888,47 @@ impl App {
                     _ => None,
                 };
                 let coach_line = if self.coach_watched() { 24.0 } else { 0.0 };
-                let bottom_h = if update_label.is_some() { 136.0 } else { 104.0 } + coach_line;
+                let bottom_h = if update_label.is_some() { 160.0 } else { 120.0 } + coach_line;
                 ui.add_space((ui.available_height() - bottom_h).max(8.0));
-                theme::separator_h(ui, ui.cursor().top(), ui.min_rect().left() + 6.0..=ui.min_rect().right() - 6.0);
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(8.0);
-                    let (dot, title) = match &st.recording {
-                        Some(_) => (c.red, "Enregistrement"),
-                        None if st.buffer => (c.green, "Capture en cours"),
-                        None => (c.text3, "Prêt à enregistrer"),
-                    };
-                    let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
-                    ui.painter().circle_filled(r.center(), 4.0, dot);
-                    ui.label(theme::bold(title, 13.0));
-                });
+                let (dot, title) = match &st.recording {
+                    Some(_) => (c.red, "Enregistrement"),
+                    None if st.buffer => (c.green, "Capture en cours"),
+                    None => (c.text3, "Prêt à enregistrer"),
+                };
                 let line2 = match &st.recording {
                     Some((t, g)) => format!("{} · {}", util::fmt_dur(*t), g.clone().unwrap_or_else(|| "manuel".into())),
                     None if !st.ffmpeg => "FFmpeg introuvable".into(),
                     None if self.settings.auto_record => "Enregistrement auto des parties".into(),
                     None => format!("{} pour enregistrer", self.settings.hotkey_toggle_record),
                 };
-                ui.horizontal(|ui| {
-                    ui.add_space(24.0);
-                    ui.label(RichText::new(line2).size(11.5).color(if st.recording.is_some() { c.red } else { c.text2 }));
-                });
-                self.coach_status(ui);
+                egui::Frame::none()
+                    .fill(if st.recording.is_some() { c.red.gamma_multiply(0.12) } else { c.group })
+                    .rounding(Rounding::same(10.0))
+                    .inner_margin(Margin { left: 12.0, right: 10.0, top: 10.0, bottom: 10.0 })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let (r, _) = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());
+                            if st.recording.is_some() || st.buffer {
+                                ui.painter().circle_filled(r.center(), 6.0, dot.gamma_multiply(0.25));
+                            }
+                            ui.painter().circle_filled(r.center(), 3.5, dot);
+                            ui.add_space(2.0);
+                            ui.label(theme::bold(title, 13.0));
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add_space(20.0);
+                            ui.label(RichText::new(line2).size(11.5).color(if st.recording.is_some() { c.red } else { c.text2 }));
+                        });
+                        self.coach_status(ui);
+                    });
                 ui.add_space(8.0);
                 if let Some(label) = update_label {
                     if side_item(ui, ic::ARROW_CIRCLE_UP, &label, None, false).clicked() {
                         self.open_settings();
                     }
                 }
-                if side_item(ui, ic::GEAR, "Réglages", None, self.view == View::Settings).clicked() {
+                if side_item(ui, ic::GEAR_SIX, "Réglages", None, self.view == View::Settings).clicked() {
                     self.open_settings();
                 }
             });
@@ -902,7 +967,7 @@ impl App {
     }
 
     fn toolbar_frame() -> egui::Frame {
-        egui::Frame::none().inner_margin(Margin { left: 28.0, right: 20.0, top: 16.0, bottom: 14.0 })
+        egui::Frame::none().inner_margin(Margin { left: 30.0, right: 24.0, top: 14.0, bottom: 10.0 })
     }
 
     fn library(&mut self, ui: &mut Ui) {
@@ -914,7 +979,8 @@ impl App {
         let st = self.status();
         Self::toolbar_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(theme::bold(self.coll_title(), 20.0));
+                ui.set_min_height(44.0);
+                theme::page_title(ui, self.coll.icon(), &self.coll_title());
                 ui.add_space(6.0);
                 self.stats_button(ui);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1004,14 +1070,21 @@ impl App {
     fn tile(&mut self, ui: &mut Ui, v: &VideoRow, w: f32) -> egui::Response {
         let c = p();
         let th = w * 9.0 / 16.0;
-        let (rect, resp) = ui.allocate_exact_size(vec2(w, th + 48.0), Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, th + 60.0), Sense::click());
         if !ui.is_rect_visible(rect) {
             return resp;
         }
         let tex = self.thumb(v);
         let hovered = resp.hovered();
+        // Carte : fond relevé, liseré turquoise au survol.
+        let lift = ui.ctx().animate_bool_with_time(resp.id.with("lift"), hovered, 0.12);
+        let card_r = Rounding::same(12.0);
+        ui.painter().rect_filled(rect, card_r, theme::lerp_color(c.group, c.selected, lift));
+        if lift > 0.0 {
+            ui.painter().rect_stroke(rect, card_r, Stroke::new(1.0_f32, c.accent.gamma_multiply(0.7 * lift)));
+        }
         let trect = Rect::from_min_size(rect.min, vec2(w, th));
-        let rr = Rounding::same(8.0);
+        let rr = Rounding { nw: 12.0, ne: 12.0, sw: 0.0, se: 0.0 };
         Self::paint_image(ui, trect, tex, rr);
         let painter = ui.painter();
         // dégradé bas pour la lisibilité
@@ -1028,8 +1101,8 @@ impl App {
         painter.add(egui::Shape::mesh(mesh));
         if hovered {
             painter.rect_filled(trect, rr, Color32::from_black_alpha(50));
-            painter.circle_filled(trect.center(), 22.0, Color32::from_white_alpha(225));
-            painter.text(trect.center() + vec2(2.0, 0.0), Align2::CENTER_CENTER, icf::PLAY, FontId::new(18.0, theme::fill_family()), Color32::from_rgb(0x1D, 0x1D, 0x1F));
+            painter.circle_filled(trect.center(), 23.0, c.accent);
+            painter.text(trect.center() + vec2(2.0, 0.0), Align2::CENTER_CENTER, icf::PLAY, FontId::new(18.0, theme::fill_family()), c.on_accent);
         }
         let kind_icon = match v.kind.as_str() {
             "replay" => ic::ARROW_COUNTER_CLOCKWISE,
@@ -1096,12 +1169,12 @@ impl App {
             let x = if v.favorite { -28.0 } else { -8.0 };
             painter.text(trect.right_top() + vec2(x, 6.0), Align2::RIGHT_TOP, icf::YOUTUBE_LOGO, FontId::new(16.0, theme::fill_family()), Color32::WHITE);
         }
-        let max_chars = ((w - 4.0) / 6.9) as usize;
+        let max_chars = ((w - 24.0) / 6.9) as usize;
         painter.text(
-            rect.min + vec2(2.0, th + 8.0),
+            rect.min + vec2(12.0, th + 11.0),
             Align2::LEFT_TOP,
             util::truncate(&self.title_of(v), max_chars),
-            FontId::new(13.0, theme::bold_family()),
+            FontId::new(13.5, theme::bold_family()),
             c.text,
         );
         let meta = format!(
@@ -1110,7 +1183,7 @@ impl App {
             util::fmt_time(v.created_ms),
             util::fmt_size(v.size)
         );
-        painter.text(rect.min + vec2(2.0, th + 27.0), Align2::LEFT_TOP, util::truncate(&meta, max_chars + 4), FontId::proportional(11.5), c.text2);
+        painter.text(rect.min + vec2(12.0, th + 32.0), Align2::LEFT_TOP, util::truncate(&meta, max_chars + 4), FontId::proportional(12.0), c.text2);
         // 1.6.0 offline : progression, « Non téléchargée », menu Télécharger.
         self.offline_tile(ui, &resp, trect, v);
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -1673,7 +1746,7 @@ impl App {
         let mut vol = pl.volume();
         ui.spacing_mut().slider_width = 64.0;
         ui.spacing_mut().interact_size.y = 12.0;
-        if ui.add(egui::Slider::new(&mut vol, 0.0..=1.0).show_value(false)).changed() {
+        if theme::slider(ui, &mut vol, 0.0..=1.0, false).changed() {
             pl.set_volume(vol);
         }
         let fs_icon = if self.fullscreen { ic::CORNERS_IN } else { ic::CORNERS_OUT };
@@ -1706,11 +1779,13 @@ impl App {
     // ================================================================ Réglages
 
     fn settings_view(&mut self, ui: &mut Ui) {
-        Self::toolbar_frame().show(ui, |ui| {
-            ui.label(theme::bold("Réglages", 20.0));
+        let mut tab = self.settings_tab;
+        page_header(ui, ic::GEAR_SIX, "Réglages", |ui| {
+            theme::tabs(ui, &mut tab, &SettingsTab::ALL);
         });
-        let r = ui.max_rect();
-        theme::separator_h(ui, ui.cursor().top(), r.left()..=r.right());
+        if tab != self.settings_tab {
+            self.settings_tab = tab;
+        }
 
         let ffmpeg_found = self.shared.lock().unwrap().ffmpeg.clone();
         let used: i64 = self.videos.iter().map(|v| v.size).sum();
@@ -1723,429 +1798,460 @@ impl App {
         let coach_info = self.coach_settings_info();
         let mut coach_actions = Vec::new();
 
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            let width = ui.available_width().min(640.0);
-            let pad = ((ui.available_width() - width) / 2.0).max(24.0);
-            egui::Frame::none().inner_margin(Margin { left: pad, right: pad, top: 22.0, bottom: 40.0 }).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt(("settings", tab as u8)).auto_shrink([false, false]).show(ui, |ui| {
+            let width = ui.available_width().min(760.0);
+            let pad = ((ui.available_width() - width) / 2.0).max(28.0);
+            egui::Frame::none().inner_margin(Margin { left: pad, right: pad, top: 26.0, bottom: 48.0 }).show(ui, |ui| {
                 ui.set_width(width);
                 let Self { draft: d, outputs, inputs, sound_apps, capturing_hotkey, .. } = self;
 
-                theme::group(ui, "Général", None, width, |g| {
-                    g.row("Apparence", None, |ui| {
-                        theme::segmented(
-                            ui,
-                            &mut d.appearance,
-                            &[(Appearance::System, "Auto"), (Appearance::Light, "Clair"), (Appearance::Dark, "Sombre")],
-                        );
-                    });
-                    g.row("Lancer au démarrage de Windows", None, |ui| {
-                        theme::toggle(ui, &mut d.launch_at_startup);
-                    });
-                    g.row("Fermer réduit dans la zone de notification", Some("Quitter depuis le menu de l'icône"), |ui| {
-                        theme::toggle(ui, &mut d.close_to_tray);
-                    });
-                    g.row("Cacher pendant les parties", Some("Réaffichée sur la vidéo à la fin"), |ui| {
-                        theme::toggle(ui, &mut d.hide_during_games);
-                    });
-                    let folder = util::truncate(&d.output_dir.to_string_lossy(), 34);
-                    g.row("Dossier des vidéos", Some(&folder), |ui| {
-                        if theme::button(ui, Kind::Secondary, None, "Choisir…").clicked() {
-                            pick_folder = true;
-                        }
-                    });
-                });
-
-                let enc = ffmpeg::resolved_encoder_cached(ffmpeg::RECORD_ENCODER).unwrap_or_default();
-                let v = recorder::video_params(d, &enc, ffmpeg::cached_screen_size(d.monitor));
-                let mut foot = format!(
-                    "{}p · {} i/s · {:.1} Mb/s — environ {:.1} Go par heure",
-                    v.height,
-                    v.fps,
-                    v.kbps as f64 / 1000.0,
-                    d.estimate_gb_per_hour_at(v.kbps)
-                )
-                .replace('.', ",") + ".";
-                if v.gpu {
-                    foot.push_str(" Capture 100 % GPU : résolution native de l'écran.");
-                }
-                if !enc.is_empty() {
-                    let label = ffmpeg::encoder_label(&ffmpeg::with_codec(&enc, ffmpeg::RECORD_CODEC));
-                    foot.push_str(&format!(" Encodé avec {label}."));
-                }
-                theme::group(ui, "Vidéo", Some(&foot), width, |g| {
-                    g.row("Qualité", None, |ui| {
-                        egui::ComboBox::from_id_salt("preset").selected_text(d.preset.label()).show_ui(ui, |ui| {
-                            for q in QualityPreset::ALL {
-                                ui.selectable_value(&mut d.preset, q, q.label());
+                if tab == SettingsTab::General {
+                    theme::group(ui, "Général", None, width, |g| {
+                        g.row("Apparence", None, |ui| {
+                            theme::segmented(
+                                ui,
+                                &mut d.appearance,
+                                &[(Appearance::System, "Auto"), (Appearance::Light, "Clair"), (Appearance::Dark, "Sombre")],
+                            );
+                        });
+                        g.row("Lancer au démarrage de Windows", None, |ui| {
+                            theme::toggle(ui, &mut d.launch_at_startup);
+                        });
+                        g.row("Fermer réduit dans la zone de notification", Some("Quitter depuis le menu de l'icône"), |ui| {
+                            theme::toggle(ui, &mut d.close_to_tray);
+                        });
+                        g.row("Cacher pendant les parties", Some("Réaffichée sur la vidéo à la fin"), |ui| {
+                            theme::toggle(ui, &mut d.hide_during_games);
+                        });
+                        let folder = util::truncate(&d.output_dir.to_string_lossy(), 34);
+                        g.row("Dossier des vidéos", Some(&folder), |ui| {
+                            if theme::button(ui, Kind::Secondary, None, "Choisir…").clicked() {
+                                pick_folder = true;
                             }
                         });
                     });
-                    if d.preset == QualityPreset::Custom {
-                        g.row("Hauteur", None, |ui| {
-                            ui.add(egui::DragValue::new(&mut d.custom_height).range(360..=2160).suffix(" p"));
-                        });
-                        g.row("Images par seconde", None, |ui| {
-                            ui.add(egui::DragValue::new(&mut d.custom_fps).range(15..=240));
-                        });
-                        g.row("Débit", None, |ui| {
-                            ui.add(egui::DragValue::new(&mut d.custom_kbps).range(1000..=100000).speed(100).suffix(" kb/s"));
-                        });
+                }
+
+                if tab == SettingsTab::Capture {
+                    let enc = ffmpeg::resolved_encoder_cached(ffmpeg::RECORD_ENCODER).unwrap_or_default();
+                    let v = recorder::video_params(d, &enc, ffmpeg::cached_screen_size(d.monitor));
+                    let mut foot = format!(
+                        "{}p · {} i/s · {:.1} Mb/s — environ {:.1} Go par heure",
+                        v.height,
+                        v.fps,
+                        v.kbps as f64 / 1000.0,
+                        d.estimate_gb_per_hour_at(v.kbps)
+                    )
+                    .replace('.', ",") + ".";
+                    if v.gpu {
+                        foot.push_str(" Capture 100 % GPU : résolution native de l'écran.");
                     }
-                    g.row("Méthode de capture", None, |ui| {
-                        theme::segmented(ui, &mut d.capture, &[(CaptureMethod::Dda, "Duplication"), (CaptureMethod::Gdi, "GDI")]);
+                    if !enc.is_empty() {
+                        let label = ffmpeg::encoder_label(&ffmpeg::with_codec(&enc, ffmpeg::RECORD_CODEC));
+                        foot.push_str(&format!(" Encodé avec {label}."));
+                    }
+                    theme::group(ui, "Vidéo", Some(&foot), width, |g| {
+                        g.row("Qualité", None, |ui| {
+                            egui::ComboBox::from_id_salt("preset").selected_text(d.preset.label()).show_ui(ui, |ui| {
+                                for q in QualityPreset::ALL {
+                                    ui.selectable_value(&mut d.preset, q, q.label());
+                                }
+                            });
+                        });
+                        if d.preset == QualityPreset::Custom {
+                            g.row("Hauteur", None, |ui| {
+                                ui.add(egui::DragValue::new(&mut d.custom_height).range(360..=2160).suffix(" p"));
+                            });
+                            g.row("Images par seconde", None, |ui| {
+                                ui.add(egui::DragValue::new(&mut d.custom_fps).range(15..=240));
+                            });
+                            g.row("Débit", None, |ui| {
+                                ui.add(egui::DragValue::new(&mut d.custom_kbps).range(1000..=100000).speed(100).suffix(" kb/s"));
+                            });
+                        }
+                        g.row("Méthode de capture", None, |ui| {
+                            theme::segmented(ui, &mut d.capture, &[(CaptureMethod::Dda, "Duplication"), (CaptureMethod::Gdi, "GDI")]);
+                        });
+                        if d.capture == CaptureMethod::Dda {
+                            g.row("Écran", None, |ui| {
+                                ui.add(egui::DragValue::new(&mut d.monitor).range(0..=7));
+                            });
+                        }
                     });
-                    if d.capture == CaptureMethod::Dda {
-                        g.row("Écran", None, |ui| {
-                            ui.add(egui::DragValue::new(&mut d.monitor).range(0..=7));
-                        });
-                    }
-                });
+                }
 
-                theme::group(
-                    ui,
-                    "Audio",
-                    None,
-                    width,
-                    |g| {
-                        g.row("Son du système", None, |ui| {
-                            theme::toggle(ui, &mut d.system_audio);
-                        });
-                        if d.system_audio {
-                            g.row("Sortie", None, |ui| {
-                                device_combo(ui, "out", &mut d.system_device, outputs);
-                            });
-                            g.row("Volume du système", None, |ui| {
-                                ui.label(theme::secondary(format!("{:.0} %", d.system_volume * 100.0), 12.0));
-                                ui.add(egui::Slider::new(&mut d.system_volume, 0.0..=2.0).show_value(false));
-                            });
-                        }
-                        g.row("Micro", None, |ui| {
-                            theme::toggle(ui, &mut d.mic);
-                        });
-                        if d.mic {
-                            g.row("Entrée", None, |ui| {
-                                device_combo(ui, "in", &mut d.mic_device, inputs);
-                            });
-                            g.row("Volume du micro", None, |ui| {
-                                ui.label(theme::secondary(format!("{:.0} %", d.mic_volume * 100.0), 12.0));
-                                ui.add(egui::Slider::new(&mut d.mic_volume, 0.0..=2.0).show_value(false));
-                            });
-                            g.row("Réduction de bruit", Some("Moyenne et Forte enlèvent aussi les clics du clavier (IA intégrée, rien n'est envoyé en ligne)"), |ui| {
-                                theme::segmented(ui, &mut d.mic_denoise, &[(0, "Non"), (1, "Légère"), (2, "Moyenne"), (3, "Forte")]);
-                            });
-                        }
-                    },
-                );
-
-                if d.system_audio {
-                    let mut refresh = false;
-                    // Applis qui font du son, plus celles déjà coupées mais fermées.
-                    let mut apps = sound_apps.clone();
-                    for exe in &d.muted_apps {
-                        if !apps.iter().any(|a| &a.exe == exe) {
-                            apps.push(crate::appsound::SoundApp { exe: exe.clone(), name: crate::appsound::display_name(exe) });
-                        }
-                    }
+                if tab == SettingsTab::Capture {
                     theme::group(
                         ui,
-                        "Applis enregistrées",
-                        Some("Le son des applis désactivées n'est pas enregistré, tu les entends toujours. Une appli apparaît ici après avoir joué du son."),
+                        "Audio",
+                        None,
                         width,
                         |g| {
-                            for app in &apps {
-                                g.row(&app.name, None, |ui| {
-                                    let mut on = !d.muted_apps.contains(&app.exe);
-                                    if theme::toggle(ui, &mut on).changed() {
-                                        if on {
-                                            d.muted_apps.retain(|x| x != &app.exe);
-                                        } else {
-                                            d.muted_apps.push(app.exe.clone());
-                                        }
-                                    }
+                            g.row("Son du système", None, |ui| {
+                                theme::toggle(ui, &mut d.system_audio);
+                            });
+                            if d.system_audio {
+                                g.row("Sortie", None, |ui| {
+                                    device_combo(ui, "out", &mut d.system_device, outputs);
+                                });
+                                g.row("Volume du système", None, |ui| {
+                                    ui.label(theme::secondary(format!("{:.0} %", d.system_volume * 100.0), 12.0));
+                                    theme::slider(ui, &mut d.system_volume, 0.0..=2.0, false);
                                 });
                             }
-                            g.row(if apps.is_empty() { "Aucune appli ne fait de son" } else { "" }, None, |ui| {
-                                if theme::button(ui, Kind::Secondary, Some(ic::ARROW_CLOCKWISE), "Actualiser").clicked() {
-                                    refresh = true;
-                                }
+                            g.row("Micro", None, |ui| {
+                                theme::toggle(ui, &mut d.mic);
                             });
+                            if d.mic {
+                                g.row("Entrée", None, |ui| {
+                                    device_combo(ui, "in", &mut d.mic_device, inputs);
+                                });
+                                g.row("Volume du micro", None, |ui| {
+                                    ui.label(theme::secondary(format!("{:.0} %", d.mic_volume * 100.0), 12.0));
+                                    theme::slider(ui, &mut d.mic_volume, 0.0..=2.0, false);
+                                });
+                                g.row("Réduction de bruit", Some("Moyenne et Forte enlèvent aussi les clics du clavier (IA intégrée, rien n'est envoyé en ligne)"), |ui| {
+                                    theme::segmented(ui, &mut d.mic_denoise, &[(0, "Non"), (1, "Légère"), (2, "Moyenne"), (3, "Forte")]);
+                                });
+                            }
                         },
                     );
-                    if refresh {
-                        *sound_apps = crate::appsound::apps_with_sound();
+                }
+
+                if tab == SettingsTab::Capture {
+                    if d.system_audio {
+                        let mut refresh = false;
+                        // Applis qui font du son, plus celles déjà coupées mais fermées.
+                        let mut apps = sound_apps.clone();
+                        for exe in &d.muted_apps {
+                            if !apps.iter().any(|a| &a.exe == exe) {
+                                apps.push(crate::appsound::SoundApp { exe: exe.clone(), name: crate::appsound::display_name(exe) });
+                            }
+                        }
+                        theme::group(
+                            ui,
+                            "Applis enregistrées",
+                            Some("Le son des applis désactivées n'est pas enregistré, tu les entends toujours. Une appli apparaît ici après avoir joué du son."),
+                            width,
+                            |g| {
+                                for app in &apps {
+                                    g.row(&app.name, None, |ui| {
+                                        let mut on = !d.muted_apps.contains(&app.exe);
+                                        if theme::toggle(ui, &mut on).changed() {
+                                            if on {
+                                                d.muted_apps.retain(|x| x != &app.exe);
+                                            } else {
+                                                d.muted_apps.push(app.exe.clone());
+                                            }
+                                        }
+                                    });
+                                }
+                                g.row(if apps.is_empty() { "Aucune appli ne fait de son" } else { "" }, None, |ui| {
+                                    if theme::button(ui, Kind::Secondary, Some(ic::ARROW_CLOCKWISE), "Actualiser").clicked() {
+                                        refresh = true;
+                                    }
+                                });
+                            },
+                        );
+                        if refresh {
+                            *sound_apps = crate::appsound::apps_with_sound();
+                        }
                     }
                 }
 
-                theme::group(
-                    ui,
-                    "Enregistrement automatique",
-                    None,
-                    width,
-                    |g| {
-                        g.row("Enregistrer mes parties", None, |ui| {
-                            theme::toggle(ui, &mut d.auto_record);
-                        });
-                        if d.auto_record {
-                            for (name, _) in KNOWN_GAMES {
-                                g.row(name, None, |ui| {
-                                    let mut on = d.auto_games.iter().any(|x| x == name);
-                                    if theme::toggle(ui, &mut on).changed() {
-                                        if on {
-                                            d.auto_games.push(name.to_string());
-                                        } else {
-                                            d.auto_games.retain(|x| x != name);
+                if tab == SettingsTab::Capture {
+                    theme::group(
+                        ui,
+                        "Enregistrement automatique",
+                        None,
+                        width,
+                        |g| {
+                            g.row("Enregistrer mes parties", None, |ui| {
+                                theme::toggle(ui, &mut d.auto_record);
+                            });
+                            if d.auto_record {
+                                for (name, _) in KNOWN_GAMES {
+                                    g.row(name, None, |ui| {
+                                        let mut on = d.auto_games.iter().any(|x| x == name);
+                                        if theme::toggle(ui, &mut on).changed() {
+                                            if on {
+                                                d.auto_games.push(name.to_string());
+                                            } else {
+                                                d.auto_games.retain(|x| x != name);
+                                            }
                                         }
-                                    }
-                                });
-                            }
-                        }
-                    },
-                );
-
-                export::settings_group(ui, d, width);
-
-                theme::group(ui, "Bibliothèque", None, width, |g| {
-                    g.row("Nommer les vidéos automatiquement", None, |ui| {
-                        theme::toggle(ui, &mut d.auto_titles);
-                    });
-                });
-
-                theme::group(
-                    ui,
-                    "Assistant LoL",
-                    Some("L'overlay ne s'affiche qu'avec le jeu en mode « fenêtré sans bordure ». Maintiens Tab pour voir les sorts d'invocateur ennemis. Clic sur l'icône d'un sort quand l'ennemi l'utilise (ou quand un allié le signale dans le chat) : l'heure de son retour en temps de jeu s'affiche, prête à noter dans le chat (bottes ioniennes comprises, Perspicacité cosmique supposée si l'ennemi joue Inspiration). Re-clic : annuler. Clic droit sur la ligne : Perspicacité cosmique oui / non. En jeu, glisse le titre du panneau pour le déplacer ; S/M/L change la taille."),
-                    width,
-                    |g| {
-                        g.row("Bip minimap", Some("Rappel régulier de regarder la carte"), |ui| {
-                            theme::toggle(ui, &mut d.map_beep_enabled);
-                        });
-                        if d.map_beep_enabled {
-                            g.row("Intervalle", None, |ui| {
-                                ui.add(egui::Slider::new(&mut d.map_beep_interval_s, 3..=60).suffix(" s"));
-                            });
-                            g.row("Volume", None, |ui| {
-                                if theme::button(ui, Kind::Secondary, None, "Tester").clicked() {
-                                    crate::beep::play_test(d.map_beep_volume);
+                                    });
                                 }
-                                ui.add(egui::Slider::new(&mut d.map_beep_volume, 0.0..=1.0).show_value(false));
-                            });
-                        }
-                        g.row("Overlay en partie", None, |ui| {
-                            theme::toggle(ui, &mut d.overlay_enabled);
+                            }
+                        },
+                    );
+                }
+
+                if tab == SettingsTab::Capture {
+                    export::settings_group(ui, d, width);
+                }
+
+                if tab == SettingsTab::General {
+                    theme::group(ui, "Bibliothèque", None, width, |g| {
+                        g.row("Nommer les vidéos automatiquement", None, |ui| {
+                            theme::toggle(ui, &mut d.auto_titles);
                         });
-                        if d.overlay_enabled {
-                            g.row("Timers inhibiteurs et tourelles du Nexus", Some("Affichés sur la minimap, calée tout seule d'après les options du jeu"), |ui| {
-                                theme::toggle(ui, &mut d.overlay_objectives);
+                    });
+                }
+
+                if tab == SettingsTab::Lol {
+                    theme::group(
+                        ui,
+                        "Assistant LoL",
+                        Some("L'overlay ne s'affiche qu'avec le jeu en mode « fenêtré sans bordure ». Maintiens Tab pour voir les sorts d'invocateur ennemis. Clic sur l'icône d'un sort quand l'ennemi l'utilise (ou quand un allié le signale dans le chat) : l'heure de son retour en temps de jeu s'affiche, prête à noter dans le chat (bottes ioniennes comprises, Perspicacité cosmique supposée si l'ennemi joue Inspiration). Re-clic : annuler. Clic droit sur la ligne : Perspicacité cosmique oui / non. En jeu, glisse le titre du panneau pour le déplacer ; S/M/L change la taille."),
+                        width,
+                        |g| {
+                            g.row("Bip minimap", Some("Rappel régulier de regarder la carte"), |ui| {
+                                theme::toggle(ui, &mut d.map_beep_enabled);
                             });
-                            g.row("Panneau des sorts ennemis", None, |ui| {
-                                theme::toggle(ui, &mut d.overlay_flash);
-                            });
-                            if d.overlay_flash {
-                                g.row("Seulement en maintenant Tab", Some("Le panneau apparaît avec le tableau des scores"), |ui| {
-                                    theme::toggle(ui, &mut d.overlay_flash_tab_only);
+                            if d.map_beep_enabled {
+                                g.row("Intervalle", None, |ui| {
+                                    ui.label(theme::secondary(format!("{} s", d.map_beep_interval_s), 12.5));
+                                    theme::slider(ui, &mut d.map_beep_interval_s, 3..=60, false);
+                                });
+                                g.row("Volume", None, |ui| {
+                                    if theme::button(ui, Kind::Secondary, None, "Tester").clicked() {
+                                        crate::beep::play_test(d.map_beep_volume);
+                                    }
+                                    theme::slider(ui, &mut d.map_beep_volume, 0.0..=1.0, false);
                                 });
                             }
-                            if d.overlay_flash {
-                                // Langue de lecture du chat : celle du client LoL.
+                            g.row("Overlay en partie", None, |ui| {
+                                theme::toggle(ui, &mut d.overlay_enabled);
+                            });
+                            if d.overlay_enabled {
+                                g.row("Timers inhibiteurs et tourelles du Nexus", Some("Affichés sur la minimap, calée tout seule d'après les options du jeu"), |ui| {
+                                    theme::toggle(ui, &mut d.overlay_objectives);
+                                });
+                                g.row("Panneau des sorts ennemis", None, |ui| {
+                                    theme::toggle(ui, &mut d.overlay_flash);
+                                });
+                                if d.overlay_flash {
+                                    g.row("Seulement en maintenant Tab", Some("Le panneau apparaît avec le tableau des scores"), |ui| {
+                                        theme::toggle(ui, &mut d.overlay_flash_tab_only);
+                                    });
+                                }
+                                if d.overlay_flash {
+                                    // Langue de lecture du chat : celle du client LoL.
+                                    #[cfg(windows)]
+                                    let missing = crate::overlay::chat::lang().filter(|l| l.usable.is_none());
+                                    #[cfg(not(windows))]
+                                    let missing: Option<()> = None;
+                                    let hint = match &missing {
+                                        #[cfg(windows)]
+                                        Some(l) => format!("Pour lire le chat, Windows doit installer le pack de lecture « {} ». Clique Installer : Windows demandera une confirmation.", l.wanted),
+                                        #[allow(unreachable_patterns)]
+                                        _ => "Quand un allié signale un sort ennemi dans le chat (clic sur le sort au tableau des scores), le délai démarre tout seul (le 1er message compte)".to_string(),
+                                    };
+                                    g.row("Sorts signalés dans le chat", Some(&hint), |ui| {
+                                        #[cfg(windows)]
+                                        if let Some(l) = &missing {
+                                            if theme::button(ui, Kind::Secondary, None, "Installer").clicked() {
+                                                crate::chat_ocr::install_language(&l.capability);
+                                            }
+                                        }
+                                        theme::toggle(ui, &mut d.overlay_chat);
+                                    });
+                                }
+                                // Réglages du jeu : seulement signalés. Lookout ne les
+                                // change que sur un clic, jeu fermé.
                                 #[cfg(windows)]
-                                let missing = crate::overlay::chat::lang().filter(|l| l.usable.is_none());
-                                #[cfg(not(windows))]
-                                let missing: Option<()> = None;
-                                let hint = match &missing {
-                                    #[cfg(windows)]
-                                    Some(l) => format!("Pour lire le chat, Windows doit installer le pack de lecture « {} ». Clique Installer : Windows demandera une confirmation.", l.wanted),
-                                    #[allow(unreachable_patterns)]
-                                    _ => "Quand un allié signale un sort ennemi dans le chat (clic sur le sort au tableau des scores), le délai démarre tout seul (le 1er message compte)".to_string(),
-                                };
-                                g.row("Sorts signalés dans le chat", Some(&hint), |ui| {
-                                    #[cfg(windows)]
-                                    if let Some(l) = &missing {
-                                        if theme::button(ui, Kind::Secondary, None, "Installer").clicked() {
-                                            crate::chat_ocr::install_language(&l.capability);
+                                {
+                                    use crate::overlay::chat;
+                                    let game_open = crate::games::pid_of("league of legends.exe").is_some();
+                                    let hint = |base: &str| if game_open { format!("{base} Ferme la partie pour que Lookout corrige ce réglage.") } else { base.to_string() };
+                                    let fix_button = |ui: &mut Ui| ui.add_enabled_ui(!game_open, |ui| theme::button(ui, Kind::Secondary, None, "Corriger")).inner.clicked();
+                                    if let Some(s) = chat::cfg_status() {
+                                        if !s.borderless {
+                                            let h = hint("L'overlay ne s'affiche que dans ce mode. Dans LoL : Options › Vidéo › Mode d'affichage › Fenêtré sans bordure.");
+                                            g.row("LoL n'est pas en fenêtré sans bordure", Some(&h), |ui| {
+                                                if fix_button(ui) {
+                                                    chat::fix(crate::lol_config::ensure_borderless);
+                                                }
+                                            });
+                                        }
+                                        if d.overlay_flash && d.overlay_chat && !s.timestamps {
+                                            let h = hint("Sans elle, l'heure des sorts signalés est moins précise.");
+                                            g.row("L'heure n'est pas affichée dans le chat de LoL", Some(&h), |ui| {
+                                                if fix_button(ui) {
+                                                    chat::fix(crate::lol_config::ensure_timestamps);
+                                                }
+                                            });
                                         }
                                     }
-                                    theme::toggle(ui, &mut d.overlay_chat);
+                                    if let Some(msg) = chat::fix_result() {
+                                        g.row("Réglages de LoL", Some(&msg), |_| {});
+                                    }
+                                }
+                                g.row("Voir l'overlay", Some("Aperçu de 15 s par-dessus le jeu ou l'écran"), |ui| {
+                                    if theme::button(ui, Kind::Secondary, None, "Aperçu").clicked() {
+                                        crate::overlay::preview();
+                                    }
                                 });
                             }
-                            // Réglages du jeu : seulement signalés. Lookout ne les
-                            // change que sur un clic, jeu fermé.
-                            #[cfg(windows)]
-                            {
-                                use crate::overlay::chat;
-                                let game_open = crate::games::pid_of("league of legends.exe").is_some();
-                                let hint = |base: &str| if game_open { format!("{base} Ferme la partie pour que Lookout corrige ce réglage.") } else { base.to_string() };
-                                let fix_button = |ui: &mut Ui| ui.add_enabled_ui(!game_open, |ui| theme::button(ui, Kind::Secondary, None, "Corriger")).inner.clicked();
-                                if let Some(s) = chat::cfg_status() {
-                                    if !s.borderless {
-                                        let h = hint("L'overlay ne s'affiche que dans ce mode. Dans LoL : Options › Vidéo › Mode d'affichage › Fenêtré sans bordure.");
-                                        g.row("LoL n'est pas en fenêtré sans bordure", Some(&h), |ui| {
-                                            if fix_button(ui) {
-                                                chat::fix(crate::lol_config::ensure_borderless);
-                                            }
-                                        });
-                                    }
-                                    if d.overlay_flash && d.overlay_chat && !s.timestamps {
-                                        let h = hint("Sans elle, l'heure des sorts signalés est moins précise.");
-                                        g.row("L'heure n'est pas affichée dans le chat de LoL", Some(&h), |ui| {
-                                            if fix_button(ui) {
-                                                chat::fix(crate::lol_config::ensure_timestamps);
-                                            }
-                                        });
-                                    }
+                        },
+                    );
+                }
+
+                if tab == SettingsTab::General {
+                    theme::group(ui, "Raccourcis", None, width, |g| {
+                        // 1.6.0 capture : raccourci du clip instantané (F8), même saisie que F9.
+                        let rows: [(&str, usize); 2] = [("Démarrer / arrêter l'enregistrement", 1), ("Clip instantané", 0)];
+                        for (label, i) in rows {
+                            let value = match i {
+                                0 => d.hotkey_save_replay.clone(),
+                                1 => d.hotkey_toggle_record.clone(),
+                                _ => d.hotkey_toggle_buffer.clone(),
+                            };
+                            g.row(label, None, |ui| {
+                                let active = *capturing_hotkey == Some(i);
+                                let shown = if active { "Appuie sur une touche…".to_string() } else if value.is_empty() { "Aucun".into() } else { value.clone() };
+                                if theme::keycap(ui, &shown, active).clicked() {
+                                    *capturing_hotkey = if active { None } else { Some(i) };
                                 }
-                                if let Some(msg) = chat::fix_result() {
-                                    g.row("Réglages de LoL", Some(&msg), |_| {});
-                                }
-                            }
-                            g.row("Voir l'overlay", Some("Aperçu de 15 s par-dessus le jeu ou l'écran"), |ui| {
-                                if theme::button(ui, Kind::Secondary, None, "Aperçu").clicked() {
-                                    crate::overlay::preview();
+                                if !value.is_empty() && hotkeys::parse(&value).is_err() {
+                                    ui.label(RichText::new("invalide").size(11.0).color(p().red));
                                 }
                             });
                         }
-                    },
-                );
+                    });
+                }
 
-                theme::group(ui, "Raccourcis", None, width, |g| {
-                    // 1.6.0 capture : raccourci du clip instantané (F8), même saisie que F9.
-                    let rows: [(&str, usize); 2] = [("Démarrer / arrêter l'enregistrement", 1), ("Clip instantané", 0)];
-                    for (label, i) in rows {
-                        let value = match i {
-                            0 => d.hotkey_save_replay.clone(),
-                            1 => d.hotkey_toggle_record.clone(),
-                            _ => d.hotkey_toggle_buffer.clone(),
+                if tab == SettingsTab::General {
+                    let limit = d.max_storage_gb as f64 * 1e9;
+                    theme::group(ui, "Stockage", None, width, |g| {
+                        g.custom(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(theme::text("Espace utilisé", 13.0));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(theme::secondary(format!("{} sur {:.0} Go", util::fmt_size(used), d.max_storage_gb), 12.0));
+                                });
+                            });
+                            ui.add_space(6.0);
+                            let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
+                            let frac = (used as f64 / limit.max(1.0)).clamp(0.0, 1.0) as f32;
+                            ui.painter().rect_filled(rect, Rounding::same(4.0), p().control);
+                            let col = if frac > 0.9 { p().red } else if frac > 0.75 { p().yellow } else { p().accent };
+                            ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2((rect.width() * frac).max(4.0), 8.0)), Rounding::same(4.0), col);
+                        });
+                        g.row("Suppression automatique", None, |ui| {
+                            theme::toggle(ui, &mut d.auto_delete);
+                        });
+                        if d.auto_delete {
+                            g.row("Espace maximum", None, |ui| {
+                                ui.label(theme::secondary(format!("{:.0} Go", d.max_storage_gb), 12.0));
+                                theme::slider(ui, &mut d.max_storage_gb, 5.0..=1000.0, true);
+                            });
+                            g.row("Supprimer les vidéos de plus de", None, |ui| {
+                                days_combo(ui, "age", &mut d.max_age_days, &[0, 7, 14, 30, 90, 180]);
+                            });
+                        }
+                        g.row("Vider « Supprimés récemment » après", None, |ui| {
+                            days_combo(ui, "trash", &mut d.purge_trash_days, &[0, 1, 7, 30]);
+                        });
+                    });
+                }
+
+                if tab == SettingsTab::Advanced {
+                    theme::group(ui, "YouTube", None, width, |g| {
+                        if d.yt_refresh_token.is_empty() {
+                            g.row("ID client OAuth", None, |ui| {
+                                ui.add(egui::TextEdit::singleline(&mut d.yt_client_id).hint_text("xxxx.apps.googleusercontent.com").desired_width(260.0));
+                            });
+                            g.row("Code secret du client", None, |ui| {
+                                ui.add(egui::TextEdit::singleline(&mut d.yt_client_secret).password(true).desired_width(260.0));
+                            });
+                            g.row("Compte", None, |ui| {
+                                if yt_busy {
+                                    ui.add(egui::Spinner::new().size(14.0));
+                                    ui.label(theme::secondary("Termine la connexion dans le navigateur…", 12.0));
+                                } else if theme::button(ui, Kind::Primary, Some(ic::YOUTUBE_LOGO), "Se connecter").clicked() {
+                                    yt_start = true;
+                                }
+                            });
+                        } else {
+                            let ch = d.yt_channel.clone();
+                            g.row(&ch, Some("Connecté"), |ui| {
+                                if theme::button(ui, Kind::Secondary, None, "Déconnecter").clicked() {
+                                    d.yt_refresh_token.clear();
+                                    d.yt_channel.clear();
+                                }
+                            });
+                        }
+                    });
+                }
+
+                if tab == SettingsTab::General {
+                    let up_foot = format!("Version installée : {}. Les mises à jour viennent de github.com/{}.", updater::VERSION, updater::REPO);
+                    theme::group(ui, "Mises à jour", Some(&up_foot), width, |g| {
+                        g.row("Mises à jour automatiques", Some("Installées hors partie"), |ui| {
+                            theme::toggle(ui, &mut d.auto_update);
+                        });
+                        let (label, sub): (String, Option<String>) = match &update_state {
+                            UpdateState::Idle => ("Aucune recherche effectuée".into(), None),
+                            UpdateState::Checking => ("Recherche en cours…".into(), None),
+                            UpdateState::UpToDate => (format!("{} est à jour", util::APP_NAME), None),
+                            UpdateState::Available(r) => (format!("Version {} disponible", r.version), notes_line(&r.notes)),
+                            UpdateState::Downloading(r, p) => (format!("Téléchargement de la version {}", r.version), Some(format!("{:.0} %", p * 100.0))),
+                            UpdateState::Ready(r, _) if !update_ok => (
+                                format!("Version {} prête", r.version),
+                                Some("S'installera à la fin de la partie".into()),
+                            ),
+                            UpdateState::Ready(r, _) => (
+                                format!("Version {} prête", r.version),
+                                Some(format!("{} se ferme quelques secondes puis se rouvre", util::APP_NAME)),
+                            ),
+                            UpdateState::Failed(e) => ("Échec de la mise à jour".into(), Some(util::truncate(e, 70))),
                         };
-                        g.row(label, None, |ui| {
-                            let active = *capturing_hotkey == Some(i);
-                            let shown = if active { "Appuie sur une touche…".to_string() } else if value.is_empty() { "Aucun".into() } else { value.clone() };
-                            if theme::keycap(ui, &shown, active).clicked() {
-                                *capturing_hotkey = if active { None } else { Some(i) };
-                            }
-                            if !value.is_empty() && hotkeys::parse(&value).is_err() {
-                                ui.label(RichText::new("invalide").size(11.0).color(p().red));
-                            }
-                        });
-                    }
-                });
-
-                let limit = d.max_storage_gb as f64 * 1e9;
-                theme::group(ui, "Stockage", None, width, |g| {
-                    g.custom(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(theme::text("Espace utilisé", 13.0));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(theme::secondary(format!("{} sur {:.0} Go", util::fmt_size(used), d.max_storage_gb), 12.0));
-                            });
-                        });
-                        ui.add_space(6.0);
-                        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 8.0), Sense::hover());
-                        let frac = (used as f64 / limit.max(1.0)).clamp(0.0, 1.0) as f32;
-                        ui.painter().rect_filled(rect, Rounding::same(4.0), p().control);
-                        let col = if frac > 0.9 { p().red } else if frac > 0.75 { p().yellow } else { p().accent };
-                        ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2((rect.width() * frac).max(4.0), 8.0)), Rounding::same(4.0), col);
-                    });
-                    g.row("Suppression automatique", None, |ui| {
-                        theme::toggle(ui, &mut d.auto_delete);
-                    });
-                    if d.auto_delete {
-                        g.row("Espace maximum", None, |ui| {
-                            ui.label(theme::secondary(format!("{:.0} Go", d.max_storage_gb), 12.0));
-                            ui.add(egui::Slider::new(&mut d.max_storage_gb, 5.0..=1000.0).logarithmic(true).show_value(false));
-                        });
-                        g.row("Supprimer les vidéos de plus de", None, |ui| {
-                            days_combo(ui, "age", &mut d.max_age_days, &[0, 7, 14, 30, 90, 180]);
-                        });
-                    }
-                    g.row("Vider « Supprimés récemment » après", None, |ui| {
-                        days_combo(ui, "trash", &mut d.purge_trash_days, &[0, 1, 7, 30]);
-                    });
-                });
-
-                theme::group(ui, "YouTube", None, width, |g| {
-                    if d.yt_refresh_token.is_empty() {
-                        g.row("ID client OAuth", None, |ui| {
-                            ui.add(egui::TextEdit::singleline(&mut d.yt_client_id).hint_text("xxxx.apps.googleusercontent.com").desired_width(260.0));
-                        });
-                        g.row("Code secret du client", None, |ui| {
-                            ui.add(egui::TextEdit::singleline(&mut d.yt_client_secret).password(true).desired_width(260.0));
-                        });
-                        g.row("Compte", None, |ui| {
-                            if yt_busy {
+                        g.row(&label, sub.as_deref(), |ui| match &update_state {
+                            UpdateState::Checking | UpdateState::Downloading(..) => {
                                 ui.add(egui::Spinner::new().size(14.0));
-                                ui.label(theme::secondary("Termine la connexion dans le navigateur…", 12.0));
-                            } else if theme::button(ui, Kind::Primary, Some(ic::YOUTUBE_LOGO), "Se connecter").clicked() {
-                                yt_start = true;
+                            }
+                            UpdateState::Ready(..) => {
+                                if update_ok && theme::button(ui, Kind::Primary, Some(ic::DOWNLOAD_SIMPLE), "Installer maintenant").clicked() {
+                                    updater::set_manual();
+                                }
+                            }
+                            UpdateState::Available(r) => {
+                                if theme::button(ui, Kind::Primary, Some(ic::DOWNLOAD_SIMPLE), "Installer").clicked() {
+                                    update_action = Some(true);
+                                }
+                                if !r.page.is_empty() && theme::button(ui, Kind::Plain, None, "Notes").clicked() {
+                                    util::open_url(&r.page);
+                                }
+                            }
+                            _ => {
+                                if theme::button(ui, Kind::Secondary, None, "Rechercher").clicked() {
+                                    update_action = Some(false);
+                                }
                             }
                         });
-                    } else {
-                        let ch = d.yt_channel.clone();
-                        g.row(&ch, Some("Connecté"), |ui| {
-                            if theme::button(ui, Kind::Secondary, None, "Déconnecter").clicked() {
-                                d.yt_refresh_token.clear();
-                                d.yt_channel.clear();
-                            }
-                        });
-                    }
-                });
-
-                let up_foot = format!("Version installée : {}. Les mises à jour viennent de github.com/{}.", updater::VERSION, updater::REPO);
-                theme::group(ui, "Mises à jour", Some(&up_foot), width, |g| {
-                    g.row("Mises à jour automatiques", Some("Installées hors partie"), |ui| {
-                        theme::toggle(ui, &mut d.auto_update);
                     });
-                    let (label, sub): (String, Option<String>) = match &update_state {
-                        UpdateState::Idle => ("Aucune recherche effectuée".into(), None),
-                        UpdateState::Checking => ("Recherche en cours…".into(), None),
-                        UpdateState::UpToDate => (format!("{} est à jour", util::APP_NAME), None),
-                        UpdateState::Available(r) => (format!("Version {} disponible", r.version), notes_line(&r.notes)),
-                        UpdateState::Downloading(r, p) => (format!("Téléchargement de la version {}", r.version), Some(format!("{:.0} %", p * 100.0))),
-                        UpdateState::Ready(r, _) if !update_ok => (
-                            format!("Version {} prête", r.version),
-                            Some("S'installera à la fin de la partie".into()),
-                        ),
-                        UpdateState::Ready(r, _) => (
-                            format!("Version {} prête", r.version),
-                            Some(format!("{} se ferme quelques secondes puis se rouvre", util::APP_NAME)),
-                        ),
-                        UpdateState::Failed(e) => ("Échec de la mise à jour".into(), Some(util::truncate(e, 70))),
-                    };
-                    g.row(&label, sub.as_deref(), |ui| match &update_state {
-                        UpdateState::Checking | UpdateState::Downloading(..) => {
-                            ui.add(egui::Spinner::new().size(14.0));
-                        }
-                        UpdateState::Ready(..) => {
-                            if update_ok && theme::button(ui, Kind::Primary, Some(ic::DOWNLOAD_SIMPLE), "Installer maintenant").clicked() {
-                                updater::set_manual();
-                            }
-                        }
-                        UpdateState::Available(r) => {
-                            if theme::button(ui, Kind::Primary, Some(ic::DOWNLOAD_SIMPLE), "Installer").clicked() {
-                                update_action = Some(true);
-                            }
-                            if !r.page.is_empty() && theme::button(ui, Kind::Plain, None, "Notes").clicked() {
-                                util::open_url(&r.page);
-                            }
-                        }
-                        _ => {
-                            if theme::button(ui, Kind::Secondary, None, "Rechercher").clicked() {
-                                update_action = Some(false);
-                            }
-                        }
-                    });
-                });
+                }
 
                 let found = match &ffmpeg_found {
                     Some(p) => format!("Utilisé : {}", p.to_string_lossy()),
                     None => "FFmpeg introuvable".to_string(),
                 };
-                coach_actions = coach::settings_group(ui, d, &coach_info, width);
-                inbox::settings_group(ui, d, width);
+                if tab == SettingsTab::Coach {
+                    coach_actions = coach::settings_group(ui, d, &coach_info, width);
+                }
+                if tab == SettingsTab::Coach {
+                    inbox::settings_group(ui, d, width);
+                }
 
-                theme::group(ui, "Avancé", Some(&found), width, |g| {
-                    g.row("Chemin de FFmpeg", None, |ui| {
-                        ui.add(egui::TextEdit::singleline(&mut d.ffmpeg_path).hint_text("automatique").desired_width(260.0));
+                if tab == SettingsTab::Advanced {
+                    theme::group(ui, "Avancé", Some(&found), width, |g| {
+                        g.row("Chemin de FFmpeg", None, |ui| {
+                            ui.add(egui::TextEdit::singleline(&mut d.ffmpeg_path).hint_text("automatique").desired_width(260.0));
+                        });
                     });
-                });
+                }
             });
         });
 
@@ -2415,29 +2521,93 @@ fn fit(area: Rect, aspect: f32) -> Rect {
     Rect::from_center_size(area.center(), vec2(w, h))
 }
 
-fn side_header(ui: &mut Ui, label: &str) {
-    ui.horizontal(|ui| {
-        ui.add_space(10.0);
-        ui.label(RichText::new(label).size(11.0).color(p().text3).family(theme::bold_family()));
+/// Logo et nom de l'app en haut de la barre latérale.
+fn brand(ui: &mut Ui) {
+    let id = egui::Id::new("brand_icon");
+    let tex = ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
+        let n = 64;
+        let img = egui::ColorImage::from_rgba_unmultiplied([n, n], &crate::icon_px::icon_rgba(n));
+        let t = ui.ctx().load_texture("brand", img, egui::TextureOptions::LINEAR);
+        ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
+        t
     });
-    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        ui.add(egui::Image::new((tex.id(), vec2(30.0, 30.0))).rounding(Rounding::same(8.0)));
+        ui.add_space(4.0);
+        ui.label(theme::bold(util::APP_NAME, 19.0));
+    });
 }
 
+fn side_header(ui: &mut Ui, label: &str) {
+    ui.horizontal(|ui| {
+        ui.add_space(14.0);
+        ui.label(RichText::new(label.to_uppercase()).size(10.5).color(p().text3).family(theme::bold_family()));
+    });
+    ui.add_space(4.0);
+}
+
+/// Élément de la barre latérale : pastille claire + trait d'accent à gauche
+/// quand il est sélectionné.
 fn side_item(ui: &mut Ui, icon: &str, label: &str, count: Option<usize>, selected: bool) -> egui::Response {
     let c = p();
-    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
+    let hov = resp.hovered();
     let painter = ui.painter();
     if selected {
-        painter.rect_filled(rect, Rounding::same(6.0), c.selected);
-    } else if resp.hovered() {
-        painter.rect_filled(rect, Rounding::same(6.0), c.hover);
+        painter.rect_filled(rect, Rounding::same(9.0), c.selected);
+        let bar = Rect::from_center_size(pos2(rect.left() + 1.5, rect.center().y), vec2(3.0, 18.0));
+        painter.rect_filled(bar, Rounding::same(1.5), c.accent);
+    } else if hov {
+        painter.rect_filled(rect, Rounding::same(9.0), c.hover);
     }
-    painter.text(rect.left_center() + vec2(12.0, 0.0), Align2::LEFT_CENTER, icon, FontId::proportional(15.5), c.accent);
-    painter.text(rect.left_center() + vec2(36.0, 0.0), Align2::LEFT_CENTER, label, FontId::proportional(13.0), c.text);
+    let icon_col = if selected { c.accent } else if hov { c.text } else { c.text2 };
+    painter.text(rect.left_center() + vec2(16.0, 0.0), Align2::LEFT_CENTER, icon, FontId::proportional(18.0), icon_col);
+    let (font, col) = if selected {
+        (FontId::new(13.5, theme::bold_family()), c.text)
+    } else {
+        (FontId::proportional(13.5), if hov { c.text } else { c.text2 })
+    };
+    let max_w = rect.width() - 46.0 - if count.is_some() { 34.0 } else { 8.0 };
+    let shown = fit_text(ui, label, &font, max_w);
+    painter.text(rect.left_center() + vec2(44.0, 0.0), Align2::LEFT_CENTER, shown, font, col);
     if let Some(n) = count {
-        painter.text(rect.right_center() - vec2(10.0, 0.0), Align2::RIGHT_CENTER, n.to_string(), FontId::proportional(12.0), c.text3);
+        painter.text(rect.right_center() - vec2(12.0, 0.0), Align2::RIGHT_CENTER, n.to_string(), FontId::proportional(12.0), c.text3);
     }
-    resp
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Coupe `s` avec « … » pour tenir dans `max_w`.
+fn fit_text(ui: &Ui, s: &str, font: &FontId, max_w: f32) -> String {
+    let width = |t: &str| ui.painter().layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x;
+    if width(s) <= max_w {
+        return s.to_string();
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let mut n = chars.len();
+    while n > 1 {
+        n -= 1;
+        let t: String = chars[..n].iter().collect::<String>() + "…";
+        if width(&t) <= max_w {
+            return t;
+        }
+    }
+    "…".into()
+}
+
+/// En-tête de page : titre à gauche, onglets ou actions à droite du titre,
+/// trait de séparation dessous.
+fn page_header(ui: &mut Ui, icon: &str, title: &str, add: impl FnOnce(&mut Ui)) {
+    egui::Frame::none().inner_margin(Margin { left: 30.0, right: 24.0, top: 14.0, bottom: 6.0 }).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.set_min_height(44.0);
+            theme::page_title(ui, icon, title);
+            ui.add_space(22.0);
+            add(ui);
+        });
+    });
+    let r = ui.max_rect();
+    theme::separator_h(ui, ui.cursor().top(), r.left()..=r.right());
 }
 
 fn device_combo(ui: &mut Ui, id: &str, value: &mut String, devices: &[String]) {
@@ -2569,6 +2739,7 @@ impl eframe::App for App {
         self.stats_dialog_ui(ctx);
         self.coach_dialogs_ui(ctx);
         self.toasts_ui(ctx);
+        self.snapshot_tick(ctx);
         ctx.request_repaint_after(Duration::from_millis(500));
     }
 

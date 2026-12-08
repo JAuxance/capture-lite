@@ -33,6 +33,7 @@ mod youtube;
 mod clipboard;
 mod discord;
 mod slim;
+mod snapshot;
 
 use eframe::egui;
 use std::time::Duration;
@@ -48,39 +49,43 @@ fn main() -> eframe::Result<()> {
     let settings = db.load_settings();
     let (tx, rx) = std::sync::mpsc::channel();
     let shared = recorder::Recorder::new(settings.clone(), tx);
+    // Mode photos : interface seule, sans capture ni tâches de fond.
+    let snap = snapshot::active();
 
-    // Surveillance de FFmpeg + purge des vieux segments.
-    {
-        let sh = shared.clone();
-        std::thread::spawn(move || loop {
-            recorder::housekeeping(&sh);
-            std::thread::sleep(Duration::from_secs(1));
-        });
-    }
-    // Détection des parties (auto-enregistrement).
-    {
-        let sh = shared.clone();
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(2));
-            recorder::game_tick(&sh);
-        });
-    }
-    // Suppression automatique périodique.
-    {
-        let sh = shared.clone();
-        std::thread::spawn(move || loop {
-            recorder::periodic_cleanup(&sh);
-            std::thread::sleep(Duration::from_secs(600));
-        });
-    }
-    lol::spawn();
-    beep::spawn(shared.clone());
-    overlay::spawn(shared.clone());
-    // Détection des encodeurs en tâche de fond pour que le démarrage soit instantané.
-    if let Some(ff) = shared.lock().unwrap().ffmpeg.clone() {
-        std::thread::spawn(move || {
-            ffmpeg::detect_encoders(&ff);
-        });
+    if !snap {
+        // Surveillance de FFmpeg + purge des vieux segments.
+        {
+            let sh = shared.clone();
+            std::thread::spawn(move || loop {
+                recorder::housekeeping(&sh);
+                std::thread::sleep(Duration::from_secs(1));
+            });
+        }
+        // Détection des parties (auto-enregistrement).
+        {
+            let sh = shared.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(2));
+                recorder::game_tick(&sh);
+            });
+        }
+        // Suppression automatique périodique.
+        {
+            let sh = shared.clone();
+            std::thread::spawn(move || loop {
+                recorder::periodic_cleanup(&sh);
+                std::thread::sleep(Duration::from_secs(600));
+            });
+        }
+        lol::spawn();
+        beep::spawn(shared.clone());
+        overlay::spawn(shared.clone());
+        // Détection des encodeurs en tâche de fond pour que le démarrage soit instantané.
+        if let Some(ff) = shared.lock().unwrap().ffmpeg.clone() {
+            std::thread::spawn(move || {
+                ffmpeg::detect_encoders(&ff);
+            });
+        }
     }
 
     let options = eframe::NativeOptions {

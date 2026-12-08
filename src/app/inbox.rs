@@ -386,7 +386,7 @@ pub(super) fn settings_group(ui: &mut Ui, d: &mut Settings, width: f32) {
         });
         g.row("Place maximale", None, |ui| {
             ui.label(theme::secondary(format!("{:.0} Go", d.coach_cache_gb), 12.0));
-            ui.add(egui::Slider::new(&mut d.coach_cache_gb, 2.0..=500.0).logarithmic(true).show_value(false));
+            theme::slider(ui, &mut d.coach_cache_gb, 2.0..=500.0, true);
         });
         let used = format!("{} · {}", util::fmt_size(offline::used_bytes() as i64), plural(n, "vidéo", "vidéos"));
         g.row("Place utilisée", Some(&used), |ui| {

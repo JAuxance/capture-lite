@@ -1,6 +1,7 @@
-//! Direction artistique « Apple » : palettes système macOS (clair/sombre),
-//! accent bleu, contrôles natifs (interrupteurs, contrôles segmentés, listes
-//! groupées façon Réglages), icônes Phosphor proches des SF Symbols.
+//! Direction artistique « Lookout » : bleu nuit et turquoise de l'icône,
+//! dans l'esprit des outils LoL modernes (League Akari) : barre latérale
+//! sombre avec repère d'accent, cartes sans bordure, onglets soulignés,
+//! réglages en lignes « titre en gras + explication ». Icônes Phosphor.
 
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Margin, Rect, Response,
@@ -26,6 +27,8 @@ pub struct Palette {
     pub text2: Color32,
     pub text3: Color32,
     pub accent: Color32,
+    /// Texte posé sur l'accent (boutons principaux).
+    pub on_accent: Color32,
     pub red: Color32,
     pub green: Color32,
     pub yellow: Color32,
@@ -36,49 +39,51 @@ pub struct Palette {
 }
 
 pub const DARK: Palette = Palette {
-    bg: Color32::from_rgb(0x1E, 0x1E, 0x1E),
-    sidebar: Color32::from_rgb(0x28, 0x28, 0x2A),
-    group: Color32::from_rgb(0x2A, 0x2A, 0x2C),
-    control: Color32::from_rgb(0x3A, 0x3A, 0x3C),
-    control_hi: Color32::from_rgb(0x48, 0x48, 0x4A),
-    hover: Color32::from_rgb(0x33, 0x33, 0x36),
-    selected: Color32::from_rgb(0x3E, 0x3E, 0x42),
-    separator: Color32::from_rgb(0x3A, 0x3A, 0x3C),
-    thumb: Color32::from_rgb(0x2C, 0x2C, 0x2E),
-    text: Color32::from_rgb(0xF5, 0xF5, 0xF7),
-    text2: Color32::from_rgb(0xA1, 0xA1, 0xA6),
-    text3: Color32::from_rgb(0x6E, 0x6E, 0x73),
-    accent: Color32::from_rgb(0x0A, 0x84, 0xFF),
-    red: Color32::from_rgb(0xFF, 0x45, 0x3A),
-    green: Color32::from_rgb(0x30, 0xD1, 0x58),
-    yellow: Color32::from_rgb(0xFF, 0xD6, 0x0A),
-    purple: Color32::from_rgb(0xBF, 0x5A, 0xF2),
-    teal: Color32::from_rgb(0x40, 0xC8, 0xE0),
-    segment_on: Color32::from_rgb(0x63, 0x63, 0x66),
-    shadow: Color32::from_black_alpha(120),
+    bg: Color32::from_rgb(0x0E, 0x13, 0x1C),
+    sidebar: Color32::from_rgb(0x0A, 0x0E, 0x15),
+    group: Color32::from_rgb(0x15, 0x1B, 0x26),
+    control: Color32::from_rgb(0x1E, 0x26, 0x33),
+    control_hi: Color32::from_rgb(0x28, 0x32, 0x44),
+    hover: Color32::from_rgb(0x1A, 0x22, 0x30),
+    selected: Color32::from_rgb(0x1C, 0x25, 0x35),
+    separator: Color32::from_rgb(0x23, 0x2C, 0x3B),
+    thumb: Color32::from_rgb(0x12, 0x18, 0x22),
+    text: Color32::from_rgb(0xE6, 0xEB, 0xF2),
+    text2: Color32::from_rgb(0x8F, 0x9A, 0xAD),
+    text3: Color32::from_rgb(0x5A, 0x64, 0x76),
+    accent: Color32::from_rgb(0x0A, 0xC8, 0xB9),
+    on_accent: Color32::from_rgb(0x04, 0x1E, 0x1C),
+    red: Color32::from_rgb(0xF0, 0x52, 0x5B),
+    green: Color32::from_rgb(0x3D, 0xD6, 0x8C),
+    yellow: Color32::from_rgb(0xF5, 0xC4, 0x51),
+    purple: Color32::from_rgb(0xA7, 0x8B, 0xFA),
+    teal: Color32::from_rgb(0x4C, 0xB4, 0xF5),
+    segment_on: Color32::from_rgb(0x2A, 0x35, 0x47),
+    shadow: Color32::from_black_alpha(150),
 };
 
 pub const LIGHT: Palette = Palette {
-    bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-    sidebar: Color32::from_rgb(0xEE, 0xEE, 0xF0),
-    group: Color32::from_rgb(0xF5, 0xF5, 0xF7),
-    control: Color32::from_rgb(0xE5, 0xE5, 0xEA),
-    control_hi: Color32::from_rgb(0xD8, 0xD8, 0xDD),
-    hover: Color32::from_rgb(0xE6, 0xE6, 0xEA),
-    selected: Color32::from_rgb(0xD9, 0xD9, 0xDE),
-    separator: Color32::from_rgb(0xE0, 0xE0, 0xE5),
-    thumb: Color32::from_rgb(0xE8, 0xE8, 0xED),
-    text: Color32::from_rgb(0x1D, 0x1D, 0x1F),
-    text2: Color32::from_rgb(0x6E, 0x6E, 0x73),
-    text3: Color32::from_rgb(0xA1, 0xA1, 0xA6),
-    accent: Color32::from_rgb(0x00, 0x7A, 0xFF),
-    red: Color32::from_rgb(0xFF, 0x3B, 0x30),
-    green: Color32::from_rgb(0x34, 0xC7, 0x59),
-    yellow: Color32::from_rgb(0xFF, 0xCC, 0x00),
-    purple: Color32::from_rgb(0xAF, 0x52, 0xDE),
-    teal: Color32::from_rgb(0x30, 0xB0, 0xC7),
+    bg: Color32::from_rgb(0xF3, 0xF5, 0xF8),
+    sidebar: Color32::from_rgb(0xE8, 0xEC, 0xF1),
+    group: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    control: Color32::from_rgb(0xE6, 0xEA, 0xF0),
+    control_hi: Color32::from_rgb(0xD8, 0xDE, 0xE7),
+    hover: Color32::from_rgb(0xDF, 0xE5, 0xEC),
+    selected: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    separator: Color32::from_rgb(0xDC, 0xE2, 0xEA),
+    thumb: Color32::from_rgb(0xE2, 0xE7, 0xEE),
+    text: Color32::from_rgb(0x12, 0x18, 0x26),
+    text2: Color32::from_rgb(0x5B, 0x66, 0x78),
+    text3: Color32::from_rgb(0x9A, 0xA4, 0xB4),
+    accent: Color32::from_rgb(0x08, 0x9E, 0x93),
+    on_accent: Color32::WHITE,
+    red: Color32::from_rgb(0xE0, 0x3A, 0x45),
+    green: Color32::from_rgb(0x1F, 0xA8, 0x63),
+    yellow: Color32::from_rgb(0xD9, 0x9A, 0x06),
+    purple: Color32::from_rgb(0x7C, 0x5C, 0xE6),
+    teal: Color32::from_rgb(0x1F, 0x8F, 0xD6),
     segment_on: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-    shadow: Color32::from_black_alpha(40),
+    shadow: Color32::from_black_alpha(35),
 };
 
 static IS_DARK: AtomicBool = AtomicBool::new(true);
@@ -191,23 +196,24 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     let c = p();
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
     v.panel_fill = c.bg;
-    v.window_fill = if dark { Color32::from_rgb(0x2C, 0x2C, 0x2E) } else { Color32::WHITE };
-    v.extreme_bg_color = if dark { Color32::from_rgb(0x1A, 0x1A, 0x1C) } else { Color32::WHITE };
+    v.window_fill = if dark { Color32::from_rgb(0x18, 0x1F, 0x2B) } else { Color32::WHITE };
+    v.extreme_bg_color = c.control;
     v.faint_bg_color = c.group;
     v.code_bg_color = c.control;
     v.override_text_color = Some(c.text);
-    v.selection.bg_fill = c.accent;
-    v.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
+    v.selection.bg_fill = c.accent.gamma_multiply(0.45);
+    v.selection.stroke = Stroke::new(1.0_f32, c.accent);
     v.hyperlink_color = c.accent;
-    v.window_rounding = Rounding::same(10.0);
-    v.menu_rounding = Rounding::same(8.0);
-    v.window_stroke = Stroke::new(0.5_f32, c.separator);
-    v.window_shadow = Shadow { offset: vec2(0.0, 10.0), blur: 30.0, spread: 0.0, color: c.shadow };
-    v.popup_shadow = Shadow { offset: vec2(0.0, 6.0), blur: 18.0, spread: 0.0, color: c.shadow };
+    v.window_rounding = Rounding::same(12.0);
+    v.menu_rounding = Rounding::same(10.0);
+    v.window_stroke = Stroke::new(1.0_f32, c.separator);
+    v.window_shadow = Shadow { offset: vec2(0.0, 12.0), blur: 36.0, spread: 0.0, color: c.shadow };
+    v.popup_shadow = Shadow { offset: vec2(0.0, 8.0), blur: 24.0, spread: 0.0, color: c.shadow };
     v.slider_trailing_fill = true;
     v.handle_shape = egui::style::HandleShape::Circle;
     v.striped = false;
-    let r = Rounding::same(6.0);
+    v.text_cursor.stroke = Stroke::new(2.0_f32, c.accent);
+    let r = Rounding::same(8.0);
     let w = &mut v.widgets;
     for s in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
         s.rounding = r;
@@ -216,7 +222,7 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     }
     w.noninteractive.bg_fill = c.group;
     w.noninteractive.weak_bg_fill = c.group;
-    w.noninteractive.bg_stroke = Stroke::new(0.5_f32, c.separator);
+    w.noninteractive.bg_stroke = Stroke::new(1.0_f32, c.separator);
     w.noninteractive.fg_stroke = Stroke::new(1.0_f32, c.text);
     w.inactive.bg_fill = c.control;
     w.inactive.weak_bg_fill = c.control;
@@ -228,24 +234,27 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     w.active.weak_bg_fill = c.control_hi;
     w.active.fg_stroke = Stroke::new(1.0_f32, c.text);
     w.open.bg_fill = c.control;
-    w.open.weak_bg_fill = c.control;
+    w.open.weak_bg_fill = c.control_hi;
     w.open.fg_stroke = Stroke::new(1.0_f32, c.text);
-    // Slider : rail gris, poignée blanche
-    w.inactive.bg_fill = c.control;
+    // Champs de saisie : même fond que les contrôles, liseré d'accent au focus.
+    w.inactive.bg_stroke = Stroke::NONE;
+    w.hovered.bg_stroke = Stroke::new(1.0_f32, c.control_hi);
+    w.active.bg_stroke = Stroke::new(1.0_f32, c.accent);
     ctx.set_visuals(v);
 
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = vec2(8.0, 6.0);
-    style.spacing.button_padding = vec2(10.0, 4.0);
-    style.spacing.interact_size.y = 26.0;
+    style.spacing.button_padding = vec2(12.0, 5.0);
+    style.spacing.interact_size.y = 30.0;
     style.spacing.slider_width = 200.0;
     style.spacing.slider_rail_height = 4.0;
     style.spacing.combo_width = 220.0;
-    style.spacing.menu_margin = Margin::same(5.0);
+    style.spacing.menu_margin = Margin::same(6.0);
     style.spacing.scroll = egui::style::ScrollStyle::floating();
-    style.text_styles.insert(TextStyle::Body, FontId::proportional(13.0));
-    style.text_styles.insert(TextStyle::Button, FontId::proportional(13.0));
-    style.text_styles.insert(TextStyle::Small, FontId::proportional(11.0));
+    style.spacing.scroll.bar_width = 8.0;
+    style.text_styles.insert(TextStyle::Body, FontId::proportional(13.5));
+    style.text_styles.insert(TextStyle::Button, FontId::proportional(13.5));
+    style.text_styles.insert(TextStyle::Small, FontId::proportional(11.5));
     style.text_styles.insert(TextStyle::Monospace, FontId::monospace(12.0));
     style.text_styles.insert(TextStyle::Heading, FontId::new(22.0, bold_family()));
     style.interaction.selectable_labels = false;
@@ -263,40 +272,44 @@ pub enum Kind {
     Record,
 }
 
-/// Bouton façon macOS (hauteur 28, coins 7, icône + texte).
+/// Bouton (hauteur 32, coins 8, icône + texte). Principal : fond turquoise.
 pub fn button(ui: &mut Ui, kind: Kind, icon: Option<&str>, label: &str) -> Response {
     let c = p();
-    let font = FontId::proportional(13.0);
+    let font = FontId::new(13.5, if kind == Kind::Primary { bold_family() } else { FontFamily::Proportional });
     let (fg, icon_col) = match kind {
-        Kind::Primary => (Color32::WHITE, Color32::WHITE),
+        Kind::Primary => (c.on_accent, c.on_accent),
         Kind::Destructive => (c.red, c.red),
         Kind::Record => (c.text, c.red),
-        _ => (c.text, c.text),
+        _ => (c.text, c.text2),
     };
     let tg = ui.painter().layout_no_wrap(label.to_string(), font.clone(), fg);
     let ig = icon.map(|i| {
         let fam = if kind == Kind::Record { fill_family() } else { FontFamily::Proportional };
-        ui.painter().layout_no_wrap(i.to_string(), FontId::new(15.0, fam), icon_col)
+        ui.painter().layout_no_wrap(i.to_string(), FontId::new(16.0, fam), icon_col)
     });
-    let pad = if label.is_empty() { 7.0 } else { 12.0 };
-    let gap = if ig.is_some() && !label.is_empty() { 6.0 } else { 0.0 };
+    let pad = if label.is_empty() { 8.0 } else { 14.0 };
+    let gap = if ig.is_some() && !label.is_empty() { 7.0 } else { 0.0 };
     let w = pad * 2.0 + tg.size().x + gap + ig.as_ref().map(|g| g.size().x).unwrap_or(0.0);
-    let (rect, resp) = ui.allocate_exact_size(vec2(w.max(28.0), 28.0), Sense::click());
-    let hov = resp.hovered();
-    let down = resp.is_pointer_button_down_on();
+    let (rect, resp) = ui.allocate_exact_size(vec2(w.max(32.0), 32.0), Sense::click());
+    let enabled = ui.is_enabled();
+    let hov = resp.hovered() && enabled;
+    let down = resp.is_pointer_button_down_on() && enabled;
     let bg = match kind {
         Kind::Primary => {
-            if down { c.accent.gamma_multiply(0.8) } else if hov { c.accent.gamma_multiply(0.92) } else { c.accent }
+            if down { c.accent.gamma_multiply(0.8) } else if hov { lerp_color(c.accent, Color32::WHITE, 0.12) } else { c.accent }
         }
         Kind::Plain => {
             if down { c.control_hi } else if hov { c.hover } else { Color32::TRANSPARENT }
+        }
+        Kind::Destructive => {
+            if down { c.red.gamma_multiply(0.3) } else if hov { c.red.gamma_multiply(0.22) } else { c.red.gamma_multiply(0.14) }
         }
         _ => {
             if down { c.control_hi } else if hov { c.control_hi } else { c.control }
         }
     };
     let painter = ui.painter();
-    painter.rect_filled(rect, Rounding::same(7.0), bg);
+    painter.rect_filled(rect, Rounding::same(8.0), bg);
     let mut x = rect.center().x - (w - pad * 2.0) / 2.0;
     if let Some(g) = ig {
         let sz = g.size();
@@ -305,78 +318,130 @@ pub fn button(ui: &mut Ui, kind: Kind, icon: Option<&str>, label: &str) -> Respo
     }
     let sz = tg.size();
     painter.galley(pos2(x, rect.center().y - sz.y / 2.0), tg, fg);
-    resp
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        resp
+    }
 }
 
-/// Bouton icône seule (barre d'outils).
+/// Bouton icône seule (barre d'outils), carré 32.
 pub fn icon_button(ui: &mut Ui, icon: &str, active: bool, tooltip: &str) -> Response {
     let c = p();
-    let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 28.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
     let bg = if resp.is_pointer_button_down_on() {
         c.control_hi
     } else if resp.hovered() {
-        c.hover
+        c.control
+    } else if active {
+        c.accent.gamma_multiply(0.14)
     } else {
         Color32::TRANSPARENT
     };
-    ui.painter().rect_filled(rect, Rounding::same(7.0), bg);
+    ui.painter().rect_filled(rect, Rounding::same(8.0), bg);
     let (fam, col) = if active { (fill_family(), c.accent) } else { (FontFamily::Proportional, c.text2) };
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, FontId::new(16.0, fam), col);
+    let col = if resp.hovered() && !active { c.text } else { col };
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, FontId::new(17.0, fam), col);
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if tooltip.is_empty() { resp } else { resp.on_hover_text(tooltip) }
 }
 
-/// Interrupteur macOS.
+/// Interrupteur : rail turquoise quand activé, pastille blanche.
 pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let c = p();
-    let (rect, mut resp) = ui.allocate_exact_size(vec2(34.0, 20.0), Sense::click());
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(40.0, 22.0), Sense::click());
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
     let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.15);
-    let off_bg = if is_dark() { Color32::from_rgb(0x48, 0x48, 0x4A) } else { Color32::from_rgb(0xE3, 0xE3, 0xE8) };
-    let bg = lerp_color(off_bg, c.accent, t);
+    let off_bg = if is_dark() { Color32::from_rgb(0x2C, 0x36, 0x48) } else { Color32::from_rgb(0xCF, 0xD6, 0xE0) };
+    let mut bg = lerp_color(off_bg, c.accent, t);
+    if resp.hovered() {
+        bg = lerp_color(bg, Color32::WHITE, 0.08);
+    }
     let painter = ui.painter();
-    painter.rect_filled(rect, Rounding::same(10.0), bg);
-    let x = egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, t);
+    painter.rect_filled(rect, Rounding::same(11.0), bg);
+    let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
     let center = pos2(x, rect.center().y);
-    painter.circle_filled(center + vec2(0.0, 0.6), 8.6, Color32::from_black_alpha(45));
-    painter.circle_filled(center, 8.2, Color32::WHITE);
-    resp
+    painter.circle_filled(center + vec2(0.0, 0.8), 8.8, Color32::from_black_alpha(50));
+    painter.circle_filled(center, 8.5, Color32::WHITE);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+
+/// Curseur : rail fin, partie remplie turquoise, pastille blanche.
+/// `log` : échelle logarithmique (tailles en Go).
+pub fn slider<N: egui::emath::Numeric>(ui: &mut Ui, value: &mut N, range: std::ops::RangeInclusive<N>, log: bool) -> Response {
+    let c = p();
+    let width = ui.spacing().slider_width;
+    let (rect, mut resp) = ui.allocate_exact_size(vec2(width, 24.0), Sense::click_and_drag());
+    let (lo, hi) = (range.start().to_f64(), range.end().to_f64());
+    let to_t = |v: f64| -> f32 {
+        let t = if log && lo > 0.0 { (v.max(lo).ln() - lo.ln()) / (hi.ln() - lo.ln()) } else { (v - lo) / (hi - lo) };
+        t.clamp(0.0, 1.0) as f32
+    };
+    let from_t = |t: f32| -> f64 {
+        let t = t.clamp(0.0, 1.0) as f64;
+        if log && lo > 0.0 { (lo.ln() + t * (hi.ln() - lo.ln())).exp() } else { lo + t * (hi - lo) }
+    };
+    let r = 8.0;
+    let x0 = rect.left() + r;
+    let x1 = rect.right() - r;
+    if let Some(pos) = resp.interact_pointer_pos() {
+        let t = (pos.x - x0) / (x1 - x0);
+        let nv = N::from_f64(from_t(t));
+        if nv.to_f64() != value.to_f64() {
+            *value = nv;
+            resp.mark_changed();
+        }
+    }
+    let t = to_t(value.to_f64());
+    let cy = rect.center().y;
+    let rail = Rect::from_min_max(pos2(x0, cy - 2.0), pos2(x1, cy + 2.0));
+    let painter = ui.painter();
+    painter.rect_filled(rail, Rounding::same(2.0), c.control_hi);
+    let kx = egui::lerp(x0..=x1, t);
+    painter.rect_filled(Rect::from_min_max(rail.min, pos2(kx, rail.max.y)), Rounding::same(2.0), c.accent);
+    let active = resp.hovered() || resp.dragged();
+    let kr = if active { r + 1.0 } else { r };
+    painter.circle_filled(pos2(kx, cy + 1.0), kr, Color32::from_black_alpha(60));
+    painter.circle_filled(pos2(kx, cy), kr, Color32::WHITE);
+    painter.circle_filled(pos2(kx, cy), 3.0, c.accent);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
     Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
 }
 
-/// Contrôle segmenté. Retourne true si la valeur a changé.
+/// Choix exclusif en pastilles. Retourne true si la valeur a changé.
 pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
     let c = p();
-    let font = FontId::proportional(12.5);
+    let font = FontId::proportional(13.0);
     let widths: Vec<f32> =
-        options.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), font.clone(), c.text).size().x + 24.0).collect();
-    let total: f32 = widths.iter().sum::<f32>() + 4.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(total, 26.0), Sense::hover());
-    ui.painter().rect_filled(rect, Rounding::same(7.0), c.control);
-    let mut x = rect.left() + 2.0;
+        options.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), font.clone(), c.text).size().x + 26.0).collect();
+    let total: f32 = widths.iter().sum::<f32>() + 6.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(total, 32.0), Sense::hover());
+    ui.painter().rect_filled(rect, Rounding::same(8.0), c.control);
+    let mut x = rect.left() + 3.0;
     let mut changed = false;
     for ((v, label), w) in options.iter().zip(widths) {
-        let r = Rect::from_min_size(pos2(x, rect.top() + 2.0), vec2(w, 22.0));
-        let resp = ui.interact(r, ui.id().with(("seg", label)), Sense::click());
+        let r = Rect::from_min_size(pos2(x, rect.top() + 3.0), vec2(w, 26.0));
+        let resp = ui.interact(r, ui.id().with(("seg", label)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         let selected = *value == *v;
         if selected {
-            ui.painter().rect_filled(r.translate(vec2(0.0, 0.5)), Rounding::same(5.5), c.shadow.gamma_multiply(0.5));
-            ui.painter().rect_filled(r, Rounding::same(5.5), c.segment_on);
+            ui.painter().rect_filled(r, Rounding::same(6.0), c.segment_on);
+            ui.painter().rect_stroke(r, Rounding::same(6.0), Stroke::new(1.0_f32, c.accent.gamma_multiply(0.55)));
         } else if resp.hovered() {
-            ui.painter().rect_filled(r, Rounding::same(5.5), c.hover.gamma_multiply(0.6));
+            ui.painter().rect_filled(r, Rounding::same(6.0), c.hover);
         }
         ui.painter().text(
             r.center(),
             Align2::CENTER_CENTER,
             *label,
-            if selected { FontId::new(12.5, bold_family()) } else { font.clone() },
-            if selected { c.text } else { c.text2 },
+            if selected { FontId::new(13.0, bold_family()) } else { font.clone() },
+            if selected { c.accent } else { c.text2 },
         );
         if resp.clicked() && !selected {
             *value = *v;
@@ -387,20 +452,59 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
     changed
 }
 
+/// Barre d'onglets soulignés (icône + texte), façon en-tête de page.
+pub fn tabs<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str, &str)]) -> bool {
+    let c = p();
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (v, icon, label) in options {
+            let selected = *value == *v;
+            let font = FontId::new(14.0, bold_family());
+            let col = if selected { c.accent } else { c.text2 };
+            let ig = ui.painter().layout_no_wrap(icon.to_string(), FontId::new(16.0, if selected { fill_family() } else { FontFamily::Proportional }), col);
+            let tg = ui.painter().layout_no_wrap(label.to_string(), font, col);
+            let w = 12.0 + ig.size().x + 7.0 + tg.size().x + 12.0;
+            let (rect, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
+            let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let hov = resp.hovered() && !selected;
+            if hov {
+                ui.painter().rect_filled(rect.shrink2(vec2(0.0, 4.0)), Rounding::same(8.0), c.hover);
+            }
+            let cy = rect.center().y - 1.0;
+            let mut x = rect.left() + 12.0;
+            let isz = ig.size();
+            ui.painter().galley(pos2(x, cy - isz.y / 2.0), ig, col);
+            x += isz.x + 7.0;
+            let tsz = tg.size();
+            ui.painter().galley(pos2(x, cy - tsz.y / 2.0), tg, if hov { c.text } else { col });
+            if selected {
+                let bar = Rect::from_min_max(pos2(rect.left() + 10.0, rect.bottom() - 3.0), pos2(rect.right() - 10.0, rect.bottom()));
+                ui.painter().rect_filled(bar, Rounding::same(1.5), c.accent);
+            }
+            if resp.clicked() && !selected {
+                *value = *v;
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
 /// Touche de raccourci (keycap).
 pub fn keycap(ui: &mut Ui, label: &str, active: bool) -> Response {
     let c = p();
-    let g = ui.painter().layout_no_wrap(label.to_string(), FontId::monospace(12.0), if active { c.accent } else { c.text });
-    let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 18.0, 24.0), Sense::click());
+    let g = ui.painter().layout_no_wrap(label.to_string(), FontId::new(12.5, bold_family()), if active { c.accent } else { c.text });
+    let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 22.0, 30.0), Sense::click());
     let bg = if resp.hovered() { c.control_hi } else { c.control };
-    ui.painter().rect_filled(rect.translate(vec2(0.0, 1.0)), Rounding::same(6.0), c.shadow.gamma_multiply(0.6));
-    ui.painter().rect_filled(rect, Rounding::same(6.0), bg);
+    ui.painter().rect_filled(rect.translate(vec2(0.0, 2.0)), Rounding::same(7.0), c.shadow.gamma_multiply(0.7));
+    ui.painter().rect_filled(rect, Rounding::same(7.0), bg);
     if active {
-        ui.painter().rect_stroke(rect, Rounding::same(6.0), Stroke::new(1.5_f32, c.accent));
+        ui.painter().rect_stroke(rect, Rounding::same(7.0), Stroke::new(1.5_f32, c.accent));
     }
     let sz = g.size();
     ui.painter().galley(rect.center() - sz / 2.0, g, c.text);
-    resp
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Champ de recherche arrondi avec loupe.
@@ -408,17 +512,17 @@ pub fn search_field(ui: &mut Ui, value: &mut String, width: f32) -> Response {
     let c = p();
     egui::Frame::none()
         .fill(c.control)
-        .rounding(Rounding::same(7.0))
-        .inner_margin(Margin::symmetric(8.0, 0.0))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(10.0, 0.0))
         .show(ui, |ui| {
-            ui.set_height(28.0);
+            ui.set_height(32.0);
             ui.horizontal_centered(|ui| {
-                ui.label(RichText::new(ic::MAGNIFYING_GLASS).size(14.0).color(c.text2));
+                ui.label(RichText::new(ic::MAGNIFYING_GLASS).size(15.0).color(c.text2));
                 ui.add(
                     egui::TextEdit::singleline(value)
                         .frame(false)
                         .hint_text(RichText::new("Rechercher").color(c.text3))
-                        .desired_width(width - 40.0)
+                        .desired_width(width - 44.0)
                         .vertical_align(egui::Align::Center),
                 )
             })
@@ -427,7 +531,32 @@ pub fn search_field(ui: &mut Ui, value: &mut String, width: f32) -> Response {
         .inner
 }
 
-// ---------------------------------------------------------------- Listes groupées (Réglages)
+/// Titre de page (grand, gras) avec icône d'accent.
+pub fn page_title(ui: &mut Ui, icon: &str, title: &str) {
+    let c = p();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.label(RichText::new(icon).family(fill_family()).size(22.0).color(c.accent));
+        ui.label(bold(title, 22.0));
+    });
+}
+
+/// Carte : fond légèrement relevé, coins 12, sans bordure.
+pub fn card() -> egui::Frame {
+    egui::Frame::none().fill(p().group).rounding(Rounding::same(12.0)).inner_margin(Margin::same(18.0))
+}
+
+/// Petite étiquette colorée (« Nouveau », « 3 », « LoL »…).
+pub fn pill(ui: &mut Ui, text: &str, color: Color32) -> Response {
+    let g = ui.painter().layout_no_wrap(text.to_string(), FontId::new(11.5, bold_family()), color);
+    let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 14.0, 20.0), Sense::hover());
+    ui.painter().rect_filled(rect, Rounding::same(10.0), color.gamma_multiply(0.16));
+    let sz = g.size();
+    ui.painter().galley(rect.center() - sz / 2.0, g, color);
+    resp
+}
+
+// ---------------------------------------------------------------- Réglages en cartes
 
 pub struct Group<'a> {
     pub ui: &'a mut Ui,
@@ -435,30 +564,43 @@ pub struct Group<'a> {
     width: f32,
 }
 
+const ROW_PAD_X: f32 = 18.0;
+
 impl Group<'_> {
-    /// Ligne : libellé (+ sous-titre) à gauche, contrôle à droite.
+    /// Ligne : titre en gras et explication (sur plusieurs lignes si besoin)
+    /// à gauche, contrôle à droite.
     pub fn row(&mut self, label: &str, sub: Option<&str>, add: impl FnOnce(&mut Ui)) {
         let c = p();
         if self.rows > 0 {
             let y = self.ui.cursor().top();
-            let x0 = self.ui.min_rect().left() + 14.0;
-            self.ui.painter().hline(x0..=x0 + self.width - 14.0, y, Stroke::new(0.5_f32, c.separator));
+            let x0 = self.ui.min_rect().left() + ROW_PAD_X;
+            self.ui.painter().hline(x0..=x0 + self.width - ROW_PAD_X * 2.0, y, Stroke::new(1.0_f32, c.separator));
         }
         self.rows += 1;
-        let h = if sub.is_some() { 52.0 } else { 42.0 };
+        // Texte à gauche sur ~60 % de la largeur ; contrôle à droite.
+        let text_w = (self.width * 0.6 - ROW_PAD_X).max(160.0);
+        let title = (!label.is_empty()).then(|| {
+            self.ui.painter().layout(label.to_string(), FontId::new(14.0, bold_family()), c.text, text_w)
+        });
+        let desc = sub.filter(|s| !s.is_empty()).map(|s| {
+            self.ui.painter().layout(s.to_string(), FontId::proportional(12.5), c.text2, text_w)
+        });
+        let text_h = title.as_ref().map_or(0.0, |g| g.size().y)
+            + desc.as_ref().map_or(0.0, |g| g.size().y + 3.0);
+        let h = (text_h + 26.0).max(56.0);
         let (rect, _) = self.ui.allocate_exact_size(vec2(self.width, h), egui::Sense::hover());
         let painter = self.ui.painter();
-        let left = rect.left() + 14.0;
-        match sub {
-            Some(s) => {
-                painter.text(egui::pos2(left, rect.center().y - 1.0), egui::Align2::LEFT_BOTTOM, label, FontId::proportional(13.0), c.text);
-                painter.text(egui::pos2(left, rect.center().y + 2.0), egui::Align2::LEFT_TOP, s, FontId::proportional(11.0), c.text2);
-            }
-            None => {
-                painter.text(egui::pos2(left, rect.center().y), egui::Align2::LEFT_CENTER, label, FontId::proportional(13.0), c.text);
-            }
+        let left = rect.left() + ROW_PAD_X;
+        let mut y = rect.center().y - text_h / 2.0;
+        if let Some(g) = title {
+            let gh = g.size().y;
+            painter.galley(pos2(left, y), g, c.text);
+            y += gh + 3.0;
         }
-        let ctrl = egui::Rect::from_min_max(egui::pos2(rect.center().x - 60.0, rect.top()), egui::pos2(rect.right() - 14.0, rect.bottom()));
+        if let Some(g) = desc {
+            painter.galley(pos2(left, y), g, c.text2);
+        }
+        let ctrl = egui::Rect::from_min_max(egui::pos2(left + text_w + 12.0, rect.top()), egui::pos2(rect.right() - ROW_PAD_X, rect.bottom()));
         let mut child = self.ui.new_child(egui::UiBuilder::new().max_rect(ctrl).layout(egui::Layout::right_to_left(egui::Align::Center)));
         add(&mut child);
     }
@@ -468,31 +610,32 @@ impl Group<'_> {
         let c = p();
         if self.rows > 0 {
             let y = self.ui.cursor().top();
-            let x0 = self.ui.min_rect().left() + 14.0;
-            self.ui.painter().hline(x0..=x0 + self.width - 14.0, y, Stroke::new(0.5_f32, c.separator));
+            let x0 = self.ui.min_rect().left() + ROW_PAD_X;
+            self.ui.painter().hline(x0..=x0 + self.width - ROW_PAD_X * 2.0, y, Stroke::new(1.0_f32, c.separator));
         }
         self.rows += 1;
-        egui::Frame::none().inner_margin(Margin::symmetric(14.0, 10.0)).show(self.ui, |ui| {
-            ui.set_width(self.width - 28.0);
+        egui::Frame::none().inner_margin(Margin::symmetric(ROW_PAD_X, 14.0)).show(self.ui, |ui| {
+            ui.set_width(self.width - ROW_PAD_X * 2.0);
             add(ui);
         });
     }
 }
 
+/// Carte de réglages : titre de section au-dessus, note éventuelle dessous.
 pub fn group(ui: &mut Ui, title: &str, footer: Option<&str>, width: f32, add: impl FnOnce(&mut Group)) {
     let c = p();
     if !title.is_empty() {
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.add_space(4.0);
-            ui.label(bold(title, 13.0).color(c.text));
-        });
         ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.add_space(2.0);
+            ui.label(bold(title, 16.0).color(c.text));
+        });
+        ui.add_space(6.0);
     }
     egui::Frame::none()
         .fill(c.group)
-        .rounding(Rounding::same(10.0))
-        .stroke(Stroke::new(0.5_f32, c.separator))
+        .rounding(Rounding::same(12.0))
+        .inner_margin(Margin::symmetric(0.0, 4.0))
         .show(ui, |ui| {
             ui.set_width(width);
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -500,19 +643,20 @@ pub fn group(ui: &mut Ui, title: &str, footer: Option<&str>, width: f32, add: im
             add(&mut g);
         });
     if let Some(f) = footer {
-        ui.add_space(4.0);
+        ui.add_space(6.0);
         ui.horizontal(|ui| {
             ui.add_space(4.0);
-            ui.add(egui::Label::new(RichText::new(f).size(11.0).color(c.text2)).wrap());
+            ui.set_max_width(width - 8.0);
+            ui.add(egui::Label::new(RichText::new(f).size(12.0).color(c.text3)).wrap());
         });
     }
-    ui.add_space(18.0);
+    ui.add_space(24.0);
 }
 
 // ---------------------------------------------------------------- Divers
 
 pub fn separator_h(ui: &Ui, y: f32, x: std::ops::RangeInclusive<f32>) {
-    ui.painter().hline(x, y, Stroke::new(0.5_f32, p().separator));
+    ui.painter().hline(x, y, Stroke::new(1.0_f32, p().separator));
 }
 
 /// Icône d'app : longue-vue turquoise sur carré bleu nuit.
