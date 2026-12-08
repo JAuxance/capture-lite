@@ -105,6 +105,27 @@ pub fn init(cc: &eframe::CreationContext) {
         }
     }
     let _ = CTX.set(cc.egui_ctx.clone());
+    title_bar(crate::theme::is_dark());
+}
+
+/// Barre de titre Windows aux couleurs de l'app (Windows 11 : couleur exacte ;
+/// Windows 10 : simple mode sombre/clair).
+pub fn title_bar(dark: bool) {
+    #[cfg(windows)]
+    if let Some(h) = hwnd() {
+        use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+        let c = crate::theme::p();
+        let rgb = |col: eframe::egui::Color32| -> u32 { col.r() as u32 | (col.g() as u32) << 8 | (col.b() as u32) << 16 };
+        let set = |attr: u32, value: u32| unsafe {
+            DwmSetWindowAttribute(h as _, attr, &value as *const u32 as *const core::ffi::c_void, 4);
+        };
+        set(20, dark as u32); // DWMWA_USE_IMMERSIVE_DARK_MODE
+        set(35, rgb(c.sidebar)); // DWMWA_CAPTION_COLOR
+        set(36, rgb(c.text2)); // DWMWA_TEXT_COLOR
+        set(34, rgb(c.sidebar)); // DWMWA_BORDER_COLOR
+    }
+    #[cfg(not(windows))]
+    let _ = dark;
 }
 
 /// Redessine la fenêtre (après un événement venu d'un autre thread).

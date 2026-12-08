@@ -274,7 +274,7 @@ impl App {
         }
         // Pointeur et laser de l'autre.
         let painter = ui.painter_at(vr);
-        let color = Color32::from_rgb(0x0A, 0x84, 0xFF);
+        let color = p().accent;
         l.trail.retain(|(_, t)| t.elapsed() < LASER_LIFE);
         let w = annotate::width_for(vr);
         for pair in l.trail.windows(2) {
@@ -313,7 +313,7 @@ impl App {
                 }
                 let text = if l.waiting { format!("En attente de {}…", l.with) } else { format!("En direct avec {}", l.with) };
                 ui.label(RichText::new(text).size(12.0).color(c.text));
-                ui.label(RichText::new(icf::CIRCLE).size(9.0).color(if l.waiting { c.text2 } else { Color32::from_rgb(0xFF, 0x45, 0x3A) }));
+                ui.label(RichText::new(icf::CIRCLE).size(9.0).color(if l.waiting { c.text2 } else { p().red }));
             }
             _ if is_remote(v) => {
                 let connected = self.coach.remote.as_ref().is_some_and(|s| s.status() == client::Status::Connected);

@@ -193,6 +193,7 @@ pub fn setup_fonts(ctx: &egui::Context) {
 
 pub fn apply(ctx: &egui::Context, dark: bool) {
     IS_DARK.store(dark, Ordering::Relaxed);
+    crate::window::title_bar(dark);
     let c = p();
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
     v.panel_fill = c.bg;
@@ -542,6 +543,7 @@ pub fn page_title(ui: &mut Ui, icon: &str, title: &str) {
 }
 
 /// Carte : fond légèrement relevé, coins 12, sans bordure.
+#[allow(dead_code)]
 pub fn card() -> egui::Frame {
     egui::Frame::none().fill(p().group).rounding(Rounding::same(12.0)).inner_margin(Margin::same(18.0))
 }
@@ -655,6 +657,22 @@ pub fn group(ui: &mut Ui, title: &str, footer: Option<&str>, width: f32, add: im
 
 // ---------------------------------------------------------------- Divers
 
+
+/// Fond des fenêtres flottantes (dialogues, notifications, bandeaux).
+pub fn popup_fill() -> Color32 {
+    if is_dark() { Color32::from_rgb(0x18, 0x20, 0x2C) } else { Color32::WHITE }
+}
+
+/// Cadre des fenêtres flottantes : coins 14, liseré discret, ombre portée.
+pub fn popup_frame() -> egui::Frame {
+    let c = p();
+    egui::Frame::none()
+        .fill(popup_fill())
+        .rounding(Rounding::same(14.0))
+        .stroke(Stroke::new(1.0_f32, c.separator))
+        .shadow(Shadow { offset: vec2(0.0, 14.0), blur: 44.0, spread: 0.0, color: c.shadow })
+        .inner_margin(Margin::same(22.0))
+}
 pub fn separator_h(ui: &Ui, y: f32, x: std::ops::RangeInclusive<f32>) {
     ui.painter().hline(x, y, Stroke::new(1.0_f32, p().separator));
 }

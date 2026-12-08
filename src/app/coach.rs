@@ -21,7 +21,7 @@ pub(super) struct CoachUi {
     peers: Vec<(String, String)>,
     pub(super) code: String,
     /// Fenêtre « Suivre un joueur » : code saisi et erreur éventuelle.
-    add: Option<(String, Option<String>)>,
+    pub(super) add: Option<(String, Option<String>)>,
     /// Fenêtre « Renommer » : (id du joueur, nom saisi).
     rename: Option<(String, String)>,
     confirm_reset: bool,
@@ -110,19 +110,13 @@ pub(super) fn settings_group(ui: &mut Ui, d: &mut Settings, info: &SettingsInfo,
 
 /// Fenêtre modale centrée sur un voile (même style que le lien de stats).
 pub(super) fn sheet(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut Ui)) {
-    let c = p();
     egui::Area::new(egui::Id::new((id, "veil"))).order(egui::Order::Foreground).fixed_pos(pos2(0.0, 0.0)).show(ctx, |ui| {
         let r = ctx.screen_rect();
         ui.painter().rect_filled(r, Rounding::ZERO, Color32::from_black_alpha(110));
         ui.allocate_rect(r, Sense::click());
     });
     egui::Area::new(egui::Id::new((id, "sheet"))).order(egui::Order::Tooltip).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
-        egui::Frame::none()
-            .fill(if theme::is_dark() { Color32::from_rgb(0x2C, 0x2C, 0x2E) } else { Color32::WHITE })
-            .rounding(Rounding::same(14.0))
-            .stroke(Stroke::new(0.5_f32, c.separator))
-            .shadow(egui::epaint::Shadow { offset: vec2(0.0, 12.0), blur: 40.0, spread: 0.0, color: c.shadow })
-            .inner_margin(Margin::same(20.0))
+        theme::popup_frame()
             .show(ui, |ui| {
                 ui.set_width(width);
                 add(ui);

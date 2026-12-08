@@ -34,6 +34,9 @@ pub const DEFAULT: &[&str] = &[
     "reglages-avance",
     "clair-bibliotheque",
     "clair-reglages-general",
+    "dialogue-suivre",
+    "dialogue-stats",
+    "notification",
 ];
 
 /// Avancement : écran en cours et images attendues avant la photo (le temps

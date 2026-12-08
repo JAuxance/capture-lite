@@ -450,7 +450,6 @@ impl App {
 
     fn yt_dialog_ui(&mut self, ctx: &egui::Context) {
         let Some(mut d) = self.yt_dialog.take() else { return };
-        let c = p();
         let mut keep = true;
         let mut send = false;
         // voile
@@ -462,12 +461,7 @@ impl App {
             }
         });
         egui::Area::new(egui::Id::new("yt-sheet")).order(egui::Order::Tooltip).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
-            egui::Frame::none()
-                .fill(if theme::is_dark() { Color32::from_rgb(0x2C, 0x2C, 0x2E) } else { Color32::WHITE })
-                .rounding(Rounding::same(14.0))
-                .stroke(Stroke::new(0.5_f32, c.separator))
-                .shadow(egui::epaint::Shadow { offset: vec2(0.0, 12.0), blur: 40.0, spread: 0.0, color: c.shadow })
-                .inner_margin(Margin::same(20.0))
+            theme::popup_frame()
                 .show(ui, |ui| {
                     ui.set_width(420.0);
                     ui.horizontal(|ui| {
@@ -603,12 +597,7 @@ impl App {
         });
         let icons = &self.site_icons;
         egui::Area::new(egui::Id::new("stats-sheet")).order(egui::Order::Tooltip).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
-            egui::Frame::none()
-                .fill(if theme::is_dark() { Color32::from_rgb(0x2C, 0x2C, 0x2E) } else { Color32::WHITE })
-                .rounding(Rounding::same(14.0))
-                .stroke(Stroke::new(0.5_f32, c.separator))
-                .shadow(egui::epaint::Shadow { offset: vec2(0.0, 12.0), blur: 40.0, spread: 0.0, color: c.shadow })
-                .inner_margin(Margin::same(20.0))
+            theme::popup_frame()
                 .show(ui, |ui| {
                     ui.set_width(420.0);
                     ui.horizontal(|ui| {
@@ -1044,8 +1033,11 @@ impl App {
                     while j < rows.len() && util::day_key(rows[j].created_ms) == key {
                         j += 1;
                     }
-                    ui.label(theme::bold(util::day_label(rows[i].created_ms), 15.0));
-                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(theme::bold(util::day_label(rows[i].created_ms), 16.0));
+                        theme::pill(ui, &(j - i).to_string(), p().text2);
+                    });
+                    ui.add_space(10.0);
                     for chunk in rows[i..j].chunks(cols) {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
@@ -1151,7 +1143,7 @@ impl App {
                 pos2(trect.right() - x - galley.size().x - 16.0 - extra, trect.top() + 8.0),
                 galley.size() + vec2(16.0 + extra, 6.0),
             );
-            painter.rect_filled(chip, Rounding::same(chip.height() / 2.0), Color32::from_rgb(0x1F, 0x9D, 0x48));
+            painter.rect_filled(chip, Rounding::same(chip.height() / 2.0), c.green.gamma_multiply(0.92));
             painter.galley(chip.min + vec2(8.0, 3.0), galley, Color32::WHITE);
             if !seen {
                 painter.circle_filled(pos2(chip.right() - 10.0, chip.center().y), 3.5, Color32::WHITE);
@@ -1806,7 +1798,7 @@ impl App {
                 let Self { draft: d, outputs, inputs, sound_apps, capturing_hotkey, .. } = self;
 
                 if tab == SettingsTab::General {
-                    theme::group(ui, "Général", None, width, |g| {
+                    theme::group(ui, "Application", None, width, |g| {
                         g.row("Apparence", None, |ui| {
                             theme::segmented(
                                 ui,
@@ -2428,8 +2420,8 @@ impl App {
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::none()
-                    .fill(if theme::is_dark() { Color32::from_rgb(0x32, 0x32, 0x35) } else { Color32::WHITE })
-                    .stroke(Stroke::new(0.5_f32, c.separator))
+                    .fill(theme::popup_fill())
+                    .stroke(Stroke::new(1.0_f32, c.separator))
                     .rounding(Rounding::same(12.0))
                     .inner_margin(egui::Margin::symmetric(18.0, 14.0))
                     .show(ui, |ui| {
@@ -2475,8 +2467,8 @@ impl App {
                     let age = t.at.elapsed().as_secs_f32();
                     let alpha = (age / 0.18).min(1.0);
                     egui::Frame::none()
-                        .fill(if theme::is_dark() { Color32::from_rgb(0x32, 0x32, 0x35) } else { Color32::WHITE })
-                        .stroke(Stroke::new(0.5_f32, c.separator))
+                        .fill(theme::popup_fill())
+                        .stroke(Stroke::new(1.0_f32, c.separator))
                         .rounding(Rounding::same(12.0))
                         .shadow(egui::epaint::Shadow { offset: vec2(0.0, 6.0), blur: 20.0, spread: 0.0, color: c.shadow })
                         .inner_margin(Margin::symmetric(12.0, 10.0))
@@ -2677,10 +2669,13 @@ fn empty_state(ui: &mut Ui, icon: &str, title: &str, sub: &str) {
     let c = p();
     ui.add_space((ui.available_height() / 2.0 - 90.0).max(30.0));
     ui.vertical_centered(|ui| {
-        ui.label(RichText::new(icon).size(46.0).color(c.text3));
-        ui.add_space(8.0);
-        ui.label(theme::bold(title, 17.0));
-        ui.label(theme::secondary(sub, 13.0));
+        let (r, _) = ui.allocate_exact_size(vec2(84.0, 84.0), Sense::hover());
+        ui.painter().circle_filled(r.center(), 42.0, c.accent.gamma_multiply(0.12));
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, icon, FontId::new(38.0, theme::fill_family()), c.accent);
+        ui.add_space(14.0);
+        ui.label(theme::bold(title, 18.0));
+        ui.add_space(2.0);
+        ui.label(theme::secondary(sub, 13.5));
     });
 }
 
