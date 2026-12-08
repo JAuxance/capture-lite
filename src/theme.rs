@@ -665,6 +665,41 @@ pub fn app_icon() -> egui::IconData {
     egui::IconData { rgba: crate::icon_px::icon_rgba(n), width: n as u32, height: n as u32 }
 }
 
+/// Séparateur vertical discret entre groupes d'actions d'une barre d'outils.
+pub fn separator_v(ui: &mut Ui, height: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(10.0, height), Sense::hover());
+    let x = rect.center().x;
+    let pad = (height - 18.0).max(0.0) / 2.0;
+    ui.painter().vline(x, (rect.top() + pad)..=(rect.bottom() - pad), Stroke::new(1.0_f32, p().separator));
+}
+
+/// Pastille cliquable d'événement de partie (icône colorée + libellé + instant).
+pub fn event_pill(ui: &mut Ui, icon: &str, label: &str, time: &str, color: Color32) -> Response {
+    let c = p();
+    let ig = ui.painter().layout_no_wrap(icon.to_string(), FontId::new(13.0, fill_family()), color);
+    let lg = ui.painter().layout_no_wrap(label.to_string(), FontId::new(12.5, bold_family()), c.text);
+    let tg = ui.painter().layout_no_wrap(time.to_string(), FontId::monospace(11.5), c.text2);
+    let w = 10.0 + ig.size().x + 6.0 + lg.size().x + 8.0 + tg.size().x + 10.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+    let bg = if resp.is_pointer_button_down_on() || resp.hovered() {
+        c.control_hi
+    } else {
+        c.control
+    };
+    ui.painter().rect_filled(rect, Rounding::same(8.0), bg);
+    let mut x = rect.left() + 10.0;
+    let cy = rect.center().y;
+    let isz = ig.size();
+    ui.painter().galley(pos2(x, cy - isz.y / 2.0), ig, color);
+    x += isz.x + 6.0;
+    let lsz = lg.size();
+    ui.painter().galley(pos2(x, cy - lsz.y / 2.0), lg, c.text);
+    x += lsz.x + 8.0;
+    let tsz = tg.size();
+    ui.painter().galley(pos2(x, cy - tsz.y / 2.0), tg, c.text2);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 
 #[cfg(test)]
 mod icon_tests {

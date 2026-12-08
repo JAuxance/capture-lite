@@ -171,13 +171,15 @@ impl App {
     }
 
     /// Contenu du panneau latéral du lecteur, sous la partie coaching : la
-    /// revue des morts en cours.
+    /// revue des morts (en cours, liste des morts ou état vide soigné).
     pub(super) fn notes_panel(&mut self, ui: &mut Ui, pl: &mut Player, v: &VideoRow) {
         self.ensure_notes(v);
         if self.notes.guided.as_ref().is_some_and(|g| g.video == v.uuid) {
             self.guided_card(ui, pl, v);
-            ui.add_space(16.0);
+            ui.add_space(14.0);
+            return;
         }
+        self.deaths_overview_card(ui, pl, v);
     }
 
     /// Les notes d'une vidéo ont changé (coach, autre fenêtre) : à recharger.
@@ -346,6 +348,119 @@ impl App {
         self.ensure_notes(v);
     }
 
+    fn deaths_overview_card(&mut self, ui: &mut Ui, pl: &mut Player, v: &VideoRow) {
+        let c = p();
+        let target = Target::Deaths;
+        let points = self.review_points(v, target);
+        let noted_count = points.iter().filter(|&&pt| self.review_note_at(target, pt).is_some()).count();
+        let mut seek_to: Option<f64> = None;
+        let mut start = false;
+
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let icon_col = if points.is_empty() { c.text2 } else { c.red };
+                ui.label(RichText::new(icf::SKULL).font(FontId::new(16.0, theme::fill_family())).color(icon_col));
+                ui.label(theme::bold("Revue des morts", 15.5));
+                if !points.is_empty() {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let col = if noted_count == points.len() { c.green } else { c.accent };
+                        theme::pill(ui, &format!("{noted_count}/{}", points.len()), col);
+                    });
+                }
+            });
+
+            if points.is_empty() {
+                ui.add_space(18.0);
+                ui.vertical_centered(|ui| {
+                    let (badge, _) = ui.allocate_exact_size(vec2(44.0, 44.0), Sense::hover());
+                    ui.painter().circle_filled(badge.center(), 22.0, c.control);
+                    ui.painter().text(
+                        badge.center(),
+                        Align2::CENTER_CENTER,
+                        ic::SHIELD_CHECK,
+                        FontId::proportional(21.0),
+                        c.accent,
+                    );
+                    ui.add_space(10.0);
+                    ui.label(theme::bold("Aucune mort sur cette vidéo", 13.5));
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Les morts détectées en partie s'affichent ici pour revoir l'action et noter leur cause.")
+                                .size(12.0)
+                                .color(c.text2),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.add_space(10.0);
+                return;
+            }
+
+            ui.add_space(4.0);
+            ui.label(theme::secondary("Clique sur une mort pour revoir l'action.", 12.0));
+            ui.add_space(12.0);
+
+            for (idx, &pt) in points.iter().enumerate() {
+                if idx > 0 {
+                    ui.add_space(6.0);
+                }
+                let note = self.review_note_at(target, pt);
+                let tag = note.map(|n| n.tag.clone()).unwrap_or_default();
+                let text = note.map(|n| n.text.clone()).unwrap_or_default();
+                let resp = egui::Frame::none()
+                    .fill(c.control)
+                    .rounding(Rounding::same(8.0))
+                    .inner_margin(Margin::symmetric(12.0, 9.0))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(RichText::new(util::fmt_dur(pt)).monospace().size(12.0).color(c.accent));
+                            ui.label(theme::bold(format!("Mort {}", idx + 1), 13.0));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if !tag.is_empty() {
+                                    theme::pill(ui, &util::truncate(&tag, 16), c.red);
+                                } else {
+                                    ui.label(RichText::new("À noter").size(11.5).color(c.text3));
+                                }
+                            });
+                        });
+                        if !text.is_empty() {
+                            ui.add_space(3.0);
+                            ui.add(egui::Label::new(RichText::new(text).size(12.0).color(c.text2)).wrap());
+                        }
+                    })
+                    .response
+                    .interact(Sense::click());
+                if resp.hovered() {
+                    ui.painter().rect_stroke(resp.rect, Rounding::same(8.0), Stroke::new(1.0_f32, c.control_hi));
+                }
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    seek_to = Some((pt - 3.0).max(0.0));
+                }
+            }
+
+            if !is_remote(v) && !v.recycled() {
+                ui.add_space(12.0);
+                if theme::button(ui, Kind::Primary, Some(ic::SKULL), "Revoir mes morts").clicked() {
+                    start = true;
+                }
+            }
+        });
+        ui.add_space(14.0);
+
+        if let Some(t) = seek_to {
+            pl.seek(t);
+            pl.set_paused(false);
+        }
+        if start {
+            self.start_review(pl, v, target, points);
+        }
+    }
+
     fn guided_card(&mut self, ui: &mut Ui, pl: &mut Player, v: &VideoRow) {
         let c = p();
         let Some(mut g) = self.notes.guided.take() else { return };
@@ -356,80 +471,76 @@ impl App {
         let mut replay = false;
         let mut finish = false;
         let mut commit = false;
-        egui::Frame::none()
-            .fill(c.group)
-            .rounding(Rounding::same(10.0))
-            .stroke(Stroke::new(0.5_f32, c.separator))
-            .inner_margin(Margin::same(12.0))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(RichText::new(g.target.icon()).font(FontId::new(15.0, theme::fill_family())).color(c.red));
-                    ui.label(theme::bold(format!("{} {}/{}", g.target.one(), g.i + 1, n), 14.0));
-                    ui.label(RichText::new(util::fmt_dur(t)).monospace().size(12.0).color(c.text2));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if small_icon(ui, ic::X, "Terminer (Échap)").clicked() {
-                            finish = true;
-                        }
-                    });
-                });
-                // Une pastille par événement : pleine si déjà noté ; clic = y aller.
-                if n > 1 {
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-                        for (k, d) in done.iter().enumerate() {
-                            let (r, resp) = ui.allocate_exact_size(vec2(12.0, 12.0), Sense::click());
-                            let col = if *d { c.red } else { c.control_hi };
-                            ui.painter().circle_filled(r.center(), 4.0, col);
-                            if k == g.i {
-                                ui.painter().circle_stroke(r.center(), 5.5, Stroke::new(1.5_f32, c.text));
-                            }
-                            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                go = Some(k);
-                            }
-                        }
-                    });
-                }
-                ui.add_space(8.0);
-                ui.label(theme::secondary("Cause", 12.0));
-                ui.add_space(2.0);
-                if tag_picker(ui, &mut g.tag, &mut g.custom, "guided") {
-                    commit = true;
-                }
-                ui.add_space(6.0);
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut g.text)
-                        .id(ui.make_persistent_id("guided_text"))
-                        .desired_width(f32::INFINITY)
-                        .char_limit(notes::MAX_NOTE)
-                        .hint_text(RichText::new("Note courte (facultatif)").color(c.text3)),
-                );
-                if r.lost_focus() {
-                    commit = true;
-                }
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let prev = ui.add_enabled_ui(g.i > 0, |ui| theme::button(ui, Kind::Secondary, Some(ic::CARET_LEFT), "")).inner;
-                    if prev.on_hover_text("Précédente").clicked() {
-                        go = Some(g.i.saturating_sub(1));
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(RichText::new(g.target.icon()).font(FontId::new(16.0, theme::fill_family())).color(c.red));
+                ui.label(theme::bold(format!("{} {}/{}", g.target.one(), g.i + 1, n), 15.0));
+                theme::pill(ui, &util::fmt_dur(t), c.red);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if small_icon(ui, ic::X, "Terminer (Échap)").clicked() {
+                        finish = true;
                     }
-                    if theme::button(ui, Kind::Secondary, Some(ic::ARROW_COUNTER_CLOCKWISE), "Revoir").clicked() {
-                        replay = true;
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if g.i + 1 < n {
-                            if theme::button(ui, Kind::Primary, None, "Suivante").clicked() {
-                                go = Some(g.i + 1);
-                            }
-                        } else if theme::button(ui, Kind::Primary, None, "Terminer").clicked() {
-                            finish = true;
-                        }
-                    });
                 });
             });
+            // Une pastille par événement : pleine si déjà noté ; clic = y aller.
+            if n > 1 {
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
+                    for (k, d) in done.iter().enumerate() {
+                        let (r, resp) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::click());
+                        let col = if *d { c.red } else { c.control_hi };
+                        ui.painter().circle_filled(r.center(), 4.5, col);
+                        if k == g.i {
+                            ui.painter().circle_stroke(r.center(), 6.0, Stroke::new(1.5_f32, c.accent));
+                        }
+                        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            go = Some(k);
+                        }
+                    }
+                });
+            }
+            ui.add_space(12.0);
+            ui.label(theme::bold("Cause", 12.5).color(c.text2));
+            ui.add_space(4.0);
+            if tag_picker(ui, &mut g.tag, &mut g.custom, "guided") {
+                commit = true;
+            }
+            ui.add_space(10.0);
+            let r = ui.add(
+                egui::TextEdit::singleline(&mut g.text)
+                    .id(ui.make_persistent_id("guided_text"))
+                    .desired_width(f32::INFINITY)
+                    .margin(vec2(8.0, 6.0))
+                    .char_limit(notes::MAX_NOTE)
+                    .hint_text(RichText::new("Note courte (facultatif)").color(c.text3)),
+            );
+            if r.lost_focus() {
+                commit = true;
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let prev = ui.add_enabled_ui(g.i > 0, |ui| theme::button(ui, Kind::Secondary, Some(ic::CARET_LEFT), "")).inner;
+                if prev.on_hover_text("Précédente").clicked() {
+                    go = Some(g.i.saturating_sub(1));
+                }
+                if theme::button(ui, Kind::Secondary, Some(ic::ARROW_COUNTER_CLOCKWISE), "Revoir").clicked() {
+                    replay = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if g.i + 1 < n {
+                        if theme::button(ui, Kind::Primary, None, "Suivante").clicked() {
+                            go = Some(g.i + 1);
+                        }
+                    } else if theme::button(ui, Kind::Primary, None, "Terminer").clicked() {
+                        finish = true;
+                    }
+                });
+            });
+        });
         let i = g.i;
         self.notes.guided = Some(g);
         if commit || go.is_some() || finish {
@@ -505,9 +616,10 @@ fn small_icon(ui: &mut Ui, icon: &str, tip: &str) -> egui::Response {
 /// Pastille cliquable (choix d'un thème, suggestion).
 pub(super) fn pill(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
     let c = p();
-    let fg = if selected { Color32::WHITE } else { c.text };
-    let g = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(12.0), fg);
-    let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 16.0, 22.0), Sense::click());
+    let fg = if selected { c.on_accent } else { c.text };
+    let font = if selected { FontId::new(12.0, theme::bold_family()) } else { FontId::proportional(12.0) };
+    let g = ui.painter().layout_no_wrap(label.to_string(), font, fg);
+    let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 16.0, 24.0), Sense::click());
     let bg = if selected {
         c.accent
     } else if resp.hovered() {
@@ -515,7 +627,7 @@ pub(super) fn pill(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
     } else {
         c.control
     };
-    ui.painter().rect_filled(r, Rounding::same(11.0), bg);
+    ui.painter().rect_filled(r, Rounding::same(8.0), bg);
     ui.painter().galley(r.center() - g.size() / 2.0, g, fg);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
