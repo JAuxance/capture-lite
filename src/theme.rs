@@ -515,9 +515,23 @@ pub fn separator_h(ui: &Ui, y: f32, x: std::ops::RangeInclusive<f32>) {
     ui.painter().hline(x, y, Stroke::new(0.5_f32, p().separator));
 }
 
-/// Icône d'app : squircle bleu dégradé avec point d'enregistrement.
+/// Icône d'app : longue-vue turquoise sur carré bleu nuit.
 pub fn app_icon() -> egui::IconData {
     let n = 64;
     egui::IconData { rgba: crate::icon_px::icon_rgba(n), width: n as u32, height: n as u32 }
 }
 
+
+#[cfg(test)]
+mod icon_tests {
+    /// Aperçu de l'icône en PNG (`LOOKOUT_PNG_DIR`), pour vérifier le dessin.
+    #[test]
+    #[ignore]
+    fn icon_png() {
+        let dir = std::env::var("LOOKOUT_PNG_DIR").expect("LOOKOUT_PNG_DIR");
+        for n in [16, 32, 64, 256] {
+            let img = image::RgbaImage::from_raw(n as u32, n as u32, crate::icon_px::icon_rgba(n)).unwrap();
+            img.save(format!("{dir}/icon-{n}.png")).unwrap();
+        }
+    }
+}

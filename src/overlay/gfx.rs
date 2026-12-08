@@ -73,6 +73,7 @@ pub struct Canvas {
     old: HGDIOBJ,
     bmp: *mut GpBitmap,
     g: *mut GpGraphics,
+    #[cfg_attr(not(test), allow(dead_code))]
     bits: *const u8,
 }
 

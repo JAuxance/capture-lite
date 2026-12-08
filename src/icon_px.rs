@@ -1,29 +1,62 @@
-//! Icône de l'app (squircle bleu + point blanc), dessinée en pur Rust.
+//! Icône de l'app (longue-vue turquoise sur carré bleu nuit arrondi, dessin de
+//! `docs/logos/simple/logo-3.svg`), dessinée en pur Rust.
 //! Partagée par l'app, son build.rs (icône du .exe) et l'installeur.
+
+/// Fond (bleu nuit) et longue-vue (turquoise).
+const NAVY: [u8; 3] = [0x0A, 0x14, 0x28];
+const TEAL: [u8; 3] = [0x0A, 0xC8, 0xB9];
+
+/// Les trois tubes de la longue-vue, dans le repère 256×256 du SVG avant
+/// rotation : `(x0, x1, haut à x0, haut à x1, bas à x1, bas à x0)`.
+const TUBES: [(f32, f32, f32, f32, f32, f32); 3] = [
+    (28.0, 70.0, 111.0, 108.0, 148.0, 145.0),
+    (86.0, 138.0, 102.0, 98.0, 158.0, 154.0),
+    (154.0, 218.0, 92.0, 86.0, 170.0, 164.0),
+];
+
+/// Vrai si le point (repère 256×256) tombe sur la longue-vue :
+/// `translate(-3 7) rotate(-36 128 128)` du SVG, appliqué à l'envers.
+fn on_telescope(x: f32, y: f32) -> bool {
+    let (sin, cos) = 36f32.to_radians().sin_cos();
+    let (dx, dy) = (x + 3.0 - 128.0, y - 7.0 - 128.0);
+    let lx = 128.0 + dx * cos - dy * sin;
+    let ly = 128.0 + dx * sin + dy * cos;
+    TUBES.iter().any(|&(x0, x1, t0, t1, b1, b0)| {
+        if lx < x0 || lx > x1 {
+            return false;
+        }
+        let f = (lx - x0) / (x1 - x0);
+        ly >= t0 + (t1 - t0) * f && ly <= b0 + (b1 - b0) * f
+    })
+}
+
+/// Vrai si le point (repère 256×256) est dans le carré arrondi du fond
+/// (rayon ≈ 22 % du côté, petite marge pour l'anticrénelage du bord).
+fn in_background(x: f32, y: f32) -> bool {
+    const M: f32 = 3.0;
+    const R: f32 = 54.0;
+    let cx = x.clamp(M + R, 256.0 - M - R);
+    let cy = y.clamp(M + R, 256.0 - M - R);
+    (M..=256.0 - M).contains(&x) && (M..=256.0 - M).contains(&y) && (x - cx).hypot(y - cy) <= R
+}
 
 /// Pixels RGBA (non prémultipliés) d'une icône `n`×`n`, anticrénelée (4×4 sous-échantillons).
 #[allow(dead_code)]
 pub fn icon_rgba(n: usize) -> Vec<u8> {
     const SS: usize = 4;
     let mut out = vec![0u8; n * n * 4];
-    let size = n as f32;
-    let c = size / 2.0;
-    let r = size / 2.0 - size * 0.02; // petite marge
-    let dot = size * 0.19;
-    let top = [0x40 as f32, 0x9C as f32, 0xFF as f32];
-    let bot = [0x0A as f32, 0x5C as f32, 0xE0 as f32];
+    let scale = 256.0 / n as f32;
     for y in 0..n {
         for x in 0..n {
-            let (mut cov, mut white) = (0.0f32, 0.0f32);
+            let (mut cov, mut fg) = (0.0f32, 0.0f32);
             for sy in 0..SS {
                 for sx in 0..SS {
-                    let px = x as f32 + (sx as f32 + 0.5) / SS as f32;
-                    let py = y as f32 + (sy as f32 + 0.5) / SS as f32;
-                    let (dx, dy) = (((px - c) / r).abs(), ((py - c) / r).abs());
-                    if dx.powf(4.5) + dy.powf(4.5) <= 1.0 {
+                    let px = (x as f32 + (sx as f32 + 0.5) / SS as f32) * scale;
+                    let py = (y as f32 + (sy as f32 + 0.5) / SS as f32) * scale;
+                    if in_background(px, py) {
                         cov += 1.0;
-                        if (px - c).hypot(py - c) <= dot {
-                            white += 1.0;
+                        if on_telescope(px, py) {
+                            fg += 1.0;
                         }
                     }
                 }
@@ -31,12 +64,10 @@ pub fn icon_rgba(n: usize) -> Vec<u8> {
             if cov == 0.0 {
                 continue;
             }
-            let t = y as f32 / size;
-            let w = white / cov;
+            let w = fg / cov;
             let i = (y * n + x) * 4;
             for k in 0..3 {
-                let base = top[k] * (1.0 - t) + bot[k] * t;
-                out[i + k] = (base * (1.0 - w) + 255.0 * w).round() as u8;
+                out[i + k] = (NAVY[k] as f32 * (1.0 - w) + TEAL[k] as f32 * w).round() as u8;
             }
             out[i + 3] = (cov / (SS * SS) as f32 * 255.0).round() as u8;
         }

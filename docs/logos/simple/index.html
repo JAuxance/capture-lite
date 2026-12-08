@@ -1,0 +1,373 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Lookout — Propositions de logos simples (2 couleurs)</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --page-bg: #070D19;
+      --card-bg: #0E172A;
+      --card-border: #1E293B;
+      --text-main: #F1F5F9;
+      --text-muted: #94A3B8;
+      --surface-dark: #050912;
+      --surface-light: #F1F5F9;
+      --gold: #C8AA6E;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--page-bg);
+      color: var(--text-main);
+      line-height: 1.5;
+      padding: 40px 24px 64px;
+    }
+
+    .container {
+      max-width: 1120px;
+      margin: 0 auto;
+    }
+
+    header {
+      margin-bottom: 36px;
+      border-bottom: 1px solid var(--card-border);
+      padding-bottom: 24px;
+    }
+
+    header h1 {
+      font-size: 1.75rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      margin-bottom: 8px;
+    }
+
+    header p {
+      color: var(--text-muted);
+      font-size: 0.95rem;
+      max-width: 68ch;
+    }
+
+    .grid {
+      display: grid;
+      gap: 28px;
+    }
+
+    .card {
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      border-radius: 16px;
+      padding: 24px;
+    }
+
+    .card-header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 8px;
+    }
+
+    .card-title {
+      font-size: 1.2rem;
+      font-weight: 600;
+    }
+
+    .card-title span {
+      color: var(--gold);
+      margin-right: 8px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .swatches {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 0.8rem;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      color: var(--text-muted);
+    }
+
+    .swatch {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .dot {
+      width: 12px;
+      height: 12px;
+      border-radius: 3px;
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      display: inline-block;
+    }
+
+    .intent {
+      color: var(--text-muted);
+      font-size: 0.95rem;
+      margin-bottom: 20px;
+    }
+
+    .previews {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+      gap: 16px;
+    }
+
+    .panel {
+      border-radius: 12px;
+      padding: 20px;
+      border: 1px solid var(--card-border);
+    }
+
+    .panel-dark {
+      background: var(--surface-dark);
+      color: #94A3B8;
+    }
+
+    .panel-light {
+      background: var(--surface-light);
+      color: #475569;
+      border-color: #CBD5E1;
+    }
+
+    .panel-label {
+      font-size: 0.75rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      margin-bottom: 16px;
+    }
+
+    .sizes {
+      display: flex;
+      align-items: flex-end;
+      flex-wrap: wrap;
+      gap: 24px;
+    }
+
+    .size-item {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .size-item img {
+      display: block;
+    }
+
+    .size-item span {
+      font-size: 0.75rem;
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <h1>Lookout — 6 logos simples en deux couleurs</h1>
+      <p>
+        Propositions d'icônes plates et géométriques (256 × 256, fond carré aux coins arrondis à 22 %)
+        testées à 160, 64, 32 et 16 px sur fond sombre et sur fond clair.
+      </p>
+    </header>
+
+    <main class="grid">
+      <section class="card">
+        <div class="card-header">
+          <h2 class="card-title"><span>01</span>L'Œil Vigie</h2>
+          <div class="swatches">
+            <span class="swatch"><i class="dot" style="background:#0A1428"></i>#0A1428</span>
+            <span class="swatch"><i class="dot" style="background:#C8AA6E"></i>#C8AA6E</span>
+          </div>
+        </div>
+        <p class="intent">Un œil géométrique pur à fort contraste qui évoque immédiatement la vigilance et la lecture de carte.</p>
+        <div class="previews">
+          <div class="panel panel-dark">
+            <div class="panel-label">Fond sombre</div>
+            <div class="sizes">
+              <div class="size-item"><img src="logo-1.svg" alt="L'Œil Vigie 160px" width="160" height="160"><span>160 px</span></div>
+              <div class="size-item"><img src="logo-1.svg" alt="L'Œil Vigie 64px" width="64" height="64"><span>64 px</span></div>
+              <div class="size-item"><img src="logo-1.svg" alt="L'Œil Vigie 32px" width="32" height="32"><span>32 px</span></div>
+              <div class="size-item"><img src="logo-1.svg" alt="L'Œil Vigie 16px" width="16" height="16"><span>16 px</span></div>
+            </div>
+          </div>
+          <div class="panel panel-light">
+            <div class="panel-label">Fond clair</div>
+            <div class="sizes">
+              <div class="size-item"><img src="logo-1.svg" alt="L'Œil Vigie 160px" width="160" height="160"><span>160 px</span></div>
+              <div class="size-item"><img src="logo-1.svg" alt="L'Œil Vigie 64px" width="64" height="64"><span>64 px</span></div>
+              <div class="size-item"><img src="logo-1.svg" alt="L'Œil Vigie 32px" width="32" height="32"><span>32 px</span></div>
+              <div class="size-item"><img src="logo-1.svg" alt="L'Œil Vigie 16px" width="16" height="16"><span>16 px</span></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2 class="card-title"><span>02</span>Tour de Guet</h2>
+          <div class="swatches">
+            <span class="swatch"><i class="dot" style="background:#0A1428"></i>#0A1428</span>
+            <span class="swatch"><i class="dot" style="background:#C8AA6E"></i>#C8AA6E</span>
+          </div>
+        </div>
+        <p class="intent">Une silhouette de tour crénelée massive et stable, traduction directe du poste d'observation et du guet.</p>
+        <div class="previews">
+          <div class="panel panel-dark">
+            <div class="panel-label">Fond sombre</div>
+            <div class="sizes">
+              <div class="size-item"><img src="logo-2.svg" alt="Tour de Guet 160px" width="160" height="160"><span>160 px</span></div>
+              <div class="size-item"><img src="logo-2.svg" alt="Tour de Guet 64px" width="64" height="64"><span>64 px</span></div>
+              <div class="size-item"><img src="logo-2.svg" alt="Tour de Guet 32px" width="32" height="32"><span>32 px</span></div>
+              <div class="size-item"><img src="logo-2.svg" alt="Tour de Guet 16px" width="16" height="16"><span>16 px</span></div>
+            </div>
+          </div>
+          <div class="panel panel-light">
+            <div class="panel-label">Fond clair</div>
+            <div class="sizes">
+              <div class="size-item"><img src="logo-2.svg" alt="Tour de Guet 160px" width="160" height="160"><span>160 px</span></div>
+              <div class="size-item"><img src="logo-2.svg" alt="Tour de Guet 64px" width="64" height="64"><span>64 px</span></div>
+              <div class="size-item"><img src="logo-2.svg" alt="Tour de Guet 32px" width="32" height="32"><span>32 px</span></div>
+              <div class="size-item"><img src="logo-2.svg" alt="Tour de Guet 16px" width="16" height="16"><span>16 px</span></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2 class="card-title"><span>03</span>Longue-Vue</h2>
+          <div class="swatches">
+            <span class="swatch"><i class="dot" style="background:#0A1428"></i>#0A1428</span>
+            <span class="swatch"><i class="dot" style="background:#0AC8B9"></i>#0AC8B9</span>
+          </div>
+        </div>
+        <p class="intent">Trois segments télescopiques tendus vers l'horizon, symbole d'anticipation et d'analyse à distance.</p>
+        <div class="previews">
+          <div class="panel panel-dark">
+            <div class="panel-label">Fond sombre</div>
+            <div class="sizes">
+              <div class="size-item"><img src="logo-3.svg" alt="Longue-Vue 160px" width="160" height="160"><span>160 px</span></div>
+              <div class="size-item"><img src="logo-3.svg" alt="Longue-Vue 64px" width="64" height="64"><span>64 px</span></div>
+              <div class="size-item"><img src="logo-3.svg" alt="Longue-Vue 32px" width="32" height="32"><span>32 px</span></div>
+              <div class="size-item"><img src="logo-3.svg" alt="Longue-Vue 16px" width="16" height="16"><span>16 px</span></div>
+            </div>
+          </div>
+          <div class="panel panel-light">
+            <div class="panel-label">Fond clair</div>
+            <div class="sizes">
+              <div class="size-item"><img src="logo-3.svg" alt="Longue-Vue 160px" width="160" height="160"><span>160 px</span></div>
+              <div class="size-item"><img src="logo-3.svg" alt="Longue-Vue 64px" width="64" height="64"><span>64 px</span></div>
+              <div class="size-item"><img src="logo-3.svg" alt="Longue-Vue 32px" width="32" height="32"><span>32 px</span></div>
+              <div class="size-item"><img src="logo-3.svg" alt="Longue-Vue 16px" width="16" height="16"><span>16 px</span></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2 class="card-title"><span>04</span>Losange Sentinelle</h2>
+          <div class="swatches">
+            <span class="swatch"><i class="dot" style="background:#0A1428"></i>#0A1428</span>
+            <span class="swatch"><i class="dot" style="background:#C8AA6E"></i>#C8AA6E</span>
+          </div>
+        </div>
+        <p class="intent">Un emblème en losange percé d'un œil central, alliant précision tactique et surveillance continue.</p>
+        <div class="previews">
+          <div class="panel panel-dark">
+            <div class="panel-label">Fond sombre</div>
+            <div class="sizes">
+              <div class="size-item"><img src="logo-4.svg" alt="Losange Sentinelle 160px" width="160" height="160"><span>160 px</span></div>
+              <div class="size-item"><img src="logo-4.svg" alt="Losange Sentinelle 64px" width="64" height="64"><span>64 px</span></div>
+              <div class="size-item"><img src="logo-4.svg" alt="Losange Sentinelle 32px" width="32" height="32"><span>32 px</span></div>
+              <div class="size-item"><img src="logo-4.svg" alt="Losange Sentinelle 16px" width="16" height="16"><span>16 px</span></div>
+            </div>
+          </div>
+          <div class="panel panel-light">
+            <div class="panel-label">Fond clair</div>
+            <div class="sizes">
+              <div class="size-item"><img src="logo-4.svg" alt="Losange Sentinelle 160px" width="160" height="160"><span>160 px</span></div>
+              <div class="size-item"><img src="logo-4.svg" alt="Losange Sentinelle 64px" width="64" height="64"><span>64 px</span></div>
+              <div class="size-item"><img src="logo-4.svg" alt="Losange Sentinelle 32px" width="32" height="32"><span>32 px</span></div>
+              <div class="size-item"><img src="logo-4.svg" alt="Losange Sentinelle 16px" width="16" height="16"><span>16 px</span></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2 class="card-title"><span>05</span>Cadre L</h2>
+          <div class="swatches">
+            <span class="swatch"><i class="dot" style="background:#0A1428"></i>#0A1428</span>
+            <span class="swatch"><i class="dot" style="background:#C8AA6E"></i>#C8AA6E</span>
+          </div>
+        </div>
+        <p class="intent">L'initiale L formée comme un viseur d'enregistrement autour d'un point central, réunissant capture vidéo et overlay.</p>
+        <div class="previews">
+          <div class="panel panel-dark">
+            <div class="panel-label">Fond sombre</div>
+            <div class="sizes">
+              <div class="size-item"><img src="logo-5.svg" alt="Cadre L 160px" width="160" height="160"><span>160 px</span></div>
+              <div class="size-item"><img src="logo-5.svg" alt="Cadre L 64px" width="64" height="64"><span>64 px</span></div>
+              <div class="size-item"><img src="logo-5.svg" alt="Cadre L 32px" width="32" height="32"><span>32 px</span></div>
+              <div class="size-item"><img src="logo-5.svg" alt="Cadre L 16px" width="16" height="16"><span>16 px</span></div>
+            </div>
+          </div>
+          <div class="panel panel-light">
+            <div class="panel-label">Fond clair</div>
+            <div class="sizes">
+              <div class="size-item"><img src="logo-5.svg" alt="Cadre L 160px" width="160" height="160"><span>160 px</span></div>
+              <div class="size-item"><img src="logo-5.svg" alt="Cadre L 64px" width="64" height="64"><span>64 px</span></div>
+              <div class="size-item"><img src="logo-5.svg" alt="Cadre L 32px" width="32" height="32"><span>32 px</span></div>
+              <div class="size-item"><img src="logo-5.svg" alt="Cadre L 16px" width="16" height="16"><span>16 px</span></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2 class="card-title"><span>06</span>Repère Carte</h2>
+          <div class="swatches">
+            <span class="swatch"><i class="dot" style="background:#0A1428"></i>#0A1428</span>
+            <span class="swatch"><i class="dot" style="background:#0AC8B9"></i>#0AC8B9</span>
+          </div>
+        </div>
+        <p class="intent">Un repère de position posé au centre d'une mini-carte isométrique pour évoquer le suivi et le contrôle de zone.</p>
+        <div class="previews">
+          <div class="panel panel-dark">
+            <div class="panel-label">Fond sombre</div>
+            <div class="sizes">
+              <div class="size-item"><img src="logo-6.svg" alt="Repère Carte 160px" width="160" height="160"><span>160 px</span></div>
+              <div class="size-item"><img src="logo-6.svg" alt="Repère Carte 64px" width="64" height="64"><span>64 px</span></div>
+              <div class="size-item"><img src="logo-6.svg" alt="Repère Carte 32px" width="32" height="32"><span>32 px</span></div>
+              <div class="size-item"><img src="logo-6.svg" alt="Repère Carte 16px" width="16" height="16"><span>16 px</span></div>
+            </div>
+          </div>
+          <div class="panel panel-light">
+            <div class="panel-label">Fond clair</div>
+            <div class="sizes">
+              <div class="size-item"><img src="logo-6.svg" alt="Repère Carte 160px" width="160" height="160"><span>160 px</span></div>
+              <div class="size-item"><img src="logo-6.svg" alt="Repère Carte 64px" width="64" height="64"><span>64 px</span></div>
+              <div class="size-item"><img src="logo-6.svg" alt="Repère Carte 32px" width="32" height="32"><span>32 px</span></div>
+              <div class="size-item"><img src="logo-6.svg" alt="Repère Carte 16px" width="16" height="16"><span>16 px</span></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

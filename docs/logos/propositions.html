@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<title>Lookout — propositions de logo</title>
+<style>
+  body { margin: 0; padding: 32px; background: #0b0e14; color: #e8e2d2; font-family: "Segoe UI", system-ui, sans-serif; }
+  h1 { font-weight: 500; font-size: 22px; margin: 0 0 4px; color: #f0e6d2; }
+  p.sub { margin: 0 0 28px; color: #8f8a7c; font-size: 14px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 20px; }
+  .card { background: #131823; border: 1px solid #2a2f3a; border-radius: 14px; padding: 20px; }
+  .row { display: flex; align-items: flex-end; gap: 18px; }
+  .name { font-size: 16px; font-weight: 500; margin: 16px 0 4px; color: #f0e6d2; }
+  .desc { font-size: 13px; color: #8f8a7c; margin: 0; line-height: 1.5; }
+  .light { background: #e9e6df; border-radius: 8px; padding: 6px; display: flex; gap: 8px; align-items: center; }
+</style>
+</head>
+<body>
+<h1>Lookout — propositions de logo</h1>
+<p class="sub">Chaque logo en 160, 64 et 32 px (barre des tâches), puis sur fond clair.</p>
+
+<svg width="0" height="0" style="position:absolute">
+<defs>
+  <linearGradient id="gold" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#FBF1D4"/><stop offset=".28" stop-color="#E4C786"/>
+    <stop offset=".55" stop-color="#B98F48"/><stop offset=".8" stop-color="#7E5A22"/>
+    <stop offset="1" stop-color="#C9A55E"/>
+  </linearGradient>
+  <linearGradient id="silver" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0" stop-color="#FFFFFF"/><stop offset=".45" stop-color="#D6E4FF"/>
+    <stop offset=".8" stop-color="#8FAEE0"/><stop offset="1" stop-color="#E4EEFF"/>
+  </linearGradient>
+  <linearGradient id="stone" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#34476A"/><stop offset="1" stop-color="#111A2B"/>
+  </linearGradient>
+  <radialGradient id="navy" cx=".5" cy=".38" r=".78">
+    <stop offset="0" stop-color="#22385A"/><stop offset=".55" stop-color="#0C1830"/><stop offset="1" stop-color="#03060C"/>
+  </radialGradient>
+  <radialGradient id="blueBg" cx=".5" cy=".35" r=".8">
+    <stop offset="0" stop-color="#5AA0FF"/><stop offset=".5" stop-color="#1C5AD0"/><stop offset="1" stop-color="#081E5C"/>
+  </radialGradient>
+  <radialGradient id="iris" cx=".42" cy=".38" r=".65">
+    <stop offset="0" stop-color="#A8DCFF"/><stop offset=".45" stop-color="#2F7FE8"/><stop offset="1" stop-color="#08245F"/>
+  </radialGradient>
+  <radialGradient id="rec" cx=".38" cy=".34" r=".72">
+    <stop offset="0" stop-color="#FFB2A4"/><stop offset=".42" stop-color="#F23C3C"/><stop offset="1" stop-color="#6E0B12"/>
+  </radialGradient>
+  <radialGradient id="teal" cx=".42" cy=".38" r=".72">
+    <stop offset="0" stop-color="#C8FFF8"/><stop offset=".4" stop-color="#19D6C4"/><stop offset="1" stop-color="#03504A"/>
+  </radialGradient>
+  <radialGradient id="glass" cx=".38" cy=".32" r=".8">
+    <stop offset="0" stop-color="#2D6494"/><stop offset=".55" stop-color="#0E2442"/><stop offset="1" stop-color="#040A15"/>
+  </radialGradient>
+  <radialGradient id="pearl" cx=".38" cy=".34" r=".7">
+    <stop offset="0" stop-color="#FFFFFF"/><stop offset=".6" stop-color="#DCE8FF"/><stop offset="1" stop-color="#8EA9DA"/>
+  </radialGradient>
+  <radialGradient id="vignette" cx=".5" cy=".5" r=".72">
+    <stop offset=".58" stop-color="#000" stop-opacity="0"/><stop offset="1" stop-color="#000" stop-opacity=".6"/>
+  </radialGradient>
+  <pattern id="hex" width="14" height="24.25" patternUnits="userSpaceOnUse">
+    <path d="M7 0 L14 4 V12 L7 16 L0 12 V4 Z M7 16 V24.25" fill="none" stroke="#C8AA6E" stroke-width=".6" opacity=".4"/>
+  </pattern>
+  <pattern id="hexW" width="14" height="24.25" patternUnits="userSpaceOnUse">
+    <path d="M7 0 L14 4 V12 L7 16 L0 12 V4 Z M7 16 V24.25" fill="none" stroke="#FFFFFF" stroke-width=".6" opacity=".3"/>
+  </pattern>
+  <filter id="grain" x="0" y="0" width="1" height="1">
+    <feTurbulence type="fractalNoise" baseFrequency=".9" numOctaves="3" stitchTiles="stitch"/>
+    <feColorMatrix values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 1.1 -.45"/>
+    <feComposite in2="SourceGraphic" operator="in"/>
+  </filter>
+  <filter id="glow" x="-60%" y="-60%" width="220%" height="220%">
+    <feGaussianBlur stdDeviation="4" result="b"/>
+    <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+  </filter>
+  <filter id="shadow" x="-25%" y="-25%" width="150%" height="150%">
+    <feDropShadow dx="0" dy="3" stdDeviation="3" flood-color="#000" flood-opacity=".65"/>
+  </filter>
+  <clipPath id="sq"><rect x="4" y="4" width="192" height="192" rx="44"/></clipPath>
+
+  <!-- Cadres -->
+  <symbol id="frameNavy" viewBox="0 0 200 200">
+    <g clip-path="url(#sq)">
+      <rect width="200" height="200" fill="url(#navy)"/>
+      <rect width="200" height="200" fill="url(#hex)" opacity=".55"/>
+      <rect width="200" height="200" filter="url(#grain)" opacity=".16"/>
+      <rect width="200" height="200" fill="url(#vignette)"/>
+    </g>
+    <rect x="5" y="5" width="190" height="190" rx="43" fill="none" stroke="url(#gold)" stroke-width="4.5"/>
+    <rect x="13" y="13" width="174" height="174" rx="36" fill="none" stroke="#C8AA6E" stroke-opacity=".35" stroke-width="1.2"/>
+    <path d="M100 7 l6 6 -6 6 -6 -6z M100 181 l6 6 -6 6 -6 -6z" fill="url(#gold)"/>
+  </symbol>
+  <symbol id="frameBlue" viewBox="0 0 200 200">
+    <g clip-path="url(#sq)">
+      <rect width="200" height="200" fill="url(#blueBg)"/>
+      <rect width="200" height="200" fill="url(#hexW)" opacity=".45"/>
+      <rect width="200" height="200" filter="url(#grain)" opacity=".14"/>
+      <rect width="200" height="200" fill="url(#vignette)" opacity=".7"/>
+    </g>
+    <rect x="5" y="5" width="190" height="190" rx="43" fill="none" stroke="url(#silver)" stroke-width="4.5"/>
+    <rect x="13" y="13" width="174" height="174" rx="36" fill="none" stroke="#FFFFFF" stroke-opacity=".3" stroke-width="1.2"/>
+  </symbol>
+
+  <!-- 1. Vigie -->
+  <clipPath id="eye1"><path d="M42 100 Q100 52 158 100 Q100 148 42 100 Z"/></clipPath>
+  <symbol id="logo1" viewBox="0 0 200 200">
+    <use href="#frameNavy" width="200" height="200"/>
+    <g stroke="url(#gold)" stroke-width="4" stroke-linecap="round">
+      <path d="M100 38 V26 M121.2 41.7 L125.3 30.4 M78.8 41.7 L74.7 30.4 M139.9 52.5 L147.6 43.3 M60.1 52.5 L52.4 43.3"/>
+    </g>
+    <path d="M28 100 Q100 34 172 100 Q100 166 28 100 Z" fill="url(#gold)" filter="url(#shadow)"/>
+    <path d="M34 100 Q100 42 166 100" fill="none" stroke="#FFF6DC" stroke-opacity=".55" stroke-width="1.2"/>
+    <path d="M42 100 Q100 52 158 100 Q100 148 42 100 Z" fill="#06101E"/>
+    <g clip-path="url(#eye1)">
+      <circle cx="100" cy="100" r="31" fill="url(#iris)"/>
+      <g class="ticks" data-cx="100" data-cy="100" data-r1="13" data-r2="29" data-n="28" stroke="#D6EEFF" stroke-opacity=".35" stroke-width="1"></g>
+      <circle cx="100" cy="100" r="31" fill="none" stroke="url(#gold)" stroke-width="2.5"/>
+      <circle cx="100" cy="100" r="12" fill="url(#rec)" filter="url(#glow)"/>
+      <ellipse cx="94" cy="93" rx="4.5" ry="3" fill="#fff" opacity=".85"/>
+      <path d="M78 86 A26 26 0 0 1 104 74" fill="none" stroke="#fff" stroke-opacity=".28" stroke-width="4" stroke-linecap="round"/>
+      <rect x="40" y="50" width="120" height="100" fill="url(#vignette)" opacity=".5"/>
+    </g>
+  </symbol>
+
+  <!-- 2. Tour de guet -->
+  <clipPath id="body2"><path d="M78 94 H122 L132 166 H68 Z"/></clipPath>
+  <symbol id="logo2" viewBox="0 0 200 200">
+    <use href="#frameNavy" width="200" height="200"/>
+    <path d="M100 76 L18 46 V106 Z M100 76 L182 46 V106 Z" fill="#19D6C4" opacity=".1"/>
+    <path d="M100 76 L18 62 V90 Z M100 76 L182 62 V90 Z" fill="#19D6C4" opacity=".12"/>
+    <ellipse cx="100" cy="168" rx="56" ry="6" fill="#C8AA6E" opacity=".22"/>
+    <path d="M78 94 H122 L132 166 H68 Z" fill="url(#stone)" filter="url(#shadow)"/>
+    <g clip-path="url(#body2)" stroke="#0A1222" stroke-width="1.6" opacity=".9">
+      <path d="M60 108 H140 M60 122 H140 M60 136 H140 M60 150 H140"/>
+      <path d="M92 94 V108 M110 94 V108 M84 108 V122 M101 108 V122 M118 108 V122 M92 122 V136 M110 122 V136 M84 136 V150 M101 136 V150 M118 136 V150 M92 150 V166 M110 150 V166"/>
+      <path d="M60 109 H140 M60 123 H140 M60 137 H140 M60 151 H140" stroke="#6C84AE" stroke-opacity=".35" stroke-width="1"/>
+    </g>
+    <path d="M78 94 H122 L132 166 H68 Z" fill="none" stroke="url(#gold)" stroke-width="3" stroke-linejoin="round"/>
+    <path d="M92 166 V152 a8 8 0 0 1 16 0 V166 Z" fill="#03060C" stroke="url(#gold)" stroke-width="1.6"/>
+    <rect x="68" y="66" width="7" height="20" fill="url(#gold)"/>
+    <rect x="125" y="66" width="7" height="20" fill="url(#gold)"/>
+    <circle cx="100" cy="76" r="9" fill="url(#teal)" filter="url(#glow)"/>
+    <rect x="60" y="84" width="80" height="11" rx="2" fill="url(#gold)" filter="url(#shadow)"/>
+    <path d="M60 85.5 H140" stroke="#FFF6DC" stroke-opacity=".6" stroke-width="1"/>
+    <path d="M100 28 L144 68 H56 Z" fill="url(#gold)" filter="url(#shadow)"/>
+    <path d="M100 28 L144 68 H100 Z" fill="#000" opacity=".2"/>
+    <path d="M100 28 V68" stroke="#FFF6DC" stroke-opacity=".55" stroke-width="1.4"/>
+    <path d="M100 28 l4 -10" stroke="url(#gold)" stroke-width="2.5" stroke-linecap="round"/>
+    <path d="M104 18 l14 4 -14 5 z" fill="#F23C3C"/>
+  </symbol>
+
+  <!-- 3. Cadre -->
+  <symbol id="logo3" viewBox="0 0 200 200">
+    <use href="#frameNavy" width="200" height="200"/>
+    <path d="M40 80 V40 H80 M120 40 H160 V80 M160 120 V160 H120 M80 160 H40 V120" fill="none" stroke="url(#gold)" stroke-width="13" stroke-linecap="round" stroke-linejoin="round" filter="url(#shadow)"/>
+    <path d="M37 78 V37 H78 M122 37 H163 V78" fill="none" stroke="#FFF6DC" stroke-opacity=".5" stroke-width="1.6" stroke-linecap="round"/>
+    <path d="M100 54 V64 M100 136 V146 M54 100 H64 M136 100 H146" stroke="#C8AA6E" stroke-opacity=".7" stroke-width="2.5" stroke-linecap="round"/>
+    <circle cx="100" cy="100" r="36" fill="none" stroke="#C8AA6E" stroke-opacity=".5" stroke-width="1.5" stroke-dasharray="2 5"/>
+    <circle cx="100" cy="100" r="30" fill="#05080F" stroke="url(#gold)" stroke-width="2.5"/>
+    <circle cx="100" cy="100" r="22" fill="url(#rec)" filter="url(#glow)"/>
+    <circle cx="100" cy="100" r="22" fill="none" stroke="#2A0508" stroke-opacity=".6" stroke-width="1"/>
+    <ellipse cx="92" cy="91" rx="7" ry="4.5" fill="#fff" opacity=".8"/>
+  </symbol>
+
+  <!-- 4. Lentille -->
+  <symbol id="logo4" viewBox="0 0 200 200">
+    <use href="#frameNavy" width="200" height="200"/>
+    <path d="M100 24 l7 7 -7 7 -7 -7z M176 100 l-7 7 -7 -7 7 -7z M100 176 l7 -7 -7 -7 -7 7z M24 100 l7 7 7 -7 -7 -7z" fill="url(#gold)"/>
+    <circle cx="100" cy="100" r="61" fill="url(#glass)" filter="url(#shadow)"/>
+    <circle cx="100" cy="100" r="61" fill="url(#hex)" opacity=".5"/>
+    <circle cx="100" cy="100" r="61" fill="none" stroke="url(#gold)" stroke-width="12"/>
+    <circle cx="100" cy="100" r="55" fill="none" stroke="#3A2A10" stroke-width="1.4"/>
+    <circle cx="100" cy="100" r="67" fill="none" stroke="#FFF6DC" stroke-opacity=".35" stroke-width="1"/>
+    <g class="ticks" data-cx="100" data-cy="100" data-r1="57" data-r2="63" data-n="48" data-long="4" stroke="#4A3412" stroke-width="1.3"></g>
+    <path d="M100 52 V86 M100 114 V148 M52 100 H86 M114 100 H148" stroke="#C8AA6E" stroke-opacity=".75" stroke-width="1.5"/>
+    <circle cx="100" cy="100" r="14" fill="none" stroke="#C8AA6E" stroke-opacity=".8" stroke-width="1.5"/>
+    <circle cx="100" cy="100" r="7" fill="url(#teal)" filter="url(#glow)"/>
+    <path d="M58 88 A44 44 0 0 1 96 56" fill="none" stroke="#fff" stroke-opacity=".22" stroke-width="7" stroke-linecap="round"/>
+    <path d="M136 124 A44 44 0 0 1 124 136" fill="none" stroke="#fff" stroke-opacity=".15" stroke-width="4" stroke-linecap="round"/>
+  </symbol>
+
+  <!-- 5. Losange -->
+  <clipPath id="eye5"><path d="M70 100 Q100 79 130 100 Q100 121 70 100 Z"/></clipPath>
+  <symbol id="logo5" viewBox="0 0 200 200">
+    <use href="#frameNavy" width="200" height="200"/>
+    <g filter="url(#shadow)">
+      <path d="M100 22 L22 100 L48 100 L100 48 Z" fill="#F1DDA4"/>
+      <path d="M100 22 L178 100 L152 100 L100 48 Z" fill="#CDA862"/>
+      <path d="M178 100 L100 178 L100 152 L152 100 Z" fill="#7E5A22"/>
+      <path d="M100 178 L22 100 L48 100 L100 152 Z" fill="#A27C38"/>
+    </g>
+    <path d="M100 22 V48 M22 100 H48 M178 100 H152 M100 178 V152" stroke="#FFF6DC" stroke-opacity=".55" stroke-width="1"/>
+    <path d="M100 22 L178 100 L100 178 L22 100 Z" fill="none" stroke="#4E360F" stroke-width="1.5" stroke-linejoin="round"/>
+    <path d="M100 48 L152 100 L100 152 L48 100 Z" fill="url(#navy)"/>
+    <path d="M100 48 L152 100 L100 152 L48 100 Z" fill="url(#hex)" opacity=".6"/>
+    <path d="M100 48 L152 100 L100 152 L48 100 Z" fill="none" stroke="#FFF6DC" stroke-opacity=".5" stroke-width="1"/>
+    <path d="M62 100 Q100 70 138 100 Q100 130 62 100 Z" fill="url(#gold)"/>
+    <path d="M70 100 Q100 79 130 100 Q100 121 70 100 Z" fill="#06101E"/>
+    <g clip-path="url(#eye5)">
+      <circle cx="100" cy="100" r="15" fill="url(#iris)"/>
+      <circle cx="100" cy="100" r="6" fill="url(#rec)" filter="url(#glow)"/>
+      <ellipse cx="96.5" cy="96" rx="2.6" ry="1.8" fill="#fff" opacity=".85"/>
+    </g>
+    <path d="M70 52 l2.2 6 6 2.2 -6 2.2 -2.2 6 -2.2 -6 -6 -2.2 6 -2.2z" fill="#fff" opacity=".85"/>
+  </symbol>
+
+  <!-- 6. Replay -->
+  <symbol id="logo6" viewBox="0 0 200 200">
+    <use href="#frameBlue" width="200" height="200"/>
+    <path d="M70 80 A38 38 0 1 1 66 116" fill="none" stroke="#fff" stroke-opacity=".35" stroke-width="2" stroke-dasharray="3 7" stroke-linecap="round"/>
+    <g filter="url(#shadow)">
+      <path d="M56 72 A52 52 0 1 1 52 120" fill="none" stroke="url(#silver)" stroke-width="14" stroke-linecap="round"/>
+      <path d="M34 54 L58 74 L32 88" fill="none" stroke="url(#silver)" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
+    <path d="M62 66 A50 50 0 0 1 140 62" fill="none" stroke="#fff" stroke-opacity=".7" stroke-width="2" stroke-linecap="round"/>
+    <circle cx="104" cy="100" r="20" fill="url(#pearl)" filter="url(#glow)"/>
+    <ellipse cx="97" cy="92" rx="6" ry="4" fill="#fff"/>
+  </symbol>
+</defs>
+</svg>
+
+<div class="grid" id="grid"></div>
+
+<script>
+  const logos = [
+    ["Vigie", "Œil doré, iris bleu strié, pupille rouge qui s'allume comme un voyant d'enregistrement. Rayons de vigie au-dessus."],
+    ["Tour de guet", "Tour en pierre gravée, toit doré, fanion rouge ; la lanterne turquoise balaie la carte de ses faisceaux."],
+    ["Cadre", "Coins de viseur en or massif, voyant rouge serti dans une bague dorée, repères de visée."],
+    ["Lentille", "Longue-vue : bague dorée gravée de 48 graduations, verre bleu à motif hexagonal, réticule et reflets."],
+    ["Losange", "Gemme dorée à facettes (le losange du panneau en jeu) qui enchâsse un œil, éclat lumineux."],
+    ["Replay", "Version bleue évoluée de l'icône actuelle : flèche de retour argentée, perle lumineuse, texture hexagonale."]
+  ];
+  const grid = document.getElementById("grid");
+  logos.forEach(([name, desc], i) => {
+    const id = "#logo" + (i + 1);
+    const s = n => `<svg width="${n}" height="${n}" viewBox="0 0 200 200"><use href="${id}"/></svg>`;
+    grid.insertAdjacentHTML("beforeend",
+      `<div class="card"><div class="row">${s(160)}<div style="display:flex;flex-direction:column;gap:10px;align-items:flex-start">${s(64)}${s(32)}<div class="light">${s(32)}${s(20)}</div></div></div>
+       <p class="name">${i + 1}. ${name}</p><p class="desc">${desc}</p></div>`);
+  });
+  document.querySelectorAll("g.ticks").forEach(g => {
+    const [cx, cy, r1, r2, n] = ["cx", "cy", "r1", "r2", "n"].map(k => +g.dataset[k]);
+    const long = +(g.dataset.long || 0);
+    let d = "";
+    for (let k = 0; k < n; k++) {
+      const a = (k / n) * Math.PI * 2;
+      const ri = long && k % long === 0 ? r1 - 3 : r1;
+      d += `M${(cx + ri * Math.cos(a)).toFixed(2)} ${(cy + ri * Math.sin(a)).toFixed(2)} L${(cx + r2 * Math.cos(a)).toFixed(2)} ${(cy + r2 * Math.sin(a)).toFixed(2)} `;
+    }
+    g.innerHTML = `<path d="${d}"/>`;
+  });
+</script>
+</body>
+</html>
