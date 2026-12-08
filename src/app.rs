@@ -1329,7 +1329,7 @@ impl App {
             if show {
                 let w = (full.width() - 80.0).min(900.0);
                 let bar = Rect::from_center_size(pos2(full.center().x, full.bottom() - 48.0), vec2(w, 52.0));
-                ui.painter().rect_filled(bar, Rounding::same(14.0), Color32::from_black_alpha(170));
+                ui.painter().rect_filled(bar, Rounding::same(12.0), Color32::from_black_alpha(185));
                 let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(14.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
                 self.controls(&mut child, &mut pl, &v, true);
             } else {
@@ -1340,26 +1340,32 @@ impl App {
             return;
         }
 
-        // Barre d'outils
+        // En-tête de la page Lecteur (retour à gauche, actions groupées à droite)
         let c = p();
+        let _ = event_chip as fn(&mut Ui, &GameEvent, f64) -> egui::Response;
         let mut toggle_draw = false;
         Self::toolbar_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
-                if theme::button(ui, Kind::Plain, Some(ic::CARET_LEFT), &self.coll_title()).clicked() {
+                ui.set_min_height(40.0);
+                if theme::button(ui, Kind::Secondary, Some(ic::ARROW_LEFT), &self.coll_title()).clicked() {
                     close = true;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
                     if theme::icon_button(ui, ic::SIDEBAR_SIMPLE, self.panel_open, "Notes et coaching").clicked() {
                         self.panel_open = !self.panel_open;
                     }
                     if is_remote(&v) {
-                        self.offline_toolbar(ui, &v); // 1.6.0 offline
+                        theme::separator_v(ui, 32.0);
+                        self.offline_toolbar(ui, &v);
                         self.coaching_toolbar(ui, &mut pl, &v);
                         if theme::icon_button(ui, ic::PENCIL_SIMPLE_LINE, self.ann.drawing.is_some(), "Annoter : le joueur verra tes dessins (D)").clicked() {
                             toggle_draw = true;
                         }
                         self.live_toolbar(ui, &v);
                     } else if v.recycled() {
+                        theme::separator_v(ui, 32.0);
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         let label = if self.confirm_delete { "Confirmer la suppression" } else { "Supprimer" };
                         if theme::button(ui, Kind::Destructive, None, label).clicked() {
                             if self.confirm_delete {
@@ -1379,18 +1385,22 @@ impl App {
                         if theme::icon_button(ui, ic::PENCIL_SIMPLE_LINE, self.ann.drawing.is_some(), "Annoter (D)").clicked() {
                             toggle_draw = true;
                         }
-                        self.live_toolbar(ui, &v);
-                        self.coaching_toolbar(ui, &mut pl, &v);
-                        self.review_toolbar(ui, &mut pl, &v);
-                        self.export_toolbar(ui, &mut pl, &v);
+
+                        theme::separator_v(ui, 32.0);
+
+                        // Groupe Édition : Découper, Renommer, Favori, Supprimer
                         if theme::icon_button(ui, ic::TRASH, false, "Mettre à la corbeille").clicked() {
                             let _ = self.db.set_recycled(&v.uuid, true);
                             self.reload();
                             self.toast("Déplacé dans « Supprimés récemment »".into(), false);
                             close = true;
                         }
-                        if theme::icon_button(ui, ic::FOLDER_OPEN, false, "Afficher dans l'Explorateur").clicked() {
-                            util::reveal(&v.path);
+                        if theme::icon_button(ui, if v.favorite { icf::STAR } else { ic::STAR }, v.favorite, "Favori").clicked() {
+                            let _ = self.db.set_favorite(&v.uuid, !v.favorite);
+                            self.reload();
+                        }
+                        if theme::icon_button(ui, ic::PENCIL_SIMPLE, self.rename.is_some(), "Renommer").clicked() {
+                            self.rename = if self.rename.is_some() { None } else { Some(self.title_of(&v)) };
                         }
                         if theme::icon_button(ui, ic::SCISSORS, self.trim.is_some(), "Couper un clip").clicked() {
                             self.trim = if self.trim.is_some() {
@@ -1402,10 +1412,14 @@ impl App {
                                 Some((start, (start + 15.0).min(d)))
                             };
                         }
-                        if theme::icon_button(ui, if v.favorite { icf::STAR } else { ic::STAR }, v.favorite, "Favori").clicked() {
-                            let _ = self.db.set_favorite(&v.uuid, !v.favorite);
-                            self.reload();
+
+                        theme::separator_v(ui, 32.0);
+
+                        // Groupe Partage : YouTube, Discord, Dossier
+                        if theme::icon_button(ui, ic::FOLDER_OPEN, false, "Afficher dans l'Explorateur").clicked() {
+                            util::reveal(&v.path);
                         }
+                        self.export_toolbar(ui, &mut pl, &v);
                         let uploading = self.uploads.get(&v.uuid).map(|s| match &*s.lock().unwrap() { Upload::Running(f) => *f, _ => 1.0 });
                         if let Some(f) = uploading {
                             ui.add(egui::Spinner::new().size(14.0));
@@ -1417,6 +1431,12 @@ impl App {
                         } else if theme::icon_button(ui, ic::YOUTUBE_LOGO, false, "Publier sur YouTube").clicked() {
                             self.open_yt_dialog(&v);
                         }
+
+                        ui.add_space(6.0);
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        self.review_toolbar(ui, &mut pl, &v);
+                        self.coaching_toolbar(ui, &mut pl, &v);
+                        self.live_toolbar(ui, &v);
                     }
                 });
             });
@@ -1428,15 +1448,14 @@ impl App {
         theme::separator_h(ui, ui.cursor().top(), r.left()..=r.right());
         self.notes_tick(&mut pl, &v);
 
-        // Panneau latéral : coaching (synthèse, devoir, demande) puis notes.
+        // Panneau latéral en cartes sur fond bg (coaching puis revue des morts).
         if self.panel_open {
             egui::SidePanel::right("player_panel")
                 .resizable(false)
+                .show_separator_line(false)
                 .exact_width(320.0)
-                .frame(egui::Frame::none().inner_margin(Margin { left: 16.0, right: 16.0, top: 16.0, bottom: 16.0 }))
+                .frame(egui::Frame::none().fill(c.bg).inner_margin(Margin { left: 8.0, right: 24.0, top: 20.0, bottom: 20.0 }))
                 .show_inside(ui, |ui| {
-                    let r = ui.max_rect();
-                    ui.painter().vline(r.left() - 16.0, r.top() - 16.0..=r.bottom() + 16.0, Stroke::new(0.5_f32, c.separator));
                     egui::ScrollArea::vertical().id_salt("player_panel_scroll").auto_shrink([false, false]).show(ui, |ui| {
                         self.coaching_panel(ui, &mut pl, &v);
                         self.notes_panel(ui, &mut pl, &v);
@@ -1444,20 +1463,32 @@ impl App {
                 });
         }
 
-        egui::Frame::none().inner_margin(Margin { left: 28.0, right: 28.0, top: 20.0, bottom: 16.0 }).show(ui, |ui| {
+        let right_margin = if self.panel_open { 16.0 } else { 30.0 };
+        egui::Frame::none().inner_margin(Margin { left: 30.0, right: right_margin, top: 20.0, bottom: 20.0 }).show(ui, |ui| {
             let avail = ui.available_rect_before_wrap();
-            let area = Rect::from_min_size(avail.min, vec2(avail.width(), (avail.height() - (if evs.is_empty() { 120.0 } else { 160.0 })).max(160.0)));
-            let vr = fit(area, pl.aspect());
-            let (outer, resp) = ui.allocate_exact_size(vec2(avail.width(), area.height()), Sense::click());
-            let vr = vr.translate(vec2(0.0, outer.top() - area.top()));
-            ui.painter().rect_filled(vr, Rounding::same(10.0), Color32::BLACK);
+            let controls_h = 48.0;
+            let info_h = 56.0;
+            let events_h = if evs.is_empty() { 0.0 } else { 38.0 };
+            let chrome_h = 12.0 + controls_h + 14.0 + info_h + events_h;
+            let max_video_h = (avail.height() - chrome_h).max(160.0);
+            let fitted = fit(Rect::from_min_size(avail.min, vec2(avail.width(), max_video_h)), pl.aspect());
+            let v_size = fitted.size();
+            let top_pad = ((avail.height() - (v_size.y + chrome_h)) * 0.35).max(0.0);
+            if top_pad > 0.0 {
+                ui.add_space(top_pad);
+            }
+            let (outer, resp) = ui.allocate_exact_size(vec2(avail.width(), v_size.y), Sense::click());
+            let vr = Rect::from_center_size(outer.center(), v_size);
+            let v_shadow = egui::Shadow { offset: vec2(0.0, 8.0), blur: 24.0, spread: 0.0, color: c.shadow };
+            ui.painter().add(v_shadow.as_shape(vr, Rounding::same(12.0)));
+            ui.painter().rect_filled(vr, Rounding::same(12.0), Color32::BLACK);
             if let Some(t) = pl.texture() {
-                egui::Image::new((t, vr.size())).rounding(Rounding::same(10.0)).paint_at(ui, vr);
+                egui::Image::new((t, vr.size())).rounding(Rounding::same(12.0)).paint_at(ui, vr);
             }
             let drawing = self.ann.drawing.is_some();
             if pl.paused && !pl.ended && !drawing {
-                ui.painter().circle_filled(vr.center(), 30.0, Color32::from_black_alpha(140));
-                ui.painter().text(vr.center() + vec2(2.0, 0.0), Align2::CENTER_CENTER, icf::PLAY, FontId::new(24.0, theme::fill_family()), Color32::WHITE);
+                ui.painter().circle_filled(vr.center(), 30.0, Color32::from_black_alpha(150));
+                ui.painter().text(vr.center() + vec2(2.0, 0.0), Align2::CENTER_CENTER, icf::PLAY, FontId::new(23.0, theme::fill_family()), Color32::WHITE);
             }
             self.annotation_layer(ui, vr, &mut pl, &v, true);
             self.live_frame(ui, vr, &pl, &v);
@@ -1470,23 +1501,28 @@ impl App {
                 pl.toggle_pause();
             }
 
+            let col_w = vr.width().max(360.0).min(avail.width());
+            let col_x = (vr.center().x - col_w / 2.0).max(avail.left());
+
+            // Barre de contrôle dans une carte aux coins 12 sans bordure
             ui.add_space(12.0);
-            let ctrl = Rect::from_min_size(pos2(vr.left(), ui.cursor().top()), vec2(vr.width(), 32.0));
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(ctrl).layout(Layout::left_to_right(Align::Center)));
+            let card_rect = Rect::from_min_size(pos2(col_x, ui.cursor().top()), vec2(col_w, controls_h));
+            ui.painter().rect_filled(card_rect, Rounding::same(12.0), c.group);
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(card_rect.shrink2(vec2(12.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
             self.controls(&mut child, &mut pl, &v, false);
-            ui.advance_cursor_after_rect(ctrl);
+            ui.advance_cursor_after_rect(card_rect);
             ui.add_space(14.0);
 
-            // Infos
-            let info = Rect::from_min_size(pos2(vr.left(), ui.cursor().top()), vec2(vr.width(), 60.0));
+            // Infos : titre en gras 20, pastilles type/jeu et métadonnées en text2
+            let info = Rect::from_min_size(pos2(col_x, ui.cursor().top()), vec2(col_w, info_h));
             let mut iu = ui.new_child(egui::UiBuilder::new().max_rect(info).layout(Layout::top_down(Align::Min)));
             iu.horizontal(|ui| {
                 if let Some(buf) = self.rename.as_mut() {
                     let r = ui.add(
                         egui::TextEdit::singleline(buf)
-                            .font(FontId::new(17.0, theme::bold_family()))
-                            .desired_width(vr.width() * 0.6)
-                            .margin(vec2(6.0, 3.0)),
+                            .font(FontId::new(20.0, theme::bold_family()))
+                            .desired_width((col_w * 0.65).max(200.0))
+                            .margin(vec2(8.0, 4.0)),
                     );
                     r.request_focus();
                     if r.lost_focus() {
@@ -1499,33 +1535,37 @@ impl App {
                         self.reload();
                     }
                 } else {
-                    let title = self.title_of(&v);
-                    ui.label(theme::bold(title.clone(), 17.0));
-                    if !is_remote(&v) && theme::icon_button(ui, ic::PENCIL_SIMPLE, false, "Renommer").clicked() {
-                        self.rename = Some(title);
-                    }
+                    ui.label(theme::bold(self.title_of(&v), 20.0));
                 }
             });
-            let mut meta = vec![util::kind_label(&v.kind).to_string()];
-            if let Some(g) = &v.game {
-                meta.push(g.clone());
-            }
-            meta.push(util::fmt_date_long(v.created_ms));
-            meta.push(format!("{}×{}", pl.info.width, pl.info.height));
-            meta.push(util::fmt_size(v.size));
-            iu.label(theme::secondary(meta.join("  ·  "), 12.0));
+            iu.add_space(5.0);
+            iu.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                theme::pill(ui, util::kind_label(&v.kind), c.accent);
+                if let Some(g) = &v.game {
+                    theme::pill(ui, g, c.teal);
+                }
+                let details = format!(
+                    "{}  ·  {}×{}  ·  {}",
+                    util::fmt_date_long(v.created_ms),
+                    pl.info.width,
+                    pl.info.height,
+                    util::fmt_size(v.size)
+                );
+                ui.label(theme::secondary(details, 12.5));
+            });
             ui.advance_cursor_after_rect(info);
 
             // Moments forts (kills, morts, objectifs) : clic = aller 3 s avant
             if !evs.is_empty() {
-                ui.add_space(4.0);
-                let row = Rect::from_min_size(pos2(vr.left(), ui.cursor().top()), vec2(vr.width(), 30.0));
+                ui.add_space(8.0);
+                let row = Rect::from_min_size(pos2(col_x, ui.cursor().top()), vec2(col_w, 30.0));
                 let mut eu = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)));
                 egui::ScrollArea::horizontal().id_salt("events").show(&mut eu, |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         for (t, e) in &evs {
-                            if event_chip(ui, e, *t).clicked() {
+                            if theme::event_pill(ui, event_icon(&e.kind), &e.label, &util::fmt_dur(*t), event_color(&e.kind)).clicked() {
                                 pl.seek((t - 3.0).max(0.0));
                                 pl.set_paused(false);
                             }
@@ -1534,7 +1574,6 @@ impl App {
                 });
                 ui.advance_cursor_after_rect(row);
             }
-            let _ = c;
         });
 
         if close {
@@ -1548,22 +1587,24 @@ impl App {
     fn controls(&mut self, ui: &mut Ui, pl: &mut Player, v: &VideoRow, overlay: bool) {
         let c = p();
         let fg = if overlay { Color32::WHITE } else { c.text };
+        let sub_fg = if overlay { Color32::from_white_alpha(185) } else { c.text2 };
+        let hover_bg = if overlay { Color32::from_white_alpha(28) } else { c.control };
         let dur = pl.duration();
         let pos = self.scrub.unwrap_or_else(|| if pl.paused { pl.shown.max(pl.position()) } else { pl.position() });
         ui.spacing_mut().item_spacing.x = 10.0;
 
         let play_icon = if pl.paused { icf::PLAY } else { icf::PAUSE };
-        let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+        let (r, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
         if resp.hovered() {
-            ui.painter().rect_filled(r, Rounding::same(7.0), if overlay { Color32::from_white_alpha(30) } else { c.hover });
+            ui.painter().rect_filled(r, Rounding::same(8.0), hover_bg);
         }
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, play_icon, FontId::new(17.0, theme::fill_family()), fg);
-        if resp.clicked() {
+        ui.painter().text(r.center(), Align2::CENTER_CENTER, play_icon, FontId::new(16.0, theme::fill_family()), fg);
+        if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             pl.toggle_pause();
         }
         ui.label(RichText::new(util::fmt_dur(pos)).monospace().size(12.0).color(fg));
 
-        let right_w = if self.trim.is_some() && !overlay { 250.0 } else { 175.0 };
+        let right_w = if self.trim.is_some() && !overlay { 268.0 } else { 206.0 };
         let bar_w = (ui.available_width() - right_w).max(80.0);
 
         if let (Some((mut a, mut b)), false) = (self.trim, overlay) {
@@ -1572,10 +1613,10 @@ impl App {
             let x_of = |t: f64| rect.left() + (t / dur.max(0.001)) as f32 * rect.width();
             let t_of = |x: f32| ((x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64 * dur;
             let painter = ui.painter();
-            painter.rect_filled(rect, Rounding::same(6.0), c.control);
+            painter.rect_filled(rect, Rounding::same(8.0), c.control);
             let sel = Rect::from_min_max(pos2(x_of(a), rect.top()), pos2(x_of(b), rect.bottom()));
-            painter.rect_filled(sel, Rounding::same(6.0), c.yellow.gamma_multiply(0.18));
-            painter.rect_stroke(sel, Rounding::same(6.0), Stroke::new(3.0_f32, c.yellow));
+            painter.rect_filled(sel, Rounding::same(8.0), c.yellow.gamma_multiply(0.18));
+            painter.rect_stroke(sel, Rounding::same(8.0), Stroke::new(2.5_f32, c.yellow));
             for (hx, handle) in [(sel.left(), TrimHandle::Start), (sel.right(), TrimHandle::End)] {
                 let hr = Rect::from_center_size(pos2(hx, rect.center().y), vec2(12.0, 30.0));
                 painter.rect_filled(hr, Rounding::same(4.0), c.yellow);
@@ -1616,27 +1657,28 @@ impl App {
             return;
         }
 
-        // ---- Barre de progression
-        let (rect, resp) = ui.allocate_exact_size(vec2(bar_w, 22.0), Sense::click_and_drag());
-        let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0));
+        // ---- Barre de progression (rail control_hi, partie lue turquoise)
+        let (rect, resp) = ui.allocate_exact_size(vec2(bar_w, 24.0), Sense::click_and_drag());
+        let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 5.0));
         let frac = (pos / dur.max(0.001)).clamp(0.0, 1.0) as f32;
         let painter = ui.painter();
         let base = if overlay { Color32::from_white_alpha(70) } else { c.control_hi };
-        painter.rect_filled(track, Rounding::same(2.0), base);
-        painter.rect_filled(Rect::from_min_size(track.min, vec2(track.width() * frac, 4.0)), Rounding::same(2.0), if overlay { Color32::WHITE } else { c.accent });
+        painter.rect_filled(track, Rounding::same(2.5), base);
+        if frac > 0.0 {
+            painter.rect_filled(Rect::from_min_size(track.min, vec2((track.width() * frac).max(4.0), 5.0)), Rounding::same(2.5), c.accent);
+        }
         // Marqueurs d'événements de jeu sur la timeline
         let mut evs = self.video_events(v);
         evs.sort_by(|a, b| a.0.total_cmp(&b.0));
         let event_x = |t: f64| track.left() + track.width() * (t / dur.max(0.001)).clamp(0.0, 1.0) as f32;
-        // Zone de survol un peu plus large que le point, pour le viser facilement.
         let is_near = |t: f64| resp.hover_pos().is_some_and(|h| (event_x(t) - h.x).abs() <= 7.0);
-        // Les points survolés sont dessinés en dernier, donc au-dessus des autres.
+        let ring_col = if overlay { Color32::from_black_alpha(170) } else { c.group };
         for near in [false, true] {
             for (t, e) in evs.iter().filter(|(t, _)| is_near(*t) == near) {
                 let center = pos2(event_x(*t), track.center().y);
-                let radius = if near { 6.0 } else { 4.0 };
+                let radius = if near { 6.5 } else { 4.5 };
                 painter.circle_filled(center, radius, event_color(&e.kind));
-                painter.circle_stroke(center, radius, Stroke::new(1.0_f32, if overlay { Color32::from_black_alpha(160) } else { c.bg }));
+                painter.circle_stroke(center, radius, Stroke::new(1.5_f32, ring_col));
             }
         }
         // Moments annotés : petits repères au-dessus de la barre.
@@ -1647,21 +1689,26 @@ impl App {
             let big = mark_near(*t);
             let h = if big { 7.0 } else { 5.0 };
             let tip = pos2(x, track.top() - 2.0);
-            let col = if overlay { Color32::WHITE } else { c.text };
+            let col = if overlay { Color32::WHITE } else { c.accent };
             painter.add(egui::Shape::convex_polygon(vec![tip, pos2(x + h * 0.7, tip.y - h), pos2(x - h * 0.7, tip.y - h)], col, Stroke::NONE));
         }
+        // Pastille de position (toujours visible, agrandie au survol)
         let knob = pos2(track.left() + track.width() * frac, track.center().y);
         let active = resp.hovered() || resp.dragged();
-        if active {
-            painter.circle_filled(knob + vec2(0.0, 0.5), 7.5, Color32::from_black_alpha(60));
-            painter.circle_filled(knob, 7.0, Color32::WHITE);
+        let kr = if active { 7.5 } else { 6.0 };
+        painter.circle_filled(knob + vec2(0.0, 0.8), kr, Color32::from_black_alpha(60));
+        painter.circle_filled(knob, kr, Color32::WHITE);
+        if !theme::is_dark() && !overlay {
+            painter.circle_stroke(knob, kr, Stroke::new(1.0_f32, c.control_hi));
         }
+        painter.circle_filled(knob, 2.4, c.accent);
+
         // 1.6.0 review : repères des notes sous la barre (clic = arrêt sur la note).
         self.note_marks(ui, pl, v, track, dur, overlay);
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
         if let Some(px) = resp.interact_pointer_pos() {
             let t = ((px.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64 * dur;
             if resp.dragged() || resp.drag_started() {
-                // Glissement : aperçu instantané (image clé), saut exact au relâcher.
                 self.scrub = Some(t);
                 if self.last_seek.elapsed() > Duration::from_millis(40) {
                     pl.preview(t);
@@ -1669,7 +1716,6 @@ impl App {
                 }
             }
             if resp.clicked() {
-                // Clic sur un repère d'annotation : arrêt pile sur l'instant annoté.
                 match marks.iter().find(|(mt, _)| (event_x(*mt) - px.x).abs() <= 6.0) {
                     Some((mt, _)) => {
                         pl.seek(*mt);
@@ -1694,7 +1740,7 @@ impl App {
                 for (mt, who) in &near_marks {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(RichText::new(ic::PENCIL_SIMPLE_LINE).size(13.0).color(c.text));
+                        ui.label(RichText::new(ic::PENCIL_SIMPLE_LINE).size(13.0).color(c.accent));
                         ui.label(RichText::new(format!("Annotation · {who}")).size(12.0).color(c.text));
                         ui.label(RichText::new(util::fmt_dur(*mt)).monospace().size(11.0).color(c.text2));
                     });
@@ -1720,7 +1766,7 @@ impl App {
                 }
             });
         }
-        ui.label(RichText::new(util::fmt_dur(dur)).monospace().size(12.0).color(if overlay { Color32::from_white_alpha(180) } else { c.text2 }));
+        ui.label(RichText::new(util::fmt_dur(dur)).monospace().size(12.0).color(sub_fg));
 
         // Volume
         let vol_icon = if pl.muted || pl.volume() == 0.0 {
@@ -1730,21 +1776,27 @@ impl App {
         } else {
             ic::SPEAKER_HIGH
         };
-        let (r, vresp) = ui.allocate_exact_size(vec2(24.0, 28.0), Sense::click());
+        let (r, vresp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+        if vresp.hovered() {
+            ui.painter().rect_filled(r, Rounding::same(8.0), hover_bg);
+        }
         ui.painter().text(r.center(), Align2::CENTER_CENTER, vol_icon, FontId::proportional(16.0), fg);
-        if vresp.clicked() {
+        if vresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             pl.toggle_mute();
         }
         let mut vol = pl.volume();
-        ui.spacing_mut().slider_width = 64.0;
+        ui.spacing_mut().slider_width = 78.0;
         ui.spacing_mut().interact_size.y = 12.0;
         if theme::slider(ui, &mut vol, 0.0..=1.0, false).changed() {
             pl.set_volume(vol);
         }
         let fs_icon = if self.fullscreen { ic::CORNERS_IN } else { ic::CORNERS_OUT };
-        let (r, fresp) = ui.allocate_exact_size(vec2(26.0, 28.0), Sense::click());
+        let (r, fresp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+        if fresp.hovered() {
+            ui.painter().rect_filled(r, Rounding::same(8.0), hover_bg);
+        }
         ui.painter().text(r.center(), Align2::CENTER_CENTER, fs_icon, FontId::proportional(16.0), fg);
-        if fresp.on_hover_text("Plein écran (F)").clicked() {
+        if fresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Plein écran (F)").clicked() {
             let on = !self.fullscreen;
             self.set_fullscreen(on);
         }

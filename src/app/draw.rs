@@ -340,70 +340,64 @@ impl App {
         }
     }
 
-    /// Barre d'outils flottante en haut de l'image.
+    /// Barre d'outils flottante en haut de l'image (carte aux coins 12, outil actif turquoise).
     pub(super) fn drawing_bar(&mut self, ui: &mut Ui, vr: Rect, pl: &mut Player, v: &VideoRow) {
         let Some(dr) = self.ann.drawing.as_ref() else { return };
         let (tool, color) = (dr.tool, dr.color);
-        // Largeur calculée sur le contenu : 10 carrés de 30, le bouton Terminé
-        // (66), 10 espacements de 4, 3 séparations (6 + 6 + 4), marges 2 × 8.
-        const SQUARE: f32 = 30.0;
-        const DONE_W: f32 = 66.0;
+        let c = p();
+        const BTN: f32 = 32.0;
+        const SWATCH: f32 = 28.0;
         const GAP: f32 = 4.0;
-        let squares = (TOOLS.len() + annotate::COLORS.len() + 2) as f32;
-        let width = squares * SQUARE + DONE_W + squares * GAP + 16.0 + 16.0;
-        let size = vec2(width, 40.0);
-        let bar = Rect::from_min_size(pos2(vr.center().x - size.x / 2.0, vr.top() + 10.0), size);
-        ui.painter().rect_filled(bar, Rounding::same(12.0), Color32::from_black_alpha(185));
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(8.0, 4.0))).layout(Layout::left_to_right(Align::Center)));
+        let done_g = ui.painter().layout_no_wrap("Terminé".to_string(), FontId::new(13.5, theme::bold_family()), c.on_accent);
+        let done_w = (28.0 + done_g.size().x).max(32.0);
+        let tools_w = TOOLS.len() as f32 * BTN + (TOOLS.len() - 1) as f32 * GAP;
+        let colors_w = annotate::COLORS.len() as f32 * SWATCH + (annotate::COLORS.len() - 1) as f32 * GAP;
+        let actions_w = 2.0 * BTN + GAP;
+        let seps_w = 3.0 * (10.0 + 2.0 * GAP);
+        let inner_w = tools_w + colors_w + actions_w + seps_w + GAP + done_w;
+        let size = vec2(inner_w + 20.0, 44.0);
+        let bar = Rect::from_min_size(pos2(vr.center().x - size.x / 2.0, vr.top() + 12.0), size);
+        let shadow = egui::Shadow { offset: vec2(0.0, 6.0), blur: 20.0, spread: 0.0, color: c.shadow };
+        ui.painter().add(shadow.as_shape(bar, Rounding::same(12.0)));
+        ui.painter().rect_filled(bar, Rounding::same(12.0), c.group);
+
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(10.0, 6.0))).layout(Layout::left_to_right(Align::Center)));
         let ui = &mut child;
         ui.spacing_mut().item_spacing.x = GAP;
         let (mut new_tool, mut new_color, mut undo, mut clear, mut close) = (None, None, false, false, false);
-        let square = |ui: &mut Ui, on: bool| {
-            let (r, resp) = ui.allocate_exact_size(vec2(SQUARE, SQUARE), Sense::click());
-            if on {
-                ui.painter().rect_filled(r, Rounding::same(8.0), Color32::from_white_alpha(46));
-            } else if resp.hovered() {
-                ui.painter().rect_filled(r, Rounding::same(8.0), Color32::from_white_alpha(22));
-            }
-            (r, resp)
-        };
+
         for (t, icon, tip) in TOOLS {
-            let (r, resp) = square(ui, t == tool);
-            ui.painter().text(r.center(), Align2::CENTER_CENTER, icon, FontId::proportional(17.0), Color32::WHITE);
-            if resp.on_hover_text(tip).clicked() {
+            if theme::icon_button(ui, icon, t == tool, tip).clicked() {
                 new_tool = Some(t);
             }
         }
-        ui.add_space(6.0);
+        theme::separator_v(ui, BTN);
         for (i, (name, col)) in annotate::COLORS.iter().enumerate() {
-            let (r, resp) = square(ui, false);
-            if i as u8 == color {
-                ui.painter().circle_stroke(r.center(), 10.0, Stroke::new(2.0_f32, Color32::WHITE));
+            let (r, resp) = ui.allocate_exact_size(vec2(SWATCH, BTN), Sense::click());
+            if resp.hovered() {
+                ui.painter().rect_filled(r, Rounding::same(8.0), c.control);
             }
-            ui.painter().circle_filled(r.center(), 7.0, *col);
-            if resp.on_hover_text(*name).clicked() {
+            if i as u8 == color {
+                ui.painter().circle_stroke(r.center(), 10.0, Stroke::new(2.0_f32, c.accent));
+            }
+            ui.painter().circle_filled(r.center(), 6.5, *col);
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(*name).clicked() {
                 new_color = Some(i as u8);
             }
         }
-        ui.add_space(6.0);
-        let (r, resp) = square(ui, false);
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, ic::ARROW_U_UP_LEFT, FontId::proportional(17.0), Color32::WHITE);
-        if resp.on_hover_text("Annuler (Ctrl+Z)").clicked() {
+        theme::separator_v(ui, BTN);
+        if theme::icon_button(ui, ic::ARROW_U_UP_LEFT, false, "Annuler (Ctrl+Z)").clicked() {
             undo = true;
         }
-        let (r, resp) = square(ui, false);
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, ic::ERASER, FontId::proportional(17.0), Color32::WHITE);
         let tip = if is_remote(v) { "Effacer mes annotations de ce moment (Suppr)" } else { "Effacer les annotations de ce moment (Suppr)" };
-        if resp.on_hover_text(tip).clicked() {
+        if theme::icon_button(ui, ic::ERASER, false, tip).clicked() {
             clear = true;
         }
-        ui.add_space(4.0);
-        let (r, resp) = ui.allocate_exact_size(vec2(DONE_W, 28.0), Sense::click());
-        ui.painter().rect_filled(r, Rounding::same(8.0), if resp.hovered() { Color32::from_white_alpha(60) } else { Color32::from_white_alpha(36) });
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, "Terminé", FontId::new(12.5, theme::bold_family()), Color32::WHITE);
-        if resp.on_hover_text("Quitter le mode dessin (D ou Échap)").clicked() {
+        theme::separator_v(ui, BTN);
+        if theme::button(ui, Kind::Primary, None, "Terminé").on_hover_text("Quitter le mode dessin (D ou Échap)").clicked() {
             close = true;
         }
+
         let mut pending = None;
         if let Some(dr) = self.ann.drawing.as_mut() {
             if let Some(t) = new_tool {
