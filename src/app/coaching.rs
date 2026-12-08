@@ -33,10 +33,6 @@ struct Finish {
     title: String,
     keys: Vec<Moment>,
     homework: String,
-    /// Mes notes sur la vidéo, pour en faire un point clé : (instant, texte).
-    mine: Vec<(f64, String)>,
-    /// Point clé dont la liste « depuis une note » est ouverte.
-    pick: Option<usize>,
     /// Devoir précédent non jugé : (vidéo, titre, devoir) et réponse choisie.
     prev: Option<(String, String, String)>,
     kept: Option<bool>,
@@ -85,10 +81,8 @@ pub(super) struct CoachingUi {
     /// Côté coach : seulement les vidéos à analyser.
     only_requests: bool,
     /// Côté joueur : points clés et questions de la vidéo ouverte (rechargés
-    /// régulièrement : les notes changent aussi depuis le panneau de notes).
+    /// régulièrement).
     panel: Option<(String, Instant, Vec<Note>)>,
-    /// Vidéos déjà signalées (« X a ajouté une note »), une fois par session.
-    notified: HashSet<String>,
 }
 
 // ---------------------------------------------------------------- Logique pure
@@ -213,24 +207,21 @@ fn bars(ui: &mut Ui, rows: &[(String, usize)], color: Color32) {
     }
 }
 
-/// Rangée « instant + texte + retirer » d'une fenêtre. Renvoie (retirer, choisir une note).
-fn moment_editor(ui: &mut Ui, m: &mut Moment, hint: &str, pick: bool) -> (bool, bool) {
-    let (mut remove, mut picked) = (false, false);
+/// Rangée « instant + texte + retirer » d'une fenêtre. Renvoie true pour retirer.
+fn moment_editor(ui: &mut Ui, m: &mut Moment, hint: &str) -> bool {
+    let mut remove = false;
     ui.horizontal(|ui| {
         ui.add(egui::TextEdit::singleline(&mut m.time).desired_width(52.0).char_limit(8).margin(vec2(6.0, 5.0)))
             .on_hover_text("Instant (m:ss)");
-        // Champ de l'instant, boutons et espacements déduits (marges internes comprises).
-        let w = ui.available_width() - if pick { 92.0 } else { 54.0 };
+        // Champ de l'instant, bouton et espacements déduits (marges internes comprises).
+        let w = ui.available_width() - 54.0;
         ui.add(egui::TextEdit::singleline(&mut m.text).hint_text(hint).desired_width(w).char_limit(SHORT_TEXT).margin(vec2(6.0, 5.0)));
-        if pick && theme::icon_button(ui, ic::NOTE_PENCIL, false, "Depuis une de mes notes").clicked() {
-            picked = true;
-        }
         if theme::icon_button(ui, ic::X, false, "Retirer").clicked() {
             remove = true;
         }
     });
     ui.add_space(4.0);
-    (remove, picked)
+    remove
 }
 
 impl App {
@@ -241,17 +232,9 @@ impl App {
     }
 
     /// Notes modifiées par l'autre côté (`CoachEvent::NotesChanged`).
-    pub(super) fn coaching_notes_event(&mut self, video: String, by: Option<String>) {
+    pub(super) fn coaching_notes_event(&mut self, video: String, _by: Option<String>) {
         self.coaching.panel = None;
         self.notes_changed(&video);
-        // Côté joueur : un message discret, une fois par vidéo, fenêtre à l'écran.
-        if let Some(name) = by {
-            let watching = self.live.as_ref().is_some_and(|l| l.uuid == video);
-            if window::is_visible() && !watching && self.coaching.notified.insert(video.clone()) {
-                let title = self.videos.iter().find(|v| v.uuid == video).map(|v| self.title_of(v)).unwrap_or_default();
-                self.toast(format!("{name} a ajouté une note sur « {title} »"), false);
-            }
-        }
     }
 
     fn local_request(&self, video: &str) -> Option<&ReviewRequest> {
@@ -491,7 +474,6 @@ impl App {
         } else {
             old.iter().take(MAX_KEYS).map(|n| Moment { id: Some(n.id.clone()), time: fmt_t(n.t), text: n.text.clone() }).collect()
         };
-        let mine = notes.iter().filter(|n| n.kind == NoteKind::Note && n.author_id == me).map(|n| (n.t, n.text.clone())).collect();
         let reviews = s.reviews();
         let prev = pending_homework(&reviews, &v.uuid).map(|r| {
             let title = self.coach.videos.iter().find(|x| x.uuid == r.video).map(|x| self.title_of(x)).unwrap_or_else(|| "Vidéo retirée".into());
@@ -503,8 +485,6 @@ impl App {
             title: self.title_of(v),
             keys,
             homework,
-            mine,
-            pick: None,
             prev,
             kept: None,
             old_keys: old.iter().map(|n| n.id.clone()).collect(),
@@ -595,38 +575,13 @@ impl App {
             ui.label(theme::secondary("Jusqu'à 3. Le joueur les voit en haut de la vidéo.", 11.5));
             ui.add_space(6.0);
             let mut remove = None;
-            let can_pick = !f.mine.is_empty();
             for (i, m) in f.keys.iter_mut().enumerate() {
-                let (rm, pick) = moment_editor(ui, m, "Ce qu'il faut retenir", can_pick);
-                if rm {
+                if moment_editor(ui, m, "Ce qu'il faut retenir") {
                     remove = Some(i);
-                }
-                if pick {
-                    f.pick = if f.pick == Some(i) { None } else { Some(i) };
-                }
-                if f.pick == Some(i) {
-                    let mut chosen = None;
-                    egui::Frame::none().fill(c.control).rounding(Rounding::same(7.0)).inner_margin(Margin::same(6.0)).show(ui, |ui| {
-                        egui::ScrollArea::vertical().id_salt("finish-pick").max_height(120.0).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            for (t, text) in &f.mine {
-                                if moment_row(ui, *t, &util::truncate(text, 70)).clicked() {
-                                    chosen = Some((*t, text.clone()));
-                                }
-                            }
-                        });
-                    });
-                    ui.add_space(6.0);
-                    if let Some((t, text)) = chosen {
-                        m.time = fmt_t(t);
-                        m.text = text.chars().take(SHORT_TEXT).collect();
-                        f.pick = None;
-                    }
                 }
             }
             if let Some(i) = remove {
                 f.keys.remove(i);
-                f.pick = None;
             }
             if f.keys.len() < MAX_KEYS && theme::button(ui, Kind::Plain, Some(ic::PLUS), &format!("Ajouter un point clé (à {})", fmt_t(f.now))).clicked() {
                 f.keys.push(Moment::at(f.now));
@@ -742,7 +697,7 @@ impl App {
             ui.add_space(6.0);
             let mut remove = None;
             for (i, m) in a.moments.iter_mut().enumerate() {
-                if moment_editor(ui, m, "Qu'aurais-je dû faire ?", false).0 {
+                if moment_editor(ui, m, "Qu'aurais-je dû faire ?") {
                     remove = Some(i);
                 }
             }
@@ -808,7 +763,20 @@ impl App {
     fn save_ask(&mut self, a: &Ask, question: &str, moments: Parsed) -> rusqlite::Result<()> {
         // Tous cochés : « tous mes coachs », y compris ceux acceptés plus tard.
         let to: Vec<String> = if a.to.iter().all(|(_, _, on)| *on) { Vec::new() } else { a.to.iter().filter(|(_, _, on)| *on).map(|(id, _, _)| id.clone()).collect() };
+        // Coachs déjà prévenus (demande modifiée) : pas d'avis en double.
+        let told: Option<Vec<String>> = a.existing.then(|| self.local_request(&a.video).map(|r| r.to.clone()).unwrap_or_default());
         self.db.set_review_request(&a.video, question, &to)?;
+        let notice = remote::notice::Notice::Review { video: a.video.clone(), title: a.title.clone(), question: question.to_string() };
+        for (id, _, on) in &a.to {
+            let already = match &told {
+                None => false,
+                Some(prev) => prev.is_empty() || prev.contains(id),
+            };
+            if *on && !already {
+                // En cas d'échec, le coach la verra quand même à sa prochaine relève.
+                let _ = remote::notice::send(&self.db, id, &notice);
+            }
+        }
         let kept: Vec<String> = moments.iter().filter_map(|m| m.0.clone()).collect();
         for id in a.old_ids.iter().filter(|id| !kept.contains(id)) {
             self.db.delete_note_by(id, "");
@@ -831,6 +799,25 @@ impl App {
         Ok(())
     }
 
+    /// Côté coach : un joueur suivi vient de demander une review. La relève
+    /// de ce joueur part tout de suite (pastille dans la barre latérale,
+    /// vidéo téléchargée d'avance) et le coach est prévenu.
+    pub(super) fn review_asked(&mut self, from: String, _video: String, title: String, question: String) {
+        let Some(name) = self.db.coach_peers().into_iter().find(|(id, _)| *id == from).map(|(_, n)| n) else { return };
+        self.inbox_poll_now(&from);
+        if let Some(s) = self.coach.remote.clone().filter(|s| s.id == from) {
+            s.refresh();
+        }
+        let what = if title.trim().is_empty() { String::new() } else { format!(" sur « {} »", util::truncate(&title, 60)) };
+        let ask = if question.trim().is_empty() { String::new() } else { format!(" : {}", util::truncate(&question, 80)) };
+        self.toast(format!("{name} demande une review{what}{ask}"), false);
+        // Fenêtre dans la zone de notification : son bouton clignote dans la
+        // barre des tâches, sans passer devant ce qui est ouvert.
+        if !window::is_visible() && !window::hidden_for_game() {
+            window::show_in_taskbar();
+        }
+    }
+
     /// Après une demande envoyée ou retirée : les coachs connectés rechargent
     /// la bibliothèque (demandes et questions), le panneau se met à jour.
     fn after_ask(&mut self, video: &str) {
@@ -846,12 +833,10 @@ impl App {
             return;
         };
         let c = p();
-        let me = self.coach.code.clone();
         let name = self.remote_name();
         let mut reviews = s.reviews();
         reviews.sort_by(|a, b| b.done_ms.total_cmp(&a.done_ms));
         let notes = s.all_notes();
-        let mine = tag_counts(notes.iter().filter(|n| n.author_id == me && matches!(n.kind, NoteKind::Note | NoteKind::Key)), 6);
         let deaths = tag_counts(notes.iter().filter(|n| n.author_id.is_empty() && n.kind == NoteKind::Death), 6);
         let pending = pending_homework(&reviews, "").cloned();
         let titles: HashMap<String, String> = self.coach.videos.iter().map(|v| (v.uuid.clone(), self.title_of(v))).collect();
@@ -910,14 +895,6 @@ impl App {
                         });
                     }
                     ui.add_space(6.0);
-                }
-                ui.add_space(10.0);
-                ui.label(theme::bold("Thèmes de tes notes", 13.0));
-                ui.add_space(4.0);
-                if mine.is_empty() {
-                    ui.label(theme::secondary("Ajoute un thème à tes notes pour les voir ici.", 12.0));
-                } else {
-                    bars(ui, &mine, c.accent);
                 }
                 ui.add_space(10.0);
                 ui.label(theme::bold("Causes de ses morts", 13.0));

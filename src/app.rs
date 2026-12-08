@@ -66,12 +66,6 @@ enum View {
     Library,
     Player,
     Settings,
-    /// Journal de progression du joueur.
-    Journal,
-    /// Coach : boîte de réception de tous les joueurs suivis.
-    Inbox,
-    /// Messagerie avec les coachs et les joueurs suivis.
-    Messages,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -155,10 +149,8 @@ pub struct App {
     // 1.6.0 : un état par module, chacun propriétaire de son fichier.
     export: export::ExportUi,
     notes: notes_panel::NotesUi,
-    journal: journal::JournalUi,
     coaching: coaching::CoachingUi,
     inbox: inbox::InboxUi,
-    messages: messages::MessagesUi,
 }
 
 struct YtDialog {
@@ -175,8 +167,6 @@ mod coaching;
 mod draw;
 mod export;
 mod inbox;
-mod journal;
-mod messages;
 mod live;
 mod notes_panel;
 
@@ -234,10 +224,8 @@ impl App {
             panel_open: true,
             export: Default::default(),
             notes: Default::default(),
-            journal: Default::default(),
             coaching: Default::default(),
             inbox: Default::default(),
-            messages: Default::default(),
             shared,
         };
         window::init(cc);
@@ -272,7 +260,7 @@ impl App {
         }
         app.reload();
         app.coach_init();
-        app.messages_init();
+        crate::remote::notice::start(app.notify(), !app.db.contacts().is_empty());
         if app.settings.launch_at_startup {
             util::set_autostart(true);
         }
@@ -685,7 +673,6 @@ impl App {
                 AppEvent::VideoSaved { uuid, kind, open } => {
                     self.thumbs.remove(&uuid);
                     self.reload();
-                    self.on_video_saved(&uuid, &kind);
                     // Fin de partie : la vidéo s'ouvre, le message serait redondant.
                     let opened = open
                         && self.player.is_none()
@@ -821,11 +808,6 @@ impl App {
                         self.go_collection(coll);
                     }
                 }
-                if side_item(ui, ic::CHART_LINE_UP, "Progression", None, self.view == View::Journal).clicked() {
-                    self.close_player();
-                    self.view = View::Journal;
-                }
-                self.messages_sidebar(ui);
                 if !games.is_empty() {
                     ui.add_space(12.0);
                     side_header(ui, "Jeux");
@@ -1214,7 +1196,7 @@ impl App {
         }
         // 1.6.0 review : N (écrire une note), Échap (quitter la revue des morts).
         if !typing && !self.fullscreen && !esc_used {
-            esc_used = self.review_keys(ui, &mut pl, &v);
+            esc_used = self.review_keys(ui, &v);
         }
         if !typing {
             let (space, left, right, f, esc, shift, prev_frame, next_frame) = ui.input(|i| {
@@ -2554,9 +2536,6 @@ impl eframe::App for App {
                 View::Library => self.library(ui),
                 View::Player => self.player_view(ui),
                 View::Settings => self.settings_view(ui),
-                View::Journal => self.journal_view(ui),
-                View::Inbox => self.inbox_view(ui),
-                View::Messages => self.messages_view(ui),
             }
         });
         self.yt_dialog_ui(ctx);

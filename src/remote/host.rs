@@ -189,9 +189,9 @@ pub(super) async fn accept_loop(ep: Endpoint) {
         tokio::spawn(async move {
             let _slot = slot;
             let Ok(conn) = incoming.await else { return };
-            // Messagerie : indépendante du mode Coach (contacts déjà liés).
-            if conn.alpn() == super::msg::ALPN {
-                super::msg::serve(conn).await;
+            // Avis : indépendants du mode Coach (contacts déjà liés).
+            if conn.alpn() == super::notice::ALPN {
+                super::notice::serve(conn).await;
                 return;
             }
             if !host().enabled.load(Ordering::Relaxed) {

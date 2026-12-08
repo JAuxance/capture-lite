@@ -1,4 +1,7 @@
-//! Côté joueur : notes et thèmes sur une vidéo, revue des morts.
+//! Côté joueur : revue des morts, et repères sous la timeline des notes liées
+//! au coaching (morts passées en revue, points clés du coach, questions d'une
+//! demande de review). Les notes libres ne sont plus proposées : celles
+//! écrites avant restent en base mais ne s'affichent plus.
 //! (Périmètre de l'agent « Revue joueur ».)
 //!
 //! Les notes de la vidéo ouverte sont gardées en cache (`NotesUi::list`) :
@@ -6,11 +9,10 @@
 //! `notes_changed`. Pour une vidéo distante (coach), elles viennent de la
 //! session et sont relues au plus deux fois par seconde.
 
-use super::draw::shown_pos;
 use super::*;
 use crate::notes::{self, Note, NoteKind};
 
-/// Nombre maximal de notes affichées pour une vidéo.
+/// Nombre maximal de notes gardées pour une vidéo.
 const MAX_SHOWN: usize = 500;
 /// Revue guidée : lecture à partir de t − BEFORE, pause à t + AFTER.
 const BEFORE: f64 = 20.0;
@@ -71,34 +73,7 @@ pub(super) struct NotesUi {
     loaded_at: Option<Instant>,
     /// Identité de l'auteur ici : vide côté joueur, code du coach sinon.
     me: String,
-    /// Objectif rattaché à la vidéo (locale) : (objectif, tenu ?).
-    goal: Option<(String, Option<bool>)>,
-    /// Vidéos dont l'objectif est remis à plus tard (pour cette session).
-    goal_later: HashSet<String>,
-    // Composer
-    text: String,
-    tag: String,
-    custom: String,
-    /// Instant figé dès qu'on commence à écrire.
-    compose_t: Option<f64>,
-    /// Note en cours de modification.
-    editing: Option<String>,
-    focus: bool,
     guided: Option<Guided>,
-}
-
-impl crate::db::Db {
-    /// Objectif d'une vidéo : (objectif, tenu ?).
-    pub(crate) fn review_goal_of(&self, video: &str) -> Option<(String, Option<bool>)> {
-        use rusqlite::OptionalExtension;
-        self.conn
-            .query_row("SELECT goal, kept FROM video_goal WHERE video_uuid = ?1", [video], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?.map(|k| k != 0)))
-            })
-            .optional()
-            .ok()
-            .flatten()
-    }
 }
 
 impl App {
@@ -113,27 +88,19 @@ impl App {
         }
         if !same {
             self.notes.video = v.uuid.clone();
-            self.notes.text.clear();
-            self.notes.tag.clear();
-            self.notes.custom.clear();
-            self.notes.compose_t = None;
-            self.notes.editing = None;
             if self.notes.guided.as_ref().is_some_and(|g| g.video != v.uuid) {
                 self.notes.guided = None;
             }
             self.notes.me = if remote { remote::my_code() } else { String::new() };
-            self.notes.goal = if remote { None } else { self.db.review_goal_of(&v.uuid) };
-        } else if self.notes.dirty && !remote {
-            self.notes.goal = self.db.review_goal_of(&v.uuid);
         }
         let mut list = if remote {
             self.coach.remote.as_ref().map(|s| s.notes(&v.uuid)).unwrap_or_default()
         } else {
             self.db.notes_of(&v.uuid)
         };
-        list.retain(|n| n.t.is_finite());
+        list.retain(|n| n.t.is_finite() && n.kind != NoteKind::Note);
         // Les notes du joueur (et les miennes côté coach) d'abord : celles
-        // des autres coachs ne peuvent pas les chasser de l'affichage.
+        // des autres coachs ne peuvent pas les chasser.
         let me = self.notes.me.clone();
         let (mut list, others): (Vec<Note>, Vec<Note>) = list.into_iter().partition(|n| n.author_id.is_empty() || (!me.is_empty() && n.author_id == me));
         let room = MAX_SHOWN.saturating_sub(list.len());
@@ -175,9 +142,6 @@ impl App {
             host::library_changed();
             host::notes_changed(&v.uuid);
         }
-        if self.notes.editing.as_deref() == Some(id) {
-            self.reset_composer();
-        }
         self.notes.dirty = true;
     }
 
@@ -206,31 +170,14 @@ impl App {
         }
     }
 
-    /// Contenu du panneau latéral du lecteur, sous la partie coaching.
+    /// Contenu du panneau latéral du lecteur, sous la partie coaching : la
+    /// revue des morts en cours.
     pub(super) fn notes_panel(&mut self, ui: &mut Ui, pl: &mut Player, v: &VideoRow) {
         self.ensure_notes(v);
-        if !is_remote(v) {
-            self.goal_prompt(ui, v);
-        }
         if self.notes.guided.as_ref().is_some_and(|g| g.video == v.uuid) {
             self.guided_card(ui, pl, v);
             ui.add_space(16.0);
         }
-        let c = p();
-        ui.horizontal(|ui| {
-            ui.label(theme::bold("Notes", 15.0));
-            if !self.notes.list.is_empty() {
-                ui.label(theme::secondary(self.notes.list.len().to_string(), 12.0));
-            }
-        });
-        ui.add_space(6.0);
-        self.composer(ui, pl, v);
-        ui.add_space(10.0);
-        if self.notes.list.is_empty() {
-            ui.add(egui::Label::new(RichText::new("Aucune note. N ajoute une note à l'instant affiché.").size(12.0).color(c.text2)).wrap());
-            return;
-        }
-        self.note_list(ui, pl, v);
     }
 
     /// Les notes d'une vidéo ont changé (coach, autre fenêtre) : à recharger.
@@ -258,20 +205,10 @@ impl App {
         }
     }
 
-    /// Raccourcis du lecteur : N (écrire une note), Échap (quitter la revue).
+    /// Raccourci du lecteur : Échap quitte la revue des morts.
     /// Renvoie true si Échap a servi.
-    pub(super) fn review_keys(&mut self, ui: &Ui, pl: &mut Player, v: &VideoRow) -> bool {
-        let (n, esc) = ui.input(|i| (i.key_pressed(egui::Key::N) && !i.modifiers.any(), i.key_pressed(egui::Key::Escape)));
-        if n {
-            // La lettre ne doit pas atterrir dans le champ qui prend le focus.
-            ui.ctx().input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Text(t) if t.eq_ignore_ascii_case("n"))));
-            self.panel_open = true;
-            self.notes.focus = true;
-            pl.set_paused(true);
-            if self.notes.editing.is_none() {
-                self.notes.compose_t = Some(shown_pos(pl));
-            }
-        }
+    pub(super) fn review_keys(&mut self, ui: &Ui, v: &VideoRow) -> bool {
+        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
         if esc && self.notes.guided.as_ref().is_some_and(|g| g.video == v.uuid) {
             self.end_review(v);
             return true;
@@ -319,239 +256,6 @@ impl App {
             pl.seek(t);
             pl.set_paused(true);
             self.scrub = None;
-        }
-    }
-
-    // ================================================================ Objectif
-
-    fn goal_prompt(&mut self, ui: &mut Ui, v: &VideoRow) {
-        let Some((goal, kept)) = self.notes.goal.clone() else { return };
-        if kept.is_none() && self.notes.goal_later.contains(&v.uuid) {
-            return;
-        }
-        let c = p();
-        let mut set: Option<Option<bool>> = None;
-        let mut later = false;
-        egui::Frame::none()
-            .fill(c.group)
-            .rounding(Rounding::same(10.0))
-            .stroke(Stroke::new(0.5_f32, c.separator))
-            .inner_margin(Margin::same(12.0))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.label(RichText::new(ic::TARGET).size(15.0).color(c.accent));
-                    ui.label(theme::bold("Objectif", 13.0));
-                    if let Some(k) = kept {
-                        let (icon, col, txt) = if k { (icf::CHECK_CIRCLE, c.green, "Tenu") } else { (icf::X_CIRCLE, c.red, "Pas tenu") };
-                        ui.label(RichText::new(icon).font(FontId::new(14.0, theme::fill_family())).color(col));
-                        ui.label(theme::secondary(txt, 12.0));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let r = ui.add(egui::Label::new(theme::secondary("Modifier", 12.0)).sense(Sense::click()));
-                            if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                                set = Some(None);
-                            }
-                        });
-                    }
-                });
-                ui.add(egui::Label::new(RichText::new(&goal).size(13.0).color(c.text)).wrap());
-                if kept.is_none() {
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(theme::secondary("Tenu ?", 12.0));
-                        if theme::button(ui, Kind::Secondary, None, "Oui").clicked() {
-                            set = Some(Some(true));
-                        }
-                        if theme::button(ui, Kind::Secondary, None, "Non").clicked() {
-                            set = Some(Some(false));
-                        }
-                        if theme::button(ui, Kind::Plain, None, "Plus tard").clicked() {
-                            later = true;
-                        }
-                    });
-                }
-            });
-        ui.add_space(14.0);
-        if later {
-            self.notes.goal_later.insert(v.uuid.clone());
-        }
-        if let Some(k) = set {
-            match self.db.set_goal_kept(&v.uuid, k) {
-                Ok(()) => self.notes.goal = Some((goal, k)),
-                Err(e) => self.toast(format!("Impossible d'enregistrer : {e}"), true),
-            }
-        }
-    }
-
-    // ================================================================ Composer et liste
-
-    fn composer(&mut self, ui: &mut Ui, pl: &mut Player, v: &VideoRow) {
-        let c = p();
-        let now = shown_pos(pl);
-        let id = ui.make_persistent_id("note_compose");
-        let focused = ui.memory(|m| m.has_focus(id));
-        if self.notes.text.is_empty() && self.notes.editing.is_none() && !self.notes.focus && !focused {
-            // Rien en cours : l'instant suit la lecture.
-            self.notes.compose_t = None;
-        }
-        let t = self.notes.compose_t.unwrap_or(now);
-        let mut submit = false;
-        let mut cancel = false;
-        egui::Frame::none()
-            .fill(c.group)
-            .rounding(Rounding::same(10.0))
-            .stroke(Stroke::new(0.5_f32, c.separator))
-            .inner_margin(Margin::same(10.0))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let head = if self.notes.editing.is_some() { "Modifier la note à" } else { "Note à" };
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(theme::secondary(head, 12.0));
-                    ui.label(RichText::new(util::fmt_dur(t)).monospace().size(12.0).color(c.text));
-                });
-                ui.add_space(4.0);
-                if focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
-                    submit = true;
-                }
-                let resp = ui.add(
-                    egui::TextEdit::multiline(&mut self.notes.text)
-                        .id(id)
-                        .desired_rows(2)
-                        .desired_width(f32::INFINITY)
-                        .char_limit(notes::MAX_NOTE)
-                        .hint_text(RichText::new("Ce que tu remarques… (Entrée)").color(c.text3)),
-                );
-                if self.notes.focus {
-                    resp.request_focus();
-                    self.notes.focus = false;
-                }
-                if resp.has_focus() && self.notes.compose_t.is_none() {
-                    self.notes.compose_t = Some(now);
-                }
-                ui.add_space(6.0);
-                tag_picker(ui, &mut self.notes.tag, &mut self.notes.custom, "compose");
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let label = if self.notes.editing.is_some() { "Enregistrer" } else { "Ajouter" };
-                        if theme::button(ui, Kind::Primary, None, label).clicked() {
-                            submit = true;
-                        }
-                        let busy = self.notes.editing.is_some() || !self.notes.text.is_empty() || !self.notes.tag.is_empty();
-                        if busy && theme::button(ui, Kind::Plain, None, "Annuler").clicked() {
-                            cancel = true;
-                        }
-                    });
-                });
-            });
-        if cancel {
-            self.reset_composer();
-            ui.memory_mut(|m| m.surrender_focus(id));
-        }
-        if submit {
-            let text = notes::clean(&self.notes.text, notes::MAX_NOTE);
-            let tag = notes::clean(&self.notes.tag, notes::MAX_TAG);
-            if text.is_empty() && tag.is_empty() {
-                return;
-            }
-            let existing = self.notes.editing.as_ref().and_then(|eid| self.notes.list.iter().find(|n| &n.id == eid)).cloned();
-            let n = match existing {
-                Some(e) => Note { tag, text, ..e },
-                None => Note {
-                    id: notes::new_id(),
-                    video: v.uuid.clone(),
-                    t,
-                    author: self.author_name(),
-                    author_id: self.notes.me.clone(),
-                    kind: NoteKind::Note,
-                    tag,
-                    text,
-                    created_ms: crate::db::now_ms(),
-                },
-            };
-            self.save_note(v, n);
-            self.reset_composer();
-            ui.memory_mut(|m| m.surrender_focus(id));
-        }
-    }
-
-    fn reset_composer(&mut self) {
-        self.notes.text.clear();
-        self.notes.tag.clear();
-        self.notes.custom.clear();
-        self.notes.editing = None;
-        self.notes.compose_t = None;
-    }
-
-    fn note_list(&mut self, ui: &mut Ui, pl: &mut Player, v: &VideoRow) {
-        let c = p();
-        let remote = is_remote(v);
-        let pos = shown_pos(pl);
-        let mut seek = None;
-        let mut edit = None;
-        let mut delete = None;
-        for n in &self.notes.list {
-            let mine = n.author_id == self.notes.me;
-            let author = author_label(n, remote, &self.notes.me);
-            let current = (pos - n.t).abs() < 1.5;
-            let fill = match n.kind {
-                NoteKind::Key => c.accent.gamma_multiply(0.12),
-                NoteKind::Ask => c.yellow.gamma_multiply(0.14),
-                _ if current => c.hover,
-                _ => Color32::TRANSPARENT,
-            };
-            egui::Frame::none().fill(fill).rounding(Rounding::same(8.0)).inner_margin(Margin::symmetric(8.0, 6.0)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let time = ui
-                        .add(egui::Label::new(RichText::new(util::fmt_dur(n.t)).monospace().size(11.5).color(c.accent)).sense(Sense::click()))
-                        .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text("Aller à cet instant");
-                    if time.clicked() {
-                        seek = Some(n.t);
-                    }
-                    ui.label(RichText::new(kind_icon(n.kind)).font(FontId::new(13.0, theme::fill_family())).color(kind_color(n.kind)))
-                        .on_hover_text(kind_label(n.kind));
-                    if !n.tag.is_empty() {
-                        tag_chip(ui, &n.tag);
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 2.0;
-                        if mine {
-                            if small_icon(ui, ic::TRASH, "Supprimer").clicked() {
-                                delete = Some(n.id.clone());
-                            }
-                            if small_icon(ui, ic::PENCIL_SIMPLE, "Modifier").clicked() {
-                                edit = Some(n.clone());
-                            }
-                        }
-                        ui.label(theme::secondary(util::truncate(&author, 18), 11.0));
-                    });
-                });
-                if !n.text.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(&n.text).size(13.0).color(c.text)).wrap());
-                }
-            });
-            ui.add_space(2.0);
-        }
-        if let Some(t) = seek {
-            pl.seek(t);
-            pl.set_paused(true);
-        }
-        if let Some(n) = edit {
-            self.notes.editing = Some(n.id.clone());
-            self.notes.text = n.text.clone();
-            self.notes.custom = if notes::TAGS.contains(&n.tag.as_str()) { String::new() } else { n.tag.clone() };
-            self.notes.tag = n.tag;
-            self.notes.compose_t = Some(n.t);
-            self.notes.focus = true;
-        }
-        if let Some(id) = delete {
-            self.delete_note(v, &id);
         }
     }
 
@@ -755,29 +459,6 @@ fn review_points_of(mut pts: Vec<f64>) -> Vec<f64> {
     pts
 }
 
-/// Qui a écrit la note, vu d'ici.
-/// Un coach ne peut pas se faire passer pour « Toi » ou « Joueur » : son nom
-/// est toujours préfixé.
-fn coach_label(name: &str) -> String {
-    if name.trim().is_empty() { "Coach".into() } else { format!("Coach · {}", name.trim()) }
-}
-
-fn author_label(n: &Note, remote: bool, me: &str) -> String {
-    if remote {
-        if n.author_id.is_empty() {
-            "Joueur".into()
-        } else if n.author_id == me {
-            "Toi".into()
-        } else {
-            coach_label(&n.author)
-        }
-    } else if n.author_id.is_empty() {
-        "Toi".into()
-    } else {
-        coach_label(&n.author)
-    }
-}
-
 fn kind_icon(k: NoteKind) -> &'static str {
     match k {
         NoteKind::Note => icf::NOTE_PENCIL,
@@ -819,15 +500,6 @@ fn small_icon(ui: &mut Ui, icon: &str, tip: &str) -> egui::Response {
     let col = if resp.hovered() { c.text } else { c.text2 };
     ui.painter().text(r.center(), Align2::CENTER_CENTER, icon, FontId::proportional(13.0), col);
     resp.on_hover_text(tip)
-}
-
-/// Pastille de thème (non cliquable).
-fn tag_chip(ui: &mut Ui, tag: &str) {
-    let c = p();
-    let g = ui.painter().layout_no_wrap(util::truncate(tag, 20), FontId::proportional(11.0), c.text2);
-    let (r, _) = ui.allocate_exact_size(vec2(g.size().x + 12.0, 18.0), Sense::hover());
-    ui.painter().rect_filled(r, Rounding::same(9.0), c.control);
-    ui.painter().galley(r.center() - g.size() / 2.0, g, c.text2);
 }
 
 /// Pastille cliquable (choix d'un thème, suggestion).
@@ -886,33 +558,6 @@ fn tag_picker(ui: &mut Ui, tag: &mut String, custom: &mut String, salt: &str) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn note(author_id: &str, author: &str) -> Note {
-        Note {
-            id: "a".into(),
-            video: "v".into(),
-            t: 1.0,
-            author: author.into(),
-            author_id: author_id.into(),
-            kind: NoteKind::Note,
-            tag: String::new(),
-            text: "x".into(),
-            created_ms: 0.0,
-        }
-    }
-
-    #[test]
-    fn authors_seen_from_each_side() {
-        // Joueur
-        assert_eq!(author_label(&note("", "Moi"), false, ""), "Toi");
-        assert_eq!(author_label(&note("c1", "Léa"), false, ""), "Coach · Léa");
-        assert_eq!(author_label(&note("c1", " "), false, ""), "Coach");
-        // Coach c1
-        assert_eq!(author_label(&note("", "Moi"), true, "c1"), "Joueur");
-        assert_eq!(author_label(&note("c1", "Léa"), true, "c1"), "Toi");
-        assert_eq!(author_label(&note("c2", "Max"), true, "c1"), "Coach · Max");
-        assert_eq!(author_label(&note("c2", "Toi"), false, ""), "Coach · Toi");
-    }
 
     #[test]
     fn points_sorted_and_deduplicated() {

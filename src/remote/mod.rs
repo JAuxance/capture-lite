@@ -17,7 +17,7 @@
 
 pub mod client;
 pub mod host;
-pub mod msg;
+pub mod notice;
 pub mod offline;
 pub mod proxy;
 
@@ -214,8 +214,8 @@ pub enum CoachEvent {
     NotesChanged { video: String, by: Option<String> },
     /// Côté joueur : un coach a jugé le devoir d'une analyse (1.6.0).
     HomeworkJudged { video: String },
-    /// Messagerie : message reçu ou remis.
-    Messages,
+    /// Côté coach : un joueur suivi demande une review (avis reçu).
+    ReviewAsked { from: String, video: String, title: String, question: String },
 }
 
 /// Nom annoncé par l'autre PC : une ligne, sans caractères de contrôle ni
@@ -296,7 +296,7 @@ pub fn endpoint() -> Result<Endpoint, String> {
     }
     let key = load_or_create_key();
     let ep = runtime()
-        .block_on(Endpoint::builder(presets::N0).secret_key(key).alpns(vec![ALPN.to_vec(), msg::ALPN.to_vec()]).bind())
+        .block_on(Endpoint::builder(presets::N0).secret_key(key).alpns(vec![ALPN.to_vec(), notice::ALPN.to_vec()]).bind())
         .map_err(|e| format!("Réseau indisponible : {e}"))?;
     runtime().spawn(host::accept_loop(ep.clone()));
     *slot = Some(ep.clone());

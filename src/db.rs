@@ -606,30 +606,6 @@ impl Db {
         Ok(())
     }
 
-    // ------------------------------------------------------------ Objectifs de partie
-
-    /// (vidéo, objectif, tenu ?) du plus récent au plus ancien.
-    pub fn goals(&self) -> Vec<(String, String, Option<bool>)> {
-        let Ok(mut st) = self.conn.prepare(
-            "SELECT g.video_uuid, g.goal, g.kept FROM video_goal g JOIN video v ON v.uuid = g.video_uuid ORDER BY v.created_at DESC",
-        ) else {
-            return vec![];
-        };
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, Option<i64>>(2)?.map(|k| k != 0))))
-            .map(|r| r.flatten().collect())
-            .unwrap_or_default()
-    }
-
-    pub fn set_goal(&self, video: &str, goal: &str) -> rusqlite::Result<()> {
-        self.conn.execute("INSERT OR REPLACE INTO video_goal(video_uuid, goal, kept) VALUES(?1, ?2, NULL)", params![video, goal])?;
-        Ok(())
-    }
-
-    pub fn set_goal_kept(&self, video: &str, kept: Option<bool>) -> rusqlite::Result<()> {
-        self.conn.execute("UPDATE video_goal SET kept = ?2 WHERE video_uuid = ?1", params![video, kept.map(|k| k as i64)])?;
-        Ok(())
-    }
-
     // ------------------------------------------------------------ Vidéos allégées
 
     /// Vidéos allégées (réencodées plus légères).
@@ -785,9 +761,9 @@ impl Db {
         n
     }
 
-    // ------------------------------------------------------------ Messagerie
+    // ------------------------------------------------------------ Avis
 
-    /// Contacts de la messagerie : coachs acceptés et joueurs suivis (identité, nom).
+    /// Contacts liés par le mode Coach : joueurs suivis et coachs acceptés (identité, nom).
     pub fn contacts(&self) -> Vec<(String, String)> {
         let mut out = self.coach_peers();
         for (id, name) in self.coaches_allowed() {
@@ -798,33 +774,24 @@ impl Db {
         out
     }
 
-    /// Ajoute un message ; `false` s'il était déjà là (même identifiant).
-    pub fn add_message(&self, m: &ChatMessage) -> rusqlite::Result<bool> {
-        let n = self.conn.execute(
-            "INSERT OR IGNORE INTO message(id, peer, outgoing, text, created_ms, delivered, read) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![m.id, m.peer, m.outgoing, m.text, m.created_ms, m.delivered, m.read],
+    /// Met un avis en file d'envoi (table `message`, héritée de l'ancienne
+    /// messagerie) ; `false` s'il y était déjà (même identifiant).
+    pub fn queue_notice(&self, n: &OutNotice) -> rusqlite::Result<bool> {
+        let k = self.conn.execute(
+            "INSERT OR IGNORE INTO message(id, peer, outgoing, text, created_ms, delivered, read) VALUES(?1, ?2, 1, ?3, ?4, 0, 1)",
+            params![n.id, n.peer, n.body, n.created_ms],
         )?;
-        Ok(n > 0)
+        Ok(k > 0)
     }
 
-    fn messages_where(&self, cond: &str, arg: &str) -> Vec<ChatMessage> {
-        let sql = format!("SELECT id, peer, outgoing, text, created_ms, delivered, read FROM message WHERE {cond} ORDER BY created_ms, rowid");
-        let Ok(mut st) = self.conn.prepare(&sql) else { return vec![] };
-        st.query_map([arg], |r| {
-            Ok(ChatMessage { id: r.get(0)?, peer: r.get(1)?, outgoing: r.get(2)?, text: r.get(3)?, created_ms: r.get(4)?, delivered: r.get(5)?, read: r.get(6)? })
-        })
-        .map(|r| r.flatten().collect())
-        .unwrap_or_default()
-    }
-
-    /// Conversation avec `peer`, de la plus ancienne à la plus récente.
-    pub fn messages_with(&self, peer: &str) -> Vec<ChatMessage> {
-        self.messages_where("peer = ?1", peer)
-    }
-
-    /// Messages envoyés pas encore remis.
-    pub fn pending_messages(&self) -> Vec<ChatMessage> {
-        self.messages_where("outgoing = 1 AND delivered = 0 AND ?1 = ?1", "")
+    /// Avis pas encore remis. Les anciens messages de la messagerie (texte
+    /// libre, pas du JSON) ne repartent pas.
+    pub fn pending_notices(&self) -> Vec<OutNotice> {
+        let sql = "SELECT id, peer, text, created_ms FROM message WHERE outgoing = 1 AND delivered = 0 AND text LIKE '{%' ORDER BY created_ms, rowid";
+        let Ok(mut st) = self.conn.prepare(sql) else { return vec![] };
+        st.query_map([], |r| Ok(OutNotice { id: r.get(0)?, peer: r.get(1)?, body: r.get(2)?, created_ms: r.get(3)? }))
+            .map(|r| r.flatten().collect())
+            .unwrap_or_default()
     }
 
     pub fn mark_delivered(&self, ids: &[String]) -> rusqlite::Result<()> {
@@ -833,108 +800,36 @@ impl Db {
         }
         Ok(())
     }
-
-    pub fn mark_read(&self, peer: &str) -> rusqlite::Result<()> {
-        self.conn.execute("UPDATE message SET read = 1 WHERE peer = ?1 AND outgoing = 0 AND read = 0", params![peer])?;
-        Ok(())
-    }
-
-    /// Messages non lus par contact.
-    pub fn unread_counts(&self) -> std::collections::HashMap<String, usize> {
-        let Ok(mut st) = self.conn.prepare("SELECT peer, COUNT(*) FROM message WHERE outgoing = 0 AND read = 0 GROUP BY peer") else {
-            return Default::default();
-        };
-        st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize)))
-            .map(|r| r.flatten().collect())
-            .unwrap_or_default()
-    }
-
-    /// Dernier message de chaque conversation (aperçu, tri).
-    pub fn last_messages(&self) -> std::collections::HashMap<String, ChatMessage> {
-        let mut out = std::collections::HashMap::new();
-        for m in self.messages_where("created_ms = (SELECT MAX(created_ms) FROM message m2 WHERE m2.peer = message.peer) AND ?1 = ?1", "") {
-            out.insert(m.peer.clone(), m);
-        }
-        out
-    }
-
-    pub fn delete_conversation(&self, peer: &str) -> rusqlite::Result<()> {
-        self.conn.execute("DELETE FROM message WHERE peer = ?1", params![peer])?;
-        Ok(())
-    }
 }
 
-/// Message de la messagerie, gardé seulement sur les deux PC concernés.
+/// Avis à remettre à un coach ou à un joueur (voir `remote::notice`).
 #[derive(Clone, Debug, PartialEq)]
-pub struct ChatMessage {
+pub struct OutNotice {
     pub id: String,
-    /// Identité de l'autre personne.
+    /// Identité du destinataire.
     pub peer: String,
-    /// Écrit ici (sinon reçu).
-    pub outgoing: bool,
-    pub text: String,
+    /// Avis en JSON.
+    pub body: String,
     pub created_ms: f64,
-    /// Envoyé : remis à l'autre PC.
-    pub delivered: bool,
-    /// Reçu : lu ici.
-    pub read: bool,
 }
 
 #[cfg(test)]
 mod peer_tests {
     use super::*;
 
-    /// Dossier de démonstration pour regarder la messagerie dans l'app de dev
-    /// (`CAPTURE_LITE_DATA` = `CL_DEMO_DIR`), sans démarrage avec Windows.
     #[test]
-    #[ignore = "outil"]
-    fn seed_messages_demo() {
-        let dir = std::path::PathBuf::from(std::env::var("CL_DEMO_DIR").expect("CL_DEMO_DIR"));
-        std::fs::create_dir_all(dir.join("roaming")).unwrap();
-        let db = Db::open(&dir.join("roaming").join("db.sqlite3")).unwrap();
-        let s = Settings { launch_at_startup: false, ..Settings::default() };
-        db.save_settings(&s).unwrap();
-        let coach = crate::remote::encode_code(&iroh::SecretKey::generate().public());
-        let eleve = crate::remote::encode_code(&iroh::SecretKey::generate().public());
-        db.allow_coach(&coach, "Léa (coach)").unwrap();
-        db.remember_peer(&eleve, "Max").unwrap();
-        let now = now_ms();
-        let m = |id: &str, peer: &str, outgoing: bool, text: &str, ago_min: f64, delivered: bool, read: bool| ChatMessage {
-            id: id.into(), peer: peer.into(), outgoing, text: text.into(), created_ms: now - ago_min * 60_000.0, delivered, read,
-        };
-        for x in [
-            m("d1", &coach, false, "Salut ! J'ai regardé ta game d'hier, tu peux me dire ce que tu pensais faire à 14:32 ?", 1500.0, true, true),
-            m("d2", &coach, true, "Je voulais aller chercher le drake mais j'avais pas la vision", 1490.0, true, true),
-            m("d3", &coach, false, "Ok. Ward la rivière avant d'avancer, on en reparle demain.\nPense aussi à regarder la minimap toutes les 5 s.", 30.0, true, false),
-            m("d4", &coach, true, "Merci, je regarde ça ce soir", 2.0, false, true),
-            m("d5", &eleve, false, "Tu peux regarder ma dernière ranked ?", 300.0, true, true),
-        ] {
-            db.add_message(&x).unwrap();
-        }
-    }
-
-    #[test]
-    fn messages_are_stored_once_and_tracked() {
-        let path = std::env::temp_dir().join(format!("cl-db-msg-{}.sqlite3", std::process::id()));
+    fn notices_wait_until_delivered() {
+        let path = std::env::temp_dir().join(format!("cl-db-notice-{}.sqlite3", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let db = Db::open(&path).unwrap();
-        db.allow_coach("coach", "Léa").unwrap();
-        db.remember_peer("eleve", "Max").unwrap();
-        let ids: Vec<String> = db.contacts().into_iter().map(|c| c.0).collect();
-        assert!(ids.contains(&"coach".to_string()) && ids.contains(&"eleve".to_string()));
-        let m = |id: &str, peer: &str, outgoing: bool, t: f64| ChatMessage { id: id.into(), peer: peer.into(), outgoing, text: format!("msg {id}"), created_ms: t, delivered: false, read: false };
-        assert!(db.add_message(&m("a", "coach", true, 1.0)).unwrap());
-        assert!(db.add_message(&m("b", "coach", false, 2.0)).unwrap());
-        assert!(!db.add_message(&m("b", "coach", false, 2.0)).unwrap(), "doublon ignoré");
-        assert!(db.add_message(&m("c", "eleve", false, 3.0)).unwrap());
-        assert_eq!(db.messages_with("coach").iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["a", "b"]);
-        assert_eq!(db.pending_messages().len(), 1);
+        let n = |id: &str| OutNotice { id: id.into(), peer: "coach".into(), body: r#"{"t":"review"}"#.into(), created_ms: 1.0 };
+        assert!(db.queue_notice(&n("a")).unwrap());
+        assert!(!db.queue_notice(&n("a")).unwrap(), "doublon ignoré");
+        // Ancien message de la messagerie, jamais remis : il ne repart pas.
+        db.conn.execute("INSERT INTO message(id, peer, outgoing, text, created_ms) VALUES('old', 'coach', 1, 'Salut', 0)", []).unwrap();
+        assert_eq!(db.pending_notices().iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["a"]);
         db.mark_delivered(&["a".into()]).unwrap();
-        assert!(db.pending_messages().is_empty());
-        assert_eq!(db.unread_counts().get("coach"), Some(&1));
-        db.mark_read("coach").unwrap();
-        assert_eq!(db.unread_counts().get("coach"), None);
-        assert_eq!(db.last_messages()["coach"].id, "b");
+        assert!(db.pending_notices().is_empty());
         drop(db);
         let _ = std::fs::remove_file(path);
     }

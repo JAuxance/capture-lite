@@ -135,8 +135,6 @@ pub struct Settings {
     pub instant_clip: bool,
     /// Alléger (réencoder plus léger) les parties de plus de N jours, 0 = jamais.
     pub slim_after_days: u32,
-    /// Objectif de la prochaine partie (journal de progression), vide = aucun.
-    pub goal: String,
     /// Coach : télécharger à l'avance les nouvelles vidéos des joueurs suivis.
     pub coach_auto_download: bool,
     /// Coach : place maximale des vidéos téléchargées (Go).
@@ -213,7 +211,6 @@ impl Default for Settings {
             codec: "h264".into(),
             instant_clip: true,
             slim_after_days: 0,
-            goal: String::new(),
             coach_auto_download: true,
             coach_cache_gb: 20.0,
             map_beep_enabled: false,

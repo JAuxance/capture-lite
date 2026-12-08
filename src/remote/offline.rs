@@ -304,11 +304,6 @@ pub fn loaded_since(peer: &str, t: Instant) -> bool {
     key(peer).and_then(|k| mgr().loaded.lock().unwrap().get(&k).copied()).is_some_and(|l| l >= t)
 }
 
-/// Dernière bibliothèque reçue (ms), 0 si jamais.
-pub fn last_seen_ms(peer: &str) -> f64 {
-    key(peer).map(|k| with_state(&k, |s| s.last_seen_ms)).unwrap_or(0.0)
-}
-
 /// Relève automatique permise pour ce joueur.
 pub fn auto_ok(peer: &str) -> bool {
     key(peer).is_some_and(|k| with_state(&k, |s| s.auto))

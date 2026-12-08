@@ -221,16 +221,14 @@ impl App {
                 self.coaching_notes_event(video, None);
             }
             CoachEvent::LiveRequest { id, name, uuid } => self.live_request(id, name, uuid),
-            CoachEvent::Messages => self.messages_event(),
+            CoachEvent::ReviewAsked { from, video, title, question } => self.review_asked(from, video, title, question),
             CoachEvent::Live { from, m } => self.live_event(from, m),
             CoachEvent::SessionsChanged => {
                 self.coach.sessions = host::sessions();
                 self.coach.allowed = self.db.coaches_allowed();
-                self.messages_reload();
             }
             CoachEvent::RemoteChanged => {
                 self.remote_changed();
-                self.messages_reload();
                 self.live_check_link();
             }
             CoachEvent::AnnotationsChanged { video, by } => {
@@ -373,7 +371,55 @@ impl App {
 
     // ---------------------------------------------------------------- Barre latérale
 
+    /// « Mes coachs » : qui suit tes vidéos (accepté pour toujours, ou
+    /// connecté en ce moment), avec un point vert quand il regarde.
+    fn my_coaches_sidebar(&mut self, ui: &mut Ui) {
+        if !self.settings.coach_enabled {
+            return;
+        }
+        let mut list: Vec<(String, String, bool, bool)> = self.coach.sessions.iter().map(|(id, n)| (id.clone(), n.clone(), true, false)).collect();
+        for (id, name) in &self.coach.allowed {
+            match list.iter_mut().find(|(i, ..)| i == id) {
+                Some(e) => e.3 = true,
+                None => list.push((id.clone(), name.clone(), false, true)),
+            }
+        }
+        if list.is_empty() {
+            return;
+        }
+        let c = p();
+        ui.add_space(12.0);
+        side_header(ui, "Mes coachs");
+        let mut actions = vec![];
+        let mut settings = false;
+        for (id, name, online, allowed) in list {
+            let resp = side_item(ui, ic::CHALKBOARD_TEACHER, &name, None, false);
+            let dot = if online { c.green } else { c.text3 };
+            ui.painter().circle_filled(resp.rect.right_center() - vec2(14.0, 0.0), 3.5, dot);
+            let tip = if online { "Regarde tes vidéos en ce moment" } else { "Toujours accepté · pas connecté" };
+            let resp = resp.on_hover_text(tip);
+            if resp.clicked() {
+                settings = true;
+            }
+            resp.context_menu(|ui| {
+                if online && ui.button("Déconnecter").clicked() {
+                    actions.push(Action::Disconnect(id.clone()));
+                    ui.close_menu();
+                }
+                if allowed && ui.button("Retirer ce coach").clicked() {
+                    actions.push(Action::Revoke(id.clone()));
+                    ui.close_menu();
+                }
+            });
+        }
+        self.coach_apply(actions);
+        if settings {
+            self.open_settings();
+        }
+    }
+
     pub(super) fn coach_sidebar(&mut self, ui: &mut Ui) {
+        self.my_coaches_sidebar(ui);
         ui.add_space(12.0);
         side_header(ui, "Joueurs suivis");
         let current = self.coach.remote.as_ref().map(|s| s.id.clone());
@@ -381,9 +427,17 @@ impl App {
         let mut open = None;
         let mut rename = None;
         let mut profile = false;
+        let badges = self.review_badges();
         for (id, name) in self.coach.peers.clone() {
             let sel = matches!(self.view, View::Library | View::Player) && self.coll == Coll::Remote && current.as_deref() == Some(id.as_str());
             let resp = side_item(ui, ic::USER, &name, None, sel);
+            let asks = badges.get(&id).copied().unwrap_or(0);
+            let resp = if asks > 0 {
+                request_badge(ui, resp.rect, asks);
+                resp.on_hover_text(if asks > 1 { format!("{asks} demandes de review") } else { "1 demande de review".into() })
+            } else {
+                resp
+            };
             if resp.clicked() {
                 open = Some(id.clone());
             }
@@ -402,10 +456,6 @@ impl App {
                     ui.close_menu();
                 }
             });
-        }
-        if !self.coach.peers.is_empty() && side_item(ui, ic::TRAY, "Boîte des élèves", None, self.view == View::Inbox).clicked() {
-            self.close_player();
-            self.view = View::Inbox;
         }
         if side_item(ui, ic::PLUS, "Suivre un joueur", None, false).clicked() {
             self.coach.add = Some((String::new(), None));
@@ -689,4 +739,15 @@ impl App {
             self.coach.add = Some((text, error));
         }
     }
+}
+
+/// Pastille des demandes de review en attente, à droite d'une entrée de la
+/// barre latérale.
+fn request_badge(ui: &Ui, row: Rect, n: usize) {
+    let c = p();
+    let g = ui.painter().layout_no_wrap(n.to_string(), FontId::new(11.0, theme::bold_family()), Color32::WHITE);
+    let w = (g.size().x + 10.0).max(18.0);
+    let chip = Rect::from_center_size(row.right_center() - vec2(10.0 + w / 2.0, 0.0), vec2(w, 18.0));
+    ui.painter().rect_filled(chip, Rounding::same(9.0), c.accent);
+    ui.painter().galley(chip.center() - g.size() / 2.0, g, Color32::WHITE);
 }

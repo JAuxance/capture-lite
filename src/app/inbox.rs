@@ -1,12 +1,13 @@
 //! Coach : vidéos téléchargées à l'avance (review sans le PC du joueur) et
-//! boîte de réception de tous les joueurs suivis.
+//! relève en arrière-plan de tous les joueurs suivis.
 //! (Périmètre de l'agent « Coach hors ligne ».)
 //!
-//! La boîte relève chaque joueur suivi en arrière-plan : une connexion à la
-//! fois, espacées, toutes les 15 minutes et à l'ouverture de la page. Elle
+//! La relève passe voir chaque joueur suivi en arrière-plan : une connexion à la
+//! fois, espacées, toutes les 15 minutes (et tout de suite quand un joueur
+//! signale une demande de review). Elle
 //! récupère la bibliothèque (gardée sur le disque), lance les téléchargements
 //! prioritaires, garde la session tant qu'ils durent, puis la ferme. Le joueur
-//! n'accepte qu'une connexion par coach : la boîte et la vue du joueur se
+//! n'accepte qu'une connexion par coach : la relève et la vue du joueur se
 //! passent la même session, jamais deux.
 
 use super::*;
@@ -22,7 +23,6 @@ const RETRY_CURRENT: Duration = Duration::from_secs(120);
 /// Attente de l'accord du joueur au-delà de laquelle la relève renonce (le
 /// joueur voit une demande : on ne la répète pas).
 const ASK_LIMIT: Duration = Duration::from_secs(4);
-const DAY_MS: f64 = 86_400_000.0;
 
 /// Session de relève (pas celle du joueur ouvert).
 struct Bg {
@@ -41,84 +41,23 @@ pub(super) struct InboxUi {
     taken: Option<Arc<Session>>,
     next: HashMap<String, Instant>,
     last_start: Option<Instant>,
-    /// Joueurs suivis (id, nom) et dernière connexion connue (ms).
+    /// Joueurs suivis (id, nom).
     peers: Vec<(String, String)>,
-    seen: HashMap<String, f64>,
     peers_at: Option<Instant>,
-    was_open: bool,
     /// Reconnexions lancées par la relève : leurs échecs restent silencieux.
     quiet: HashSet<String>,
-    summaries: Option<(u64, HashMap<String, Summary>)>,
-}
-
-/// Ce que la boîte montre d'un joueur (tiré de sa dernière bibliothèque).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub(super) struct Summary {
-    pub(super) videos: usize,
-    /// Demandes de review en attente.
-    pub(super) requests: usize,
-    /// Parties non analysées depuis la dernière analyse (30 jours au plus).
-    pub(super) new_games: usize,
-    pub(super) last_review: Option<f64>,
-    /// Dernier devoir laissé : lu par le joueur ou non.
-    pub(super) homework_read: Option<bool>,
-}
-
-pub(super) fn summarize(lib: &Library, now_ms: f64) -> Summary {
-    let ids: HashSet<&str> = lib.videos.iter().map(|v| v.uuid.as_str()).collect();
-    let reviewed: HashSet<&str> = lib.reviews.iter().map(|r| r.video.as_str()).collect();
-    let requests: HashSet<&str> = lib.requests.iter().map(|r| r.video.as_str()).filter(|v| ids.contains(v)).collect();
-    let last_review = lib.reviews.iter().map(|r| r.done_ms).filter(|t| t.is_finite()).reduce(f64::max);
-    let since = last_review.unwrap_or(0.0).max(now_ms - 30.0 * DAY_MS);
-    let new_games = lib.videos.iter().filter(|v| v.kind == "recording" && !reviewed.contains(v.uuid.as_str()) && v.created_ms > since).count();
-    let homework_read = lib
-        .reviews
-        .iter()
-        .filter(|r| !r.homework.trim().is_empty() && r.done_ms.is_finite())
-        .max_by(|a, b| a.done_ms.total_cmp(&b.done_ms))
-        .map(|r| r.homework_read);
-    Summary { videos: lib.videos.len(), requests: requests.len(), new_games, last_review, homework_read }
-}
-
-/// « il y a 3 h », « hier », « il y a 4 j ».
-pub(super) fn ago(ms: f64, now_ms: f64) -> String {
-    let s = ((now_ms - ms) / 1000.0).max(0.0);
-    match s {
-        s if s < 60.0 => "à l'instant".into(),
-        s if s < 3600.0 => format!("il y a {} min", (s / 60.0) as u64),
-        s if s < 86_400.0 => format!("il y a {} h", (s / 3600.0) as u64),
-        s if s < 2.0 * 86_400.0 => "hier".into(),
-        s => format!("il y a {} j", (s / 86_400.0) as u64),
-    }
+    /// Demandes de review en attente par joueur (version du cache hors ligne).
+    summaries: Option<(u64, HashMap<String, usize>)>,
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n > 1 { many } else { one })
 }
 
-impl Db {
-    /// Dernière connexion acceptée par chaque joueur suivi (ms).
-    fn peers_last_seen(&self) -> HashMap<String, f64> {
-        let Ok(mut stmt) = self.conn.prepare("SELECT id, last_ms FROM coach_peer") else { return HashMap::new() };
-        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, f64>(1)?)))
-            .map(|it| it.filter_map(Result::ok).collect())
-            .unwrap_or_default()
-    }
-}
-
-/// Ligne de la boîte.
-struct Row {
-    id: String,
-    name: String,
-    online: bool,
-    busy: bool,
-    seen_ms: f64,
-    sum: Summary,
-    ready: usize,
-    bytes: u64,
-    job: Option<offline::Job>,
-    pending: usize,
-    auto: bool,
+/// Demandes de review en attente dans une bibliothèque (vidéo encore là).
+pub(super) fn pending_requests(lib: &Library) -> usize {
+    let ids: HashSet<&str> = lib.videos.iter().map(|v| v.uuid.as_str()).collect();
+    lib.requests.iter().map(|r| r.video.as_str()).filter(|v| ids.contains(v)).collect::<HashSet<_>>().len()
 }
 
 impl App {
@@ -131,11 +70,6 @@ impl App {
     fn inbox_my_name(&self) -> String {
         let n = self.settings.display_name.trim();
         if n.is_empty() { util::APP_NAME.into() } else { n.to_string() }
-    }
-
-    /// Session ouverte vers ce joueur (vue du joueur ou relève).
-    fn inbox_session(&self, id: &str) -> Option<Arc<Session>> {
-        self.coach.remote.clone().filter(|s| s.id == id).or_else(|| self.inbox.bg.get(id).map(|b| b.s.clone()))
     }
 
     /// Appelé à chaque image (téléchargements, relève des joueurs suivis).
@@ -151,28 +85,14 @@ impl App {
         if self.inbox.peers_at.is_none_or(|t| now.duration_since(t) > Duration::from_secs(3)) {
             self.inbox.peers_at = Some(now);
             self.inbox.peers = self.db.coach_peers();
-            self.inbox.seen = self.db.peers_last_seen();
             offline::set_peer_count(self.inbox.peers.len());
             for (i, (id, _)) in self.inbox.peers.iter().enumerate() {
                 // Première relève peu après le lancement, échelonnée.
                 self.inbox.next.entry(id.clone()).or_insert(now + Duration::from_secs(15) + START_GAP * i as u32);
             }
         }
-        let open = self.view == View::Inbox;
-        if open && !self.inbox.was_open {
-            self.inbox_poll_all();
-        }
-        self.inbox.was_open = open;
         self.inbox_supervise(now);
         self.inbox_schedule(now);
-    }
-
-    /// Relever tout le monde dès que possible.
-    fn inbox_poll_all(&mut self) {
-        let now = Instant::now();
-        for (id, _) in &self.inbox.peers {
-            self.inbox.next.insert(id.clone(), now);
-        }
     }
 
     fn inbox_supervise(&mut self, now: Instant) {
@@ -433,210 +353,24 @@ impl App {
         }
     }
 
-    // ---------------------------------------------------------------- Page
+    // ---------------------------------------------------------------- Demandes de review
 
-    fn inbox_rows(&mut self) -> Vec<Row> {
+    /// Demandes de review en attente par joueur suivi, d'après sa dernière
+    /// bibliothèque relevée (pastille dans la barre latérale).
+    pub(super) fn review_badges(&mut self) -> HashMap<String, usize> {
         let v = offline::version();
         if self.inbox.summaries.as_ref().is_none_or(|(ver, _)| *ver != v) {
-            let now = crate::db::now_ms();
-            let map = self
-                .inbox
-                .peers
-                .iter()
-                .map(|(id, _)| (id.clone(), offline::library(id).map(|l| summarize(&l, now)).unwrap_or_default()))
-                .collect();
+            let map = self.inbox.peers.iter().map(|(id, _)| (id.clone(), offline::library(id).map(|l| pending_requests(&l)).unwrap_or(0))).collect();
             self.inbox.summaries = Some((v, map));
         }
-        let sums = self.inbox.summaries.as_ref().map(|(_, m)| m.clone()).unwrap_or_default();
-        let mut rows: Vec<Row> = self
-            .inbox
-            .peers
-            .clone()
-            .into_iter()
-            .map(|(id, name)| {
-                let st = self.inbox_session(&id).map(|s| s.status());
-                let (ready, bytes) = offline::peer_usage(&id);
-                Row {
-                    online: st == Some(Link::Connected),
-                    busy: st.as_ref().is_some_and(|s| s.busy()),
-                    seen_ms: offline::last_seen_ms(&id).max(self.inbox.seen.get(&id).copied().unwrap_or(0.0)),
-                    sum: sums.get(&id).cloned().unwrap_or_default(),
-                    ready,
-                    bytes,
-                    job: offline::job(&id),
-                    pending: offline::pending(&id),
-                    auto: offline::auto_ok(&id),
-                    id,
-                    name,
-                }
-            })
-            .collect();
-        // Demandes de review d'abord, puis les nouvelles parties, puis l'activité.
-        rows.sort_by(|a, b| {
-            b.sum.requests.cmp(&a.sum.requests).then(b.sum.new_games.cmp(&a.sum.new_games)).then(b.seen_ms.total_cmp(&a.seen_ms))
-        });
-        rows
+        self.inbox.summaries.as_ref().map(|(_, m)| m.clone()).unwrap_or_default()
     }
 
-    /// Page « Boîte des élèves ».
-    pub(super) fn inbox_view(&mut self, ui: &mut Ui) {
-        let c = p();
-        let mut poll = false;
-        Self::toolbar_frame().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(theme::bold("Boîte des élèves", 20.0));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if theme::icon_button(ui, ic::ARROW_CLOCKWISE, false, "Relever maintenant").clicked() {
-                        poll = true;
-                    }
-                    let n = offline::cached_count();
-                    if n > 0 {
-                        ui.add_space(4.0);
-                        let text = format!("{} · {}", plural(n, "vidéo téléchargée", "vidéos téléchargées"), util::fmt_size(offline::used_bytes() as i64));
-                        ui.label(theme::secondary(text, 12.0));
-                    }
-                });
-            });
-        });
-        let r = ui.max_rect();
-        theme::separator_h(ui, ui.cursor().top(), r.left()..=r.right());
-        if poll {
-            self.inbox_poll_all();
-        }
-        let rows = self.inbox_rows();
-        if rows.is_empty() {
-            empty_state(ui, ic::TRAY, "Aucun joueur suivi", "Suis un joueur pour voir ici ses nouvelles parties.");
-            return;
-        }
-        let now = crate::db::now_ms();
-        let mut open = None;
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            let width = ui.available_width().min(760.0);
-            let pad = ((ui.available_width() - width) / 2.0).max(24.0);
-            egui::Frame::none().inner_margin(Margin { left: pad, right: pad, top: 18.0, bottom: 28.0 }).show(ui, |ui| {
-                ui.set_width(width);
-                egui::Frame::none().fill(c.group).rounding(Rounding::same(10.0)).stroke(Stroke::new(0.5_f32, c.separator)).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    for (i, row) in rows.iter().enumerate() {
-                        if i > 0 {
-                            let y = ui.cursor().top();
-                            let x0 = ui.min_rect().left() + 58.0;
-                            ui.painter().hline(x0..=ui.min_rect().left() + width, y, Stroke::new(0.5_f32, c.separator));
-                        }
-                        if inbox_row(ui, row, width, now).clicked() {
-                            open = Some(row.id.clone());
-                        }
-                    }
-                });
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(4.0);
-                    let foot = format!("Relevé toutes les 15 minutes tant que {} est ouvert. Les demandes de review sont téléchargées d'abord.", util::APP_NAME);
-                    ui.add(egui::Label::new(RichText::new(foot).size(11.0).color(c.text2)).wrap());
-                });
-            });
-        });
-        if let Some(id) = open {
-            if let Err(e) = self.follow(&id) {
-                self.toast(e, true);
-            }
-        }
+    /// Un joueur vient de signaler une demande : on relève sa bibliothèque
+    /// tout de suite (la demande y apparaît, sa vidéo part en téléchargement).
+    pub(super) fn inbox_poll_now(&mut self, id: &str) {
+        self.inbox.next.insert(id.to_string(), Instant::now());
     }
-}
-
-/// Une ligne de la boîte (cliquable).
-fn inbox_row(ui: &mut Ui, row: &Row, width: f32, now: f64) -> egui::Response {
-    let c = p();
-    let (rect, resp) = ui.allocate_exact_size(vec2(width, 62.0), Sense::click());
-    let painter = ui.painter();
-    if resp.hovered() {
-        painter.rect_filled(rect.shrink(2.0), Rounding::same(8.0), c.hover);
-    }
-    // Pastille : initiale et point d'état.
-    let center = pos2(rect.left() + 30.0, rect.center().y);
-    painter.circle_filled(center, 16.0, c.control);
-    let initial: String = row.name.chars().next().map(|ch| ch.to_uppercase().collect()).unwrap_or_default();
-    painter.text(center, Align2::CENTER_CENTER, initial, FontId::new(14.0, theme::bold_family()), c.text);
-    let dot = if row.online { c.green } else { c.text3 };
-    painter.circle_filled(center + vec2(11.0, 11.0), 5.0, c.group);
-    painter.circle_filled(center + vec2(11.0, 11.0), 3.5, dot);
-
-    // Ligne 1 : nom, état.
-    let left = rect.left() + 58.0;
-    let name = painter.layout_no_wrap(util::truncate(&row.name, 32), FontId::new(14.0, theme::bold_family()), c.text);
-    let name_w = name.size().x;
-    painter.galley(pos2(left, rect.top() + 12.0), name, c.text);
-    let state = if row.online {
-        "En ligne".to_string()
-    } else if row.busy {
-        "Connexion…".to_string()
-    } else if row.seen_ms > 0.0 {
-        format!("Hors ligne · vu {}", ago(row.seen_ms, now))
-    } else {
-        "Hors ligne".to_string()
-    };
-    painter.text(pos2(left + name_w + 8.0, rect.top() + 14.0), Align2::LEFT_TOP, state, FontId::proportional(11.5), c.text2);
-
-    // Ligne 2 : parties, analyse, devoir, téléchargements.
-    let s = &row.sum;
-    let mut parts = vec![];
-    if s.new_games > 0 {
-        parts.push(plural(s.new_games, "nouvelle partie", "nouvelles parties"));
-    }
-    match s.last_review {
-        Some(t) => parts.push(format!("Dernière analyse {}", ago(t, now))),
-        None if s.videos > 0 => parts.push("Aucune analyse".into()),
-        None => {}
-    }
-    match s.homework_read {
-        Some(true) => parts.push("Devoir lu".into()),
-        Some(false) => parts.push("Devoir non lu".into()),
-        None => {}
-    }
-    let mut dl = vec![];
-    if row.ready > 0 {
-        dl.push(format!("{} prête{}", row.ready, if row.ready > 1 { "s" } else { "" }));
-    }
-    if let Some(j) = &row.job {
-        match (&j.uuid, &j.paused) {
-            (_, Some(why)) => dl.push(why.clone()),
-            (Some(_), None) if j.total > 0 => dl.push(format!("1 en cours ({} %)", (j.done * 100 / j.total).min(100))),
-            _ => {}
-        }
-    }
-    if row.bytes > 0 {
-        dl.push(util::fmt_size(row.bytes as i64));
-    }
-    if !dl.is_empty() {
-        parts.push(format!("{} {}", ic::CLOUD_CHECK, dl.join(" · ")));
-    }
-    if row.pending > 0 {
-        parts.push(plural(row.pending, "modification en attente", "modifications en attente"));
-    }
-    if !row.auto {
-        parts.push("Relève manuelle".into());
-    }
-    let line2 = if parts.is_empty() { "Pas encore relevé".to_string() } else { parts.join(" · ") };
-    let max_chars = ((width - 58.0 - 150.0) / 6.2).max(20.0) as usize;
-    painter.text(pos2(left, rect.top() + 35.0), Align2::LEFT_TOP, util::truncate(&line2, max_chars), FontId::proportional(12.0), c.text2);
-
-    // À droite : demandes de review en attente, chevron.
-    let mut x = rect.right() - 16.0;
-    painter.text(pos2(x, rect.center().y), Align2::RIGHT_CENTER, ic::CARET_RIGHT, FontId::proportional(14.0), c.text3);
-    x -= 22.0;
-    if s.requests > 0 {
-        let label = plural(s.requests, "demande", "demandes");
-        let g = painter.layout_no_wrap(label, FontId::new(11.5, theme::bold_family()), Color32::WHITE);
-        let chip = Rect::from_min_size(pos2(x - g.size().x - 16.0, rect.center().y - g.size().y / 2.0 - 3.0), g.size() + vec2(16.0, 6.0));
-        painter.rect_filled(chip, Rounding::same(chip.height() / 2.0), c.accent);
-        painter.galley(chip.min + vec2(8.0, 3.0), g, Color32::WHITE);
-    }
-    let tip = if row.auto {
-        "Ouvrir ses vidéos"
-    } else {
-        "Ouvrir ses vidéos. Relève manuelle : le joueur doit accepter ce coach (« Toujours accepter ») pour la relève automatique."
-    };
-    resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Réglages coach : téléchargement à l'avance, place maximale.
@@ -698,52 +432,16 @@ mod tests {
         }
     }
 
-    fn review(video: &str, done_ms: f64, homework: &str, read: bool) -> crate::db::Review {
-        crate::db::Review {
-            video: video.into(),
-            coach_id: "c".into(),
-            coach_name: String::new(),
-            done_ms,
-            seen: false,
-            homework: homework.into(),
-            homework_read: read,
-            homework_kept: None,
-        }
-    }
-
     #[test]
-    fn summarizes_a_player() {
-        let now = 100.0 * DAY_MS;
+    fn counts_pending_requests_of_existing_videos() {
+        let ask = |v: &str| ReviewRequest { video: v.into(), question: String::new(), created_ms: 1.0, to: vec![] };
         let lib = Library {
-            videos: vec![
-                video("a", "recording", now - 5.0 * DAY_MS),
-                video("b", "recording", now - 3.0 * DAY_MS),
-                video("c", "recording", now - DAY_MS),
-                video("d", "clip", now - DAY_MS),
-                video("e", "recording", now - 2.5 * DAY_MS),
-            ],
-            reviews: vec![review("a", now - 4.0 * DAY_MS, "ward", true), review("b", now - 2.0 * DAY_MS, "farm", false)],
-            requests: vec![
-                ReviewRequest { video: "c".into(), question: String::new(), created_ms: now, to: vec![] },
-                ReviewRequest { video: "supprimée".into(), question: String::new(), created_ms: now, to: vec![] },
-            ],
+            videos: vec![video("a", "recording", 1.0), video("c", "recording", 2.0)],
+            // Deux demandes pour « c » ne comptent qu'une fois ; vidéo supprimée : ignorée.
+            requests: vec![ask("c"), ask("c"), ask("supprimée")],
             ..Default::default()
         };
-        let s = summarize(&lib, now);
-        // Depuis la dernière analyse (il y a 2 j) : seule « c » est nouvelle (« e » est plus ancienne).
-        assert_eq!(s, Summary { videos: 5, requests: 1, new_games: 1, last_review: Some(now - 2.0 * DAY_MS), homework_read: Some(false) });
-        // Sans analyse : les parties du mois.
-        let s = summarize(&Library { videos: lib.videos.clone(), ..Default::default() }, now);
-        assert_eq!((s.new_games, s.last_review, s.homework_read), (4, None, None));
-    }
-
-    #[test]
-    fn ago_labels() {
-        let now = 10.0 * DAY_MS;
-        assert_eq!(ago(now - 10_000.0, now), "à l'instant");
-        assert_eq!(ago(now - 5.0 * 60_000.0, now), "il y a 5 min");
-        assert_eq!(ago(now - 3.0 * 3_600_000.0, now), "il y a 3 h");
-        assert_eq!(ago(now - 1.5 * DAY_MS, now), "hier");
-        assert_eq!(ago(now - 4.0 * DAY_MS, now), "il y a 4 j");
+        assert_eq!(pending_requests(&lib), 1);
+        assert_eq!(pending_requests(&Library::default()), 0);
     }
 }
