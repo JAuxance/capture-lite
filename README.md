@@ -4,14 +4,14 @@
 
 **Lightweight game recorder for Windows, written in Rust.**
 
-Automatic game recording, 100% GPU capture, video library, clips and League of Legends highlights.
+Automatic game recording, 100% GPU capture, video library, clips, League of Legends highlights and a League client companion.
 
 [![Latest version](https://img.shields.io/github/v/release/JAuxance/capture-lite?label=version)](https://github.com/JAuxance/capture-lite/releases/latest)
 [![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 ![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6)
 ![Rust](https://img.shields.io/badge/Rust-2021-DEA584)
 
-[Download](https://github.com/JAuxance/capture-lite/releases/latest) · [Features](#features) · [Build](#building-from-source) · [Architecture](#architecture)
+[Download](https://github.com/JAuxance/capture-lite/releases/latest) · [Features](#features) · [League client](#league-client) · [Build](#building-from-source) · [Architecture](#architecture)
 
 </div>
 
@@ -30,6 +30,7 @@ Automatic game recording, 100% GPU capture, video library, clips and League of L
 | **Sound** | System sound (WASAPI loopback) and microphone, with a choice of devices, volumes and built-in AI noise reduction (also removes keyboard clicks), mixed into the video. The sound of some apps (Spotify, Discord…) can be excluded from the recording without muting them for you (Windows 10 2004+). |
 | **LoL highlights** | Kills, deaths, assists, multikills, dragons, barons… read live through the game's local API, shown on the timeline and as K/D/A on the thumbnails. |
 | **LoL assistant** (off by default) | Minimap reminder beep, inhibitor and Nexus turret timers on the minimap, enemy summoner spell panel (click, or reading of the callouts in the chat with the Windows OCR). Nothing is read from the game's memory or typed on your behalf. If LoL is not in borderless windowed mode, the settings point it out; Lookout only changes the game's config (or installs a Windows language pack) on a click. |
+| **League client** | Ongoing game (every player's rank, stats and premades), match history of any Riot ID, champion select and game flow automation, per-champion runes and summoner spells, and a toolkit of one-shot client tools. See [League client](#league-client). |
 | **Automatic titles** | Champion, K/D/A, best multikill and result of the game. |
 | **Library** | Filters by type and by game, search, favorites, renaming, trash. |
 | **Built-in player** | Playback with sound, fullscreen, jump to each highlight. Seeks in ~0.2 s, instant preview while dragging on the timeline, frame by frame (`,` `.`), ← → 5 s, Shift + ← → 1 s. |
@@ -41,6 +42,7 @@ Automatic game recording, 100% GPU capture, video library, clips and League of L
 | **HEVC and slimming** | Recording in HEVC (≈ 35% smaller, if the card allows it). Non-favorite videos can be re-encoded to HEVC after N days, outside games, checking the resulting video before replacing the original. |
 | **Automatic cleanup** | Space limit, maximum age, emptying of the trash. Favorites are never deleted. |
 | **Coach mode** | A coach watches a player's videos from their own Lookout, remotely, with no storage server. The player gives a code and accepts each new coach. **Watch together** syncs playback, cursors and drawings live. Summary and homework at the end of a review, review requests (the coach is notified right away), player sheet, and videos downloaded ahead of time to review offline. |
+| **English and French** | The interface follows the Windows display language, or the one chosen in Settings › General. League player jargon stays in English. |
 | **Updates** | Automatic and signed: downloaded as soon as they are out, installed outside games, with a window that explains why the app closed. |
 
 ## Installation
@@ -89,6 +91,19 @@ Uploading uses your own Google project; no key is shipped with the app.
 4. Paste the client ID and the client secret in Settings › YouTube, then "Sign in".
 
 As long as the Google project is not verified, YouTube may force uploaded videos to private, and the free quota allows about six uploads per day.
+
+## League client
+
+The **League client** section of the sidebar talks to the running League client through its local API, the one the client's own interface uses. Nothing reads game memory. Most features are ported from [League Akari](https://github.com/LeagueAkari/LeagueAkari) (MIT), with some of its bugs fixed. The top of the sidebar shows your League account (icon, Riot ID, rank); a click opens your match history.
+
+- **Ongoing game**: opens by itself when a game starts. From the lobby or champion select to the end of the game: each player's rank, recent games, score, mastery, tags and inferred premades. Players Riot hides in ranked champion select stay hidden.
+- **Match history**: any player by Riot ID (`name#tag`), in tabs: profile, ranked, recent performance, champions, players met recently, game details. Players can be tagged with a note, recalled in champion select.
+- **Automation** (off by default): accept matches, honor, play again, reconnect, auto pick / ban / bench swap / trade answers in champion select, chat auto reply and status. Each planned action is announced by a chat notice only you see.
+- **Runes and summoner spells**: per-champion presets (by mode and position), applied when the champion changes in champion select; recommended builds can be imported from OP.GG.
+- **Respawn countdown**: shown in the sidebar during a game.
+- **Toolkit**: game flow actions, lobby creation for any queue, champion select (bench, skins), friends (spectate, bulk removal), profile cosmetics, reward claiming, and client tools (launch, restart its interface, fix its window size, lock the game settings file).
+
+Settings are saved in `client.json`, tagged players and players met in `players.sqlite3`, both next to the database.
 
 ## Coach mode
 
@@ -166,9 +181,24 @@ src/
 ├── audio.rs       WASAPI capture (cpal) to named pipes read by FFmpeg
 ├── appsound.rs    per-app sound (WASAPI process loopback) to exclude apps
 ├── games.rs       game detection by process name
+├── app/league/    League client section: ongoing game, match history, automation, toolkit
+├── app/account.rs League account at the top of the sidebar
+├── app/live.rs    Watch together
+├── lcu/           League client companion: discovery, API and event stream, state mirror,
+│                  game flow, champion select, champion presets, history (LCU / SGP), analysis,
+│                  ongoing game, tagged players, respawn timer, toolkit back end
 ├── lol.rs         game events (Live Client Data API, 127.0.0.1:2999)
+├── lol_config.rs  reading and targeted fixes of the game's config (minimap, window mode)
+├── overlay/       LoL assistant overlay: building timers, enemy summoner spells, chat OCR
+├── beep.rs, chat_ocr.rs   minimap reminder beep, chat reading with the Windows OCR
+├── stats_link.rs  stats site link and logo
 ├── titles.rs      automatic titles
 ├── player.rs      built-in video player
+├── preview.rs     hover preview of library cards
+├── i18n.rs        translations (English source, French from locales/fr.json)
+├── theme.rs       visual identity (violet theme, Phosphor icons)
+├── settings.rs, hotkeys.rs, paths.rs   settings, global shortcuts, data folders
+├── snapshot.rs, app/snap.rs   snapshot mode: a PNG of each screen, for UI checks
 ├── db.rs          SQLite database (videos, favorites, trash, clips, settings)
 ├── updater.rs     updates through GitHub Releases
 ├── signing.rs     Ed25519 signing of updates
@@ -176,6 +206,7 @@ src/
 ├── window.rs      notification area icon, hidden / reshown window
 ├── single.rs      single instance (named mutex, the 2nd brings back the 1st)
 └── youtube.rs     OAuth and YouTube upload
+locales/           French translations
 installer/         standalone installer / uninstaller (app + FFmpeg compressed inside)
 scripts/           release publishing script
 ```
@@ -250,6 +281,8 @@ Lookout collects nothing. The only network connections are:
 - the GitHub API, for updates (can be turned off);
 - Google / YouTube, only if you connect an account;
 - Data Dragon (Riot's public images), for the portraits and icons of the LoL assistant;
+- the local League client API (`127.0.0.1`) and, for match history, Riot's servers with the client's own session (or only the client, per the "Match history source" setting);
+- OP.GG, only when importing recommended runes and spells;
 - the chosen stats site, to display its logo;
 - in Coach mode only: n0's relays and directory (iroh) and the encrypted connection with the coach or the player.
 
@@ -258,5 +291,7 @@ Lookout collects nothing. The only network connections are:
 Source code under the [MIT](LICENSE) license.
 
 The installer distributes [FFmpeg](https://ffmpeg.org) (essentials build from gyan.dev) under the GNU GPL v3 license, as a separate and unmodified program. See [`installer/payload/LICENCES.txt`](installer/payload/LICENCES.txt). The built-in RNNoise noise-reduction model (`sh.rnnn`, [rnnoise-models](https://github.com/GregorR/rnnoise-models)) is not subject to copyright (public domain).
+
+The League client features are ported from [League Akari](https://github.com/LeagueAkari/LeagueAkari), under the MIT license.
 
 League of Legends is a trademark of Riot Games, Inc. This project is not affiliated with Riot Games or with the publishers of the other games mentioned.
