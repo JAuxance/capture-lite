@@ -32,6 +32,8 @@ pub struct Panel {
 pub static MINI: Panel = Panel::new("Lookout mini");
 /// Players overlay of the game.
 pub static PLAYERS: Panel = Panel::new("Lookout players");
+/// Size of the players overlay, in points, before it is fitted to the screen.
+pub const PLAYERS_SIZE: [f32; 2] = [1440.0, 652.0];
 
 impl Panel {
     const fn new(title: &'static str) -> Self {
@@ -64,11 +66,12 @@ impl Panel {
         }
     }
 
-    /// Shows the window centered on the screen of the window in front (the game).
-    fn show_centered(&self) {
+    /// Shows the window centered on the screen of the window in front (the
+    /// game), at `size` points or less to fit that screen.
+    fn show_centered(&self, size: [f32; 2]) {
         self.auto_shown.store(false, Ordering::Relaxed);
         if let Some(h) = self.hwnd() {
-            win::center_on_foreground_screen(h);
+            win::fit_on_foreground_screen(h, size);
             win::show(h);
         }
     }
@@ -133,7 +136,7 @@ pub fn toggle() {
         if PLAYERS.visible() {
             PLAYERS.hide();
         } else {
-            PLAYERS.show_centered();
+            PLAYERS.show_centered(PLAYERS_SIZE);
         }
     } else if mini_enabled() {
         if MINI.visible() {
@@ -174,8 +177,9 @@ pub fn spawn_watcher() {
 
 #[cfg(windows)]
 mod win {
-    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Foundation::HWND;
     use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     pub fn find(title: &str) -> Option<isize> {
@@ -208,21 +212,24 @@ mod win {
             ShowWindowAsync(h as HWND, SW_HIDE);
         }
     }
-    /// Centers the window on the monitor of the foreground window.
-    pub fn center_on_foreground_screen(h: isize) {
+    /// Sizes the window to `size` points (at most 94 % of the screen) and
+    /// centers it on the monitor of the foreground window.
+    pub fn fit_on_foreground_screen(h: isize, size: [f32; 2]) {
         unsafe {
             let mon = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
             let mut mi: MONITORINFO = std::mem::zeroed();
             mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-            let mut r: RECT = std::mem::zeroed();
-            if GetMonitorInfoW(mon, &mut mi) == 0 || GetWindowRect(h as HWND, &mut r) == 0 {
+            if GetMonitorInfoW(mon, &mut mi) == 0 {
                 return;
             }
-            let (w, hh) = (r.right - r.left, r.bottom - r.top);
             let m = mi.rcMonitor;
-            let x = m.left + (m.right - m.left - w) / 2;
-            let y = m.top + (m.bottom - m.top - hh) / 2;
-            SetWindowPos(h as HWND, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+            let (mw, mh) = (m.right - m.left, m.bottom - m.top);
+            let scale = GetDpiForWindow(h as HWND).max(96) as f32 / 96.0;
+            let w = ((size[0] * scale) as i32).min(mw * 94 / 100);
+            let hh = ((size[1] * scale) as i32).min(mh * 90 / 100);
+            let x = m.left + (mw - w) / 2;
+            let y = m.top + (mh - hh) / 2;
+            SetWindowPos(h as HWND, HWND_TOPMOST, x, y, w, hh, SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         }
     }
 }
@@ -241,5 +248,5 @@ mod win {
     pub fn no_activate(_: isize) {}
     pub fn show(_: isize) {}
     pub fn hide(_: isize) {}
-    pub fn center_on_foreground_screen(_: isize) {}
+    pub fn fit_on_foreground_screen(_: isize, _: [f32; 2]) {}
 }

@@ -1,10 +1,8 @@
-//! Content of the Mini Lookout window and of the players overlay of the
-//! game (`crate::mini` shows and hides them).
-//! - Mini Lookout: the client phase, quick switches for the automation, the
-//!   planned picks and bans, and the players of the champion select.
-//! - Players overlay: both teams of the game, side by side.
+//! Content of the Mini Lookout window (`crate::mini` shows and hides it):
+//! the client phase, quick switches for the automation, the planned picks
+//! and bans, and the players of the champion select or game.
 //!
-//! Both run as deferred egui viewports: the main window may be hidden and
+//! It runs as a deferred egui viewport: the main window may be hidden and
 //! not painting (in game), so everything is read from the shared client
 //! state, never from the app.
 
@@ -180,80 +178,6 @@ fn switches(ui: &mut Ui) {
         if switch(ui, tr("Mute the other players"), &mut mute) {
             lcu::config::update(|c| c.mute.champ_select = mute);
         }
-    });
-}
-
-/// Viewport of the players overlay.
-fn players_id() -> egui::ViewportId {
-    egui::ViewportId::from_hash_of("lookout-players")
-}
-
-/// Keeps the players overlay alive for this frame of the main window (to
-/// be called every frame).
-pub fn keep_players(ctx: &egui::Context) {
-    let b = egui::ViewportBuilder::default()
-        .with_title(crate::mini::PLAYERS.title)
-        .with_inner_size([980.0, 560.0])
-        .with_decorations(false)
-        .with_resizable(false)
-        .with_always_on_top()
-        .with_taskbar(false)
-        // Shown by `crate::mini` only.
-        .with_visible(false);
-    ctx.show_viewport_deferred(players_id(), b, |ctx, _| players_window(ctx));
-}
-
-fn players_window(ctx: &egui::Context) {
-    if ctx.input(|i| i.viewport().close_requested()) {
-        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        crate::mini::PLAYERS.hide();
-    }
-    ctx.request_repaint_after(Duration::from_millis(500));
-    let c = p();
-    let frame = egui::Frame::none().fill(c.bg).stroke(egui::Stroke::new(1.0_f32, c.separator)).inner_margin(Margin::same(18.0));
-    egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
-        let v = ongoing::view();
-        ui.horizontal(|ui| {
-            ui.label(theme::bold("Lookout", 16.0));
-            if v.stage.queue_id > 0 {
-                ui.label(theme::secondary(assets::queue(v.stage.queue_id), 13.0));
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let key = crate::mini::hotkey();
-                if !key.is_empty() {
-                    ui.label(theme::secondary(trf("{key} to hide", &[("key", &key)]), 12.0));
-                }
-            });
-        });
-        ui.add_space(12.0);
-        let teams: Vec<&(String, Vec<String>)> = v.teams.iter().filter(|(_, m)| !m.is_empty()).collect();
-        if teams.is_empty() || v.stage.phase == Phase::Unavailable {
-            ui.label(theme::secondary(tr("The teams appear when the game has loaded."), 13.0));
-            return;
-        }
-        // The user's team first.
-        let mut teams = teams;
-        teams.sort_by_key(|(_, m)| !m.iter().any(|p| *p == v.self_puuid));
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            let n = teams.len().clamp(1, 2);
-            ui.columns(n, |cols| {
-                for (i, (key, members)) in teams.iter().enumerate() {
-                    let ui = &mut cols[i % n];
-                    let title = match (teams.len() == 2, i) {
-                        (true, 0) => tr("Your team"),
-                        (true, _) => tr("Enemy team"),
-                        _ => super::ongoing::team_name(key),
-                    };
-                    ui.label(theme::bold(title, 14.0).color(if i == 0 { c.accent } else { c.red }));
-                    ui.add_space(6.0);
-                    for puuid in members {
-                        if let Some(pl) = v.players.get(puuid) {
-                            player_row(ui, &v, pl, 38.0);
-                        }
-                    }
-                }
-            });
-        });
     });
 }
 

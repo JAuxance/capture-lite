@@ -74,6 +74,7 @@ impl App {
         self.settings.tile_size = match name { "tiles-small" => 0, "tiles-large" => 2, _ => 1 };
         self.coll = Coll::All;
         self.view = View::Library;
+        self.overlay_demo = None;
         match name {
             // A search that matches nothing shows the empty-library state
             // without touching the data.
@@ -91,6 +92,8 @@ impl App {
                 self.toast("Clip saved to the library.".into(), false);
                 self.toast("Microphone unavailable: no input device.".into(), true);
             }
+            // The players overlay of the game, with a sample game.
+            "league-overlay" => self.overlay_demo = Some(super::league::overlay::demo()),
             // `league-<page>` (and `league-automation-<tab>`): a League client page.
             n if n.starts_with("league-") => {
                 let rest = n.trim_start_matches("league-");

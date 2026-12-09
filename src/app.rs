@@ -225,6 +225,8 @@ struct Status {
 pub struct App {
     /// Snapshot mode (`LOOKOUT_SNAPSHOT`): see `snapshot.rs`.
     snap: Option<crate::snapshot::State>,
+    /// Snapshot scene `league-overlay`: a sample game drawn in place of the app.
+    overlay_demo: Option<(crate::lcu::ongoing::View, crate::lol::LiveSnapshot)>,
     /// Settings tab currently shown.
     settings_tab: SettingsTab,
     /// UI state of the League client pages.
@@ -450,6 +452,7 @@ impl App {
             inbox: Default::default(),
             shared,
             snap: crate::snapshot::active().then(Default::default),
+            overlay_demo: None,
             settings_tab: SettingsTab::General,
             league: Default::default(),
         };
@@ -3469,7 +3472,7 @@ impl eframe::App for App {
         // minimized ones included (it lives on while this window is hidden).
         crate::mini::configure(self.settings.mini_enabled && self.snap.is_none(), self.settings.mini_auto_show, &self.settings.hotkey_mini);
         if self.snap.is_none() {
-            league::mini::keep_players(ctx);
+            league::overlay::keep(ctx);
         }
         if crate::mini::mini_enabled() {
             league::mini::keep(ctx, self.settings.mini_pos);
@@ -3517,6 +3520,12 @@ impl eframe::App for App {
         self.export_tick();
         self.inbox_tick();
 
+        if let Some((v, live)) = &self.overlay_demo {
+            let frame = egui::Frame::none().fill(p().bg).inner_margin(egui::Margin::same(18.0));
+            egui::CentralPanel::default().frame(frame).show(ctx, |ui| league::overlay::body(ui, v, Some(live), "F7"));
+            self.snapshot_tick(ctx);
+            return;
+        }
         let fullscreen_player = self.view == View::Player && self.fullscreen;
         if !fullscreen_player {
             self.sidebar(ctx);

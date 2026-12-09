@@ -12,6 +12,7 @@ pub mod automation;
 pub mod history;
 pub mod mini;
 pub mod ongoing;
+pub mod overlay;
 pub mod toolkit;
 pub mod widgets;
 
