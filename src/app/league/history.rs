@@ -364,6 +364,7 @@ fn tab_strip(ui: &mut Ui, st: &mut State) {
             let is_self = t.puuid == st.self_puuid;
             let label = if is_self { trf("{name}  ·  You", &[("name", &t.label())]) } else { t.label() };
             let fill = if selected { c.selected } else { c.control };
+            let mut close_rect = None;
             let r = egui::Frame::none()
                 .fill(fill)
                 .rounding(Rounding::same(8.0))
@@ -380,20 +381,31 @@ fn tab_strip(ui: &mut Ui, st: &mut State) {
                         if t.page_loading() {
                             ui.add(egui::Spinner::new().size(12.0));
                         }
-                        if !is_self && ui.add(egui::Label::new(RichText::new(ic::X).size(12.0).color(c.text3)).sense(Sense::click())).clicked() {
-                            close = Some(i);
+                        if !is_self {
+                            close_rect = Some(ui.label(RichText::new(ic::X).size(12.0).color(c.text3)).rect.expand(3.0));
                         }
                     });
                 });
-            if r.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            let tab = r.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+            // The close button is registered after the tab, so it sits on top
+            // of it and gets the click (a label inside the frame never did).
+            let x = close_rect.map(|rect| ui.interact(rect, egui::Id::new(("player-tab-close", &t.puuid)), Sense::click()));
+            if let Some(x) = &x {
+                if x.hovered() {
+                    ui.painter().text(x.rect.center(), egui::Align2::CENTER_CENTER, ic::X, egui::FontId::proportional(12.0), c.text);
+                }
+            }
+            if x.as_ref().is_some_and(|x| x.clicked()) || (!is_self && tab.middle_clicked()) {
+                close = Some(i);
+            } else if tab.clicked() {
                 st.active = i;
             }
         }
     });
     if let Some(i) = close {
         st.tabs.remove(i);
-        if st.active >= i && st.active > 0 {
-            st.active -= 1;
+        if st.active > i || st.active >= st.tabs.len() {
+            st.active = st.active.saturating_sub(1);
         }
     }
 }
