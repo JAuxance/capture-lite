@@ -133,8 +133,15 @@ pub fn init(cc: &eframe::CreationContext) {
 /// Windows title bar in the app's colors (Windows 11: exact color;
 /// Windows 10: plain dark/light mode).
 pub fn title_bar(dark: bool) {
-    #[cfg(windows)]
     if let Some(h) = hwnd() {
+        color_title_bar(h, dark);
+    }
+}
+
+/// Colors the title bar of a window (see [`title_bar`]).
+pub fn color_title_bar(h: isize, dark: bool) {
+    #[cfg(windows)]
+    {
         use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
         let c = crate::theme::p();
         // DWM expects a COLORREF: 0x00BBGGRR.

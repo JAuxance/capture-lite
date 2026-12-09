@@ -10,6 +10,7 @@ pub mod auto_misc;
 pub mod auto_select;
 pub mod automation;
 pub mod history;
+pub mod mini;
 pub mod ongoing;
 pub mod toolkit;
 pub mod widgets;

@@ -222,6 +222,15 @@ pub struct Settings {
     pub sidebar_collapsed: bool,
     /// Size of the library cards: 0 small, 1 medium, 2 large.
     pub tile_size: u8,
+    // Mini Lookout
+    /// Mini Lookout window available (shortcut, automatic display).
+    pub mini_enabled: bool,
+    /// Show the mini window by itself in champion select.
+    pub mini_auto_show: bool,
+    /// Global hotkey that shows / hides the mini window.
+    pub hotkey_mini: String,
+    /// Last position of the mini window (screen points), once moved.
+    pub mini_pos: Option<[f32; 2]>,
     /// Interface language.
     pub language: crate::i18n::Language,
     /// Last League account seen ("Name#TAG"), shown at the top of the
@@ -298,6 +307,10 @@ impl Default for Settings {
             overlay_chat: true,
             overlay_flash_tab_only: true,
             sidebar_collapsed: false,
+            mini_enabled: true,
+            mini_auto_show: true,
+            hotkey_mini: "F7".into(),
+            mini_pos: None,
             tile_size: 1,
             language: crate::i18n::Language::System,
             account_name: String::new(),

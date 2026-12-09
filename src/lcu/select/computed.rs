@@ -56,11 +56,37 @@ pub fn phase(session: &Value) -> &str {
 /// Anchoring on the phase's elapsed time (`target_offset_ms` from the phase
 /// start) keeps the action at the same moment, never later than configured
 /// and never after the phase ends.
+///
+/// The request is sent at least [`END_MARGIN_MS`] before the phase ends: one
+/// sent on the last instant reaches the server too late and is lost.
 pub fn phase_calibrated_delay(configured_ms: f64, target_offset_ms: f64, timer: Option<Timer>) -> f64 {
     match timer {
         None => configured_ms,
-        Some(t) => configured_ms.min(target_offset_ms - t.elapsed_ms).min(t.remaining_ms).max(0.0),
+        Some(t) => configured_ms.min(target_offset_ms - t.elapsed_ms).min(t.remaining_ms - END_MARGIN_MS).max(0.0),
     }
+}
+
+/// Time kept between a scheduled pick or ban and the end of the phase.
+pub const END_MARGIN_MS: f64 = 1_500.0;
+
+/// Ban candidates: the list of the assigned position first, then the
+/// champions of the other lists ("None" entries excluded), without repeats.
+///
+/// Why: with only one position filled in, every other position banned
+/// nothing, and a champion hovered by a teammate left no fallback.
+pub fn ban_candidates(lists: &std::collections::BTreeMap<String, Vec<i64>>, position: &str) -> Vec<i64> {
+    let mut out: Vec<i64> = list_of(lists, position).to_vec();
+    for (pos, list) in lists {
+        if pos == position {
+            continue;
+        }
+        for &c in list {
+            if c != NONE_CHAMPION && !out.contains(&c) {
+                out.push(c);
+            }
+        }
+    }
+    out
 }
 
 /// Champions that can be swapped from the bench right now: the "subset"
@@ -455,7 +481,7 @@ pub fn derive(inp: &Inputs, cfg: &Config) -> Derived {
             subset: inp.subset,
         };
         picks = Some(expected_picks(pick_list, &pi));
-        bans = Some(expected_bans(list_of(&ban.champions, &position), inp.grid, inp.bannable));
+        bans = Some(expected_bans(&ban_candidates(&ban.champions, &position), inp.grid, inp.bannable));
         swaps = expected_swaps(pick_list, bench_enabled, &scoped, inp.pickable, allow_subset, ph == "BAN_PICK", inp.subset);
     }
     Derived {
@@ -794,8 +820,19 @@ mod tests {
     }
 
     #[test]
-    fn delay_is_shortened_to_the_remaining_time() {
-        assert_eq!(phase_calibrated_delay(2_000.0, 2_000.0, t(400.0, 1_000.0)), 400.0);
+    fn delay_stops_short_of_the_phase_end() {
+        assert_eq!(phase_calibrated_delay(2_000.0, 5_000.0, t(2_000.0, 1_000.0)), 500.0);
+        assert_eq!(phase_calibrated_delay(2_000.0, 2_000.0, t(400.0, 1_000.0)), 0.0);
+    }
+
+    #[test]
+    fn ban_candidates_fall_back_on_the_other_positions() {
+        let mut lists = std::collections::BTreeMap::new();
+        lists.insert("bottom".to_string(), vec![29, NONE_CHAMPION]);
+        lists.insert("top".to_string(), vec![86, 29]);
+        assert_eq!(ban_candidates(&lists, "jungle"), vec![29, 86]);
+        assert_eq!(ban_candidates(&lists, "top"), vec![86, 29]);
+        assert_eq!(ban_candidates(&lists, "bottom"), vec![29, NONE_CHAMPION, 86]);
     }
 
     #[test]

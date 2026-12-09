@@ -22,6 +22,7 @@ mod icon_px;
 mod lcu;
 mod lol;
 mod lol_config;
+mod mini;
 mod notes;
 mod overlay;
 mod paths;

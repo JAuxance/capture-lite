@@ -16,6 +16,7 @@ pub struct Config {
     pub select: super::select::Config,
     pub champ_config: super::champ_config::Config,
     pub misc: super::misc::Config,
+    pub mute: super::mute::Config,
     pub respawn: super::respawn::Config,
     pub players: super::players::Config,
     pub ongoing: super::ongoing::Config,
