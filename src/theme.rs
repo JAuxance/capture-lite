@@ -606,17 +606,31 @@ pub fn tabs<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str
     let c = p();
     let mut changed = false;
     let base = ui.id().with("tabs");
+    // When the labels do not fit, the other tabs show their icon only (the
+    // label in a tooltip); if even that is too wide, every tab does.
+    let font = FontId::new(14.0, bold_family());
+    let full: f32 = options.iter().map(|(_, i, l)| {
+        let iw = ui.painter().layout_no_wrap(i.to_string(), FontId::new(16.0, FontFamily::Proportional), c.text2).size().x;
+        let lw = ui.painter().layout_no_wrap(l.to_string(), font.clone(), c.text2).size().x;
+        12.0 + iw + 7.0 + lw + 12.0 + 4.0
+    }).sum();
+    let avail = ui.available_width();
+    let icon_w = 16.0 + 24.0 + 4.0;
+    let sel_w = options.iter().find(|o| *value == o.0).map(|(_, _, l)| ui.painter().layout_no_wrap(l.to_string(), font.clone(), c.text2).size().x + 7.0).unwrap_or(0.0);
+    let compact = full > avail;
+    let all_icons = compact && icon_w * options.len() as f32 + sel_w > avail;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         let mut bar: Option<Rect> = None;
         for (v, icon, label) in options {
             let selected = *value == *v;
-            let font = FontId::new(14.0, bold_family());
+            let show_label = !compact || (selected && !all_icons);
             let ig = ui.painter().layout_no_wrap(icon.to_string(), FontId::new(16.0, if selected { fill_family() } else { FontFamily::Proportional }), c.text2);
-            let tg = ui.painter().layout_no_wrap(label.to_string(), font, c.text2);
-            let w = 12.0 + ig.size().x + 7.0 + tg.size().x + 12.0;
+            let tg = ui.painter().layout_no_wrap(if show_label { label.to_string() } else { String::new() }, font.clone(), c.text2);
+            let w = if show_label { 12.0 + ig.size().x + 7.0 + tg.size().x + 12.0 } else { 12.0 + ig.size().x + 12.0 };
             let (rect, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+            let resp = if show_label { resp } else { resp.on_hover_text(*label) };
             let hov = anim::flag(ui.ctx(), resp.id.with("hov"), resp.hovered() && !selected, anim::FAST);
             let on = anim::flag(ui.ctx(), resp.id.with("on"), selected, anim::BASE);
             if hov > 0.0 {
@@ -850,6 +864,14 @@ impl Group<'_> {
     }
 }
 
+/// Width and side margin of a centered content column at most `max` wide,
+/// with margins of at least 28 px: in a narrow window the column shrinks
+/// instead of overflowing.
+pub fn column(available: f32, max: f32) -> (f32, f32) {
+    let pad = ((available - max) / 2.0).max(28.0);
+    ((available - 2.0 * pad).max(120.0), pad)
+}
+
 /// Settings card: section title above, optional note below.
 pub fn group(ui: &mut Ui, title: &str, footer: Option<&str>, width: f32, add: impl FnOnce(&mut Group)) {
     let c = p();
@@ -905,7 +927,7 @@ pub fn separator_h(ui: &Ui, y: f32, x: std::ops::RangeInclusive<f32>) {
     ui.painter().hline(x, y, Stroke::new(1.0_f32, p().separator));
 }
 
-/// App icon: white lens ring with a violet pupil on a violet-night square.
+/// App icon: white lens ring with a violet pupil on a round violet-night disc.
 pub fn app_icon() -> egui::IconData {
     let n = 64;
     egui::IconData { rgba: crate::icon_px::icon_rgba(n), width: n as u32, height: n as u32 }

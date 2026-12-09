@@ -41,8 +41,7 @@ pub fn ui(ui: &mut Ui, st: &mut State) {
     let mut cfg = lcu::config::get();
     let before = cfg.clone();
     egui::ScrollArea::vertical().id_salt(("automation", st.tab as u8)).auto_shrink([false, false]).show(ui, |ui| {
-        let width = ui.available_width().min(820.0);
-        let pad = ((ui.available_width() - width) / 2.0).max(28.0);
+        let (width, pad) = theme::column(ui.available_width(), 820.0);
         egui::Frame::none().inner_margin(Margin { left: pad, right: pad, top: 26.0, bottom: 48.0 }).show(ui, |ui| {
             ui.set_width(width);
             match st.tab {
