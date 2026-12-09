@@ -1125,6 +1125,15 @@ impl App {
                         self.view = View::Client(pg);
                     }
                 }
+                // Respawn countdown while dead in game (setting in Automation > Chat & status).
+                if let Some((left, total)) = crate::lcu::respawn::status() {
+                    ui.ctx().request_repaint_after(Duration::from_millis(250));
+                    let label = format!("Respawn in {:.0} s", left.max(0.0));
+                    let r = side_item(ui, ic::SKULL, &label, None, false);
+                    let frac = if total > 0.0 { (1.0 - left / total).clamp(0.0, 1.0) } else { 0.0 };
+                    let bar = egui::Rect::from_min_size(egui::pos2(r.rect.left() + 8.0, r.rect.bottom() - 3.0), egui::vec2((r.rect.width() - 16.0) * frac, 2.0));
+                    ui.painter().rect_filled(bar, 1.0, c.red);
+                }
 
                 self.coach_sidebar(ui);
 
