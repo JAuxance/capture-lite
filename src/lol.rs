@@ -113,6 +113,10 @@ pub struct LivePlayer {
     pub champ_id: String,
     /// Name in the game's language ("飞斯"): the one used in chat messages.
     pub local_name: String,
+    /// Riot ID ("Name#TAG"), empty when the API does not send it.
+    pub riot_id: String,
+    /// Keystone rune, primary and secondary rune trees (0 when unknown).
+    pub runes: [i64; 3],
 }
 
 /// A player's summoner spell.
@@ -236,6 +240,13 @@ pub fn parse_snapshot(data: &Value) -> Option<LiveSnapshot> {
         .to_string();
         let champ_id = str_of(p, "rawChampionName").strip_prefix("game_character_displayname_").unwrap_or("").to_string();
         let local_name = str_of(p, "championName").to_string();
+        let rune = |k: &str| p.pointer(&format!("/runes/{k}/id")).and_then(Value::as_i64).unwrap_or(0);
+        let runes = [rune("keystone"), rune("primaryRuneTree"), rune("secondaryRuneTree")];
+        let riot_id = match (str_of(p, "riotId"), str_of(p, "riotIdGameName"), str_of(p, "riotIdTagLine")) {
+            (id, _, _) if id.contains('#') => id.to_string(),
+            (_, name, tag) if !name.is_empty() && !tag.is_empty() => format!("{name}#{tag}"),
+            _ => String::new(),
+        };
         players.push(LivePlayer {
             champion: champion_name(p),
             team: team.clone(),
@@ -246,6 +257,8 @@ pub fn parse_snapshot(data: &Value) -> Option<LiveSnapshot> {
             level,
             champ_id,
             local_name,
+            riot_id,
+            runes,
         });
         names.push((n, team));
     }
@@ -296,7 +309,7 @@ mod tests {
                   "summonerSpells": { "summonerSpellOne": { "rawDisplayName": "GeneratedTip_SummonerSpell_SummonerFlash_DisplayName" },
                                       "summonerSpellTwo": { "rawDisplayName": "GeneratedTip_SummonerSpell_SummonerDot_DisplayName" } },
                   "items": [] },
-                { "riotIdGameName": "Eux", "team": "CHAOS", "position": "NONE",
+                { "riotIdGameName": "Eux", "riotIdTagLine": "EUW", "team": "CHAOS", "position": "NONE",
                   "rawChampionName": "game_character_displayname_KogMaw", "championName": "大嘴",
                   "summonerSpells": { "summonerSpellOne": { "rawDisplayName": "GeneratedTip_SummonerSpell_SummonerHeal_DisplayName" },
                                       "summonerSpellTwo": { "rawDisplayName": "GeneratedTip_SummonerSpell_SummonerFlash_DisplayName", "displayName": "闪现" } },
@@ -318,6 +331,9 @@ mod tests {
         assert_eq!(e[0].champion, "Kog'Maw");
         assert_eq!((e[0].champ_id.as_str(), e[0].local_name.as_str()), ("KogMaw", "大嘴"));
         assert!(e[0].ionian && e[0].inspiration);
+        assert_eq!(e[0].runes, [8005, 8000, 8300]);
+        assert_eq!(s.players[0].runes, [0, 0, 0]);
+        assert_eq!((s.players[0].riot_id.as_str(), e[0].riot_id.as_str()), ("", "Eux#EUW"));
         assert_eq!(e[0].level, 7);
         let keys: Vec<_> = e[0].spells.iter().map(|s| (s.key.as_str(), s.name.as_str())).collect();
         assert_eq!(keys, [("SummonerHeal", ""), ("SummonerFlash", "闪现")]);

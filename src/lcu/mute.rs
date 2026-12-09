@@ -1,14 +1,15 @@
 //! Chat muting, when turned on: mutes the other players of every champion
-//! select, and hides the chat of every game.
+//! select. The chat itself stays on screen (the overlay reads the spell
+//! calls of the other players in it).
 //!
+//! - The players of the user's group (lobby members) are never muted.
 //! - Champion select: `GET /lol-champ-select/v1/muted-players` lists who is
 //!   muted and `POST /lol-champ-select/v1/toggle-player-muted` toggles one
 //!   player. A player is only toggled when that list says they are not
 //!   muted, and at most once per champion select, so nobody is unmuted.
-//! - In game: the game's own "Show allied chat" and "Show all chat"
-//!   settings (`HUD.ShowAlliedChat`, `HUD.ShowAllChannelChat` of
-//!   `/lol-game-settings/v1/game-settings`), switched off before each game.
-//!   Turning the option off switches them back on.
+//! - 2.5.0 had an option hiding the chat in game (the game's "Show allied
+//!   chat" and "Show all chat" settings). It was not what was wanted: when
+//!   it was on, the team chat is shown again once and the option is dropped.
 
 use super::state::{i, s};
 use super::ws::Event;
@@ -24,38 +25,30 @@ use std::time::{Duration, Instant};
 pub struct Config {
     /// Mute the other players of each champion select.
     pub champ_select: bool,
-    /// Hide the chat in game.
+    /// Legacy (2.5.0): the in-game chat was hidden. Read once to show the
+    /// team chat again, then cleared.
     pub in_game: bool,
 }
 
-/// Game settings that show the chat in game.
-const CHAT_KEYS: [&str; 2] = ["ShowAlliedChat", "ShowAllChannelChat"];
 
 /// Least time between two passes over the champion select players.
 const PASS_INTERVAL: Duration = Duration::from_millis(1500);
 
-/// Shows (`true`) or hides the chat in game. Does nothing when the
-/// settings already match.
-pub fn set_game_chat(api: &Lcu, show: bool) -> api::Result<()> {
+/// Shows the team chat in game again (undoes the 2.5.0 option). The "all
+/// chat" setting is left as it is: it was off for most players before.
+fn show_team_chat(api: &Lcu) -> api::Result<()> {
     let current = api.get("/lol-game-settings/v1/game-settings")?;
-    let hud = current.get("HUD");
-    let mut patch = serde_json::Map::new();
-    for key in CHAT_KEYS {
-        let old = hud.and_then(|h| h.get(key));
-        // Written with the type the client uses for it.
-        let new = match old {
-            Some(Value::Number(_)) => json!(show as i64),
-            Some(Value::String(_)) => json!(if show { "1" } else { "0" }),
-            _ => json!(show),
-        };
-        if old != Some(&new) {
-            patch.insert(key.to_string(), new);
-        }
-    }
-    if patch.is_empty() {
+    let old = current.pointer("/HUD/ShowAlliedChat");
+    // Written with the type the client uses for it.
+    let new = match old {
+        Some(Value::Number(_)) => json!(1),
+        Some(Value::String(_)) => json!("1"),
+        _ => json!(true),
+    };
+    if old == Some(&new) {
         return Ok(());
     }
-    api.patch("/lol-game-settings/v1/game-settings", &json!({ "HUD": patch }))?;
+    api.patch("/lol-game-settings/v1/game-settings", &json!({ "HUD": { "ShowAlliedChat": new } }))?;
     api.post("/lol-game-settings/v1/save", None).map(|_| ())
 }
 
@@ -99,14 +92,23 @@ pub struct Mute {
     done: HashSet<String>,
     /// A champion select is in progress.
     in_cs: bool,
-    /// The in-game chat was already hidden for this game.
-    game_done: bool,
     /// Last pass over the players.
     last_pass: Option<Instant>,
+    /// PUUIDs of the user's group, from the last lobby seen.
+    party: HashSet<String>,
 }
 
 impl Mute {
     fn check(&mut self, cx: &Cx) {
+        if cx.cfg.mute.in_game {
+            match show_team_chat(cx.api) {
+                Ok(()) => super::config::update(|c| c.mute.in_game = false),
+                Err(e) => super::state::log::warn(&format!("show team chat: {e}")),
+            }
+        }
+        if let Some(members) = cx.st.lobby().and_then(|l| l.get("members")).and_then(Value::as_array) {
+            self.party = members.iter().map(|m| s(m, "puuid").to_string()).filter(|p| !p.is_empty()).collect();
+        }
         let Some(session) = cx.st.champ_select() else {
             self.in_cs = false;
             return;
@@ -114,13 +116,6 @@ impl Mute {
         if !self.in_cs {
             self.in_cs = true;
             self.done.clear();
-            self.game_done = false;
-        }
-        if cx.cfg.mute.in_game && !self.game_done {
-            self.game_done = true;
-            if let Err(e) = set_game_chat(cx.api, false) {
-                super::state::log::warn(&format!("hide game chat: {e}"));
-            }
         }
         if cx.cfg.mute.champ_select {
             self.mute_players(cx, session);
@@ -129,7 +124,7 @@ impl Mute {
 
     /// Mutes the players not handled yet.
     fn mute_players(&mut self, cx: &Cx, session: &Value) {
-        let todo: Vec<&Value> = others(session).into_iter().filter(|m| !self.done.contains(&key(m))).collect();
+        let todo: Vec<&Value> = others(session).into_iter().filter(|m| !self.done.contains(&key(m)) && !self.party.contains(s(m, "puuid"))).collect();
         if todo.is_empty() || self.last_pass.is_some_and(|t| cx.now.duration_since(t) < PASS_INTERVAL) {
             return;
         }
@@ -153,7 +148,7 @@ impl Feature for Mute {
     }
 
     fn on_event(&mut self, cx: &Cx, ev: &Event) {
-        if ev.uri == "/lol-champ-select/v1/session" {
+        if ev.uri == "/lol-champ-select/v1/session" || ev.uri == "/lol-lobby/v2/lobby" {
             self.check(cx);
         }
     }

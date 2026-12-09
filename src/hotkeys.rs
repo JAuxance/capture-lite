@@ -65,7 +65,8 @@ impl Hotkeys {
         // Recording, plus the instant clip (last seconds of a recording in
         // progress) if it is enabled: otherwise its key stays free for games.
         let clip = if s.instant_clip { s.hotkey_save_replay.as_str() } else { "" };
-        let mini = if s.mini_enabled { s.hotkey_mini.as_str() } else { "" };
+        // Players overlay in game, Mini Lookout otherwise.
+        let mini = s.hotkey_mini.as_str();
         for (txt, action) in [(s.hotkey_toggle_record.as_str(), Action::ToggleRecord), (clip, Action::SaveReplay), (mini, Action::ToggleMini)] {
             if txt.trim().is_empty() {
                 continue;

@@ -74,6 +74,8 @@ pub const DEFAULT: &[&str] = &[
     "league-automation-champ",
     "league-automation-misc",
     "league-toolkit",
+    "league-overlay",
+    "light-league-overlay",
     "light-library",
     "light-settings-general",
     "dialog-follow",

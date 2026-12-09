@@ -225,6 +225,8 @@ struct Status {
 pub struct App {
     /// Snapshot mode (`LOOKOUT_SNAPSHOT`): see `snapshot.rs`.
     snap: Option<crate::snapshot::State>,
+    /// Snapshot scene `league-overlay`: a sample game drawn in place of the app.
+    overlay_demo: Option<(crate::lcu::ongoing::View, crate::lol::LiveSnapshot)>,
     /// Settings tab currently shown.
     settings_tab: SettingsTab,
     /// UI state of the League client pages.
@@ -450,6 +452,7 @@ impl App {
             inbox: Default::default(),
             shared,
             snap: crate::snapshot::active().then(Default::default),
+            overlay_demo: None,
             settings_tab: SettingsTab::General,
             league: Default::default(),
         };
@@ -2760,7 +2763,7 @@ impl App {
                             // The index identifies the hotkey: 0 = save replay / instant
                             // clip, 1 = toggle recording, anything else = toggle buffer.
                             // 3 = Mini Lookout.
-                            let rows: [(&str, usize); 3] = [(tr("Start / stop recording"), 1), (tr("Instant clip"), 0), (tr("Show / hide Mini Lookout"), 3)];
+                            let rows: [(&str, usize); 3] = [(tr("Start / stop recording"), 1), (tr("Instant clip"), 0), (tr("Players of the game / Mini Lookout"), 3)];
                             for (label, i) in rows {
                                 let value = match i {
                                     0 => d.hotkey_save_replay.clone(),
@@ -2786,7 +2789,7 @@ impl App {
                         theme::group(
                             ui,
                             tr("Mini Lookout"),
-                            Some(tr("A small window that stays on top of the game: champion select, quick switches and the players of the game. The game must run in borderless mode.")),
+                            Some(tr("A small window that stays on top, for the client and the champion select: quick switches, planned picks and bans, players. During a game, its shortcut shows both teams over the game instead (borderless mode only).")),
                             width,
                             |g| {
                                 g.row(tr("Enable"), Some(tr("Shown and hidden with its shortcut")), |ui| {
@@ -2798,7 +2801,7 @@ impl App {
                                     });
                                     g.row(tr("See it now"), None, |ui| {
                                         if theme::button(ui, Kind::Secondary, None, tr("Show")).clicked() {
-                                            crate::mini::show();
+                                            crate::mini::MINI.show();
                                         }
                                     });
                                 }
@@ -3467,8 +3470,11 @@ impl eframe::App for App {
         }
         // Mini Lookout: the viewport must be kept alive on every frame,
         // minimized ones included (it lives on while this window is hidden).
-        crate::mini::configure(self.settings.mini_enabled && self.snap.is_none(), self.settings.mini_auto_show);
-        if crate::mini::enabled() {
+        crate::mini::configure(self.settings.mini_enabled && self.snap.is_none(), self.settings.mini_auto_show, &self.settings.hotkey_mini);
+        if self.snap.is_none() {
+            league::overlay::keep(ctx);
+        }
+        if crate::mini::mini_enabled() {
             league::mini::keep(ctx, self.settings.mini_pos);
             if let Some(pos) = crate::mini::take_moved() {
                 self.settings.mini_pos = Some(pos);
@@ -3514,6 +3520,12 @@ impl eframe::App for App {
         self.export_tick();
         self.inbox_tick();
 
+        if let Some((v, live)) = &self.overlay_demo {
+            let frame = egui::Frame::none().fill(p().bg).inner_margin(egui::Margin::same(18.0));
+            egui::CentralPanel::default().frame(frame).show(ctx, |ui| league::overlay::body(ui, v, Some(live), "F7"));
+            self.snapshot_tick(ctx);
+            return;
+        }
         let fullscreen_player = self.view == View::Player && self.fullscreen;
         if !fullscreen_player {
             self.sidebar(ctx);

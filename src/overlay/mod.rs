@@ -1533,6 +1533,7 @@ mod tests {
             level: 9,
             champ_id: c.replace(' ', ""),
             local_name: local.into(),
+            ..Default::default()
         };
         LiveSnapshot {
             game_time: 600.0,

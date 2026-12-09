@@ -26,7 +26,7 @@ fn viewport_id() -> egui::ViewportId {
 /// every frame while the feature is on). `pos`: saved position.
 pub fn keep(ctx: &egui::Context, pos: Option<[f32; 2]>) {
     let mut b = egui::ViewportBuilder::default()
-        .with_title(crate::mini::TITLE)
+        .with_title(crate::mini::MINI.title)
         .with_inner_size([340.0, 560.0])
         .with_min_inner_size([280.0, 220.0])
         .with_always_on_top()
@@ -48,7 +48,7 @@ fn window(ctx: &egui::Context) {
     // Closing only hides it.
     if ctx.input(|i| i.viewport().close_requested()) {
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        crate::mini::hide();
+        crate::mini::MINI.hide();
     }
     if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
         let pos = [r.min.x, r.min.y];
@@ -175,13 +175,8 @@ fn switches(ui: &mut Ui) {
             }
         }
         let mut mute = cfg.mute.champ_select;
-        if switch(ui, tr("Mute champion select"), &mut mute) {
+        if switch(ui, tr("Mute the other players"), &mut mute) {
             lcu::config::update(|c| c.mute.champ_select = mute);
-        }
-        let mut hide = cfg.mute.in_game;
-        if switch(ui, tr("Hide the chat in game"), &mut hide) {
-            lcu::config::update(|c| c.mute.in_game = hide);
-            lcu::spawn_call(tr("Chat in game"), move |api| lcu::mute::set_game_chat(api, !hide));
         }
     });
 }
@@ -207,14 +202,14 @@ fn players(ui: &mut Ui, v: &View) {
         ui.add_space(4.0);
         for puuid in members {
             if let Some(pl) = v.players.get(puuid) {
-                player_row(ui, v, pl);
+                player_row(ui, v, pl, 30.0);
             }
         }
     }
 }
 
 /// Champion, name, rank and recent form of a player.
-fn player_row(ui: &mut Ui, v: &View, pl: &Player) {
+fn player_row(ui: &mut Ui, v: &View, pl: &Player, icon_size: f32) {
     let c = p();
     let is_self = pl.puuid == v.self_puuid;
     let frame = egui::Frame::none().fill(if is_self { c.selected } else { c.control }).rounding(Rounding::same(8.0)).inner_margin(Margin::symmetric(8.0, 6.0));
@@ -225,11 +220,11 @@ fn player_row(ui: &mut Ui, v: &View, pl: &Player) {
             // No champion yet (lobby): the profile icon instead.
             let icon = pl.summoner.get().map(|s| s.profile_icon).unwrap_or(0);
             if pl.champion_id > 0 {
-                super::widgets::asset_image(ui, &assets::champion_icon(pl.champion_id), 30.0, 6.0);
+                super::widgets::asset_image(ui, &assets::champion_icon(pl.champion_id), icon_size, 6.0);
             } else if icon > 0 {
-                super::widgets::asset_image(ui, &assets::profile_icon(icon), 30.0, 15.0);
+                super::widgets::asset_image(ui, &assets::profile_icon(icon), icon_size, icon_size / 2.0);
             } else {
-                let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
+                let (r, _) = ui.allocate_exact_size(vec2(icon_size, icon_size), Sense::hover());
                 ui.painter().rect_filled(r, Rounding::same(6.0), c.separator);
             }
             ui.vertical(|ui| {
