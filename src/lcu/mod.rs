@@ -23,6 +23,7 @@ pub mod ws;
 pub mod analysis;
 pub mod champ_config;
 pub mod gameflow;
+pub mod history;
 pub mod misc;
 pub mod ongoing;
 pub mod players;
