@@ -25,6 +25,7 @@ pub mod champ_config;
 pub mod gameflow;
 pub mod history;
 pub mod misc;
+pub mod mute;
 pub mod ongoing;
 pub mod players;
 pub mod respawn;
@@ -193,6 +194,7 @@ fn features() -> Vec<Box<dyn Feature>> {
         Box::new(select::Select::default()),
         Box::new(champ_config::ChampConfig::default()),
         Box::new(misc::Misc::default()),
+        Box::new(mute::Mute::default()),
         Box::new(respawn::Respawn::default()),
         Box::new(ongoing::Ongoing::default()),
     ]

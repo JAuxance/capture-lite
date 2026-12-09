@@ -129,10 +129,29 @@ fn text_field(ui: &mut Ui, value: &mut String, hint: &str, width: f32) -> egui::
 pub fn ui(ui: &mut Ui, width: f32, cfg: &mut Config, st: &mut State) {
     let connected = lcu::shared().conn == Conn::Connected;
     auto_reply(ui, width, cfg, st);
+    mute_chat(ui, width, cfg, connected);
     chat_status(ui, width, cfg, st, connected);
     ranked_badge(ui, width, cfg, connected);
     friend_invites(ui, width, st, connected);
     respawn_timer(ui, width, cfg, connected);
+}
+
+/// Chat muting card. The in-game switch is applied at once when connected.
+fn mute_chat(ui: &mut Ui, width: f32, cfg: &mut Config, connected: bool) {
+    let m = &mut cfg.mute;
+    theme::group(ui, tr("Mute chat"), Some(tr("Applies to every game. Pings and voice are not affected.")), width, |g| {
+        g.row(tr("Mute champion select"), Some(tr("Mutes the other players as soon as they appear in champion select")), |ui| {
+            theme::toggle(ui, &mut m.champ_select);
+        });
+        g.row(tr("Hide the chat in game"), Some(tr("Turns off the game's \"Show allied chat\" and \"Show all chat\" settings")), |ui| {
+            let before = m.in_game;
+            theme::toggle(ui, &mut m.in_game);
+            if m.in_game != before && connected {
+                let show = !m.in_game;
+                lcu::spawn_call(tr("Chat in game"), move |api| lcu::mute::set_game_chat(api, show));
+            }
+        });
+    });
 }
 
 /// Auto reply card.
