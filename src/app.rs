@@ -57,9 +57,9 @@ impl Coll {
     /// Icon (filled variant) of the page title.
     fn icon(&self) -> &'static str {
         match self {
-            Coll::All => icf::SQUARES_FOUR,
+            Coll::All => icf::MONITOR_PLAY,
             Coll::Replays => icf::ARROW_COUNTER_CLOCKWISE,
-            Coll::Recordings => icf::VIDEO_CAMERA,
+            Coll::Recordings => icf::RECORD,
             Coll::Clips => icf::SCISSORS,
             Coll::Favorites => icf::STAR,
             Coll::Trash => icf::TRASH,
@@ -1070,9 +1070,9 @@ impl App {
                 ui.add_space(18.0);
 
                 let items: [(Coll, &str, &str, usize); 4] = [
-                    (Coll::All, ic::SQUARES_FOUR, "All videos", counts[0]),
+                    (Coll::All, ic::MONITOR_PLAY, "All videos", counts[0]),
                     (Coll::Replays, ic::ARROW_COUNTER_CLOCKWISE, "Replays", counts[1]),
-                    (Coll::Recordings, ic::VIDEO_CAMERA, "Recordings", counts[2]),
+                    (Coll::Recordings, ic::RECORD, "Recordings", counts[2]),
                     (Coll::Clips, ic::SCISSORS, "Clips", counts[3]),
                 ];
                 side_header(ui, "Library");
@@ -1150,7 +1150,7 @@ impl App {
                 let folded = ui.available_width() < 120.0;
                 let coach_line = if self.coach_watched() { 24.0 } else { 0.0 };
                 let (dot, title) = match &st.recording {
-                    Some(_) => (c.red, "Recording"),
+                    Some(_) => (c.accent, "Recording"),
                     None if st.buffer => (c.green, "Capturing"),
                     None => (c.text3, "Ready to record"),
                 };
@@ -1180,8 +1180,8 @@ impl App {
                     }
                     ui.painter().circle_filled(at, 3.5, dot);
                 };
-                // The card takes a red tint while recording.
-                let card_fill = theme::lerp_color(c.group, theme::lerp_color(c.group, c.red, 0.16), rec);
+                // The card takes a violet tint while recording.
+                let card_fill = theme::lerp_color(c.group, theme::lerp_color(c.group, c.accent, 0.12), rec);
                 if folded {
                     // Collapsed: only the dot, with the text as a tooltip.
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
@@ -1204,7 +1204,7 @@ impl App {
                         if !line2.is_empty() {
                             ui.horizontal(|ui| {
                                 ui.add_space(20.0);
-                                ui.label(RichText::new(&line2).size(11.5).color(if st.recording.is_some() { c.red } else { c.text2 }));
+                                ui.label(RichText::new(&line2).size(11.5).color(if st.recording.is_some() { c.accent } else { c.text2 }));
                             });
                         }
                         self.coach_status(ui);
@@ -1230,7 +1230,7 @@ impl App {
                     self.draft.sidebar_collapsed = self.settings.sidebar_collapsed;
                     let _ = self.db.save_settings(&self.settings);
                 }
-                let item = side_item(ui, ic::GEAR_SIX, "Settings", None, self.view == View::Settings);
+                let item = side_item(ui, ic::SLIDERS_HORIZONTAL, "Settings", None, self.view == View::Settings);
                 if item.clicked() {
                     theme::title_fly(ui.ctx(), item.rect);
                     self.open_settings();
@@ -3244,7 +3244,7 @@ fn side_wide(width: f32) -> f32 {
     ((width - 70.0) / 110.0).clamp(0.0, 1.0)
 }
 
-/// Section header of the sidebar: small uppercase label, cross-fading to a
+/// Section header of the sidebar: small label, cross-fading to a
 /// thin line when the sidebar is collapsed.
 fn side_header(ui: &mut Ui, label: &str) {
     let wide = side_wide(ui.available_width());
@@ -3253,8 +3253,8 @@ fn side_header(ui: &mut Ui, label: &str) {
         ui.painter().with_clip_rect(rect).text(
             rect.left_center() + vec2(14.0, 0.0),
             Align2::LEFT_CENTER,
-            label.to_uppercase(),
-            FontId::new(10.5, theme::bold_family()),
+            label,
+            FontId::new(12.0, theme::bold_family()),
             p().text3.gamma_multiply(wide),
         );
     }
@@ -3279,11 +3279,7 @@ fn side_item(ui: &mut Ui, icon: &str, label: &str, count: Option<usize>, selecte
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     let bg = theme::lerp_color(theme::lerp_color(Color32::TRANSPARENT, c.hover, hov), c.selected, on);
     if bg.a() > 0 {
-        painter.rect_filled(rect.shrink(down), Rounding::same(9.0), bg);
-    }
-    if on > 0.0 {
-        let bar = Rect::from_center_size(pos2(rect.left() + 1.5, rect.center().y), vec2(3.0, 18.0 * on));
-        painter.rect_filled(bar, Rounding::same(1.5), c.accent);
+        painter.rect_filled(rect.shrink(down), Rounding::same(6.0), bg);
     }
     let fg = theme::lerp_color(c.text2, c.text, hov.max(on));
     let icon_col = theme::lerp_color(fg, c.accent, on);
@@ -3564,26 +3560,26 @@ fn site_logo(ui: &Ui, rect: Rect, site: &Site, icon: Option<TextureId>) {
 }
 
 /// Color of a game event, by kind (`kind` is a database value); objectives
-/// and anything unknown fall back to purple.
+/// and anything unknown are neutral.
 fn event_color(kind: &str) -> Color32 {
     let c = p();
     match kind {
-        "kill" => c.green,
+        "kill" => c.accent,
         "death" => c.red,
         "assist" => c.teal,
         "multikill" => c.yellow,
-        _ => c.purple,
+        _ => c.text2,
     }
 }
 
 /// Icon of a game event, by kind; same fallback as `event_color`.
 fn event_icon(kind: &str) -> &'static str {
     match kind {
-        "kill" => icf::SWORD,
+        "kill" => icf::CROSSHAIR,
         "death" => icf::SKULL,
         "assist" => icf::HANDSHAKE,
         "multikill" => icf::FIRE,
-        _ => icf::CROWN,
+        _ => icf::FLAG,
     }
 }
 

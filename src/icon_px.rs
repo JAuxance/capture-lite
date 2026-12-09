@@ -1,52 +1,49 @@
-//! App icon (teal spyglass on a rounded midnight-blue square, drawn from
-//! `docs/logos/simple/logo-3.svg`), rendered in pure Rust.
+//! App icon ("Night": the O of the Lookout wordmark, a white lens ring with a
+//! violet pupil, on a rounded violet-night square), rendered in pure Rust.
 //! Shared by the app, its build.rs (icon of the .exe) and the installer, so
 //! no image file or image crate is needed at build time.
 
-/// Background color (midnight blue), as RGB.
-const NAVY: [u8; 3] = [0x0A, 0x14, 0x28];
-/// Spyglass color (teal), as RGB.
-const TEAL: [u8; 3] = [0x0A, 0xC8, 0xB9];
+/// Background (violet night), as RGB.
+const NIGHT: [u8; 3] = [0x11, 0x0E, 0x18];
+/// Hairline around the square, so the icon holds on a dark taskbar.
+const EDGE: [u8; 3] = [0x3A, 0x33, 0x47];
+/// Lens ring (off-white).
+const RING: [u8; 3] = [0xF4, 0xF1, 0xFA];
+/// Pupil (violet accent).
+const PUPIL: [u8; 3] = [0xA7, 0x8B, 0xFF];
 
-/// The three tubes of the spyglass, in the 256×256 frame of the SVG before
-/// rotation: `(x0, x1, top at x0, top at x1, bottom at x1, bottom at x0)`.
-const TUBES: [(f32, f32, f32, f32, f32, f32); 3] = [
-    (28.0, 70.0, 111.0, 108.0, 148.0, 145.0),
-    (86.0, 138.0, 102.0, 98.0, 158.0, 154.0),
-    (154.0, 218.0, 92.0, 86.0, 170.0, 164.0),
-];
+/// Margin between the square and the edge of the image (256×256 frame).
+const M: f32 = 3.0;
+/// Corner radius of the square (≈ 22 % of the side).
+const R: f32 = 54.0;
 
-/// True if the point (256×256 frame) falls on the spyglass:
-/// the SVG's `translate(-3 7) rotate(-36 128 128)`, applied in reverse.
-fn on_telescope(x: f32, y: f32) -> bool {
-    // Instead of rotating the shape, bring the point back into the shape's
-    // own unrotated frame, where each tube is a simple trapezoid.
-    let (sin, cos) = 36f32.to_radians().sin_cos();
-    let (dx, dy) = (x + 3.0 - 128.0, y - 7.0 - 128.0);
-    let lx = 128.0 + dx * cos - dy * sin;
-    let ly = 128.0 + dx * sin + dy * cos;
-    TUBES.iter().any(|&(x0, x1, t0, t1, b1, b0)| {
-        if lx < x0 || lx > x1 {
-            return false;
-        }
-        // Top and bottom edges are interpolated linearly along the tube.
-        let f = (lx - x0) / (x1 - x0);
-        ly >= t0 + (t1 - t0) * f && ly <= b0 + (b1 - b0) * f
-    })
+/// Distance from the point to the outline of the rounded square, negative
+/// inside (256×256 frame).
+fn square_sd(x: f32, y: f32) -> f32 {
+    let h = 128.0 - M - R;
+    let (dx, dy) = ((x - 128.0).abs() - h, (y - 128.0).abs() - h);
+    let outside = dx.max(0.0).hypot(dy.max(0.0));
+    outside + dx.max(dy).min(0.0) - R
 }
 
-/// True if the point (256×256 frame) is inside the rounded background square
-/// (radius ≈ 22 % of the side, small margin so the edge can be anti-aliased).
-fn in_background(x: f32, y: f32) -> bool {
-    /// Margin between the square and the edge of the image.
-    const M: f32 = 3.0;
-    /// Corner radius.
-    const R: f32 = 54.0;
-    // Distance to the nearest point of the inner square (inset by M + R):
-    // within R of it means inside the rounded shape.
-    let cx = x.clamp(M + R, 256.0 - M - R);
-    let cy = y.clamp(M + R, 256.0 - M - R);
-    (M..=256.0 - M).contains(&x) && (M..=256.0 - M).contains(&y) && (x - cx).hypot(y - cy) <= R
+/// Colour of one subsample inside the square. Small sizes get a thicker ring
+/// and a larger pupil so the shape survives the taskbar.
+fn color_at(x: f32, y: f32, n: usize) -> [u8; 3] {
+    let small = n <= 20;
+    // Hairline only where it is at least about a pixel wide.
+    let edge_w = 256.0 / n as f32;
+    if n >= 32 && square_sd(x, y) > -edge_w {
+        return EDGE;
+    }
+    let d = (x - 128.0).hypot(y - 128.0);
+    let (ring_r, ring_w, pupil_r) = if small { (68.0, 36.0, 30.0) } else { (68.0, 28.0, 26.0) };
+    if d <= pupil_r {
+        PUPIL
+    } else if (d - ring_r).abs() <= ring_w / 2.0 {
+        RING
+    } else {
+        NIGHT
+    }
 }
 
 /// RGBA pixels (not premultiplied) of an `n`×`n` icon, anti-aliased (4×4 subsamples).
@@ -58,16 +55,17 @@ pub fn icon_rgba(n: usize) -> Vec<u8> {
     let scale = 256.0 / n as f32;
     for y in 0..n {
         for x in 0..n {
-            // cov: subsamples inside the background; fg: those on the spyglass.
-            let (mut cov, mut fg) = (0.0f32, 0.0f32);
+            // Sum of the colours of the subsamples inside the square, and their count.
+            let (mut cov, mut sum) = (0.0f32, [0.0f32; 3]);
             for sy in 0..SS {
                 for sx in 0..SS {
                     let px = (x as f32 + (sx as f32 + 0.5) / SS as f32) * scale;
                     let py = (y as f32 + (sy as f32 + 0.5) / SS as f32) * scale;
-                    if in_background(px, py) {
+                    if square_sd(px, py) <= 0.0 {
                         cov += 1.0;
-                        if on_telescope(px, py) {
-                            fg += 1.0;
+                        let c = color_at(px, py, n);
+                        for k in 0..3 {
+                            sum[k] += c[k] as f32;
                         }
                     }
                 }
@@ -76,12 +74,11 @@ pub fn icon_rgba(n: usize) -> Vec<u8> {
             if cov == 0.0 {
                 continue;
             }
-            // The color is mixed over the covered subsamples only and the
+            // The colour is averaged over the covered subsamples only and the
             // coverage goes into alpha: no dark fringe on the rounded corners.
-            let w = fg / cov;
             let i = (y * n + x) * 4;
             for k in 0..3 {
-                out[i + k] = (NAVY[k] as f32 * (1.0 - w) + TEAL[k] as f32 * w).round() as u8;
+                out[i + k] = (sum[k] / cov).round() as u8;
             }
             out[i + 3] = (cov / (SS * SS) as f32 * 255.0).round() as u8;
         }

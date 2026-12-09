@@ -35,9 +35,9 @@ pub enum Page {
 impl Page {
     /// Sidebar entries: page, icon, label.
     pub const ALL: [(Page, &'static str, &'static str); 4] = [
-        (Page::Ongoing, ic::SWORD, "Ongoing game"),
+        (Page::Ongoing, ic::BROADCAST, "Ongoing game"),
         (Page::History, ic::CLOCK_COUNTER_CLOCKWISE, "Match history"),
-        (Page::Automation, ic::ROBOT, "Automation"),
+        (Page::Automation, ic::LIGHTNING, "Automation"),
         (Page::Toolkit, ic::TOOLBOX, "Toolkit"),
     ];
 
