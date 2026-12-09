@@ -113,8 +113,8 @@ pub fn ui(ui: &mut Ui, width: f32, cfg: &mut Config) {
             });
             if g_cfg.rematch == Rematch::FixedDuration {
                 g.row(tr("Search for at most"), None, |ui| {
-                    ui.label(theme::secondary(format!("{} s", g_cfg.rematch_after_s), 12.5));
-                    theme::slider(ui, &mut g_cfg.rematch_after_s, 1..=600, true);
+                    ui.label(theme::secondary(format!("{} s", g_cfg.rematch_after_s.max(30)), 12.5));
+                    theme::slider(ui, &mut g_cfg.rematch_after_s, 30..=600, true);
                 });
             }
             if connected {

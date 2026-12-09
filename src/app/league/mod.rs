@@ -1,9 +1,10 @@
-//! "League client" section of the app: ongoing game, match history,
-//! automation and client tools (features ported from League Akari).
+//! "League" section of the app: ongoing game, match history, in-game
+//! assistant, automation and client tools (features ported from League Akari).
 //!
 //! The pages only read [`crate::lcu`] state and call the client API; all the
 //! automation runs on the `lcu` thread, whether a page is open or not.
 
+pub mod assistant;
 pub mod auto_champ;
 pub mod auto_gameflow;
 pub mod auto_misc;
@@ -29,6 +30,8 @@ pub enum Page {
     Ongoing,
     /// Match history of any player.
     History,
+    /// Overlays, alerts and game settings (spell panel, Mini Lookout, beep...).
+    Assistant,
     /// Automation settings (accept, pick/ban, runes, chat...).
     Automation,
     /// One-shot client tools.
@@ -38,9 +41,10 @@ pub enum Page {
 impl Page {
     /// Sidebar entries: page, icon, label (English: the code that draws it
     /// passes it to `tr`).
-    pub const ALL: [(Page, &'static str, &'static str); 4] = [
+    pub const ALL: [(Page, &'static str, &'static str); 5] = [
         (Page::Ongoing, ic::BROADCAST, trk("Ongoing game")),
         (Page::History, ic::CLOCK_COUNTER_CLOCKWISE, trk("Match history")),
+        (Page::Assistant, ic::CROSSHAIR, trk("Assistant")),
         (Page::Automation, ic::LIGHTNING, trk("Automation")),
         (Page::Toolkit, ic::TOOLBOX, trk("Toolkit")),
     ];
@@ -59,6 +63,7 @@ impl Page {
 pub struct ClientUi {
     pub ongoing: ongoing::State,
     pub history: history::State,
+    pub assistant: assistant::State,
     pub automation: automation::State,
     pub toolkit: toolkit::State,
 }
@@ -77,28 +82,19 @@ impl ClientUi {
             }
             Page::History => history::ui(ui, &mut self.history),
             Page::Automation => automation::ui(ui, &mut self.automation),
+            // Drawn by the app shell (`App::update`): it also edits the app settings.
+            Page::Assistant => {}
             Page::Toolkit => toolkit::ui(ui, &mut self.toolkit),
         }
         None
     }
-
-    /// "League client" tab of the settings page.
-    pub fn settings_tab(ui: &mut Ui, width: f32) {
-        let mut cfg = lcu::config::get();
-        let before = cfg.clone();
-        connection_group(ui, width, &mut cfg);
-        ongoing::settings(ui, width, &mut cfg);
-        if cfg != before {
-            lcu::config::update(|c| *c = cfg);
-        }
-    }
 }
 
-/// Connection settings and status.
-fn connection_group(ui: &mut Ui, width: f32, cfg: &mut lcu::config::Config) {
+/// Connection settings and status (Toolkit, "Client" tab).
+pub(super) fn connection_group(ui: &mut Ui, width: f32, cfg: &mut lcu::config::Config) {
     theme::group(
         ui,
-        tr("League client"),
+        tr("Connection"),
         Some(tr("Lookout talks to the League client through its local API, like the client's own interface. It never reads game memory, never simulates keys, and keeps hidden the names Riot hides in ranked champion select.")),
         width,
         |g| {

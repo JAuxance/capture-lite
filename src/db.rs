@@ -291,18 +291,22 @@ impl Db {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {def}"))?;
             }
         }
+        // Files of deleted videos that could not be removed yet (still open).
+        conn.execute_batch("CREATE TABLE IF NOT EXISTS pending_file_delete(path TEXT PRIMARY KEY)")?;
         Ok(Self { conn })
     }
 
     /// Loads the settings (a JSON blob under the 'app' key); defaults if
     /// missing or unreadable.
+    /// A single invalid field (written by another version, say) only resets
+    /// that field, never the whole settings.
     pub fn load_settings(&self) -> Settings {
         self.conn
             .query_row("SELECT value FROM setting WHERE path = 'app'", [], |r| r.get::<_, String>(0))
             .optional()
             .ok()
             .flatten()
-            .and_then(|s| serde_json::from_str(&s).ok())
+            .and_then(|s| crate::util::lenient_json(&s))
             .unwrap_or_default()
     }
 
@@ -796,7 +800,13 @@ impl Db {
     /// Deletes the file, the thumbnail and the row. `auto`: deleted by the
     /// automatic cleanup, which is recorded in `video_auto_deleted`.
     pub fn delete_forever(&self, v: &VideoRow, auto: bool) -> rusqlite::Result<()> {
-        let _ = std::fs::remove_file(&v.path);
+        // A file still open (being played, slimmed, sent to a coach) cannot be
+        // removed on Windows: it is remembered and removed by a later cleanup.
+        if let Err(e) = std::fs::remove_file(&v.path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                let _ = self.conn.execute("INSERT OR IGNORE INTO pending_file_delete(path) VALUES(?1)", params![v.path]);
+            }
+        }
         let _ = std::fs::remove_file(crate::paths::get().thumbs.join(format!("{}.jpg", v.uuid)));
         if auto {
             self.conn.execute(
@@ -816,11 +826,32 @@ impl Db {
         Ok(())
     }
 
+    /// Removes the files left behind by `delete_forever`. A path used again by
+    /// a video of the library is forgotten, not deleted.
+    pub fn purge_pending_files(&self) {
+        let paths: Vec<String> = self
+            .conn
+            .prepare("SELECT path FROM pending_file_delete")
+            .and_then(|mut q| q.query_map([], |r| r.get(0))?.collect())
+            .unwrap_or_default();
+        for p in paths {
+            let used = self.conn.query_row("SELECT 1 FROM video WHERE file_path = ?1", params![p], |_| Ok(())).optional().ok().flatten().is_some();
+            let gone = used || match std::fs::remove_file(&p) {
+                Ok(()) => true,
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            };
+            if gone {
+                let _ = self.conn.execute("DELETE FROM pending_file_delete WHERE path = ?1", params![p]);
+            }
+        }
+    }
+
     /// Automatic deletion. Favorites are never deleted.
     /// Order: expired trash, videos that are too old, then the oldest ones
     /// until the library is back under the storage limit.
     /// Returns the number of videos deleted.
     pub fn auto_delete(&self, s: &Settings) -> usize {
+        self.purge_pending_files();
         let rows = self.list();
         let now = now_ms();
         let day = 86_400_000.0;
@@ -842,10 +873,13 @@ impl Db {
             let mut total: i64 =
                 rows.iter().filter(|v| !doomed.iter().any(|d| d.uuid == v.uuid)).map(|v| v.size).sum();
             if total > limit {
+                // The newest video is never a candidate: when the favorites alone
+                // exceed the limit, the recording just saved would be deleted.
+                let newest = rows.iter().filter(|v| !v.recycled()).max_by(|a, b| a.created_ms.total_cmp(&b.created_ms)).map(|v| v.uuid.as_str());
                 // Trash first, then the oldest.
                 let mut candidates: Vec<&VideoRow> = rows
                     .iter()
-                    .filter(|v| !v.favorite && !doomed.iter().any(|d| d.uuid == v.uuid))
+                    .filter(|v| !v.favorite && Some(v.uuid.as_str()) != newest && !doomed.iter().any(|d| d.uuid == v.uuid))
                     .collect();
                 candidates.sort_by(|a, b| {
                     b.recycled().cmp(&a.recycled()).then(a.created_ms.partial_cmp(&b.created_ms).unwrap())

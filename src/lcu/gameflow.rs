@@ -173,7 +173,7 @@ impl Default for Config {
             matchmaking_delay_s: 5,
             wait_for_invitees: true,
             rematch: Rematch::Never,
-            rematch_after_s: 2,
+            rematch_after_s: 300,
             skip_leader: false,
             auto_invitations: false,
             decline_when_away: false,
@@ -609,6 +609,13 @@ impl Gameflow {
         }
         if self.play_again_at.is_some_and(|t| cx.now >= t) {
             self.play_again_at = None;
+            // The honor screen of this game is still up (its ballot arrived before
+            // the phase changed, so the edge above was missed): leave it to the
+            // player, EndOfGame schedules play-again again.
+            let this_game = cx.st.gameflow().and_then(|g| g.pointer("/gameData/gameId")).and_then(Value::as_i64);
+            if cx.st.phase() == "PreEndOfGame" && ballot_game.is_some() && ballot_game == this_game && self.honored_game != ballot_game {
+                return;
+            }
             if let Err(e) = cx.api.post("/lol-lobby/v2/play-again", None) {
                 super::state::log::warn(&format!("play again: {e}"));
             }
@@ -699,7 +706,7 @@ impl Gameflow {
                     .search_penalty
                     .get_or_insert_with(|| sr.pointer("/lowPriorityData/penaltyTime").and_then(Value::as_f64).unwrap_or(0.0));
                 let recent = self.last_stop.is_some_and(|t| cx.now.duration_since(t) < Duration::from_secs(3));
-                if !recent && should_stop_search(cfg.rematch, cfg.rematch_after_s, sr, penalty) {
+                if !recent && should_stop_search(cfg.rematch, cfg.rematch_after_s.max(30), sr, penalty) {
                     self.last_stop = Some(cx.now);
                     if let Err(e) = cx.api.delete("/lol-lobby/v2/lobby/matchmaking/search") {
                         super::state::log::warn(&format!("stop search: {e}"));
@@ -812,7 +819,9 @@ impl Gameflow {
         }
         self.had_lobby = has_lobby;
         // A new list: invite the friends who are already available.
-        if FRIENDS_CHECK.swap(false, Ordering::Relaxed) && has_lobby && !FRIENDS.lock().unwrap().is_empty() {
+        // The request is only consumed once there is a lobby to invite to: a list
+        // made before the lobby exists is checked as soon as it is created.
+        if has_lobby && !FRIENDS.lock().unwrap().is_empty() && FRIENDS_CHECK.swap(false, Ordering::Relaxed) {
             if let Ok(list) = cx.api.get("/lol-chat/v1/friends") {
                 for f in list.as_array().into_iter().flatten() {
                     self.try_invite(cx, f);

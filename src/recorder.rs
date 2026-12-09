@@ -21,7 +21,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Stdio};
 use std::sync::mpsc::Sender;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -35,6 +35,36 @@ pub const SEG_SECS: u64 = 2;
 /// recognised message, only the sound goes on and the segment grows forever.
 /// Safety net: losing access to the screen is usually spotted right away in
 /// FFmpeg's log (see `VIDEO_LOST_MARKERS`).
+/// Videos being written right now (concat running or about to). The app must
+/// not exit or update while this is not zero: the file would be lost.
+static FINALISING: AtomicUsize = AtomicUsize::new(0);
+/// A stop is in progress: a second click on the button must not start anything.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+/// Serialises starting and stopping the capture: a start slipping in the
+/// middle of a stop would wipe the segments being saved.
+static TRANSITION: Mutex<()> = Mutex::new(());
+
+/// Counts one video being finalised for as long as it lives.
+struct Finalising;
+
+impl Finalising {
+    fn new() -> Self {
+        FINALISING.fetch_add(1, Ordering::SeqCst);
+        Finalising
+    }
+}
+
+impl Drop for Finalising {
+    fn drop(&mut self) {
+        FINALISING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A video is still being written to disk.
+pub fn finalising() -> bool {
+    FINALISING.load(Ordering::SeqCst) > 0
+}
+
 const STALL_AFTER: Duration = Duration::from_secs(8);
 /// FFmpeg messages that mean the video has stopped (FFmpeg output, matched
 /// as is: do not translate). `887a0026` is DXGI_ERROR_ACCESS_LOST: Windows
@@ -232,7 +262,11 @@ impl Recorder {
 
     /// Resets everything tied to the capture process and stops the audio sources.
     fn clear_capture(&mut self) {
-        self.child = None;
+        // A process still there was not stopped by the caller: never leave it running.
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
         self.stdin = None;
         self.buffer_started = None;
         self.encoder_in_use = None;
@@ -284,17 +318,27 @@ impl Recorder {
         let has_audio = !self.audio.is_empty();
         // Taken now, not when the concat ends: used to compute the real start time.
         let end_ms = util::now_ms();
+        let busy = Finalising::new();
         Ok(thread::spawn(move || {
-            let out_dir = job.settings.output_dir.clone();
-            let _ = std::fs::create_dir_all(&out_dir);
-            let out = util::unique_path(&out_dir, &prefix, "mp4");
-            let res = ffmpeg::concat(&job.ffmpeg, &linked, &out, has_audio);
+            let _busy = busy;
+            let write = |dir: &Path| -> Result<PathBuf, String> {
+                std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+                let out = util::unique_path(dir, &prefix, "mp4");
+                ffmpeg::concat(&job.ffmpeg, &linked, &out, has_audio).map(|()| out.clone()).inspect_err(|_| {
+                    // Nothing registers a failed file: do not leave it behind.
+                    let _ = std::fs::remove_file(&out);
+                })
+            };
+            // Videos folder unplugged, full or read-only: the recording goes to
+            // the default folder instead of being lost.
+            let fallback = Settings::default().output_dir;
+            let res = write(&job.settings.output_dir).or_else(|e| if fallback != job.settings.output_dir { write(&fallback) } else { Err(e) });
             let _ = std::fs::remove_dir_all(&job_dir);
             // End of a game: the window hidden during the game comes back
             // minimised in the taskbar, without opening the video or taking focus.
             let reveal = reveal && window::take_hidden_for_game() && !window::quitting();
             match res {
-                Ok(()) => finish_video(&job, &out, kind, created_ms, game.as_deref(), None, Some(end_ms), false),
+                Ok(out) => finish_video(&job, &out, kind, created_ms, game.as_deref(), None, Some(end_ms), false),
                 Err(e) => job.send(AppEvent::Error(trf("Could not save the video: {e}", &[("e", &e)]))),
             }
             if reveal {
@@ -529,6 +573,7 @@ pub fn start_buffer(sh: &Shared) -> Result<(), String> {
 /// and the numbering continues, so a recording or replay in progress spans
 /// the restart without being cut.
 fn start_capture(sh: &Shared, resume: bool) -> Result<(), String> {
+    let _turn = TRANSITION.lock().unwrap_or_else(|e| e.into_inner());
     let (settings, ff) = {
         let r = sh.lock().unwrap();
         if r.child.is_some() {
@@ -536,7 +581,7 @@ fn start_capture(sh: &Shared, resume: bool) -> Result<(), String> {
         }
         (r.settings.clone(), r.ffmpeg.clone())
     };
-    let ff = ff.ok_or(tr("FFmpeg not found. Set its path in Settings › Accounts & advanced."))?;
+    let ff = ff.ok_or(tr("FFmpeg not found. Set its path in Settings › Recording."))?;
     // Possibly slow detection: done outside the lock.
     let (enc, fell_back) = ffmpeg::resolve_encoder_for(&ff, ffmpeg::RECORD_ENCODER, ffmpeg::RECORD_CODEC);
     if fell_back && !resume {
@@ -680,16 +725,22 @@ fn quit_ffmpeg(child: Option<Child>, stdin: Option<ChildStdin>) {
 /// Stops the capture. A recording in progress is finalised (the returned
 /// handle lets the caller wait for it, useful on exit).
 pub fn stop_buffer(sh: &Shared) -> Option<JoinHandle<()>> {
+    let _turn = TRANSITION.lock().unwrap_or_else(|e| e.into_inner());
     let (child, stdin, session) = {
         let mut r = sh.lock().unwrap();
         (r.child.take(), r.stdin.take(), r.recording.take())
     };
+    // From here until the concat thread takes over, the recording only exists
+    // as segments: counted as being finalised.
+    let _busy = session.is_some().then(Finalising::new);
+    STOPPING.store(true, Ordering::SeqCst);
     // Outside the lock: this can take up to 5 s.
     quit_ffmpeg(child, stdin);
     let mut r = sh.lock().unwrap();
     // The job must know whether there is audio before the sources are released.
     // The window is only brought back if the game is over (not on an F9 mid-game).
     let game_over = r.current_game.is_none();
+    let had_session = session.is_some();
     let handle = session.and_then(|sess| match r.start_job(segments_since(sess.start_idx), "recording", sess.created_ms, sess.game, sess.auto && game_over) {
         Ok(h) => Some(h),
         Err(e) => {
@@ -698,6 +749,15 @@ pub fn stop_buffer(sh: &Shared) -> Option<JoinHandle<()>> {
         }
     });
     r.clear_capture();
+    drop(r);
+    // The capture is stopped and the job holds its own links: the segments
+    // are no longer needed (a long game leaves several GB of them).
+    if handle.is_some() || !had_session {
+        for (_, p) in list_segments(&paths::get().segments) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    STOPPING.store(false, Ordering::SeqCst);
     handle
 }
 
@@ -737,6 +797,9 @@ fn end_recording(sh: &Shared) -> Result<(), String> {
 /// FFmpeg): use `dispatch_async` from the UI thread.
 pub fn dispatch(sh: &Shared, a: Action) {
     let res = match a {
+        // A second click while the recording is being stopped: ignored, it
+        // would start a new recording nobody asked for.
+        Action::ToggleRecord if STOPPING.load(Ordering::SeqCst) => Ok(()),
         Action::ToggleRecord => {
             let (active, game) = {
                 let r = sh.lock().unwrap();
@@ -965,6 +1028,12 @@ pub fn periodic_cleanup(sh: &Shared) {
 pub fn shutdown(sh: &Shared) {
     if let Some(h) = stop_buffer(sh) {
         let _ = h.join();
+    }
+    // Videos started earlier (end of a game, instant clip) are still being
+    // written on their own threads: wait for them too, within reason.
+    let t = Instant::now();
+    while finalising() && t.elapsed() < Duration::from_secs(600) {
+        thread::sleep(Duration::from_millis(100));
     }
 }
 

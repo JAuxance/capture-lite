@@ -16,7 +16,7 @@
 use crate::db::{Db, VideoRow};
 use crate::recorder::{AppEvent, Shared};
 use crate::{ffmpeg, paths, util};
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
@@ -121,7 +121,8 @@ impl Db {
     }
 
     /// Current state of a video: (favorite, recycled, path), None if deleted.
-    fn slim_state(&self, uuid: &str) -> Option<(bool, bool, String)> {
+    /// An error (database busy…) is not "deleted": the caller must not act on it.
+    fn slim_state(&self, uuid: &str) -> rusqlite::Result<Option<(bool, bool, String)>> {
         self.conn
             .query_row(
                 "SELECT v.file_path, f.video_uuid IS NOT NULL, r.video_uuid IS NOT NULL FROM video v
@@ -131,7 +132,7 @@ impl Db {
                 params![uuid],
                 |r| Ok((r.get(1)?, r.get(2)?, r.get(0)?)),
             )
-            .ok()
+            .optional()
     }
 
     /// (number of videos slimmed, bytes saved) over all finished jobs.
@@ -320,7 +321,7 @@ fn log(msg: &str) {
 fn slim_one(sh: &Shared, db: &Db, ff: &Path, enc: &str, v: &VideoRow) -> Result<bool, String> {
     let src = PathBuf::from(&v.path);
     // Row re-read: the list dates from the start of the pass.
-    if !src.is_file() || !still_wanted(db.slim_state(&v.uuid).as_ref(), &v.path) {
+    if !src.is_file() || !still_wanted(db.slim_state(&v.uuid).ok().flatten().as_ref(), &v.path) {
         return Ok(false);
     }
     // Open elsewhere (player, coach): the swap would be refused, so we do
@@ -456,7 +457,12 @@ fn verify_and_swap(db: &Db, ff: &Path, v: &VideoRow, src: &Path, tmp: &Path, dur
     };
     // Re-read just before the swap: favorite, recycled, deleted or moved
     // during the encode → keep the original.
-    let state = db.slim_state(&v.uuid);
+    let Ok(state) = db.slim_state(&v.uuid) else {
+        // State unknown: keep the original, the video will be retried later.
+        let _ = std::fs::remove_file(tmp);
+        db.slim_unmark(&v.uuid);
+        return Ok(false);
+    };
     if !still_wanted(state.as_ref(), &v.path) {
         let _ = std::fs::remove_file(tmp);
         db.slim_unmark(&v.uuid);
@@ -489,7 +495,12 @@ fn verify_and_swap(db: &Db, ff: &Path, v: &VideoRow, src: &Path, tmp: &Path, dur
         log(&format!("swap of \"{}\" interrupted ({e}): will resume at the next start", v.path));
         return Ok(false);
     }
-    finish_swap(db, &v.uuid, &v.path, &old, new_size)?;
+    if let Err(e) = finish_swap(db, &v.uuid, &v.path, &old, new_size) {
+        // Files swapped but the database not updated: the 'swap' state stays
+        // (no 'failed' mark over it) and `recover` finishes at the next start.
+        log(&format!("swap of \"{}\" not recorded ({e}): will resume at the next start", v.path));
+        return Ok(false);
+    }
     log(&format!("\"{}\" slimmed with {enc}: {} → {}", v.path, util::fmt_size(size), util::fmt_size(new_size)));
     Ok(true)
 }

@@ -170,21 +170,27 @@ impl App {
     }
 }
 
-/// Settings: instant clip and slimming (groups added under "Video").
-pub(super) fn settings_group(ui: &mut Ui, d: &mut Settings, width: f32) {
-    theme::group(ui, tr("Recording"), None, width, |g| {
-        let key = if d.hotkey_save_replay.trim().is_empty() { tr("Shortcut not set").to_string() } else { d.hotkey_save_replay.clone() };
-        let sub = trf("{key} during a recording keeps the last few seconds", &[("key", &key)]);
-        g.row(tr("Instant clip"), Some(&sub), |ui| {
+/// Settings, "Recording" tab: manual recording and instant clip, each with
+/// its shortcut. `capturing` is the hotkey row waiting for a key press.
+pub(super) fn recording_groups(ui: &mut Ui, d: &mut Settings, width: f32, capturing: &mut Option<usize>) {
+    theme::group(ui, tr("Manual recording"), None, width, |g| {
+        hotkey_row(g, tr("Start / stop recording"), Some(tr("Same as the Record button of the library")), HOTKEY_RECORD, &d.hotkey_toggle_record, capturing);
+    });
+    theme::group(ui, tr("Instant clip"), None, width, |g| {
+        g.row(tr("Keep the last seconds"), Some(tr("During a recording, the shortcut saves the last few seconds as a clip")), |ui| {
             theme::toggle(ui, &mut d.instant_clip);
         });
         if d.instant_clip {
+            hotkey_row(g, tr("Shortcut"), None, HOTKEY_CLIP, &d.hotkey_save_replay, capturing);
             g.row(tr("Clip length"), None, |ui| {
                 theme::segmented(ui, &mut d.replay_secs, &[(15, "15 s"), (30, "30 s"), (60, "1 min"), (120, "2 min")]);
             });
         }
     });
+}
 
+/// Settings, "Library & storage" tab: slimming of old videos.
+pub(super) fn slim_group(ui: &mut Ui, d: &mut Settings, width: f32) {
     // The footer doubles as a status line: what slimming does, then what it
     // has saved so far.
     let st = slim::status();

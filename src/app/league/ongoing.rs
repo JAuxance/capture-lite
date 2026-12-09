@@ -25,7 +25,7 @@ mod card;
 #[path = "ongoing_settings.rs"]
 mod settings_ui;
 
-use crate::i18n::{tr, trf};
+use crate::i18n::{tr, trf, trk};
 use crate::lcu::analysis::{self, TeamAnalysis};
 use crate::lcu::history::{Game, QueueFilter, Source};
 use crate::lcu::ongoing::insight::{self, GroupKind};
@@ -60,9 +60,23 @@ struct Details {
     puuid: String,
 }
 
+/// Tabs of the page.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum Tab {
+    /// Players of the game in progress.
+    #[default]
+    Players,
+    /// Analysis settings, card tags and tagged players.
+    Settings,
+}
+
+const TABS: [(Tab, &str, &str); 2] = [(Tab::Players, ic::USERS_THREE, trk("Players")), (Tab::Settings, ic::SLIDERS_HORIZONTAL, trk("Settings"))];
+
 /// UI state of the page.
 #[derive(Default)]
 pub struct State {
+    /// Selected tab.
+    pub tab: Tab,
     /// Player whose match history should be opened (set by the card menu
     /// and the details panel; the app switches to the Match history page
     /// and takes it with [`take_open_history`]).
@@ -139,7 +153,21 @@ pub fn columns(width: f32, largest_team: usize) -> usize {
 pub fn ui(ui: &mut Ui, st: &mut State) {
     let v = ongoing::view();
     let cfg = lcu::config::get().ongoing;
-    super::widgets::header(ui, super::Page::Ongoing, |ui| toolbar(ui, &v, &cfg));
+    let mut tab = st.tab;
+    super::widgets::header(ui, super::Page::Ongoing, |ui| {
+        let tabs = TABS.map(|(t, icon, label)| (t, icon, tr(label)));
+        theme::tabs(ui, &mut tab, &tabs);
+        if tab == Tab::Players {
+            ui.add_space(10.0);
+            toolbar(ui, &v, &cfg);
+        }
+    });
+    st.tab = tab;
+    if st.tab == Tab::Settings {
+        // Editable while disconnected, like the Automation page.
+        theme::tab_content(ui, |ui| settings_tab(ui));
+        return;
+    }
     if !super::require_connection(ui) {
         return;
     }
@@ -547,10 +575,21 @@ fn details_window(ui: &mut Ui, st: &mut State) {
     }
 }
 
-/// Ongoing-game section of the "League client" settings tab (settings
-/// card, card tags card and the tagged players card).
-pub fn settings(ui: &mut Ui, width: f32, cfg: &mut crate::lcu::config::Config) {
-    settings_ui::ui(ui, width, cfg);
+/// "Settings" tab: the analysis settings card, the card tags card and the
+/// tagged players card. Saved immediately in `client.json`.
+fn settings_tab(ui: &mut Ui) {
+    let mut cfg = lcu::config::get();
+    let before = cfg.clone();
+    egui::ScrollArea::vertical().id_salt("ongoing-settings").auto_shrink([false, false]).show(ui, |ui| {
+        let (width, pad) = theme::column(ui.available_width(), 820.0);
+        egui::Frame::none().inner_margin(Margin { left: pad, right: pad, top: 26.0, bottom: 48.0 }).show(ui, |ui| {
+            ui.set_width(width);
+            settings_ui::ui(ui, width, &mut cfg);
+        });
+    });
+    if cfg != before {
+        lcu::config::commit(&before, cfg);
+    }
 }
 
 #[cfg(test)]

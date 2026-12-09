@@ -270,7 +270,7 @@ pub struct Request {
 /// Blocking upload; updates `state` as it progresses. Returns the URL.
 pub fn upload(req: &Request, file: &Path, state: &Arc<Mutex<Upload>>) -> Result<String, String> {
     let a = agent()?;
-    let token = access_token(&a, &req.client_id, &req.client_secret, &req.refresh_token)?;
+    let mut token = access_token(&a, &req.client_id, &req.client_secret, &req.refresh_token)?;
     let mut f = std::fs::File::open(file).map_err(|e| e.to_string())?;
     let total = f.metadata().map_err(|e| e.to_string())?.len();
     // YouTube rejects titles containing '<' or '>' or longer than 100 characters.
@@ -311,9 +311,16 @@ pub fn upload(req: &Request, file: &Path, state: &Arc<Mutex<Upload>>) -> Result<
         // An empty chunk with "bytes */total" just asks for the upload status.
         let range = if n == 0 { format!("bytes */{total}") } else { format!("bytes {sent}-{}/{total}", end - 1) };
         let mut tries = 0;
+        let mut renewed = false;
         let resp = loop {
             match a.put(&session).set("Authorization", &format!("Bearer {token}")).set("Content-Range", &range).send_bytes(&buf[..n]) {
                 Ok(r) => break r,
+                // The access token lasts an hour, a long upload outlives it:
+                // get a new one and send the same chunk again, once.
+                Err(ureq::Error::Status(401, _)) if !renewed => {
+                    renewed = true;
+                    token = access_token(&a, &req.client_id, &req.client_secret, &req.refresh_token)?;
+                }
                 // 4xx: the request itself is wrong, retrying cannot help.
                 Err(ureq::Error::Status(c, r)) if c < 500 => return Err(err_text(ureq::Error::Status(c, r))),
                 Err(e) if tries >= 4 => return Err(err_text(e)),

@@ -163,7 +163,8 @@ fn pump(k: QueueKind) {
         };
         let id = job.id.clone();
         let spawned = std::thread::Builder::new().name("ongoing".into()).spawn(move || {
-            (job.run)();
+            // A panicking job still frees its slot, or the queue stalls for good.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job.run));
             queue(k).running.remove(&id);
             pump(k);
         });

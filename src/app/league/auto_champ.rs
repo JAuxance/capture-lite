@@ -124,7 +124,7 @@ pub fn ui(ui: &mut Ui, width: f32, cfg: &mut Config, st: &mut State) {
     theme::group(
         ui,
         tr("Auto runes & spells"),
-        Some(tr("Presets are per champion and per mode. In ranked, a position preset wins over the Default one, separately for runes and for spells. Lookout reuses its own rune page (named \"[Lookout] …\") or creates one, else overwrites your first editable page.")),
+        Some(tr("Presets are per champion and per mode. In ranked, a position preset wins over the Default one, separately for runes and for spells. Lookout reuses its own rune page (named \"[Lookout] …\") or creates one.")) ,
         width,
         |g| {
             g.row(
@@ -132,6 +132,13 @@ pub fn ui(ui: &mut Ui, width: f32, cfg: &mut Config, st: &mut State) {
                 Some(tr("Automatically set runes and summoner spells from your presets when you lock in a champion in champion select")),
                 |ui| {
                     theme::toggle(ui, &mut cfg.champ_config.enabled);
+                },
+            );
+            g.row(
+                tr("Overwrite a rune page when none is free"),
+                Some(tr("With every page slot used and no Lookout page, your first editable rune page is replaced. Off: your pages are left alone and the runes are not applied.")),
+                |ui| {
+                    theme::toggle(ui, &mut cfg.champ_config.overwrite_page);
                 },
             );
         },

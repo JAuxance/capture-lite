@@ -46,9 +46,16 @@ fn path() -> PathBuf {
 fn cell() -> &'static RwLock<Config> {
     static CFG: OnceLock<RwLock<Config>> = OnceLock::new();
     CFG.get_or_init(|| {
-        // A missing or unreadable file gives the defaults; unknown or invalid
-        // fields fall back to their default thanks to #[serde(default)].
-        let cfg = std::fs::read_to_string(path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        // A missing file gives the defaults. An invalid section only resets
+        // that section; an unreadable file is kept aside before the next save
+        // overwrites it.
+        let cfg = match std::fs::read_to_string(path()) {
+            Ok(t) => crate::util::lenient_json(&t).unwrap_or_else(|| {
+                let _ = std::fs::copy(path(), path().with_extension("json.bad"));
+                Config::default()
+            }),
+            Err(_) => Config::default(),
+        };
         RwLock::new(cfg)
     })
 }
@@ -72,4 +79,25 @@ pub fn update(f: impl FnOnce(&mut Config)) {
             }
         }
     }
+}
+
+/// Saves what a page changed: `before` is the copy it started the frame with,
+/// `after` the edited one. Only the sections that differ are written, so a
+/// change made meanwhile by another thread to another section is kept.
+pub fn commit(before: &Config, after: Config) {
+    use serde_json::{from_value, to_value, Value};
+    let (Ok(Value::Object(b)), Ok(Value::Object(a))) = (to_value(before), to_value(&after)) else {
+        return update(|c| *c = after);
+    };
+    update(|c| {
+        let Ok(Value::Object(mut live)) = to_value(&*c) else { return };
+        for (k, v) in a {
+            if b.get(&k) != Some(&v) {
+                live.insert(k, v);
+            }
+        }
+        if let Ok(merged) = from_value(Value::Object(live)) {
+            *c = merged;
+        }
+    });
 }

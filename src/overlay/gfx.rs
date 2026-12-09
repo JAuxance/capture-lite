@@ -320,6 +320,9 @@ impl Canvas {
         unsafe {
             let (fam, font) = Self::font(family, px, bold);
             if font.is_null() {
+                if !fam.is_null() {
+                    GdipDeleteFontFamily(fam);
+                }
                 return;
             }
             let f = Self::format(align);
@@ -340,6 +343,9 @@ impl Canvas {
         unsafe {
             let (fam, font) = Self::font(family, px, bold);
             if font.is_null() {
+                if !fam.is_null() {
+                    GdipDeleteFontFamily(fam);
+                }
                 return 0.0;
             }
             let f = Self::format(Align::Left);
