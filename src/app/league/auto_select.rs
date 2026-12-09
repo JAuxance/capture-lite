@@ -249,7 +249,12 @@ fn bench_card(ui: &mut Ui, width: f32, pick: &mut PickConfig) {
 
 /// "Auto ban" card.
 fn ban_card(ui: &mut Ui, width: f32, group: &Group, ban: &mut BanConfig, status: Option<&Status>, search: &mut String) {
-    theme::group(ui, tr("Auto ban"), Some(tr("\"None\" bans nothing, when the queue allows it.")), width, |g| {
+    let footer = if group.positions.len() > 1 {
+        tr("The list of your position is tried first, then the champions of the other lists. \"None\" bans nothing, when the queue allows it.")
+    } else {
+        tr("\"None\" bans nothing, when the queue allows it.")
+    };
+    theme::group(ui, tr("Auto ban"), Some(footer), width, |g| {
         g.row(tr("Enable"), Some(tr("Ban a champion of your list on your turn.")), |ui| {
             theme::toggle(ui, &mut ban.enabled);
         });

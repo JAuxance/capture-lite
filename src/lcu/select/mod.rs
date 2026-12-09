@@ -255,9 +255,19 @@ struct BanPickTask {
     action_id: i64,
     /// Deadline.
     fire: Instant,
+    /// Attempts already failed (the request is tried again a few times).
+    failures: u8,
 }
 
+/// Extra attempts after a refused pick or ban request.
+const RETRIES: u8 = 3;
+
 impl BanPickTask {
+    /// The same request, tried again in 400 ms.
+    fn retry(self, now: Instant) -> Self {
+        BanPickTask { fire: after(now, 400.0), failures: self.failures + 1, ..self }
+    }
+
     /// What the pure reactions need to know about the task.
     fn info(&self) -> TaskInfo {
         TaskInfo { champion: self.champion, completed: self.completed }
@@ -461,7 +471,7 @@ impl Select {
                     let verb = if completed { "complete" } else { "show" };
                     self.notify(cx, format!("Will {verb} ban {} in {} seconds", name_with_id(c.champion), secs(c.delay_ms)));
                 }
-                self.ban_task = Some(BanPickTask { champion: c.champion, completed, intent, action_id, fire: after(cx.now, c.delay_ms) });
+                self.ban_task = Some(BanPickTask { champion: c.champion, completed, intent, action_id, fire: after(cx.now, c.delay_ms), failures: 0 });
             }
         }
     }
@@ -489,7 +499,7 @@ impl Select {
                     };
                     self.notify(cx, format!("Will {verb} {} in {} seconds", name_with_id(c.champion), secs(c.delay_ms)));
                 }
-                self.pick_task = Some(BanPickTask { champion: c.champion, completed, intent, action_id, fire: after(cx.now, c.delay_ms) });
+                self.pick_task = Some(BanPickTask { champion: c.champion, completed, intent, action_id, fire: after(cx.now, c.delay_ms), failures: 0 });
             }
         }
     }
@@ -539,6 +549,10 @@ impl Select {
             let body = serde_json::json!({"type": "ban", "championId": t.champion, "completed": t.completed});
             match patch_action(cx.api, t.action_id, &body) {
                 Ok(()) => self.ban_sent = Some((t.champion, Instant::now())),
+                // A refused request is tried again shortly (the client can
+                // refuse while the turn is starting); the context did not
+                // change, so nothing else would re-arm it.
+                Err(_) if t.failures < RETRIES => self.ban_task = Some(t.retry(now)),
                 Err(e) => self.notify(cx, format!("Failed to auto ban champion, target champion {}: {e}", name_with_id(t.champion))),
             }
         }
@@ -551,6 +565,7 @@ impl Select {
             };
             match patch_action(cx.api, t.action_id, &body) {
                 Ok(()) => self.pick_sent = Some((t.champion, Instant::now())),
+                Err(_) if t.failures < RETRIES => self.pick_task = Some(t.retry(now)),
                 Err(e) => {
                     let what = if t.intent { "intent" } else { "pick" };
                     self.notify(cx, format!("Failed to auto {what} champion, target champion {}: {e}", name_with_id(t.champion)));
