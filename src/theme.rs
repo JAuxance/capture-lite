@@ -675,7 +675,7 @@ fn tab_change_id() -> egui::Id {
 }
 
 /// Length of the content slide after a tab change.
-const TAB_SLIDE_SECS: f64 = 0.24;
+const TAB_SLIDE_SECS: f64 = 0.32;
 
 /// Content of a tabbed page. Right after a tab change it slides in from the
 /// side of the chosen tab and fades in; the header and tab bar stay still.
@@ -688,7 +688,8 @@ pub fn tab_content<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     }
     ui.ctx().request_repaint();
     let e = anim::ease_out(t);
-    let shift = egui::emath::TSTransform::from_translation(vec2((1.0 - e) * 32.0 * dir, 0.0));
+    // A short distance: mostly a fade, the slide only hints at the direction.
+    let shift = egui::emath::TSTransform::from_translation(vec2((1.0 - e) * 12.0 * dir, 0.0));
     ui.with_visual_transform(shift, |ui| {
         ui.multiply_opacity(e);
         add(ui)

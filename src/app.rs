@@ -3491,9 +3491,9 @@ impl eframe::App for App {
                 let r = ui.max_rect();
                 ui.painter().vline(r.left(), r.top()..=r.bottom(), Stroke::new(0.5_f32, c.separator));
             }
-            // Page entry. From a sidebar click, the page grows out of the
-            // clicked item (440 ms); otherwise it fades in with a slight
-            // upward slide (220 ms).
+            // Page entry. From a sidebar click, the page fades in while it
+            // settles from 95 % and a little toward the clicked item (500 ms);
+            // otherwise it fades in with a slight upward slide (220 ms).
             let key = (self.view, self.coll.clone());
             let now = ui.input(|i| i.time);
             if self.page.as_ref().map_or(true, |(k, _, _)| *k != key) {
@@ -3503,7 +3503,7 @@ impl eframe::App for App {
                 self.page = Some((key, if first { now - 1.0 } else { now }, from));
             }
             let (start, grow) = self.page.as_ref().map_or((now, None), |p| (p.1, p.2));
-            let t = ((now - start) / if grow.is_some() { 0.44 } else { 0.22 }).clamp(0.0, 1.0) as f32;
+            let t = ((now - start) / if grow.is_some() { 0.5 } else { 0.22 }).clamp(0.0, 1.0) as f32;
             if t < 1.0 {
                 ctx.request_repaint();
             }
@@ -3515,19 +3515,21 @@ impl eframe::App for App {
             let area = ui.max_rect();
             let (transform, opacity, frame) = match grow.filter(|_| t < 1.0) {
                 Some(btn) => {
-                    // Ease-out quart: quick start, long soft landing.
-                    let e = 1.0 - (1.0 - t).powi(4);
-                    // The whole page, scaled down over the clicked item,
-                    // grows to its place. Only shapes are transformed, so
+                    // Ease-in-out sine: no jolt at the start or the end.
+                    let e = (1.0 - (t * std::f32::consts::PI).cos()) / 2.0;
+                    // Kept small on purpose: a large zoom is tiring to watch.
+                    // The page starts at 95 %, nudged toward the clicked item,
+                    // and settles in place. Only shapes are transformed, so
                     // this costs nothing more than drawing the page.
-                    let s0 = (btn.width() / area.width()).max(0.12);
-                    let s = egui::lerp(s0..=1.0, e);
-                    let from = pos2(btn.left(), btn.center().y - area.height() * s0 / 2.0);
-                    let min = from + (area.min - from) * e;
-                    let tf = egui::emath::TSTransform::new(min.to_vec2() - area.min.to_vec2() * s, s);
-                    // Rounded corners and an outline while it is small.
-                    let rounding = egui::lerp(8.0 / s0..=0.0, e);
-                    (tf, (t / 0.12).min(1.0), Some((rounding, 1.0 - e)))
+                    let s = egui::lerp(0.95..=1.0, e);
+                    let centre = area.center();
+                    let target = centre + (btn.center() - centre) * 0.08 * (1.0 - e);
+                    let tf = egui::emath::TSTransform::new(target.to_vec2() - centre.to_vec2() * s, s);
+                    // Fades in over the first 60 %; rounded corners and an
+                    // outline while it is not in place.
+                    let fade = (t / 0.6).min(1.0);
+                    let fade = fade * fade * (3.0 - 2.0 * fade);
+                    (tf, fade, Some((10.0 * (1.0 - e), 1.0 - e)))
                 }
                 None => {
                     let e = 1.0 - (1.0 - t).powi(3);
