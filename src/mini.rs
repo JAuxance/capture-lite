@@ -1,48 +1,118 @@
-//! Mini Lookout: a small always-on-top window with the champion select and
-//! the players of the ongoing game, shown and hidden with a global shortcut
-//! (F7 by default) or automatically in champion select.
+//! Lookout's two small windows, both on top of the others and shown without
+//! taking the focus (the game keeps the keyboard):
+//! - Mini Lookout, for the client and the champion select (quick switches,
+//!   planned picks and bans, players). It can open by itself in champion
+//!   select.
+//! - The players overlay, shown over a game: both teams with rank and form.
 //!
-//! The window is an egui viewport drawn by `app::league::mini`, but its
-//! visibility goes through Win32 on its HWND (found by title), like the main
-//! window in `window`: during a game the main window is hidden and stops
-//! painting, and a hidden egui viewport never shows itself again. Showing a
-//! window repaints it, so the viewport wakes up on its own.
+//! The shortcut (F7 by default) toggles the players overlay during a game
+//! and Mini Lookout otherwise.
 //!
-//! It is shown without taking the focus: the game keeps the keyboard.
+//! Both are egui viewports drawn by `app::league::mini`, but their
+//! visibility goes through Win32 on their HWND (found by title), like the
+//! main window in `window`: during a game the main window is hidden and
+//! stops painting, and a hidden egui viewport never shows itself again.
+//! Showing a window repaints it, so the viewport wakes up on its own.
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
-/// Title of the window (also how its HWND is found).
-pub const TITLE: &str = "Lookout mini";
+/// A window controlled through Win32.
+pub struct Panel {
+    /// Window title (also how its HWND is found).
+    pub title: &'static str,
+    /// Win32 handle, 0 until found.
+    hwnd: AtomicIsize,
+    /// Shown automatically (hidden again when the phase ends).
+    auto_shown: AtomicBool,
+}
 
-/// Win32 handle, 0 until found.
-static HWND: AtomicIsize = AtomicIsize::new(0);
-/// The feature is on (the viewport exists).
-static ENABLED: AtomicBool = AtomicBool::new(false);
-/// Show by itself in champion select.
-static AUTO_SHOW: AtomicBool = AtomicBool::new(false);
-/// Shown automatically (hidden again when the champion select ends).
-static AUTO_SHOWN: AtomicBool = AtomicBool::new(false);
-/// Last outer position reported by the window, waiting to be saved.
-static MOVED: Mutex<Option<[f32; 2]>> = Mutex::new(None);
+/// Mini Lookout.
+pub static MINI: Panel = Panel::new("Lookout mini");
+/// Players overlay of the game.
+pub static PLAYERS: Panel = Panel::new("Lookout players");
 
-/// Settings in effect (called by the main window every frame).
-pub fn configure(enabled: bool, auto_show: bool) {
-    ENABLED.store(enabled, Ordering::Relaxed);
-    AUTO_SHOW.store(auto_show, Ordering::Relaxed);
-    if !enabled {
-        HWND.store(0, Ordering::Relaxed);
+impl Panel {
+    const fn new(title: &'static str) -> Self {
+        Panel { title, hwnd: AtomicIsize::new(0), auto_shown: AtomicBool::new(false) }
+    }
+
+    /// HWND of the window, looked up by title the first time.
+    fn hwnd(&self) -> Option<isize> {
+        let h = self.hwnd.load(Ordering::Relaxed);
+        if h != 0 && win::exists(h) {
+            return Some(h);
+        }
+        let h = win::find(self.title)?;
+        self.hwnd.store(h, Ordering::Relaxed);
+        win::no_activate(h);
+        crate::window::color_title_bar(h, crate::theme::is_dark());
+        Some(h)
+    }
+
+    /// True when the window is on screen.
+    pub fn visible(&self) -> bool {
+        self.hwnd().is_some_and(win::visible)
+    }
+
+    /// Shows the window above the others, without taking the focus.
+    pub fn show(&self) {
+        self.auto_shown.store(false, Ordering::Relaxed);
+        if let Some(h) = self.hwnd() {
+            win::show(h);
+        }
+    }
+
+    /// Shows the window centered on the screen of the window in front (the game).
+    fn show_centered(&self) {
+        self.auto_shown.store(false, Ordering::Relaxed);
+        if let Some(h) = self.hwnd() {
+            win::center_on_foreground_screen(h);
+            win::show(h);
+        }
+    }
+
+    /// Hides the window.
+    pub fn hide(&self) {
+        self.auto_shown.store(false, Ordering::Relaxed);
+        if let Some(h) = self.hwnd() {
+            win::hide(h);
+        }
     }
 }
 
-/// The feature is on.
-pub fn enabled() -> bool {
-    ENABLED.load(Ordering::Relaxed)
+/// Mini Lookout is on (its viewport exists).
+static MINI_ENABLED: AtomicBool = AtomicBool::new(false);
+/// Show Mini Lookout by itself in champion select.
+static AUTO_SHOW: AtomicBool = AtomicBool::new(false);
+/// Last outer position of Mini Lookout, waiting to be saved.
+static MOVED: Mutex<Option<[f32; 2]>> = Mutex::new(None);
+
+/// The shortcut, as shown to the user.
+static HOTKEY: Mutex<String> = Mutex::new(String::new());
+
+/// Settings in effect (called by the main window every frame).
+pub fn configure(mini_enabled: bool, auto_show: bool, hotkey: &str) {
+    MINI_ENABLED.store(mini_enabled, Ordering::Relaxed);
+    AUTO_SHOW.store(auto_show, Ordering::Relaxed);
+    let mut k = HOTKEY.lock().unwrap_or_else(|e| e.into_inner());
+    if *k != hotkey {
+        *k = hotkey.to_string();
+    }
 }
 
-/// Called by the viewport when its position changed.
+/// The shortcut ("F7"), empty when there is none.
+pub fn hotkey() -> String {
+    HOTKEY.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Mini Lookout is on.
+pub fn mini_enabled() -> bool {
+    MINI_ENABLED.load(Ordering::Relaxed)
+}
+
+/// Called by Mini Lookout when its position changed.
 pub fn moved(pos: [f32; 2]) {
     *MOVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(pos);
 }
@@ -52,75 +122,60 @@ pub fn take_moved() -> Option<[f32; 2]> {
     MOVED.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
-/// Shows the window if hidden, hides it otherwise (the shortcut).
+/// A game is running (according to the client).
+fn in_game(phase: &str) -> bool {
+    matches!(phase, "GameStart" | "InProgress" | "Reconnect")
+}
+
+/// The shortcut: the players overlay during a game, Mini Lookout otherwise.
 pub fn toggle() {
-    if !enabled() {
-        return;
-    }
-    if visible() {
-        hide();
-    } else {
-        AUTO_SHOWN.store(false, Ordering::Relaxed);
-        show();
-    }
-}
-
-/// True when the window is on screen.
-pub fn visible() -> bool {
-    hwnd().is_some_and(win::visible)
-}
-
-/// Shows the window above the others, without taking the focus.
-pub fn show() {
-    if let Some(h) = hwnd() {
-        win::show(h);
+    if in_game(crate::lcu::snapshot().phase()) {
+        if PLAYERS.visible() {
+            PLAYERS.hide();
+        } else {
+            PLAYERS.show_centered();
+        }
+    } else if mini_enabled() {
+        if MINI.visible() {
+            MINI.hide();
+        } else {
+            MINI.show();
+        }
     }
 }
 
-/// Hides the window.
-pub fn hide() {
-    AUTO_SHOWN.store(false, Ordering::Relaxed);
-    if let Some(h) = hwnd() {
-        win::hide(h);
-    }
-}
-
-/// HWND of the window, looked up by title the first time.
-fn hwnd() -> Option<isize> {
-    let h = HWND.load(Ordering::Relaxed);
-    if h != 0 && win::exists(h) {
-        return Some(h);
-    }
-    let h = win::find(TITLE)?;
-    HWND.store(h, Ordering::Relaxed);
-    crate::window::color_title_bar(h, crate::theme::is_dark());
-    Some(h)
-}
-
-/// Watches the gameflow phase: shows the window when a champion select
-/// starts (setting) and hides it again when it ends, if it was shown that way.
+/// Watches the gameflow phase: Mini Lookout opens when a champion select
+/// starts (setting) and closes after it if it opened that way; the players
+/// overlay closes when the game ends.
 pub fn spawn_watcher() {
     std::thread::spawn(|| {
-        let mut was_cs = false;
+        let (mut was_cs, mut was_game) = (false, false);
         loop {
             std::thread::sleep(Duration::from_millis(400));
-            let in_cs = crate::lcu::snapshot().phase() == "ChampSelect";
-            if in_cs != was_cs && enabled() {
-                if in_cs && AUTO_SHOW.load(Ordering::Relaxed) && !visible() {
-                    show();
-                    AUTO_SHOWN.store(true, Ordering::Relaxed);
-                } else if !in_cs && AUTO_SHOWN.load(Ordering::Relaxed) {
-                    hide();
+            let phase = crate::lcu::snapshot().phase().to_string();
+            let in_cs = phase == "ChampSelect";
+            if in_cs != was_cs && mini_enabled() {
+                if in_cs && AUTO_SHOW.load(Ordering::Relaxed) && !MINI.visible() {
+                    MINI.show();
+                    MINI.auto_shown.store(true, Ordering::Relaxed);
+                } else if !in_cs && MINI.auto_shown.load(Ordering::Relaxed) {
+                    MINI.hide();
                 }
             }
+            let game = in_game(&phase);
+            if was_game && !game {
+                PLAYERS.hide();
+            }
             was_cs = in_cs;
+            was_game = game;
         }
     });
 }
 
 #[cfg(windows)]
 mod win {
-    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
     pub fn find(title: &str) -> Option<isize> {
@@ -134,6 +189,13 @@ mod win {
     pub fn visible(h: isize) -> bool {
         unsafe { IsWindowVisible(h as HWND) != 0 }
     }
+    /// Clicks on the window do not take the focus from the game.
+    pub fn no_activate(h: isize) {
+        unsafe {
+            let ex = GetWindowLongPtrW(h as HWND, GWL_EXSTYLE);
+            SetWindowLongPtrW(h as HWND, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE as isize);
+        }
+    }
     pub fn show(h: isize) {
         let h = h as HWND;
         unsafe {
@@ -144,6 +206,23 @@ mod win {
     pub fn hide(h: isize) {
         unsafe {
             ShowWindowAsync(h as HWND, SW_HIDE);
+        }
+    }
+    /// Centers the window on the monitor of the foreground window.
+    pub fn center_on_foreground_screen(h: isize) {
+        unsafe {
+            let mon = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            let mut r: RECT = std::mem::zeroed();
+            if GetMonitorInfoW(mon, &mut mi) == 0 || GetWindowRect(h as HWND, &mut r) == 0 {
+                return;
+            }
+            let (w, hh) = (r.right - r.left, r.bottom - r.top);
+            let m = mi.rcMonitor;
+            let x = m.left + (m.right - m.left - w) / 2;
+            let y = m.top + (m.bottom - m.top - hh) / 2;
+            SetWindowPos(h as HWND, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         }
     }
 }
@@ -159,6 +238,8 @@ mod win {
     pub fn visible(_: isize) -> bool {
         false
     }
+    pub fn no_activate(_: isize) {}
     pub fn show(_: isize) {}
     pub fn hide(_: isize) {}
+    pub fn center_on_foreground_screen(_: isize) {}
 }
