@@ -524,7 +524,7 @@ fn champion_usage(ui: &mut Ui, pl: &Player, mode: ChampionUsage) {
                 for s in list {
                     let r = asset_image(ui, &assets::champion_icon(s.champion_id), size, size / 2.0);
                     // Ring: blue when winning at least half the games, red otherwise.
-                    let ring = if s.win_loss.all.win_rate >= 0.5 { Color32::from_rgb(0x4f, 0x8c, 0xff) } else { c.red };
+                    let ring = if s.win_loss.all.win_rate >= 0.5 { c.accent } else { c.red };
                     ui.painter().circle_stroke(r.rect.center(), size / 2.0, Stroke::new(1.5_f32, ring));
                     let m = mastery.and_then(|m| m.iter().find(|m| m.champion_id == s.champion_id));
                     if m.is_some_and(|m| m.level >= 60) {

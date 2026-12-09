@@ -1,6 +1,6 @@
-//! "Lookout" visual identity: the midnight blue and turquoise of the icon,
-//! in the spirit of modern LoL tools (League Akari): dark sidebar with an
-//! accent marker, borderless cards, underlined tabs, settings laid out as
+//! "Lookout" visual identity: violet night background and a single violet
+//! accent (the pupil of the icon), coral only for deaths and enemies. Dark
+//! sidebar, borderless cards, underlined tabs, settings laid out as
 //! rows of "bold title + explanation". Phosphor icons.
 //!
 //! This module holds the two colour palettes, the font and egui style setup,
@@ -47,20 +47,21 @@ pub struct Palette {
     pub text2: Color32,
     /// Tertiary text (hints, footnotes).
     pub text3: Color32,
-    /// Accent colour (turquoise): selection, primary buttons, focus.
+    /// Accent colour (violet): selection, primary buttons, focus.
     pub accent: Color32,
     /// Text placed on the accent colour (primary buttons).
     pub on_accent: Color32,
-    /// Destructive actions, recording indicator, errors.
+    /// Deaths, enemies, destructive actions and errors (coral).
     pub red: Color32,
     /// Success.
     pub green: Color32,
     /// Warnings.
     pub yellow: Color32,
-    /// Extra category colour (event markers, tags).
+    /// Extra category colour (event markers, tags). A pink, distinct from the
+    /// violet accent.
     pub purple: Color32,
     /// Extra category colour. Despite the name it is a sky blue, distinct
-    /// from the turquoise accent.
+    /// from the violet accent.
     pub teal: Color32,
     /// Selected segment of a segmented control.
     pub segment_on: Color32,
@@ -70,49 +71,49 @@ pub struct Palette {
 
 /// Dark theme (the default).
 pub const DARK: Palette = Palette {
-    bg: Color32::from_rgb(0x0E, 0x13, 0x1C),
-    sidebar: Color32::from_rgb(0x0A, 0x0E, 0x15),
-    group: Color32::from_rgb(0x15, 0x1B, 0x26),
-    control: Color32::from_rgb(0x1E, 0x26, 0x33),
-    control_hi: Color32::from_rgb(0x28, 0x32, 0x44),
-    hover: Color32::from_rgb(0x1A, 0x22, 0x30),
-    selected: Color32::from_rgb(0x1C, 0x25, 0x35),
-    separator: Color32::from_rgb(0x23, 0x2C, 0x3B),
-    thumb: Color32::from_rgb(0x12, 0x18, 0x22),
-    text: Color32::from_rgb(0xE6, 0xEB, 0xF2),
-    text2: Color32::from_rgb(0x8F, 0x9A, 0xAD),
-    text3: Color32::from_rgb(0x5A, 0x64, 0x76),
-    accent: Color32::from_rgb(0x0A, 0xC8, 0xB9),
-    on_accent: Color32::from_rgb(0x04, 0x1E, 0x1C),
-    red: Color32::from_rgb(0xF0, 0x52, 0x5B),
+    bg: Color32::from_rgb(0x11, 0x0E, 0x18),
+    sidebar: Color32::from_rgb(0x0C, 0x0A, 0x11),
+    group: Color32::from_rgb(0x16, 0x12, 0x1F),
+    control: Color32::from_rgb(0x1E, 0x19, 0x28),
+    control_hi: Color32::from_rgb(0x2A, 0x23, 0x36),
+    hover: Color32::from_rgb(0x1A, 0x16, 0x23),
+    selected: Color32::from_rgb(0x1E, 0x19, 0x28),
+    separator: Color32::from_rgb(0x24, 0x1F, 0x2E),
+    thumb: Color32::from_rgb(0x16, 0x12, 0x1F),
+    text: Color32::from_rgb(0xF4, 0xF1, 0xFA),
+    text2: Color32::from_rgb(0x9B, 0x94, 0xAB),
+    text3: Color32::from_rgb(0x6E, 0x67, 0x82),
+    accent: Color32::from_rgb(0xA7, 0x8B, 0xFF),
+    on_accent: Color32::from_rgb(0x16, 0x0A, 0x33),
+    red: Color32::from_rgb(0xFF, 0x7A, 0x6B),
     green: Color32::from_rgb(0x3D, 0xD6, 0x8C),
     yellow: Color32::from_rgb(0xF5, 0xC4, 0x51),
-    purple: Color32::from_rgb(0xA7, 0x8B, 0xFA),
-    teal: Color32::from_rgb(0x4C, 0xB4, 0xF5),
-    segment_on: Color32::from_rgb(0x2A, 0x35, 0x47),
+    purple: Color32::from_rgb(0xF2, 0x8B, 0xD0),
+    teal: Color32::from_rgb(0x5C, 0xB8, 0xF5),
+    segment_on: Color32::from_rgb(0x2E, 0x27, 0x39),
     shadow: Color32::from_black_alpha(150),
 };
 
 /// Light theme.
 pub const LIGHT: Palette = Palette {
-    bg: Color32::from_rgb(0xF3, 0xF5, 0xF8),
-    sidebar: Color32::from_rgb(0xE8, 0xEC, 0xF1),
+    bg: Color32::from_rgb(0xF6, 0xF4, 0xFA),
+    sidebar: Color32::from_rgb(0xEE, 0xEA, 0xF5),
     group: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-    control: Color32::from_rgb(0xE6, 0xEA, 0xF0),
-    control_hi: Color32::from_rgb(0xD8, 0xDE, 0xE7),
-    hover: Color32::from_rgb(0xDF, 0xE5, 0xEC),
+    control: Color32::from_rgb(0xEC, 0xE8, 0xF3),
+    control_hi: Color32::from_rgb(0xDF, 0xD9, 0xEA),
+    hover: Color32::from_rgb(0xE6, 0xE1, 0xEF),
     selected: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-    separator: Color32::from_rgb(0xDC, 0xE2, 0xEA),
-    thumb: Color32::from_rgb(0xE2, 0xE7, 0xEE),
-    text: Color32::from_rgb(0x12, 0x18, 0x26),
-    text2: Color32::from_rgb(0x5B, 0x66, 0x78),
-    text3: Color32::from_rgb(0x9A, 0xA4, 0xB4),
-    accent: Color32::from_rgb(0x08, 0x9E, 0x93),
+    separator: Color32::from_rgb(0xE2, 0xDD, 0xEB),
+    thumb: Color32::from_rgb(0xE6, 0xE1, 0xEF),
+    text: Color32::from_rgb(0x17, 0x12, 0x1F),
+    text2: Color32::from_rgb(0x5E, 0x57, 0x70),
+    text3: Color32::from_rgb(0x95, 0x8D, 0xA6),
+    accent: Color32::from_rgb(0x6D, 0x4A, 0xE8),
     on_accent: Color32::WHITE,
-    red: Color32::from_rgb(0xE0, 0x3A, 0x45),
+    red: Color32::from_rgb(0xD9, 0x47, 0x3A),
     green: Color32::from_rgb(0x1F, 0xA8, 0x63),
     yellow: Color32::from_rgb(0xD9, 0x9A, 0x06),
-    purple: Color32::from_rgb(0x7C, 0x5C, 0xE6),
+    purple: Color32::from_rgb(0xC2, 0x42, 0x8F),
     teal: Color32::from_rgb(0x1F, 0x8F, 0xD6),
     segment_on: Color32::from_rgb(0xFF, 0xFF, 0xFF),
     shadow: Color32::from_black_alpha(35),
@@ -198,16 +199,17 @@ pub fn system_dark() -> bool {
 /// Registers the fonts: UI text, semibold, monospace, icons and CJK fallbacks.
 /// Call once at start-up.
 pub fn setup_fonts(ctx: &egui::Context) {
-    // SF Pro if installed, otherwise Segoe UI; SF Mono for digits.
-    // Fonts are read from the system at run time rather than embedded.
+    // Inter Tight (embedded, SIL Open Font License, see assets/fonts) for all
+    // text, its private use area removed so the Phosphor icons there show;
+    // SF Mono for digits if installed, read from the system at run time.
     let mut fonts = FontDefinitions::default();
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
     // The regular Phosphor variant is appended to the default families by
     // the crate; the filled variant is registered by hand for `fill_family`.
     fonts.font_data.insert("phosphor-fill".into(), egui_phosphor::Variant::Fill.font_data());
 
-    let regular = read_font(&["SF-Pro-Text-Regular.otf", "SF-Pro-Display-Regular.otf", "segoeui.ttf"]);
-    let semibold = read_font(&["SF-Pro-Text-Semibold.otf", "SF-Pro-Display-Semibold.otf", "seguisb.ttf"]);
+    let regular = Some(include_bytes!("../assets/fonts/InterTight-Regular.ttf").to_vec());
+    let semibold = Some(include_bytes!("../assets/fonts/InterTight-SemiBold.ttf").to_vec());
     let mono = read_font(&["SF-Mono-Medium.otf", "SF-Mono-Regular.otf"]);
 
     // A found font is put first; egui's built-in fonts stay as fallbacks.
@@ -254,7 +256,7 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     let c = p();
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
     v.panel_fill = c.bg;
-    v.window_fill = if dark { Color32::from_rgb(0x18, 0x1F, 0x2B) } else { Color32::WHITE };
+    v.window_fill = if dark { Color32::from_rgb(0x1A, 0x16, 0x23) } else { Color32::WHITE };
     v.extreme_bg_color = c.control;
     v.faint_bg_color = c.group;
     v.code_bg_color = c.control;
@@ -337,7 +339,7 @@ pub enum Kind {
     Plain,
     /// Dangerous action (delete): red text on a red tint.
     Destructive,
-    /// Record button: neutral fill with a red, filled icon.
+    /// Record button: neutral fill with a violet, filled icon.
     Record,
 }
 
@@ -393,7 +395,7 @@ pub mod anim {
     }
 }
 
-/// Button (height 32, corner radius 8, icon + text). Primary: turquoise fill.
+/// Button (height 32, corner radius 8, icon + text). Primary: violet fill.
 /// Pass an empty `label` for an icon-only button.
 pub fn button(ui: &mut Ui, kind: Kind, icon: Option<&str>, label: &str) -> Response {
     let c = p();
@@ -401,7 +403,7 @@ pub fn button(ui: &mut Ui, kind: Kind, icon: Option<&str>, label: &str) -> Respo
     let (fg, icon_col) = match kind {
         Kind::Primary => (c.on_accent, c.on_accent),
         Kind::Destructive => (c.red, c.red),
-        Kind::Record => (c.text, c.red),
+        Kind::Record => (c.text, c.accent),
         _ => (c.text, c.text2),
     };
     // Laid out by hand (not egui's Button) to control the icon font, the
@@ -463,7 +465,7 @@ pub fn icon_button(ui: &mut Ui, icon: &str, active: bool, tooltip: &str) -> Resp
     if tooltip.is_empty() { resp } else { resp.on_hover_text(tooltip) }
 }
 
-/// Switch: turquoise rail when on, white knob. Flips `on` when clicked.
+/// Switch: violet rail when on, white knob. Flips `on` when clicked.
 pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let c = p();
     let (rect, mut resp) = ui.allocate_exact_size(vec2(40.0, 22.0), Sense::click());
@@ -474,7 +476,7 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let t = anim::flag(ui.ctx(), resp.id, *on, anim::BASE);
     let hov = anim::flag(ui.ctx(), resp.id.with("hov"), resp.hovered(), anim::FAST);
     let down = resp.is_pointer_button_down_on();
-    let off_bg = if is_dark() { Color32::from_rgb(0x2C, 0x36, 0x48) } else { Color32::from_rgb(0xCF, 0xD6, 0xE0) };
+    let off_bg = if is_dark() { Color32::from_rgb(0x3A, 0x33, 0x47) } else { Color32::from_rgb(0xD6, 0xD0, 0xE2) };
     let bg = lerp_color(lerp_color(off_bg, c.accent, t), Color32::WHITE, 0.08 * hov);
     let painter = ui.painter();
     painter.rect_filled(rect, Rounding::same(11.0), bg);
@@ -488,7 +490,7 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Slider: thin rail, turquoise filled part, white knob.
+/// Slider: thin rail, violet filled part, white knob.
 /// `log`: logarithmic scale (sizes in GB).
 pub fn slider<N: egui::emath::Numeric>(ui: &mut Ui, value: &mut N, range: std::ops::RangeInclusive<N>, log: bool) -> Response {
     let c = p();
@@ -665,7 +667,7 @@ pub fn keycap(ui: &mut Ui, label: &str, active: bool) -> Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Rounded search field with a magnifying glass; turquoise outline while typing in it.
+/// Rounded search field with a magnifying glass; violet outline while typing in it.
 /// Returns the response of the text field itself.
 pub fn search_field(ui: &mut Ui, value: &mut String, width: f32) -> Response {
     let c = p();
@@ -885,7 +887,7 @@ pub fn group(ui: &mut Ui, title: &str, footer: Option<&str>, width: f32, add: im
 
 /// Background of floating windows (dialogs, notifications, banners).
 pub fn popup_fill() -> Color32 {
-    if is_dark() { Color32::from_rgb(0x18, 0x20, 0x2C) } else { Color32::WHITE }
+    if is_dark() { Color32::from_rgb(0x1A, 0x16, 0x23) } else { Color32::WHITE }
 }
 
 /// Frame of floating windows: corner radius 14, subtle outline, drop shadow.
@@ -903,7 +905,7 @@ pub fn separator_h(ui: &Ui, y: f32, x: std::ops::RangeInclusive<f32>) {
     ui.painter().hline(x, y, Stroke::new(1.0_f32, p().separator));
 }
 
-/// App icon: turquoise spyglass on a midnight-blue square.
+/// App icon: white lens ring with a violet pupil on a violet-night square.
 pub fn app_icon() -> egui::IconData {
     let n = 64;
     egui::IconData { rgba: crate::icon_px::icon_rgba(n), width: n as u32, height: n as u32 }
