@@ -329,7 +329,7 @@ pub struct App {
     /// The player's side panel (notes, coaching) is open.
     panel_open: bool,
     /// Last page shown and the time it changed (entry animation).
-    page: Option<((View, Coll), f64)>,
+    page: Option<((View, Coll), f64, Option<Rect>)>,
     /// Thumbnail of the tile clicked during this frame (start of the opening animation).
     hero_from: Option<(Rect, Option<TextureId>)>,
     /// Thumbnail in flight between the tile and the player.
@@ -1128,7 +1128,7 @@ impl App {
                         let sel = matches!(self.view, View::Library | View::Player) && self.coll == coll;
                         let item = side_item(ui, icon, label, Some(n), sel);
                         if item.clicked() {
-                            theme::title_fly(ui.ctx(), item.rect);
+                            theme::grow_from(ui.ctx(), item.rect);
                             self.go_collection(coll);
                         }
                     }
@@ -1141,7 +1141,7 @@ impl App {
                         let sel = matches!(self.view, View::Library | View::Player) && self.coll == coll;
                         let item = side_item(ui, icon, label, Some(n), sel);
                         if item.clicked() {
-                            theme::title_fly(ui.ctx(), item.rect);
+                            theme::grow_from(ui.ctx(), item.rect);
                             self.go_collection(coll);
                         }
                     }
@@ -1153,7 +1153,7 @@ impl App {
                             let sel = matches!(self.view, View::Library | View::Player) && self.coll == coll;
                             let item = side_item(ui, ic::GAME_CONTROLLER, &g, Some(n), sel);
                             if item.clicked() {
-                                theme::title_fly(ui.ctx(), item.rect);
+                                theme::grow_from(ui.ctx(), item.rect);
                                 self.go_collection(coll);
                             }
                         }
@@ -1164,7 +1164,7 @@ impl App {
                     for (pg, icon, label) in league::Page::ALL {
                         let item = side_item(ui, icon, tr(label), None, self.view == View::Client(pg));
                         if item.clicked() {
-                            theme::title_fly(ui.ctx(), item.rect);
+                            theme::grow_from(ui.ctx(), item.rect);
                             self.close_player();
                             self.view = View::Client(pg);
                         }
@@ -1231,7 +1231,7 @@ impl App {
                 if let Some(label) = update_label {
                     let item = side_item(ui, ic::ARROW_CIRCLE_UP, &label, None, false);
                     if item.clicked() {
-                        theme::title_fly(ui.ctx(), item.rect);
+                        theme::grow_from(ui.ctx(), item.rect);
                         self.open_settings();
                     }
                 }
@@ -1250,7 +1250,7 @@ impl App {
                 }
                 let item = side_item(ui, ic::SLIDERS_HORIZONTAL, tr("Settings"), None, self.view == View::Settings);
                 if item.clicked() {
-                    theme::title_fly(ui.ctx(), item.rect);
+                    theme::grow_from(ui.ctx(), item.rect);
                     self.open_settings();
                 }
             });
@@ -1347,6 +1347,7 @@ impl App {
                         let _ = self.db.save_settings(&self.settings);
                         if let Some(p) = self.page.as_mut() {
                             p.1 = ui.input(|i| i.time); // replay the tiles' entry animation
+                            p.2 = None;
                         }
                     }
                     ui.add_space(4.0);
@@ -1379,7 +1380,8 @@ impl App {
         let now = ui.input(|i| i.time);
         // Time the page was entered; without one, pretend it was long ago so
         // nothing animates.
-        let entered = self.page.as_ref().map_or(now - 10.0, |p| p.1);
+        // A page grown from the sidebar is already in motion: no tile cascade.
+        let entered = self.page.as_ref().map_or(now - 10.0, |p| if p.2.is_some() { now - 10.0 } else { p.1 });
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::none().inner_margin(Margin { left: 28.0, right: 28.0, top: 18.0, bottom: 28.0 }).show(ui, |ui| {
                 let gap = 18.0;
@@ -3489,19 +3491,19 @@ impl eframe::App for App {
                 let r = ui.max_rect();
                 ui.painter().vline(r.left(), r.top()..=r.bottom(), Stroke::new(0.5_f32, c.separator));
             }
-            // Page entry: fade and a slight upward slide (220 ms).
+            // Page entry. From a sidebar click, the page grows out of the
+            // clicked item (440 ms); otherwise it fades in with a slight
+            // upward slide (220 ms).
             let key = (self.view, self.coll.clone());
             let now = ui.input(|i| i.time);
-            if self.page.as_ref().map_or(true, |(k, _)| *k != key) {
+            if self.page.as_ref().map_or(true, |(k, _, _)| *k != key) {
                 // The very first page is not animated (its start time is put in the past).
                 let first = self.page.is_none();
-                // Title flying from the sidebar: the page unfolds just after it takes off.
-                let wait = if theme::title_flying(ctx) { 0.12 } else { 0.0 };
-                self.page = Some((key, if first { now - 1.0 } else { now + wait }));
+                let from = if first { None } else { theme::take_grow_from(ctx, now) };
+                self.page = Some((key, if first { now - 1.0 } else { now }, from));
             }
-            let t = ((now - self.page.as_ref().map_or(now, |p| p.1)) / 0.22).clamp(0.0, 1.0) as f32;
-            // Ease-out cubic.
-            let e = 1.0 - (1.0 - t).powi(3);
+            let (start, grow) = self.page.as_ref().map_or((now, None), |p| (p.1, p.2));
+            let t = ((now - start) / if grow.is_some() { 0.44 } else { 0.22 }).clamp(0.0, 1.0) as f32;
             if t < 1.0 {
                 ctx.request_repaint();
             }
@@ -3510,11 +3512,36 @@ impl eframe::App for App {
                 self.preview = None;
                 self.hover_since = None;
             }
-            // Library: the tiles come in one by one, the page itself does not slide.
-            let slide = if self.view == View::Library { 0.0 } else { (1.0 - e) * 14.0 };
-            let shift = egui::emath::TSTransform::from_translation(vec2(0.0, slide));
-            ui.with_visual_transform(shift, |ui| {
-                ui.multiply_opacity(0.15 + 0.85 * e);
+            let area = ui.max_rect();
+            let (transform, opacity, frame) = match grow.filter(|_| t < 1.0) {
+                Some(btn) => {
+                    // Ease-out quart: quick start, long soft landing.
+                    let e = 1.0 - (1.0 - t).powi(4);
+                    // The whole page, scaled down over the clicked item,
+                    // grows to its place. Only shapes are transformed, so
+                    // this costs nothing more than drawing the page.
+                    let s0 = (btn.width() / area.width()).max(0.12);
+                    let s = egui::lerp(s0..=1.0, e);
+                    let from = pos2(btn.left(), btn.center().y - area.height() * s0 / 2.0);
+                    let min = from + (area.min - from) * e;
+                    let tf = egui::emath::TSTransform::new(min.to_vec2() - area.min.to_vec2() * s, s);
+                    // Rounded corners and an outline while it is small.
+                    let rounding = egui::lerp(8.0 / s0..=0.0, e);
+                    (tf, (t / 0.12).min(1.0), Some((rounding, 1.0 - e)))
+                }
+                None => {
+                    let e = 1.0 - (1.0 - t).powi(3);
+                    // Library: the tiles come in one by one, the page itself does not slide.
+                    let slide = if self.view == View::Library { 0.0 } else { (1.0 - e) * 14.0 };
+                    (egui::emath::TSTransform::from_translation(vec2(0.0, slide)), 0.15 + 0.85 * e, None)
+                }
+            };
+            ui.with_visual_transform(transform, |ui| {
+                ui.multiply_opacity(opacity);
+                if let Some((rounding, edge)) = frame {
+                    // Its own background, so it covers the sidebar while small.
+                    ui.painter().rect(area, Rounding::same(rounding), c.bg, Stroke::new(1.5 / transform.scaling, c.separator.gamma_multiply(edge)));
+                }
                 match self.view {
                     View::Library => self.library(ui),
                     View::Player => self.player_view(ui),

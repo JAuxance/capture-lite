@@ -744,70 +744,31 @@ pub fn search_field(ui: &mut Ui, value: &mut String, width: f32) -> Response {
     out.inner
 }
 
-/// Duration of the page-title flight, in seconds.
-const TITLE_FLY_SECS: f64 = 0.36;
-
-/// Key of the flight state in egui's temporary data, also used as layer id.
-fn title_fly_id() -> egui::Id {
-    egui::Id::new("title_fly")
+/// Key of the clicked sidebar item in egui's temporary data.
+fn grow_from_id() -> egui::Id {
+    egui::Id::new("page_grow_from")
 }
 
-/// Call when a sidebar item is clicked: the title of the next page will
-/// start from `from` and fly to its place.
-pub fn title_fly(ctx: &egui::Context, from: Rect) {
+/// Call when a sidebar item is clicked: the next page grows out of `from`.
+pub fn grow_from(ctx: &egui::Context, from: Rect) {
     let now = ctx.input(|i| i.time);
-    ctx.data_mut(|d| d.insert_temp(title_fly_id(), (from, now)));
+    ctx.data_mut(|d| d.insert_temp(grow_from_id(), (from, now)));
 }
 
-/// A title is in flight: the page waits a moment before unfolding.
-pub fn title_flying(ctx: &egui::Context) -> bool {
-    let now = ctx.input(|i| i.time);
-    ctx.data(|d| d.get_temp::<(Rect, f64)>(title_fly_id())).is_some_and(|(_, s)| now - s < TITLE_FLY_SECS)
+/// The sidebar item a page opened at `opened` grows from: only a click made
+/// just before counts (other navigation, such as opening a video, does not).
+pub fn take_grow_from(ctx: &egui::Context, opened: f64) -> Option<Rect> {
+    ctx.data(|d| d.get_temp::<(Rect, f64)>(grow_from_id())).filter(|(_, at)| (opened - at).abs() < 0.25).map(|(r, _)| r)
 }
 
-/// Page title (large, bold) with an accent icon. After a click in the
-/// sidebar, it flies in from the clicked item, growing on the way.
+/// Page title (large, bold) with an accent icon.
 pub fn page_title(ui: &mut Ui, icon: &str, title: &str) {
     let c = p();
-    let now = ui.input(|i| i.time);
-    let fly = ui
-        .ctx()
-        .data(|d| d.get_temp::<(Rect, f64)>(title_fly_id()))
-        .map(|(from, s)| (from, ((now - s) / TITLE_FLY_SECS) as f32))
-        .filter(|(_, t)| *t < 1.0);
-    let rect = ui
-        .scope(|ui| {
-            if fly.is_some() {
-                ui.set_opacity(0.0); // the space is reserved, the title is on its way
-            }
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                ui.label(RichText::new(icon).family(fill_family()).size(22.0).color(c.accent));
-                ui.label(bold(title, 22.0));
-            });
-        })
-        .response
-        .rect;
-    if let Some((from, t)) = fly {
-        // Slow start, fast flight, gentle landing.
-        let e = t * t * (3.0 - 2.0 * t);
-        let e = anim::ease_out(e);
-        let a = pos2(from.left() + 16.0, from.center().y);
-        let b = rect.left_center();
-        let pos = a + (b - a) * e;
-        // Painted on a foreground layer so it passes over the sidebar and
-        // the page while travelling.
-        let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, title_fly_id()));
-        painter.text(pos, Align2::LEFT_CENTER, icon, FontId::new(egui::lerp(18.0..=22.0, e), fill_family()), c.accent);
-        painter.text(
-            pos + vec2(egui::lerp(28.0..=32.0, e), 0.0),
-            Align2::LEFT_CENTER,
-            title,
-            FontId::new(egui::lerp(13.5..=22.0, e), bold_family()),
-            c.text,
-        );
-        ui.ctx().request_repaint();
-    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.label(RichText::new(icon).family(fill_family()).size(22.0).color(c.accent));
+        ui.label(bold(title, 22.0));
+    });
 }
 
 /// Card: slightly raised background, corner radius 12, no border.
