@@ -649,6 +649,11 @@ pub fn tabs<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str
                 bar = Some(Rect::from_min_max(pos2(rect.left() + 10.0, rect.bottom() - 3.0), pos2(rect.right() - 10.0, rect.bottom())));
             }
             if resp.clicked() && !selected {
+                // Direction of the content slide: toward the side of the new tab.
+                let from = options.iter().position(|o| o.0 == *value).unwrap_or(0);
+                let to = options.iter().position(|o| o.0 == *v).unwrap_or(0);
+                let now = ui.input(|i| i.time);
+                ui.ctx().data_mut(|d| d.insert_temp(tab_change_id(), (now, if to > from { 1.0_f32 } else { -1.0 })));
                 *value = *v;
                 changed = true;
             }
@@ -661,6 +666,34 @@ pub fn tabs<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str
         }
     });
     changed
+}
+
+/// Last tab change (time, direction), shared by every tab bar: a single
+/// tabbed page is shown at a time.
+fn tab_change_id() -> egui::Id {
+    egui::Id::new("tab_change")
+}
+
+/// Length of the content slide after a tab change.
+const TAB_SLIDE_SECS: f64 = 0.24;
+
+/// Content of a tabbed page. Right after a tab change it slides in from the
+/// side of the chosen tab and fades in; the header and tab bar stay still.
+pub fn tab_content<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let now = ui.input(|i| i.time);
+    let (at, dir) = ui.ctx().data(|d| d.get_temp::<(f64, f32)>(tab_change_id())).unwrap_or((f64::MIN, 1.0));
+    let t = ((now - at) / TAB_SLIDE_SECS) as f32;
+    if !(0.0..1.0).contains(&t) {
+        return add(ui);
+    }
+    ui.ctx().request_repaint();
+    let e = anim::ease_out(t);
+    let shift = egui::emath::TSTransform::from_translation(vec2((1.0 - e) * 32.0 * dir, 0.0));
+    ui.with_visual_transform(shift, |ui| {
+        ui.multiply_opacity(e);
+        add(ui)
+    })
+    .inner
 }
 
 /// Shortcut key (keycap). `active`: highlighted with an accent outline and text.
