@@ -1,5 +1,12 @@
-//! Côté coach : connexion à un joueur, bibliothèque distante, miniatures en
-//! cache et proxy de lecture.
+//! Coach side: connection to a player, remote library, cached thumbnails and
+//! playback proxy.
+//!
+//! One `Session` per followed player. It keeps the last library received (or
+//! re-read from disk when the player is offline), applies the coach's writes
+//! optimistically (annotations, notes, reviews) and rolls them back if the
+//! player refuses, and hands the video player `http://127.0.0.1` URLs served
+//! by `proxy`, which fetches the bytes from the player's PC on demand.
+//! The UI is told about every change through `CoachEvent`s.
 
 use super::proxy::{Fetch, Proxy};
 use super::{decode, encode, parse_code, runtime, split_frame, CoachEvent, HelloReply, Library, LiveMsg, Notify, Request, ALPN, DECISION_TIMEOUT, MAX_LIST};
@@ -13,84 +20,111 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// State of the connection to a player, as shown in the UI.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Status {
+    /// Looking for the player on the network.
     Connecting,
-    /// Connecté, en attente de l'acceptation du joueur.
+    /// Connected, waiting for the player to accept.
     Waiting,
+    /// Accepted: the library can be listed and the videos played.
     Connected,
+    /// The player refused access.
     Refused,
+    /// The player did not answer the request in time.
     NoAnswer,
+    /// The attempt failed; the text is the message shown to the user.
     Failed(String),
-    /// La connexion s'est coupée (joueur parti, accès retiré).
+    /// The connection dropped (player gone, access revoked).
     Lost,
 }
 
 impl Status {
+    /// Text shown to the user for this status.
     pub fn label(&self) -> String {
         match self {
-            Status::Connecting => "Connexion…".into(),
-            Status::Waiting => "En attente de l'acceptation du joueur…".into(),
-            Status::Connected => "Connecté".into(),
-            Status::Refused => "Le joueur a refusé l'accès".into(),
-            Status::NoAnswer => "Pas de réponse du joueur".into(),
+            Status::Connecting => "Connecting…".into(),
+            Status::Waiting => "Waiting for the player to accept…".into(),
+            Status::Connected => "Connected".into(),
+            Status::Refused => "The player refused access".into(),
+            Status::NoAnswer => "No answer from the player".into(),
             Status::Failed(e) => e.clone(),
-            Status::Lost => "Connexion perdue".into(),
+            Status::Lost => "Connection lost".into(),
         }
     }
+    /// True while an attempt is in progress (no point starting another one).
     pub fn busy(&self) -> bool {
         matches!(self, Status::Connecting | Status::Waiting)
     }
 }
 
+/// The coach's view of one player: connection, library and local player.
 pub struct Session {
+    /// The player's identity (their code), used as key everywhere.
     pub id: String,
+    /// The player's display name (last known, then the one they announce).
     pub name: Mutex<String>,
+    /// Current connection status; change it through `set` so the UI is told.
     pub status: Mutex<Status>,
+    /// The player's library as displayed, pending offline writes included.
     library: Mutex<Library>,
+    /// Open connection to the player, if any.
     conn: Mutex<Option<Connection>>,
+    /// Local HTTP server the video player reads from. Dropped on disconnect.
     proxy: Mutex<Option<Proxy>>,
+    /// Size of each video by uuid, shared with the proxy (it needs them to
+    /// answer `Range` requests without asking the player).
     sizes: Arc<Mutex<HashMap<String, u64>>>,
+    /// Set by `disconnect`: the session is going away, nothing may restart it.
     closing: AtomicBool,
-    /// Prévenu que le joueur est en partie (une fois, jusqu'à la reprise).
+    /// The user was told the player is in a game (once, until playback resumes).
     in_game_warned: Arc<AtomicBool>,
+    /// Channel to the UI.
     notify: Notify,
-    // 1.6.0 offline : reconnexion sur la même session, bibliothèque hors ligne.
+    // 1.6.0 offline: reconnection on the same session, offline library.
+    /// The player's endpoint id (parsed form of `id`).
     peer: iroh::EndpointId,
+    /// Name this coach announces to the player.
     my_name: String,
+    /// Endpoint used by this session, kept for reconnections.
     endpoint: Mutex<Option<iroh::Endpoint>>,
-    /// Numéro de la tentative de connexion en cours (les anciennes se taisent).
+    /// Number of the current connection attempt (older ones go quiet).
     gen: AtomicU64,
-    /// Une bibliothèque est affichable (reçue ou relue du disque).
+    /// A library can be displayed (received, or re-read from disk).
     has_library: AtomicBool,
-    /// La dernière connexion a attendu l'accord du joueur.
+    /// The last connection had to wait for the player's approval.
     asked: AtomicBool,
-    /// Une relecture de la bibliothèque à la fois (`reload`) ; `reload_again` :
-    /// le joueur l'a encore changée pendant ce temps.
+    /// One library reload at a time (`reload`); `reload_again`: the player
+    /// changed it again in the meantime.
     reloading: AtomicBool,
+    /// See `reloading`.
     reload_again: AtomicBool,
-    /// Vidéo regardée ensemble en ce moment (dessins du joueur acceptés).
+    /// Video being watched together right now (the player's drawings are accepted).
     live_uuid: Mutex<Option<String>>,
 }
 
-/// Miniature reçue : 256 Kio au plus, JPEG seulement.
+/// Received thumbnail: 256 KiB at most, JPEG only.
 const MAX_THUMB: usize = 256 << 10;
-/// Place des miniatures d'un joueur, au plus.
+/// Maximum disk space for one player's thumbnails.
 const MAX_THUMBS_BYTES: u64 = 200 << 20;
-/// Relectures de la bibliothèque demandées par le joueur : une par seconde au plus.
+/// Library reloads requested by the player: one per second at most.
 const RELOAD_EVERY: Duration = Duration::from_secs(1);
 
+/// Is this a plausible thumbnail? Checks the size and the JPEG magic bytes,
+/// since the file comes from another PC and is handed to the image decoder.
 fn thumb_ok(b: &[u8]) -> bool {
     b.len() <= MAX_THUMB && b.starts_with(&[0xFF, 0xD8, 0xFF])
 }
 
-/// Retire les miniatures des vidéos absentes de `known` ; renvoie la place
-/// occupée par les autres.
+/// Removes the thumbnails of videos missing from `known`; returns the space
+/// used by the others.
 fn prune_thumbs(dir: &std::path::Path, known: &std::collections::HashSet<&str>) -> u64 {
     let mut total = 0;
     let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
     for f in rd.flatten() {
         let name = f.file_name().to_string_lossy().to_string();
+        // Only `<uuid>.jpg` files are thumbnails; the folder also holds other
+        // files of the offline cache, which must be left alone.
         let Some(u) = name.strip_suffix(".jpg") else { continue };
         if !known.contains(u) {
             let _ = std::fs::remove_file(f.path());
@@ -101,33 +135,39 @@ fn prune_thumbs(dir: &std::path::Path, known: &std::collections::HashSet<&str>) 
     total
 }
 
-/// Un joueur en 1.3.0 ne comprend pas les annotations.
+/// A player on 1.3.0 does not understand annotations.
+///
+/// "Message illisible" is the error an older Lookout sends back for a request
+/// it cannot parse. It is matched as protocol data (French on purpose, see
+/// `remote::decode`), here and in the functions below.
 fn annotation_error(e: &str) -> String {
     if e.starts_with("Message illisible") {
-        format!("Le joueur doit mettre {} à jour pour recevoir les annotations", crate::util::APP_NAME)
+        format!("The player must update {} to receive annotations", crate::util::APP_NAME)
     } else {
-        format!("Annotation non envoyée : {e}")
+        format!("Annotation not sent: {e}")
     }
 }
 
-/// Note refusée par le joueur (1.6.0).
+/// Note refused by the player (1.6.0).
 fn note_error(e: &str) -> String {
     if e.starts_with("Message illisible") {
-        format!("Le joueur doit mettre {} à jour (1.6.0) pour recevoir tes notes", crate::util::APP_NAME)
+        format!("The player must update {} (1.6.0) to receive your notes", crate::util::APP_NAME)
     } else {
-        format!("Note non envoyée : {e}")
+        format!("Note not sent: {e}")
     }
 }
 
-/// Envoie une requête d'écriture au joueur. Sans connexion, elle est confiée
-/// à la file hors ligne (`offline::queue`) et partira à la reconnexion ;
-/// `on_err` reçoit l'erreur sinon.
+/// Sends a write request to the player. With no connection it is handed to
+/// the offline queue (`offline::queue`) and will leave on reconnection;
+/// otherwise `on_err` receives the error.
 pub(super) fn send_or_queue(s: &Arc<Session>, req: Request, on_err: impl FnOnce(&Arc<Session>, String) + Send + 'static) {
-    // 1.6.0 offline : file non vide = on passe derrière (ordre des écritures).
+    // 1.6.0 offline: a non-empty queue means we go behind it (writes stay in order).
     let conn = s.conn.lock().unwrap().clone();
     let Some(conn) = conn.filter(|_| super::offline::pending(&s.id) == 0) else {
         if !super::offline::queue(&s.id, &req) {
-            on_err(s, "Pas connecté au joueur".into());
+            on_err(s, "Not connected to the player".into());
+        // Queued while a connection is actually open (the queue was just
+        // not empty yet): ask for it to be flushed shortly.
         } else if s.connection().is_some() {
             super::offline::flush_soon(s);
         }
@@ -136,7 +176,7 @@ pub(super) fn send_or_queue(s: &Arc<Session>, req: Request, on_err: impl FnOnce(
     let me = s.clone();
     runtime().spawn(async move {
         if let Err(e) = request(&conn, &req, 1024).await {
-            // Coupure pendant l'envoi : l'écriture attend la reconnexion.
+            // Dropped while sending: the write waits for the reconnection.
             if conn.close_reason().is_some() && super::offline::queue(&me.id, &req) {
                 return;
             }
@@ -145,6 +185,8 @@ pub(super) fn send_or_queue(s: &Arc<Session>, req: Request, on_err: impl FnOnce(
     });
 }
 
+/// One request/reply exchange on its own stream. `limit` caps the reply size;
+/// an error frame from the player comes back as `Err` with its message.
 async fn request(conn: &Connection, req: &Request, limit: usize) -> Result<Vec<u8>, String> {
     let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
     send.write_all(&encode(req)).await.map_err(|e| e.to_string())?;
@@ -154,21 +196,24 @@ async fn request(conn: &Connection, req: &Request, limit: usize) -> Result<Vec<u
 }
 
 impl Session {
+    /// Current connection status.
     pub fn status(&self) -> Status {
         self.status.lock().unwrap().clone()
     }
 
+    /// Changes the status and tells the UI.
     fn set(&self, s: Status) {
         *self.status.lock().unwrap() = s;
         self.notify.send(CoachEvent::RemoteChanged);
     }
 
-    /// Dossier des miniatures de ce joueur.
+    /// Folder of this player's thumbnails.
     pub fn thumb_dir(&self) -> PathBuf {
+        // A prefix of the id is enough to tell players apart and keeps paths short.
         paths::get().remote_cache.join(&self.id[..16.min(self.id.len())])
     }
 
-    /// Vidéos du joueur, prêtes pour le lecteur (chemin = URL du proxy local).
+    /// The player's videos, ready for the video player (path = local proxy URL).
     pub fn rows(&self) -> Vec<VideoRow> {
         let proxy = self.proxy.lock().unwrap();
         let Some(p) = proxy.as_ref() else { return vec![] };
@@ -181,19 +226,20 @@ impl Session {
             .collect()
     }
 
+    /// Game events of the player's videos.
     pub fn events(&self) -> Vec<GameEvent> {
         self.library.lock().unwrap().events.clone()
     }
 
-    /// Annotations d'une vidéo du joueur.
+    /// Annotations of one of the player's videos.
     pub fn annotations(&self, video: &str) -> Vec<crate::annotate::Annotation> {
         self.library.lock().unwrap().annotations.iter().filter(|a| a.video == video).cloned().collect()
     }
 
-    /// Envoie une annotation au joueur (affichée tout de suite, retirée si refusée).
+    /// Sends an annotation to the player (shown right away, removed if refused).
     pub fn annotate(self: &Arc<Self>, a: crate::annotate::Annotation) {
         self.library.lock().unwrap().annotations.push(a.clone());
-        // 1.6.0 offline : hors ligne, l'annotation attend la reconnexion.
+        // 1.6.0 offline: when offline, the annotation waits for the reconnection.
         let id = a.id.clone();
         send_or_queue(self, Request::Annotate { a }, move |me, e| {
             me.library.lock().unwrap().annotations.retain(|x| x.id != id);
@@ -202,34 +248,35 @@ impl Session {
         });
     }
 
-    /// Notes d'une vidéo du joueur : les siennes et celles de ce coach.
+    /// Notes of one of the player's videos: theirs and this coach's.
     pub fn notes(&self, video: &str) -> Vec<crate::notes::Note> {
         self.library.lock().unwrap().notes.iter().filter(|n| n.video == video).cloned().collect()
     }
 
-    /// Toutes les notes reçues (fiche par thème).
+    /// All the notes received (per-theme sheet).
     pub fn all_notes(&self) -> Vec<crate::notes::Note> {
         self.library.lock().unwrap().notes.clone()
     }
 
-    /// Demandes de review en attente chez ce joueur.
+    /// Review requests pending at this player's.
     pub fn requests(&self) -> Vec<crate::notes::ReviewRequest> {
         self.library.lock().unwrap().requests.clone()
     }
 
-    /// Analyses de ce coach chez ce joueur (devoirs compris).
+    /// This coach's reviews at this player's (homework included).
     pub fn reviews(&self) -> Vec<crate::db::Review> {
         self.library.lock().unwrap().reviews.clone()
     }
 
-    /// Ce joueur demande une review de cette vidéo.
+    /// Is this player asking for a review of this video?
     pub fn has_request(&self, uuid: &str) -> bool {
         self.library.lock().unwrap().requests.iter().any(|r| r.video == uuid)
     }
 
-    /// Ajoute ou modifie une note de ce coach : affichée tout de suite,
-    /// annulée (avec un message) si le joueur la refuse.
+    /// Adds or edits one of this coach's notes: shown right away, undone (with
+    /// a message) if the player refuses it.
     pub fn upsert_note(self: &Arc<Self>, n: crate::notes::Note) {
+        // Keep the previous version so a refusal can put it back.
         let before = {
             let mut lib = self.library.lock().unwrap();
             let before = lib.notes.iter().find(|x| x.id == n.id).cloned();
@@ -249,7 +296,7 @@ impl Session {
         });
     }
 
-    /// Retire une note de ce coach (remise en place si le joueur refuse).
+    /// Removes one of this coach's notes (put back if the player refuses).
     pub fn remove_note(self: &Arc<Self>, id: &str) {
         let before = {
             let mut lib = self.library.lock().unwrap();
@@ -267,25 +314,27 @@ impl Session {
         });
     }
 
-    /// Ce coach a marqué son analyse de cette vidéo comme terminée.
+    /// Has this coach marked its review of this video as done?
     pub fn reviewed(&self, uuid: &str) -> bool {
         self.library.lock().unwrap().reviews.iter().any(|r| r.video == uuid)
     }
 
-    /// Marque l'analyse comme terminée (ou non) chez le joueur : affiché tout
-    /// de suite, annulé si le joueur refuse.
+    /// Marks the review as done (or not) at the player's: shown right away,
+    /// undone if the player refuses.
     pub fn set_reviewed(self: &Arc<Self>, uuid: &str, done: bool) {
         self.finish_review(uuid, done, String::new());
     }
 
-    /// Analyse terminée avec un devoir pour la prochaine partie (vide = aucun),
-    /// ou annulée (`done` faux). La demande de review du joueur est close.
+    /// Review finished with homework for the next game (empty = none), or
+    /// undone (`done` false). The player's review request is closed.
     pub fn finish_review(self: &Arc<Self>, uuid: &str, done: bool, homework: String) {
         let before = {
             let mut lib = self.library.lock().unwrap();
             let before = lib.reviews.iter().find(|r| r.video == uuid).cloned();
             lib.reviews.retain(|r| r.video != uuid);
             if done {
+                // Optimistic local copy; the player's own record replaces it on
+                // the next reload (it fills in the coach name and the flags).
                 lib.reviews.push(crate::db::Review {
                     video: uuid.to_string(),
                     coach_id: super::my_code(),
@@ -296,6 +345,7 @@ impl Session {
                     homework_read: false,
                     homework_kept: None,
                 });
+                // A finished review answers the request.
                 lib.requests.retain(|r| r.video != uuid);
             }
             before
@@ -310,20 +360,20 @@ impl Session {
             }
             me.notify.send(CoachEvent::RemoteChanged);
             let msg = if e.starts_with("Message illisible") {
-                format!("Le joueur doit mettre {} à jour (1.5.2) pour recevoir ton analyse", crate::util::APP_NAME)
+                format!("The player must update {} (1.5.2) to receive your review", crate::util::APP_NAME)
             } else {
-                format!("Analyse non envoyée : {e}")
+                format!("Review not sent: {e}")
             };
             me.notify.app(AppEvent::Error(msg));
-            // La demande retirée d'avance revient avec la liste du joueur.
+            // The request removed in advance comes back with the player's list.
             if me.status() == Status::Connected {
                 me.refresh();
             }
         });
     }
 
-    /// Le coach juge le devoir d'une de ses analyses : tenu, pas tenu, ou
-    /// pas encore jugé (`None`).
+    /// The coach judges the homework of one of its reviews: kept, not kept, or
+    /// not judged yet (`None`).
     pub fn homework_kept(self: &Arc<Self>, uuid: &str, kept: Option<bool>) {
         let before = {
             let mut lib = self.library.lock().unwrap();
@@ -337,31 +387,34 @@ impl Session {
             }
             me.notify.send(CoachEvent::RemoteChanged);
             let msg = if e.starts_with("Message illisible") {
-                format!("Le joueur doit mettre {} à jour (1.6.0) pour le suivi des devoirs", crate::util::APP_NAME)
+                format!("The player must update {} (1.6.0) for homework tracking", crate::util::APP_NAME)
             } else {
-                format!("Bilan du devoir non envoyé : {e}")
+                format!("Homework verdict not sent: {e}")
             };
             me.notify.app(AppEvent::Error(msg));
         });
     }
 
-    /// Propose au joueur de regarder `uuid` ensemble. La réponse arrive en
+    /// Offers the player to watch `uuid` together. The answer arrives as
     /// `CoachEvent::Live { m: Accepted | Refused }`.
     pub fn live_start(self: &Arc<Self>, uuid: &str) {
         let me = self.clone();
         let Some(conn) = self.conn.lock().unwrap().clone() else {
-            return me.live_event(LiveMsg::Refused { why: "Pas connecté au joueur".into() });
+            return me.live_event(LiveMsg::Refused { why: "Not connected to the player".into() });
         };
         let req = Request::Live { m: LiveMsg::Start { uuid: uuid.to_string() } };
         let uuid = uuid.to_string();
         runtime().spawn(async move {
+            // The player has `DECISION_TIMEOUT` to answer; the margin covers the
+            // network round trip so their own timeout fires first.
             let reply = tokio::time::timeout(DECISION_TIMEOUT + Duration::from_secs(15), request(&conn, &req, 1024)).await;
             let m = match reply {
-                Ok(Ok(b)) => decode::<LiveMsg>(&b).unwrap_or(LiveMsg::Refused { why: "Réponse illisible".into() }),
+                Ok(Ok(b)) => decode::<LiveMsg>(&b).unwrap_or(LiveMsg::Refused { why: "Unreadable reply".into() }),
                 Ok(Err(e)) if e.starts_with("Message illisible") => {
-                    LiveMsg::Refused { why: format!("Le joueur doit mettre {} à jour (1.5.0) pour regarder ensemble", crate::util::APP_NAME) }
+                    LiveMsg::Refused { why: format!("The player must update {} (1.5.0) to watch together", crate::util::APP_NAME) }
                 }
                 Ok(Err(e)) => LiveMsg::Refused { why: e },
+                // No answer at all: refused without a reason.
                 Err(_) => LiveMsg::Refused { why: String::new() },
             };
             if m == LiveMsg::Accepted {
@@ -371,7 +424,7 @@ impl Session {
         });
     }
 
-    /// Message de visionnage ensemble au joueur (sans attendre).
+    /// Watch-together message to the player (fire and forget).
     pub fn live(&self, m: LiveMsg) {
         if m == LiveMsg::Stop {
             self.live_uuid.lock().unwrap().take();
@@ -382,22 +435,24 @@ impl Session {
         });
     }
 
+    /// Forwards a watch-together message to the UI as coming from this player.
     fn live_event(&self, m: LiveMsg) {
         self.notify.send(CoachEvent::Live { from: self.id.clone(), m });
     }
 
-    /// Messages du joueur pendant un visionnage ensemble (flux unidirectionnels).
+    /// Messages from the player during a watch-together session (unidirectional streams).
     async fn live_inbox(self: Arc<Self>, conn: Connection) {
         while let Ok(mut recv) = conn.accept_uni().await {
             let me = self.clone();
+            // One task per stream, so a slow or stalled one does not hold the others.
             tokio::spawn(async move {
-                // 1 Mo : liste des notes du joueur sur une vidéo (plafonnée).
+                // 1 MB: list of the player's notes on one video (capped).
                 let Ok(bytes) = recv.read_to_end(1 << 20).await else { return };
                 let Ok(m) = decode::<LiveMsg>(&bytes) else { return };
-                // Les annotations du joueur rejoignent la bibliothèque en cache,
-                // vérifiées comme une bibliothèque reçue (`Library::sanitize`).
+                // The player's annotations join the cached library, checked
+                // like a received library (`Library::sanitize`).
                 let m = match m {
-                    // 1.6.0 : notes du joueur (jamais celles d'un coach).
+                    // 1.6.0: the player's notes (never a coach's).
                     LiveMsg::PlayerNotes { video, notes } => {
                         if !crate::notes::valid_uuid(&video) {
                             return;
@@ -418,6 +473,7 @@ impl Session {
                         }
                         return me.notify.send(CoachEvent::NotesChanged { video, by: None });
                     }
+                    // A single note from the player, added or edited.
                     LiveMsg::Note { mut n } => {
                         if !n.author_id.is_empty() || !super::accept_note(&mut n) {
                             return;
@@ -433,6 +489,7 @@ impl Session {
                         }
                         return me.notify.send(CoachEvent::NotesChanged { video, by: None });
                     }
+                    // Only the player's own notes can be removed this way.
                     LiveMsg::Unnote { id } => {
                         let video = {
                             let mut lib = me.library.lock().unwrap();
@@ -442,13 +499,13 @@ impl Session {
                         };
                         return me.notify.send(CoachEvent::NotesChanged { video, by: None });
                     }
-                    // Dessins du joueur : seulement pendant un visionnage ensemble.
+                    // The player's drawings: only during a watch-together session.
                     LiveMsg::Annot { mut a } => {
                         if me.live_uuid.lock().unwrap().as_deref() != Some(a.video.as_str()) {
                             return;
                         }
-                        a.author = super::clean_name(&a.author, "Joueur");
-                        a.author_id = String::new(); // dessin du joueur, jamais d'un coach
+                        a.author = super::clean_name(&a.author, "Player");
+                        a.author_id = String::new(); // a drawing by the player, never by a coach
                         let mut lib = me.library.lock().unwrap();
                         if !accept_player_annotation(&lib, &a) {
                             return;
@@ -468,6 +525,7 @@ impl Session {
                         }
                         LiveMsg::Unannot { id }
                     }
+                    // Not forwarded to the UI: the reload it triggers tells it instead.
                     LiveMsg::LibraryChanged => return me.refresh(),
                     LiveMsg::Stop => {
                         me.live_uuid.lock().unwrap().take();
@@ -480,57 +538,62 @@ impl Session {
         }
     }
 
+    /// Removes one of this coach's annotations, here and at the player's.
     pub fn unannotate(self: &Arc<Self>, id: &str) {
         self.library.lock().unwrap().annotations.retain(|x| x.id != id);
-        // 1.6.0 offline : hors ligne, le retrait attend la reconnexion.
+        // 1.6.0 offline: when offline, the removal waits for the reconnection.
         send_or_queue(self, Request::Unannotate { id: id.to_string() }, |me, e| {
             me.notify.app(AppEvent::Error(annotation_error(&e)));
         });
     }
 
+    /// Closes the session for good: connection and local player are dropped.
     pub fn disconnect(&self) {
         self.closing.store(true, Ordering::Relaxed);
         if let Some(c) = self.conn.lock().unwrap().take() {
             c.close(0u32.into(), b"bye");
         }
         self.proxy.lock().unwrap().take();
-        // 1.6.0 offline : les miniatures restent (bibliothèque hors ligne) ;
-        // elles partent avec « Oublier ce joueur » (`offline::forget`).
+        // 1.6.0 offline: the thumbnails stay (offline library); they go with
+        // "Forget this player" (`offline::forget`).
     }
 
     // ------------------------------------------------ 1.6.0 offline
 
-    /// Joueur injoignable mais bibliothèque connue : les vidéos téléchargées
-    /// restent lisibles, annotations et analyses partent à la reconnexion.
+    /// Player unreachable but library known: downloaded videos stay playable,
+    /// annotations and reviews leave on reconnection.
     pub fn offline(&self) -> bool {
         self.status() != Status::Connected && self.has_library.load(Ordering::Relaxed)
     }
 
-    /// La dernière connexion a attendu l'accord du joueur (pas « Toujours accepter »).
+    /// The last connection had to wait for the player's approval (not "Always accept").
     pub fn asked(&self) -> bool {
         self.asked.load(Ordering::Relaxed)
     }
 
+    /// Has `disconnect` been called?
     pub fn is_closing(&self) -> bool {
         self.closing.load(Ordering::Relaxed)
     }
 
-    /// Connexion ouverte au joueur, s'il y en a une.
+    /// Open connection to the player, if there is one.
     pub(super) fn connection(&self) -> Option<Connection> {
         self.conn.lock().unwrap().clone().filter(|c| c.close_reason().is_none())
     }
 
+    /// Copy of the displayed library (for the offline module).
     pub(super) fn library_clone(&self) -> Library {
         self.library.lock().unwrap().clone()
     }
 
+    /// Sends an app event to the UI (for the offline module).
     pub(super) fn notify_app(&self, ev: AppEvent) {
         self.notify.app(ev);
     }
 
-    /// Bibliothèque affichée : `lib` (+ écritures en attente), tailles servies.
+    /// Displayed library: `lib` (+ pending writes), plus the sizes the proxy serves.
     fn set_library(&self, mut lib: Library) {
-        lib.sanitize(); // 1.6.0 coaching : données du joueur (ou de l'instantané disque) vérifiées
+        lib.sanitize(); // 1.6.0 coaching: data from the player (or from the disk snapshot) is checked
         super::offline::apply_pending(&self.id, &mut lib);
         {
             let mut sizes = self.sizes.lock().unwrap();
@@ -541,14 +604,15 @@ impl Session {
         self.has_library.store(true, Ordering::Relaxed);
     }
 
-    /// Nouvelle tentative de connexion sur cette même session (bibliothèque,
-    /// lecteur et vidéos téléchargées restent disponibles pendant ce temps).
+    /// New connection attempt on this same session (library, video player and
+    /// downloaded videos stay available in the meantime).
     pub fn reconnect(self: &Arc<Self>) {
         if self.is_closing() || self.connection().is_some() || self.status().busy() {
             return;
         }
         self.set(Status::Connecting);
         let me = self.clone();
+        // `super::endpoint` blocks, hence the thread.
         std::thread::spawn(move || {
             let ep = me.endpoint.lock().unwrap().clone().map(Ok).unwrap_or_else(super::endpoint);
             match ep {
@@ -558,22 +622,24 @@ impl Session {
         });
     }
 
+    /// Starts a connection attempt with a new generation number.
     fn start(self: Arc<Self>, ep: iroh::Endpoint) {
         *self.endpoint.lock().unwrap() = Some(ep.clone());
         let gen = self.gen.fetch_add(1, Ordering::SeqCst) + 1;
         runtime().spawn(self.run(ep, gen));
     }
 
+    /// Is `gen` still the current attempt of a session that is not closing?
     fn current(&self, gen: u64) -> bool {
         self.gen.load(Ordering::SeqCst) == gen && !self.is_closing()
     }
 
-    /// Une tentative de connexion, puis la session jusqu'à la coupure.
+    /// One connection attempt, then the session until it drops.
     async fn run(self: Arc<Self>, ep: iroh::Endpoint, gen: u64) {
         let me = self;
         let peer = me.peer;
-        // L'adresse du joueur peut ne pas être encore publiée (il vient
-        // d'ouvrir Lookout) : on réessaie pendant 30 s.
+        // The player's address may not be published yet (they just opened
+        // Lookout): we retry for 30 s.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let conn = loop {
             let left = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -584,7 +650,7 @@ impl Session {
                 }
                 _ => {
                     if me.current(gen) {
-                        me.set(Status::Failed(format!("Joueur injoignable : {} fermé, mode Coach désactivé ou réseau bloqué", crate::util::APP_NAME)));
+                        me.set(Status::Failed(format!("Player unreachable: {} closed, Coach mode off or network blocked", crate::util::APP_NAME)));
                     }
                     return;
                 }
@@ -599,7 +665,7 @@ impl Session {
         let hello = Request::Hello { name: me.my_name.clone(), version: crate::updater::VERSION.into() };
         let t = std::time::Instant::now();
         let reply = tokio::time::timeout(DECISION_TIMEOUT + Duration::from_secs(15), request(&conn, &hello, 64 * 1024)).await;
-        // Réponse lente : le joueur a dû accepter à la main.
+        // Slow answer: the player must have accepted by hand.
         me.asked.store(t.elapsed() > Duration::from_secs(3), Ordering::Relaxed);
         let reply = match reply {
             Ok(Ok(b)) => decode::<HelloReply>(&b),
@@ -612,21 +678,23 @@ impl Session {
         }
         match reply {
             Ok(HelloReply::Accepted { name }) => {
-                let name = super::clean_name(&name, "Joueur");
+                let name = super::clean_name(&name, "Player");
                 *me.name.lock().unwrap() = name.clone();
                 let (id, n) = (me.id.clone(), name);
                 let _ = tokio::task::spawn_blocking(move || Db::open(&paths::get().db).and_then(|db| db.remember_peer(&id, &n))).await;
                 me.in_game_warned.store(false, Ordering::Relaxed);
                 me.set(Status::Connected);
                 runtime().spawn(me.clone().live_inbox(conn.clone()));
-                // Écritures faites hors ligne d'abord, puis la bibliothèque à jour.
+                // Writes made offline first, then the up-to-date library.
                 super::offline::flush(&me).await;
                 me.reload().await;
             }
             Ok(HelloReply::Refused) => me.set(Status::Refused),
             Ok(HelloReply::NoAnswer) => me.set(Status::NoAnswer),
-            Err(e) => me.set(Status::Failed(format!("Connexion refusée : {e}"))),
+            Err(e) => me.set(Status::Failed(format!("Connection refused: {e}"))),
         }
+        // Stay here for the whole life of the connection, whatever the outcome
+        // above, so the cleanup below runs exactly once per attempt.
         conn.closed().await;
         if me.current(gen) {
             me.conn.lock().unwrap().take();
@@ -637,15 +705,15 @@ impl Session {
         }
     }
 
-    /// Recharge la liste des vidéos du joueur.
+    /// Reloads the list of the player's videos.
     pub fn refresh(self: &Arc<Self>) {
         let me = self.clone();
         runtime().spawn(async move { me.reload().await });
     }
 
-    /// Une relecture à la fois : une demande pendant celle-ci en relance une
-    /// seule après, une seconde au moins plus tard (inondation de
-    /// `LibraryChanged` par un joueur).
+    /// One reload at a time: a request made during it triggers a single one
+    /// afterwards, at least a second later (a player flooding us with
+    /// `LibraryChanged`).
     async fn reload(self: &Arc<Self>) {
         if self.reloading.swap(true, Ordering::SeqCst) {
             self.reload_again.store(true, Ordering::SeqCst);
@@ -655,11 +723,11 @@ impl Session {
             self.reload_again.store(false, Ordering::SeqCst);
             let t = tokio::time::Instant::now();
             if let Err(e) = self.load_library().await {
-                self.notify.app(AppEvent::Error(format!("Bibliothèque du joueur : {e}")));
+                self.notify.app(AppEvent::Error(format!("Player's library: {e}")));
             }
             if !self.reload_again.load(Ordering::SeqCst) {
                 self.reloading.store(false, Ordering::SeqCst);
-                // Demande arrivée juste avant : on reprend la main si personne ne l'a fait.
+                // A request arrived just before: take over again unless someone else did.
                 if !self.reload_again.load(Ordering::SeqCst) || self.reloading.swap(true, Ordering::SeqCst) {
                     return;
                 }
@@ -668,22 +736,23 @@ impl Session {
         }
     }
 
+    /// Fetches the library, shows it, then fills the thumbnail cache.
     async fn load_library(self: &Arc<Self>) -> Result<(), String> {
-        let conn = self.conn.lock().unwrap().clone().ok_or("Non connecté")?;
+        let conn = self.conn.lock().unwrap().clone().ok_or("Not connected")?;
         let mut lib: Library = decode(&request(&conn, &Request::List, MAX_LIST).await?)?;
-        lib.sanitize(); // avant tout usage des uuid comme noms de fichiers (H1)
+        lib.sanitize(); // before any use of the uuids as file names (H1)
         let uuids: Vec<String> = lib.videos.iter().map(|v| v.uuid.clone()).collect();
-        // 1.6.0 offline : gardée sur le disque pour le mode hors ligne.
+        // 1.6.0 offline: kept on disk for offline mode.
         super::offline::on_library(&self.id, &lib);
         self.set_library(lib);
         self.notify.send(CoachEvent::RemoteChanged);
-        // Miniatures : en cache local, une à la fois (elles sont petites),
-        // bornées en taille et en place ; celles des vidéos disparues partent.
+        // Thumbnails: cached locally, one at a time (they are small), bounded
+        // in size and in space; those of videos that are gone are removed.
         let dir = self.thumb_dir();
         let _ = std::fs::create_dir_all(&dir);
         let mut total = prune_thumbs(&dir, &uuids.iter().map(String::as_str).collect());
         for uuid in uuids {
-            // Bibliothèque changée entre-temps : la prochaine relecture reprend.
+            // Library changed in the meantime: the next reload will carry on.
             if self.reload_again.load(Ordering::SeqCst) || total + MAX_THUMB as u64 > MAX_THUMBS_BYTES {
                 break;
             }
@@ -701,14 +770,15 @@ impl Session {
                 _ => {}
             }
         }
-        // 1.6.0 offline : téléchargements à l'avance (demandes, choix, nouvelles parties).
+        // 1.6.0 offline: downloads ahead of time (requests, picks, new games).
         super::offline::kick(self);
         Ok(())
     }
 }
 
-/// Note du joueur reçue hors liste : vidéo connue, plafond par vidéo.
+/// Note from the player received outside a listing: known video, per-video cap.
 fn accept_player_note(lib: &Library, n: &crate::notes::Note) -> bool {
+    // The id must not belong to a coach's note, nor to a note of another video.
     if lib.notes.iter().any(|x| x.id == n.id && (!x.author_id.is_empty() || x.video != n.video)) {
         return false;
     }
@@ -717,8 +787,8 @@ fn accept_player_note(lib: &Library, n: &crate::notes::Note) -> bool {
         && (replaces || lib.notes.iter().filter(|x| x.video == n.video && x.author_id.is_empty()).count() < super::MAX_PLAYER_NOTES)
 }
 
-/// Dessin du joueur reçu pendant un visionnage : valide, vidéo connue, nouveau,
-/// plafonné par vidéo.
+/// Drawing from the player received while watching together: valid, known
+/// video, new, capped per video.
 fn accept_player_annotation(lib: &Library, a: &crate::annotate::Annotation) -> bool {
     crate::annotate::validate(a).is_ok()
         && crate::notes::valid_uuid(&a.video)
@@ -728,17 +798,18 @@ fn accept_player_annotation(lib: &Library, a: &crate::annotate::Annotation) -> b
         && lib.annotations.iter().filter(|x| x.video == a.video && x.author_id.is_empty()).count() < super::host::MAX_COACH_ANNOTATIONS
 }
 
-/// Se connecte au joueur dont on a collé le code. Le résultat arrive par
-/// `CoachEvent::RemoteChanged` (voir `Session::status`).
+/// Connects to the player whose code was pasted. The outcome arrives through
+/// `CoachEvent::RemoteChanged` (see `Session::status`).
 pub fn connect(code: &str, my_name: String, notify: Notify) -> Result<Arc<Session>, String> {
-    let peer = parse_code(code).ok_or("Code invalide")?;
+    let peer = parse_code(code).ok_or("Invalid code")?;
     if super::id_string(&peer) == super::my_code() {
-        return Err("C'est ton propre code".into());
+        return Err("That's your own code".into());
     }
     connect_on(super::endpoint, peer, my_name, notify)
 }
 
-/// `endpoint` : endpoint local à utiliser (appelé hors du runtime).
+/// Same as `connect`, with the local endpoint to use supplied by `endpoint`
+/// (called from outside the runtime), so tests can use a second identity.
 pub(super) fn connect_on(
     endpoint: impl FnOnce() -> Result<iroh::Endpoint, String> + Send + 'static,
     peer: iroh::EndpointId,
@@ -749,7 +820,7 @@ pub(super) fn connect_on(
     let known_name = Db::open(&paths::get().db)
         .ok()
         .and_then(|db| db.coach_peers().into_iter().find(|(i, _)| *i == id).map(|(_, n)| n))
-        .unwrap_or_else(|| "Joueur".into());
+        .unwrap_or_else(|| "Player".into());
     let s = Arc::new(Session {
         id: id.clone(),
         name: Mutex::new(known_name),
@@ -771,22 +842,29 @@ pub(super) fn connect_on(
         reload_again: AtomicBool::new(false),
         live_uuid: Mutex::new(None),
     });
-    // 1.6.0 offline : dernière bibliothèque connue tout de suite, et un lecteur
-    // local qui sert les vidéos téléchargées même sans le joueur.
+    // 1.6.0 offline: last known library right away, and a local player that
+    // serves the downloaded videos even without the player.
     if let Some(lib) = super::offline::library(&id) {
         s.set_library((*lib).clone());
     }
+    // The fetch closure lives in the proxy, which the session owns: a weak
+    // reference avoids a cycle that would keep the session alive forever.
     let weak = Arc::downgrade(&s);
     let (warned, n) = (s.in_game_warned.clone(), s.notify.clone());
     let fetch: Fetch = Arc::new(move |uuid: &str, offset: u64, len: u32| {
-        let me = weak.upgrade().ok_or("Session fermée")?;
-        let c = me.connection().ok_or("Joueur hors ligne : vidéo non téléchargée")?;
+        let me = weak.upgrade().ok_or("Session closed")?;
+        let c = me.connection().ok_or("Player offline: video not downloaded")?;
         let req = Request::Read { uuid: uuid.to_string(), offset, len };
+        // Called from the proxy's own threads, never from the runtime, so
+        // blocking on it is fine.
         let r = runtime().block_on(async move { request(&c, &req, len as usize + 16).await });
         match &r {
+            // The player suspended playback while in a game: say so once, not
+            // for every block the video player asks for.
             Err(e) if e == super::host::IN_GAME => {
                 if !warned.swap(true, Ordering::Relaxed) {
-                    n.app(AppEvent::Error(e.clone()));
+                    // The wire text stays French (older versions match it); show English.
+                    n.app(AppEvent::Error("The player is in a game: playback is paused until it ends".into()));
                 }
             }
             Ok(_) => warned.store(false, Ordering::Relaxed),
@@ -794,7 +872,7 @@ pub(super) fn connect_on(
         }
         r
     });
-    let proxy = Proxy::start_local(fetch, s.sizes.clone(), super::offline::videos_dir(&id)).map_err(|e| format!("Lecteur local indisponible : {e}"))?;
+    let proxy = Proxy::start_local(fetch, s.sizes.clone(), super::offline::videos_dir(&id)).map_err(|e| format!("Local player unavailable: {e}"))?;
     *s.proxy.lock().unwrap() = Some(proxy);
     if s.has_library.load(Ordering::Relaxed) {
         s.notify.send(CoachEvent::RemoteChanged);
@@ -814,18 +892,19 @@ mod tests {
     use std::io::{Read, Write};
     use std::time::Instant;
 
+    /// Polls `f` until it returns a value, failing the test after `secs` seconds.
     fn wait<T>(what: &str, secs: u64, mut f: impl FnMut() -> Option<T>) -> T {
         let end = Instant::now() + Duration::from_secs(secs);
         loop {
             if let Some(v) = f() {
                 return v;
             }
-            assert!(Instant::now() < end, "délai dépassé : {what}");
+            assert!(Instant::now() < end, "timed out: {what}");
             std::thread::sleep(Duration::from_millis(100));
         }
     }
 
-    /// Prochain message de visionnage ensemble qui vérifie `want`.
+    /// Next watch-together message that satisfies `want`.
     fn next_live(rx: &std::sync::mpsc::Receiver<AppEvent>, what: &str, want: impl Fn(&LiveMsg) -> bool) -> (String, LiveMsg) {
         wait(what, 20, || match rx.try_recv() {
             Ok(AppEvent::Coach(CoachEvent::Live { from, m })) if want(&m) => Some((from, m)),
@@ -833,6 +912,7 @@ mod tests {
         })
     }
 
+    /// Thumbnails must be small JPEGs, and pruning only touches `.jpg` files.
     #[test]
     fn thumbs_are_small_jpegs_of_known_videos() {
         assert!(thumb_ok(&[0xFF, 0xD8, 0xFF, 0xE0, 1, 2]));
@@ -850,6 +930,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Notes and drawings pushed by the player are validated and capped.
     #[test]
     fn player_live_writes_are_checked_and_capped() {
         use crate::annotate::{Annotation, Shape};
@@ -878,11 +959,11 @@ mod tests {
             shape: Shape::Arrow { c: 0, a: [0.1, 0.1], b: [0.2, 0.2] },
         };
         assert!(accept_player_annotation(&lib, &a("a1", "v")));
-        assert!(!accept_player_annotation(&lib, &a("a1", "inconnue")));
+        assert!(!accept_player_annotation(&lib, &a("a1", "unknown")));
         assert!(!accept_player_annotation(&lib, &Annotation { t: f64::NAN, ..a("a1", "v") }));
         lib.annotations = (0..super::super::host::MAX_COACH_ANNOTATIONS).map(|i| a(&format!("x{i}"), "v")).collect();
         assert!(!accept_player_annotation(&lib, &a("a1", "v")));
-        assert!(!accept_player_annotation(&lib, &a("x1", "v")), "déjà là");
+        assert!(!accept_player_annotation(&lib, &a("x1", "v")), "already there");
 
         let n = |id: &str, author_id: &str| Note {
             id: id.into(),
@@ -896,18 +977,20 @@ mod tests {
             created_ms: 0.0,
         };
         assert!(accept_player_note(&lib, &n("n1", "")));
-        assert!(!accept_player_note(&lib, &Note { video: "inconnue".into(), ..n("n1", "") }));
+        assert!(!accept_player_note(&lib, &Note { video: "unknown".into(), ..n("n1", "") }));
         lib.notes.push(n("c1", "coach"));
-        assert!(!accept_player_note(&lib, &n("c1", "")), "note d'un coach");
+        assert!(!accept_player_note(&lib, &n("c1", "")), "a coach's note");
         lib.notes.extend((0..super::super::MAX_PLAYER_NOTES).map(|i| n(&format!("p{i}"), "")));
         assert!(!accept_player_note(&lib, &n("n1", "")));
-        assert!(accept_player_note(&lib, &n("p1", "")), "modification");
+        assert!(accept_player_note(&lib, &n("p1", "")), "edit");
     }
 
+    /// Proxy URL of the first video of the session.
     fn url2_of(s: &Session) -> String {
         s.rows()[0].path.clone()
     }
 
+    /// Minimal HTTP client: body of a `Range` request to the local proxy.
     fn http_range(url: &str, a: u64, b: u64) -> Vec<u8> {
         let rest = url.strip_prefix("http://").unwrap();
         let (addr, path) = rest.split_once('/').unwrap();
@@ -919,15 +1002,15 @@ mod tests {
         out[split + 4..].to_vec()
     }
 
-    /// Joueur et coach dans le même processus, vraie connexion iroh.
-    /// `CL_TEST_VIDEO` : MP4 à servir ; `CL_FFMPEG` : ffmpeg.exe pour la vérification.
+    /// Player and coach in the same process, over a real iroh connection.
+    /// `CL_TEST_VIDEO`: MP4 to serve; `CL_FFMPEG`: ffmpeg.exe for the check.
     #[test]
-    #[ignore = "réseau + fichiers de test"]
+    #[ignore = "network + test files"]
     fn coach_watches_a_player_video() {
         let dir = std::env::temp_dir().join(format!("cl-e2e-{}", std::process::id()));
         std::env::set_var("CAPTURE_LITE_DATA", &dir);
         let p = paths::get();
-        // 1.6.0 offline : lecture par le réseau testée ici, pas de copie locale.
+        // 1.6.0 offline: network playback is tested here, no local copy.
         super::super::offline::configure(false, 20.0);
         let src = PathBuf::from(std::env::var("CL_TEST_VIDEO").expect("CL_TEST_VIDEO"));
         let video = dir.join("v.mp4");
@@ -947,17 +1030,17 @@ mod tests {
         })
         .unwrap();
 
-        // Joueur : endpoint global, mode Coach activé.
+        // Player: global endpoint, Coach mode on.
         let (tx, rx) = std::sync::mpsc::channel();
-        super::super::host::configure(Notify(tx), true, "Joueur");
+        super::super::host::configure(Notify(tx), true, "Player");
         let player_code = super::super::my_code();
         let player = parse_code(&player_code).unwrap();
-        let player_ep = wait("endpoint joueur", 30, || super::super::ENDPOINT.lock().unwrap().clone());
-        runtime().block_on(async { tokio::time::timeout(Duration::from_secs(20), player_ep.online()).await }).expect("joueur en ligne");
-        std::thread::sleep(Duration::from_secs(3)); // publication de l'adresse
-        assert_eq!(player_ep.id(), player, "le code doit être celui de l'endpoint");
+        let player_ep = wait("player endpoint", 30, || super::super::ENDPOINT.lock().unwrap().clone());
+        runtime().block_on(async { tokio::time::timeout(Duration::from_secs(20), player_ep.online()).await }).expect("player online");
+        std::thread::sleep(Duration::from_secs(3)); // address publication
+        assert_eq!(player_ep.id(), player, "the code must be the endpoint's");
 
-        // Coach : autre identité.
+        // Coach: another identity.
         let coach_ep = runtime()
             .block_on(iroh::Endpoint::builder(iroh::endpoint::presets::N0).secret_key(iroh::SecretKey::generate()).alpns(vec![ALPN.to_vec()]).bind())
             .unwrap();
@@ -966,158 +1049,158 @@ mod tests {
         let t0 = Instant::now();
         let s = connect_on(move || Ok(ep), player, "Coach".into(), Notify(ctx.clone())).unwrap();
 
-        // Le joueur reçoit la demande et accepte toujours.
-        let id = wait("demande", 60, || match rx.try_recv() {
+        // The player receives the request and always accepts.
+        let id = wait("request", 60, || match rx.try_recv() {
             Ok(AppEvent::Coach(CoachEvent::Request { id, name })) => {
                 assert_eq!(name, "Coach");
                 Some(id)
             }
             Ok(other) => {
-                eprintln!("joueur : {other:?}");
+                eprintln!("player: {other:?}");
                 None
             }
             Err(_) => {
-                eprintln!("coach : {:?}", s.status());
+                eprintln!("coach: {:?}", s.status());
                 std::thread::sleep(Duration::from_millis(900));
                 None
             }
         });
-        eprintln!("demande reçue en {:?}", t0.elapsed());
+        eprintln!("request received in {:?}", t0.elapsed());
         super::super::host::decide(&id, super::super::host::Decision::Always);
-        wait("connexion", 30, || (s.status() == Status::Connected).then_some(()));
-        let rows = wait("bibliothèque", 30, || Some(s.rows()).filter(|r| !r.is_empty()));
+        wait("connection", 30, || (s.status() == Status::Connected).then_some(()));
+        let rows = wait("library", 30, || Some(s.rows()).filter(|r| !r.is_empty()));
         assert_eq!(rows.len(), 1);
-        assert_eq!(s.name.lock().unwrap().as_str(), "Joueur");
+        assert_eq!(s.name.lock().unwrap().as_str(), "Player");
         let url = rows[0].path.clone();
         assert!(url.starts_with("http://127.0.0.1:"));
 
-        // Octets identiques, au milieu et à la fin du fichier.
+        // Identical bytes, in the middle and at the end of the file.
         let n = bytes.len() as u64;
         let mid = n / 2;
         assert_eq!(http_range(&url, mid, mid + 99_999), bytes[mid as usize..(mid + 100_000) as usize]);
         assert_eq!(http_range(&url, n - 1000, n - 1), bytes[(n - 1000) as usize..]);
 
-        // FFmpeg lit la vidéo à travers le proxy comme un fichier local.
+        // FFmpeg reads the video through the proxy like a local file.
         if let Ok(ff) = std::env::var("CL_FFMPEG") {
             let ff = PathBuf::from(ff);
             let local = crate::ffmpeg::probe(&ff, &video).unwrap();
             let t = Instant::now();
-            let remote = crate::ffmpeg::probe(&ff, std::path::Path::new(&url)).expect("probe distant");
-            eprintln!("probe distant en {:?}", t.elapsed());
+            let remote = crate::ffmpeg::probe(&ff, std::path::Path::new(&url)).expect("remote probe");
+            eprintln!("remote probe in {:?}", t.elapsed());
             assert_eq!((remote.width, remote.height), (local.width, local.height));
             assert!((remote.duration - local.duration).abs() < 0.05);
             let st = std::process::Command::new(&ff)
                 .args(["-hide_banner", "-loglevel", "error", "-ss", "0.5", "-i", &url, "-frames:v", "1", "-f", "null", "-"])
                 .status()
                 .unwrap();
-            assert!(st.success(), "décodage distant après déplacement");
+            assert!(st.success(), "remote decoding after a seek");
         }
 
-        // Toujours accepté : reconnexion sans nouvelle demande.
+        // Always accepted: reconnection without a new request.
         s.disconnect();
         assert!(Db::open(&p.db).unwrap().coaches_allowed().iter().any(|(i, _)| *i == id));
-        assert!(Db::open(&p.db).unwrap().coach_peers().iter().any(|(i, n)| *i == super::super::id_string(&player) && n == "Joueur"));
+        assert!(Db::open(&p.db).unwrap().coach_peers().iter().any(|(i, n)| *i == super::super::id_string(&player) && n == "Player"));
         let ep = coach_ep.clone();
         let s2 = connect_on(move || Ok(ep), player, "Coach".into(), Notify(ctx)).unwrap();
-        wait("reconnexion", 30, || (s2.status() == Status::Connected).then_some(()));
+        wait("reconnection", 30, || (s2.status() == Status::Connected).then_some(()));
         assert!(!rx.try_iter().any(|e| matches!(e, AppEvent::Coach(CoachEvent::Request { .. }))));
 
-        // Annotations : enregistrées chez le joueur, au nom de la connexion.
+        // Annotations: saved at the player's, under the connection's name.
         let coach_id = super::super::id_string(&coach_ep.id());
         let shape = crate::annotate::Shape::Arrow { c: 0, a: [0.1, 0.2], b: [0.6, 0.7] };
         let ann = |id: &str, video: &str| crate::annotate::Annotation {
             id: id.into(),
             video: video.into(),
             t: 0.5,
-            author: "Faux nom".into(),
-            author_id: "faux".into(),
+            author: "Fake name".into(),
+            author_id: "fake".into(),
             created_ms: 0.0,
             shape: shape.clone(),
         };
         s2.annotate(ann("a-1", "vid-1"));
-        let saved = wait("annotation enregistrée", 15, || Db::open(&p.db).unwrap().annotations_of("vid-1").into_iter().next());
+        let saved = wait("annotation saved", 15, || Db::open(&p.db).unwrap().annotations_of("vid-1").into_iter().next());
         assert_eq!((saved.author_id.as_str(), saved.author.as_str(), &saved.shape), (coach_id.as_str(), "Coach", &shape));
-        let got = wait("événement annotation", 10, || match rx.try_recv() {
+        let got = wait("annotation event", 10, || match rx.try_recv() {
             Ok(AppEvent::Coach(CoachEvent::AnnotationsChanged { video, by })) => Some((video, by)),
             _ => None,
         });
         assert_eq!(got, ("vid-1".to_string(), Some("Coach".to_string())));
-        // Vidéo inconnue : refusée, et retirée de l'affichage du coach.
-        s2.annotate(ann("a-2", "inconnue"));
-        wait("refus", 10, || s2.annotations("inconnue").is_empty().then_some(()));
-        // La bibliothèque rechargée contient l'annotation (copie locale vidée
-        // d'abord, pour attendre vraiment la réponse du joueur).
+        // Unknown video: refused, and removed from the coach's display.
+        s2.annotate(ann("a-2", "unknown"));
+        wait("refusal", 10, || s2.annotations("unknown").is_empty().then_some(()));
+        // The reloaded library contains the annotation (local copy emptied
+        // first, to really wait for the player's answer).
         s2.library.lock().unwrap().annotations.clear();
         s2.refresh();
-        wait("liste", 10, || (s2.annotations("vid-1").len() == 1).then_some(()));
-        // Retrait par le coach.
+        wait("list", 10, || (s2.annotations("vid-1").len() == 1).then_some(()));
+        // Removal by the coach.
         s2.unannotate("a-1");
-        wait("annotation retirée", 10, || Db::open(&p.db).unwrap().annotations_of("vid-1").is_empty().then_some(()));
-        // En partie : lecture possible par défaut ; suspendue seulement si le
-        // joueur l'a choisi.
+        wait("annotation removed", 10, || Db::open(&p.db).unwrap().annotations_of("vid-1").is_empty().then_some(()));
+        // In a game: playback allowed by default; suspended only if the
+        // player chose so.
         let n = bytes.len() as u64;
         super::super::host::set_in_game(true);
         super::super::host::set_pause_in_game(true);
         let q = n / 4;
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| http_range(&url2_of(&s2), q, q + 99)));
-        assert!(r.map(|b| b.is_empty()).unwrap_or(true), "lecture refusée en partie si le joueur l'a choisi");
+        assert!(r.map(|b| b.is_empty()).unwrap_or(true), "playback refused in game if the player chose so");
         super::super::host::set_pause_in_game(false);
-        // Toujours en partie, réglage par défaut : la lecture passe.
+        // Still in a game, default setting: playback goes through.
         assert_eq!(http_range(&url2_of(&s2), n - 100, n - 1), bytes[(n - 100) as usize..]);
         super::super::host::set_in_game(false);
         assert_eq!(http_range(&url2_of(&s2), n - 100, n - 1), bytes[(n - 100) as usize..]);
 
-        // Analyse terminée : enregistrée chez le joueur au nom du coach,
-        // retrouvée après rechargement, puis décochée.
+        // Review finished: saved at the player's under the coach's name,
+        // found again after a reload, then unchecked.
         s2.set_reviewed("vid-1", true);
-        let r = wait("analyse enregistrée", 15, || Db::open(&p.db).unwrap().reviews().into_iter().next());
+        let r = wait("review saved", 15, || Db::open(&p.db).unwrap().reviews().into_iter().next());
         assert_eq!((r.video.as_str(), r.coach_id.as_str(), r.coach_name.as_str(), r.seen), ("vid-1", coach_id.as_str(), "Coach", false));
-        let got = wait("événement analyse", 10, || match rx.try_recv() {
+        let got = wait("review event", 10, || match rx.try_recv() {
             Ok(AppEvent::Coach(CoachEvent::ReviewChanged { video, by, done })) => Some((video, by, done)),
             _ => None,
         });
         assert_eq!(got, ("vid-1".to_string(), "Coach".to_string(), true));
         s2.library.lock().unwrap().reviews.clear();
         s2.refresh();
-        wait("analyse dans la liste", 10, || s2.reviewed("vid-1").then_some(()));
+        wait("review in the list", 10, || s2.reviewed("vid-1").then_some(()));
         s2.set_reviewed("vid-1", false);
-        wait("analyse décochée", 10, || Db::open(&p.db).unwrap().reviews().is_empty().then_some(()));
+        wait("review unchecked", 10, || Db::open(&p.db).unwrap().reviews().is_empty().then_some(()));
 
-        // 1.6.0 : notes du coach, au nom de la connexion.
+        // 1.6.0: the coach's notes, under the connection's name.
         use crate::notes::{Note, NoteKind};
         let note = |id: &str, kind: NoteKind, author_id: &str| Note {
             id: id.into(),
             video: "vid-1".into(),
             t: 12.0,
-            author: "Faux nom".into(),
+            author: "Fake name".into(),
             author_id: author_id.into(),
             kind,
             tag: "Vision".into(),
-            text: "Pas de ward".into(),
+            text: "No ward".into(),
             created_ms: 0.0,
         };
         let db_note = |id: &str| Db::open(&p.db).unwrap().notes_of("vid-1").into_iter().find(|n| n.id == id);
-        s2.upsert_note(note("n-1", NoteKind::Note, "faux"));
-        let saved = wait("note enregistrée", 15, || db_note("n-1"));
+        s2.upsert_note(note("n-1", NoteKind::Note, "fake"));
+        let saved = wait("note saved", 15, || db_note("n-1"));
         assert_eq!((saved.author_id.as_str(), saved.author.as_str(), saved.kind), (coach_id.as_str(), "Coach", NoteKind::Note));
-        let got = wait("événement note", 10, || match rx.try_recv() {
+        let got = wait("note event", 10, || match rx.try_recv() {
             Ok(AppEvent::Coach(CoachEvent::NotesChanged { video, by })) => Some((video, by)),
             _ => None,
         });
         assert_eq!(got, ("vid-1".to_string(), Some("Coach".to_string())));
-        // Modification : même note, nouveau texte.
-        s2.upsert_note(Note { text: "Ward au bush".into(), ..note("n-1", NoteKind::Note, "") });
-        wait("note modifiée", 15, || db_note("n-1").filter(|n| n.text == "Ward au bush"));
-        // Question (réservée au joueur) : refusée, retirée de l'affichage du coach.
+        // Edit: same note, new text.
+        s2.upsert_note(Note { text: "Ward in the bush".into(), ..note("n-1", NoteKind::Note, "") });
+        wait("note edited", 15, || db_note("n-1").filter(|n| n.text == "Ward in the bush"));
+        // Question (reserved to the player): refused, removed from the coach's display.
         s2.upsert_note(note("n-ask", NoteKind::Ask, ""));
-        wait("question refusée", 15, || (!s2.notes("vid-1").iter().any(|n| n.id == "n-ask")).then_some(()));
+        wait("question refused", 15, || (!s2.notes("vid-1").iter().any(|n| n.id == "n-ask")).then_some(()));
         assert!(db_note("n-ask").is_none());
-        // Note du joueur : le coach ne peut pas la remplacer.
-        Db::open(&p.db).unwrap().upsert_note(&Note { text: "Ma mort".into(), kind: NoteKind::Death, ..note("p-n1", NoteKind::Death, "") }).unwrap();
-        s2.upsert_note(Note { text: "Écrasée".into(), ..note("p-n1", NoteKind::Note, "") });
-        wait("remplacement refusé", 15, || (!s2.notes("vid-1").iter().any(|n| n.id == "p-n1")).then_some(()));
-        assert_eq!(db_note("p-n1").unwrap().text, "Ma mort");
-        // Plafond : 300 notes par coach et par vidéo.
+        // The player's note: the coach cannot replace it.
+        Db::open(&p.db).unwrap().upsert_note(&Note { text: "My death".into(), kind: NoteKind::Death, ..note("p-n1", NoteKind::Death, "") }).unwrap();
+        s2.upsert_note(Note { text: "Overwritten".into(), ..note("p-n1", NoteKind::Note, "") });
+        wait("replacement refused", 15, || (!s2.notes("vid-1").iter().any(|n| n.id == "p-n1")).then_some(()));
+        assert_eq!(db_note("p-n1").unwrap().text, "My death");
+        // Cap: 300 notes per coach and per video.
         {
             let db = Db::open(&p.db).unwrap();
             for i in 0..299 {
@@ -1127,127 +1210,127 @@ mod tests {
             }
         }
         s2.upsert_note(note("n-cap", NoteKind::Note, ""));
-        wait("plafond", 15, || (!s2.notes("vid-1").iter().any(|n| n.id == "n-cap")).then_some(()));
+        wait("cap", 15, || (!s2.notes("vid-1").iter().any(|n| n.id == "n-cap")).then_some(()));
         assert!(db_note("n-cap").is_none());
         Db::open(&p.db).unwrap().conn.execute("DELETE FROM note WHERE id LIKE 'cap-%'", []).unwrap();
 
-        // Notes et dessins d'un autre coach : jamais montrés à ce coach.
-        Db::open(&p.db).unwrap().upsert_note(&note("autre-1", NoteKind::Note, "autre-coach")).unwrap();
-        Db::open(&p.db).unwrap().add_annotation(&crate::annotate::Annotation { author_id: "autre-coach".into(), ..ann("autre-a1", "vid-1") }).unwrap();
-        Db::open(&p.db).unwrap().add_annotation(&crate::annotate::Annotation { author_id: String::new(), ..ann("joueur-a1", "vid-1") }).unwrap();
+        // Notes and drawings by another coach: never shown to this coach.
+        Db::open(&p.db).unwrap().upsert_note(&note("other-1", NoteKind::Note, "other-coach")).unwrap();
+        Db::open(&p.db).unwrap().add_annotation(&crate::annotate::Annotation { author_id: "other-coach".into(), ..ann("other-a1", "vid-1") }).unwrap();
+        Db::open(&p.db).unwrap().add_annotation(&crate::annotate::Annotation { author_id: String::new(), ..ann("player-a1", "vid-1") }).unwrap();
         s2.library.lock().unwrap().notes.clear();
         s2.refresh();
-        let seen = wait("notes dans la liste", 10, || Some(s2.notes("vid-1")).filter(|v| v.len() >= 2));
+        let seen = wait("notes in the list", 10, || Some(s2.notes("vid-1")).filter(|v| v.len() >= 2));
         let ids: Vec<&str> = seen.iter().map(|n| n.id.as_str()).collect();
-        assert!(ids.contains(&"n-1") && ids.contains(&"p-n1") && !ids.contains(&"autre-1"), "{ids:?}");
+        assert!(ids.contains(&"n-1") && ids.contains(&"p-n1") && !ids.contains(&"other-1"), "{ids:?}");
         let anns: Vec<String> = s2.annotations("vid-1").into_iter().map(|a| a.id).collect();
-        assert!(anns.contains(&"joueur-a1".to_string()) && !anns.contains(&"autre-a1".to_string()), "{anns:?}");
+        assert!(anns.contains(&"player-a1".to_string()) && !anns.contains(&"other-a1".to_string()), "{anns:?}");
 
-        // Notes du joueur poussées au coach connecté.
+        // The player's notes pushed to the connected coach.
         Db::open(&p.db).unwrap().upsert_note(&note("p-n2", NoteKind::Death, "")).unwrap();
         super::super::host::notes_changed("vid-1");
-        wait("note du joueur chez le coach", 10, || s2.notes("vid-1").iter().any(|n| n.id == "p-n2").then_some(()));
+        wait("player's note on the coach's side", 10, || s2.notes("vid-1").iter().any(|n| n.id == "p-n2").then_some(()));
         Db::open(&p.db).unwrap().delete_note_by("p-n2", "");
         super::super::host::notes_changed("vid-1");
-        wait("note du joueur retirée", 10, || (!s2.notes("vid-1").iter().any(|n| n.id == "p-n2")).then_some(()));
-        assert!(s2.notes("vid-1").iter().any(|n| n.id == "n-1"), "les notes du coach restent");
-        // Retrait par le coach.
+        wait("player's note removed", 10, || (!s2.notes("vid-1").iter().any(|n| n.id == "p-n2")).then_some(()));
+        assert!(s2.notes("vid-1").iter().any(|n| n.id == "n-1"), "the coach's notes stay");
+        // Removal by the coach.
         s2.remove_note("n-1");
-        wait("note retirée", 10, || db_note("n-1").is_none().then_some(()));
+        wait("note removed", 10, || db_note("n-1").is_none().then_some(()));
 
-        // Demande de review du joueur, vue par le coach, close par l'analyse.
-        Db::open(&p.db).unwrap().set_review_request("vid-1", "Comment mieux farmer ?", &[]).unwrap();
-        Db::open(&p.db).unwrap().upsert_note(&Note { text: "Qu'aurais-je dû faire ?".into(), ..note("ask-1", NoteKind::Ask, "") }).unwrap();
+        // The player's review request, seen by the coach, closed by the review.
+        Db::open(&p.db).unwrap().set_review_request("vid-1", "How do I farm better?", &[]).unwrap();
+        Db::open(&p.db).unwrap().upsert_note(&Note { text: "What should I have done?".into(), ..note("ask-1", NoteKind::Ask, "") }).unwrap();
         super::super::host::library_changed();
-        wait("demande chez le coach", 10, || s2.has_request("vid-1").then_some(()));
+        wait("request on the coach's side", 10, || s2.has_request("vid-1").then_some(()));
         assert!(s2.notes("vid-1").iter().any(|n| n.id == "ask-1" && n.kind == NoteKind::Ask));
         s2.upsert_note(note("key-1", NoteKind::Key, ""));
-        s2.finish_review("vid-1", true, "Ward avant 3:00".into());
-        let r = wait("analyse avec devoir", 15, || Db::open(&p.db).unwrap().reviews().into_iter().find(|r| r.homework == "Ward avant 3:00"));
+        s2.finish_review("vid-1", true, "Ward before 3:00".into());
+        let r = wait("review with homework", 15, || Db::open(&p.db).unwrap().reviews().into_iter().find(|r| r.homework == "Ward before 3:00"));
         assert_eq!((r.coach_id.as_str(), r.homework_read, r.homework_kept), (coach_id.as_str(), false, None));
-        wait("demande close", 10, || Db::open(&p.db).unwrap().review_requests().is_empty().then_some(()));
-        wait("point clé", 10, || db_note("key-1").filter(|n| n.kind == NoteKind::Key));
+        wait("request closed", 10, || Db::open(&p.db).unwrap().review_requests().is_empty().then_some(()));
+        wait("key point", 10, || db_note("key-1").filter(|n| n.kind == NoteKind::Key));
         s2.library.lock().unwrap().reviews.clear();
         s2.refresh();
-        wait("liste rechargée", 10, || s2.reviewed("vid-1").then_some(()));
+        wait("list reloaded", 10, || s2.reviewed("vid-1").then_some(()));
         assert!(!s2.has_request("vid-1"));
-        assert_eq!(s2.reviews()[0].homework, "Ward avant 3:00");
-        // Le joueur lit le devoir, le coach le voit ; puis le juge tenu ou non.
+        assert_eq!(s2.reviews()[0].homework, "Ward before 3:00");
+        // The player reads the homework, the coach sees it; then judges it kept or not.
         Db::open(&p.db).unwrap().set_homework_read("vid-1", &coach_id, true).unwrap();
         s2.refresh();
-        wait("devoir lu", 10, || s2.reviews().first().is_some_and(|r| r.homework_read).then_some(()));
+        wait("homework read", 10, || s2.reviews().first().is_some_and(|r| r.homework_read).then_some(()));
         s2.homework_kept("vid-1", Some(false));
-        wait("devoir jugé", 15, || Db::open(&p.db).unwrap().reviews().into_iter().find(|r| r.homework_kept == Some(false)));
-        // Devoir d'une analyse inconnue : refusé, remis comme avant chez le coach.
-        s2.library.lock().unwrap().reviews.push(crate::db::Review { video: "inconnue".into(), ..r.clone() });
-        s2.homework_kept("inconnue", Some(true));
-        wait("jugement refusé", 15, || s2.reviews().iter().any(|r| r.video == "inconnue" && r.homework_kept.is_none()).then_some(()));
+        wait("homework judged", 15, || Db::open(&p.db).unwrap().reviews().into_iter().find(|r| r.homework_kept == Some(false)));
+        // Homework of an unknown review: refused, put back as before on the coach's side.
+        s2.library.lock().unwrap().reviews.push(crate::db::Review { video: "unknown".into(), ..r.clone() });
+        s2.homework_kept("unknown", Some(true));
+        wait("verdict refused", 15, || s2.reviews().iter().any(|r| r.video == "unknown" && r.homework_kept.is_none()).then_some(()));
         s2.set_reviewed("vid-1", false);
-        wait("analyse annulée", 10, || Db::open(&p.db).unwrap().reviews().is_empty().then_some(()));
+        wait("review undone", 10, || Db::open(&p.db).unwrap().reviews().is_empty().then_some(()));
         s2.refresh();
 
-        // Regarder ensemble : proposition, acceptation, messages dans les deux sens.
+        // Watching together: offer, acceptance, messages both ways.
         let player_id = super::super::id_string(&player);
         s2.live_start("vid-1");
-        let (lid, lname, luuid) = wait("proposition", 20, || match rx.try_recv() {
+        let (lid, lname, luuid) = wait("offer", 20, || match rx.try_recv() {
             Ok(AppEvent::Coach(CoachEvent::LiveRequest { id, name, uuid })) => Some((id, name, uuid)),
             _ => None,
         });
         assert_eq!((lid.as_str(), lname.as_str(), luuid.as_str()), (coach_id.as_str(), "Coach", "vid-1"));
         super::super::host::live_answer(&lid, true);
-        let (from, _) = next_live(&crx, "acceptation", |m| *m == LiveMsg::Accepted);
+        let (from, _) = next_live(&crx, "acceptance", |m| *m == LiveMsg::Accepted);
         assert_eq!(from, player_id);
         let t = Instant::now();
         let state = LiveMsg::State { seq: 1, uuid: "vid-1".into(), at: 42.5, paused: false, hb: false };
         s2.live(state.clone());
-        let (from, got) = next_live(&rx, "état chez le joueur", |m| matches!(m, LiveMsg::State { .. }));
-        eprintln!("coach → joueur en {:?}", t.elapsed());
+        let (from, got) = next_live(&rx, "state on the player's side", |m| matches!(m, LiveMsg::State { .. }));
+        eprintln!("coach → player in {:?}", t.elapsed());
         assert_eq!((from.as_str(), got), (coach_id.as_str(), state));
         let t = Instant::now();
         let ptr = LiveMsg::Pointer { seq: 1, p: Some([0.25, 0.75]), laser: true };
         super::super::host::live_send(ptr.clone());
-        let (_, got) = next_live(&crx, "pointeur chez le coach", |m| matches!(m, LiveMsg::Pointer { .. }));
-        eprintln!("joueur → coach en {:?}", t.elapsed());
+        let (_, got) = next_live(&crx, "pointer on the coach's side", |m| matches!(m, LiveMsg::Pointer { .. }));
+        eprintln!("player → coach in {:?}", t.elapsed());
         assert_eq!(got, ptr);
-        // Dessin du joueur : ajouté à la bibliothèque du coach.
+        // The player's drawing: added to the coach's library.
         let mut mine = ann("p-1", "vid-1");
-        mine.shape = crate::annotate::Shape::Text { c: 1, p: [0.5, 0.5], s: "Ward ici".into() };
+        mine.shape = crate::annotate::Shape::Text { c: 1, p: [0.5, 0.5], s: "Ward here".into() };
         super::super::host::live_send(LiveMsg::Annot { a: mine.clone() });
-        next_live(&crx, "dessin du joueur", |m| matches!(m, LiveMsg::Annot { .. }));
+        next_live(&crx, "player's drawing", |m| matches!(m, LiveMsg::Annot { .. }));
         assert!(s2.annotations("vid-1").iter().any(|a| a.id == "p-1"));
-        // Le coach quitte : le joueur est prévenu et n'envoie plus rien.
+        // The coach leaves: the player is told and sends nothing more.
         s2.live(LiveMsg::Stop);
-        next_live(&rx, "fin chez le joueur", |m| *m == LiveMsg::Stop);
+        next_live(&rx, "end on the player's side", |m| *m == LiveMsg::Stop);
         assert!(super::super::host::live_peer_for_test().is_none());
-        // Refus, puis vidéo inconnue.
+        // Refusal, then unknown video.
         s2.live_start("vid-1");
-        let lid = wait("2e proposition", 20, || match rx.try_recv() {
+        let lid = wait("2nd offer", 20, || match rx.try_recv() {
             Ok(AppEvent::Coach(CoachEvent::LiveRequest { id, .. })) => Some(id),
             _ => None,
         });
         super::super::host::live_answer(&lid, false);
-        next_live(&crx, "refus", |m| matches!(m, LiveMsg::Refused { .. }));
-        s2.live_start("inconnue");
-        let (_, m) = next_live(&crx, "vidéo inconnue", |m| matches!(m, LiveMsg::Refused { .. }));
-        assert_eq!(m, LiveMsg::Refused { why: "Vidéo inconnue".into() });
+        next_live(&crx, "refusal", |m| matches!(m, LiveMsg::Refused { .. }));
+        s2.live_start("unknown");
+        let (_, m) = next_live(&crx, "unknown video", |m| matches!(m, LiveMsg::Refused { .. }));
+        assert_eq!(m, LiveMsg::Refused { why: "Unknown video".into() });
 
-        // Vidéo mise à la corbeille : elle disparaît chez le coach et n'est
-        // plus lisible, même par un chemin déjà mémorisé ; restaurée, elle revient.
+        // Video moved to the bin: it disappears on the coach's side and is no
+        // longer readable, even through an already known path; restored, it comes back.
         let url = url2_of(&s2);
         let mid = n / 2;
         Db::open(&p.db).unwrap().set_recycled("vid-1", true).unwrap();
         super::super::host::library_changed();
-        wait("liste du coach sans la vidéo", 10, || s2.rows().is_empty().then_some(()));
+        wait("coach's list without the video", 10, || s2.rows().is_empty().then_some(()));
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| http_range(&url, mid, mid + 99)));
-        assert!(r.map(|b| b.is_empty()).unwrap_or(true), "vidéo supprimée encore lisible");
+        assert!(r.map(|b| b.is_empty()).unwrap_or(true), "deleted video still readable");
         Db::open(&p.db).unwrap().set_recycled("vid-1", false).unwrap();
         super::super::host::library_changed();
-        wait("liste du coach avec la vidéo", 10, || (s2.rows().len() == 1).then_some(()));
+        wait("coach's list with the video", 10, || (s2.rows().len() == 1).then_some(()));
 
-        // Accès retiré : le coach perd la connexion.
+        // Access revoked: the coach loses the connection.
         let _ = Db::open(&p.db).unwrap().revoke_coach(&id);
         super::super::host::disconnect(&id);
-        wait("coupure", 30, || (s2.status() == Status::Lost).then_some(()));
+        wait("disconnection", 30, || (s2.status() == Status::Lost).then_some(()));
         s2.disconnect();
         let _ = std::fs::remove_dir_all(dir);
     }

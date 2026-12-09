@@ -1,106 +1,139 @@
-//! Coaching : synthèse et devoir à la fin d'une analyse, demandes de review,
-//! notes du coach par thème, fiche du joueur.
-//! (Périmètre de l'agent « Coaching ».)
+//! Coaching workflow on top of the notes: the coach's wrap-up (key points and
+//! homework) when a review is finished, the player's review requests, and the
+//! followed player's profile sheet.
+//!
+//! The same code serves both sides. A *local* video belongs to the player using
+//! this app; a *remote* video (`is_remote`) is one a coach is watching over the
+//! network through `client::Session`. Local changes go straight to the database
+//! and are announced to connected coaches through `host::*_changed`; remote
+//! changes are sent to the player's machine through the session.
 
 use super::*;
 use crate::db::Review;
 use crate::notes::{self, Note, NoteKind, ReviewRequest};
 
-/// Points clés au plus dans une synthèse.
+/// Maximum number of key points in a review wrap-up.
 const MAX_KEYS: usize = 3;
-/// Moments au plus dans une demande de review.
+/// Maximum number of moments in a review request.
 const MAX_MOMENTS: usize = 5;
-/// Longueur d'un point clé ou d'un moment (texte court).
+/// Maximum length of a key point or a moment (short text).
 const SHORT_TEXT: usize = 160;
 
-/// Instant saisi dans une fenêtre : position « m:ss » et commentaire.
+/// A timestamped line typed in a dialog: an "m:ss" position and a comment.
 struct Moment {
-    /// Note existante modifiée (sinon nouvelle note).
+    /// Id of the existing note being edited (`None` for a new note).
     id: Option<String>,
+    /// Position in the video, as typed by the user ("m:ss"); validated on submit.
     time: String,
+    /// Comment attached to that position.
     text: String,
 }
 
 impl Moment {
+    /// New empty moment placed at `t` seconds (the player's current position).
     fn at(t: f64) -> Self {
         Self { id: None, time: fmt_t(t), text: String::new() }
     }
 }
 
-/// Fenêtre « Terminer l'analyse » (coach).
+/// State of the "Finish review" dialog (coach side).
 struct Finish {
+    /// Uuid of the video being reviewed.
     video: String,
+    /// Video title, shown under the dialog heading.
     title: String,
+    /// Key points being edited (at most `MAX_KEYS`).
     keys: Vec<Moment>,
+    /// Homework text for the player's next game.
     homework: String,
-    /// Devoir précédent non jugé : (vidéo, titre, devoir) et réponse choisie.
+    /// Previous homework not judged yet, as (video, title, homework).
     prev: Option<(String, String, String)>,
+    /// The coach's verdict on `prev`: kept, not kept, or not answered.
     kept: Option<bool>,
-    /// Points clés déjà envoyés pour cette vidéo (retirés s'ils disparaissent).
+    /// Ids of the key points already sent for this video, so the ones the coach
+    /// deleted in the dialog can be removed on the player's side.
     old_keys: Vec<String>,
+    /// Player position when the dialog opened; default time of a new key point.
     now: f64,
+    /// Validation error shown at the bottom of the dialog.
     error: Option<String>,
 }
 
-/// Fenêtre « Demander une review » (joueur).
+/// State of the "Request a review" dialog (player side).
 struct Ask {
+    /// Uuid of the video the request is about.
     video: String,
+    /// Video title, shown under the dialog heading and sent in the notice.
     title: String,
+    /// The player's question to the coach.
     question: String,
+    /// Optional timestamped questions (at most `MAX_MOMENTS`).
     moments: Vec<Moment>,
-    /// Demande déjà envoyée (modification).
+    /// A request was already sent for this video: the dialog edits it.
     existing: bool,
+    /// Ids of the moment notes already saved, to delete the ones removed here.
     old_ids: Vec<String>,
+    /// Player position when the dialog opened; default time of a new moment.
     now: f64,
+    /// Validation or save error shown at the bottom of the dialog.
     error: Option<String>,
-    /// Coachs acceptés (identité, nom) et s'ils reçoivent la demande.
+    /// Accepted coaches as (identity, name, whether they receive the request).
     to: Vec<(String, String, bool)>,
 }
 
-/// « Envoyée à Max et Léa », « Envoyée à tous tes coachs ».
+/// Who a request went to: "Sent to Max and Lea", "Sent to all your coaches".
+/// `to` is empty when the request targets every coach; `allowed` lists the
+/// accepted coaches as (identity, name).
 fn recipients_label(to: &[String], allowed: &[(String, String)]) -> String {
     let names: Vec<&str> = allowed.iter().filter(|(id, _)| to.contains(id)).map(|(_, n)| n.as_str()).collect();
+    // An explicit list that happens to cover everyone reads the same as "all".
     if to.is_empty() || names.len() == allowed.len() && allowed.len() > 1 {
-        return if allowed.len() == 1 { format!("Envoyée à {}", allowed[0].1) } else { "Envoyée à tous tes coachs".into() };
+        return if allowed.len() == 1 { format!("Sent to {}", allowed[0].1) } else { "Sent to all your coaches".into() };
     }
     match names.as_slice() {
-        [] => "Envoyée à un coach que tu n'as plus".into(),
-        [one] => format!("Envoyée à {one}"),
-        [rest @ .., last] => format!("Envoyée à {} et {last}", rest.join(", ")),
+        [] => "Sent to a coach you no longer have".into(),
+        [one] => format!("Sent to {one}"),
+        [rest @ .., last] => format!("Sent to {} and {last}", rest.join(", ")),
     }
 }
 
+/// Coaching state kept on `App` between frames.
 #[derive(Default)]
 pub(super) struct CoachingUi {
+    /// "Finish review" dialog, when open.
     finish: Option<Finish>,
+    /// "Request a review" dialog, when open.
     ask: Option<Ask>,
-    /// Fiche du joueur suivi ouverte.
+    /// The followed player's profile sheet is open.
     profile: bool,
-    /// Côté joueur : demandes de review en attente.
+    /// Player side: pending review requests.
     requests: Vec<ReviewRequest>,
-    /// Côté coach : seulement les vidéos à analyser.
+    /// Coach side: only show the videos waiting for a review.
     only_requests: bool,
-    /// Côté joueur : points clés et questions de la vidéo ouverte (rechargés
-    /// régulièrement).
+    /// Player side: key points and questions of the open video, as (video,
+    /// time loaded, notes). Reloaded on a short timer because a connected
+    /// coach can change them at any moment.
     panel: Option<(String, Instant, Vec<Note>)>,
 }
 
-// ---------------------------------------------------------------- Logique pure
+// ---------------------------------------------------------------- Pure logic
 
-/// Instant « m:ss » (ou « h:mm:ss »).
+/// Position formatted as "m:ss" (or "h:mm:ss").
 pub(super) fn fmt_t(t: f64) -> String {
     util::fmt_dur(t)
 }
 
-/// « 14:20 », « 1:02:03 » ou « 95 » (secondes) → secondes.
+/// Parses "14:20", "1:02:03" or "95" (plain seconds) into seconds.
 pub(super) fn parse_t(s: &str) -> Option<f64> {
     let parts: Vec<&str> = s.trim().split(':').collect();
+    // Digits only, at most three fields: rejects signs, decimals and overflow.
     if parts.len() > 3 || parts.iter().any(|p| p.is_empty() || p.len() > 4 || !p.chars().all(|c| c.is_ascii_digit())) {
         return None;
     }
     let mut total = 0.0;
     for (i, p) in parts.iter().enumerate() {
         let v: f64 = p.parse().ok()?;
+        // Only the leading field may exceed 59 ("95" seconds, "75:00").
         if i > 0 && v >= 60.0 {
             return None;
         }
@@ -109,7 +142,8 @@ pub(super) fn parse_t(s: &str) -> Option<f64> {
     Some(total)
 }
 
-/// Thèmes les plus fréquents, du plus au moins fréquent (au plus `max`).
+/// Most frequent note tags, most frequent first (at most `max`). Ties are
+/// broken alphabetically so the order is stable from frame to frame.
 pub(super) fn tag_counts<'a>(notes: impl Iterator<Item = &'a Note>, max: usize) -> Vec<(String, usize)> {
     let mut counts: HashMap<String, usize> = HashMap::new();
     for n in notes {
@@ -124,7 +158,7 @@ pub(super) fn tag_counts<'a>(notes: impl Iterator<Item = &'a Note>, max: usize) 
     v
 }
 
-/// Dernier devoir laissé et pas encore jugé (hors vidéo `except`).
+/// Latest homework given and not judged yet (ignoring video `except`).
 pub(super) fn pending_homework<'a>(reviews: &'a [Review], except: &str) -> Option<&'a Review> {
     reviews
         .iter()
@@ -132,10 +166,11 @@ pub(super) fn pending_homework<'a>(reviews: &'a [Review], except: &str) -> Optio
         .max_by(|a, b| a.done_ms.total_cmp(&b.done_ms))
 }
 
+/// Validated moments: (existing note id, position in seconds, cleaned text).
 type Parsed = Vec<(Option<String>, f64, String)>;
 
-/// Moments d'une fenêtre → (note existante, instant, texte) vérifiés ; les
-/// lignes sans texte sont ignorées.
+/// Validates the moments of a dialog into (existing note, position, text).
+/// Lines without text are skipped; `what` names the kind of line in the error.
 fn parse_moments(moments: &[Moment], what: &str) -> Result<Parsed, String> {
     let mut out = Vec::new();
     for m in moments {
@@ -143,14 +178,15 @@ fn parse_moments(moments: &[Moment], what: &str) -> Result<Parsed, String> {
         if text.is_empty() {
             continue;
         }
-        let t = parse_t(&m.time).ok_or_else(|| format!("{what} : instant « {} » invalide (m:ss)", m.time.trim()))?;
+        let t = parse_t(&m.time).ok_or_else(|| format!("{what}: invalid time \"{}\" (m:ss)", m.time.trim()))?;
         out.push((m.id.clone(), t, text));
     }
     Ok(out)
 }
 
-// ---------------------------------------------------------------- Petits éléments
+// ---------------------------------------------------------------- Small widgets
 
+/// Rounded card that takes the full width, followed by a fixed gap.
 fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     let c = p();
     egui::Frame::none()
@@ -165,6 +201,7 @@ fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
     ui.add_space(12.0);
 }
 
+/// Card heading: accent-colored icon and bold title.
 fn card_title(ui: &mut Ui, icon: &str, title: &str) {
     let c = p();
     ui.horizontal(|ui| {
@@ -174,7 +211,7 @@ fn card_title(ui: &mut Ui, icon: &str, title: &str) {
     ui.add_space(6.0);
 }
 
-/// Ligne « 14:20  texte », cliquable (aller à l'instant).
+/// Clickable "14:20  text" row (jumps to that position).
 fn moment_row(ui: &mut Ui, t: f64, text: &str) -> egui::Response {
     let c = p();
     let resp = ui
@@ -184,14 +221,15 @@ fn moment_row(ui: &mut Ui, t: f64, text: &str) -> egui::Response {
         })
         .response
         .interact(Sense::click());
+    // The row is a plain layout, so the hover outline is painted by hand.
     if resp.hovered() {
         ui.painter().rect_stroke(resp.rect.expand(2.0), Rounding::same(5.0), Stroke::new(1.0_f32, c.separator));
     }
     ui.add_space(3.0);
-    resp.on_hover_text("Aller à ce moment").on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp.on_hover_text("Go to this moment").on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Barres horizontales (thème, nombre).
+/// Horizontal bar chart of (tag, count) rows, scaled to the largest count.
 fn bars(ui: &mut Ui, rows: &[(String, usize)], color: Color32) {
     let c = p();
     let max = rows.iter().map(|r| r.1).max().unwrap_or(1).max(1) as f32;
@@ -201,22 +239,24 @@ fn bars(ui: &mut Ui, rows: &[(String, usize)], color: Color32) {
         painter.text(rect.left_center(), Align2::LEFT_CENTER, util::truncate(tag, 14), FontId::proportional(12.0), c.text);
         let track = Rect::from_min_max(pos2(rect.left() + 96.0, rect.center().y - 5.0), pos2(rect.right() - 28.0, rect.center().y + 5.0));
         painter.rect_filled(track, Rounding::same(5.0), c.control);
+        // Minimum width so a bar of one stays visible next to a large maximum.
         let w = track.width() * (*n as f32 / max);
         painter.rect_filled(Rect::from_min_size(track.min, vec2(w.max(6.0), track.height())), Rounding::same(5.0), color);
         painter.text(rect.right_center(), Align2::RIGHT_CENTER, n.to_string(), FontId::new(12.0, theme::bold_family()), c.text2);
     }
 }
 
-/// Rangée « instant + texte + retirer » d'une fenêtre. Renvoie true pour retirer.
+/// Dialog row "time + text + remove". Returns true when the row should be
+/// removed.
 fn moment_editor(ui: &mut Ui, m: &mut Moment, hint: &str) -> bool {
     let mut remove = false;
     ui.horizontal(|ui| {
         ui.add(egui::TextEdit::singleline(&mut m.time).desired_width(52.0).char_limit(8).margin(vec2(6.0, 5.0)))
-            .on_hover_text("Instant (m:ss)");
-        // Champ de l'instant, bouton et espacements déduits (marges internes comprises).
+            .on_hover_text("Time (m:ss)");
+        // Subtract the remove button and spacing (inner margins included).
         let w = ui.available_width() - 54.0;
         ui.add(egui::TextEdit::singleline(&mut m.text).hint_text(hint).desired_width(w).char_limit(SHORT_TEXT).margin(vec2(6.0, 5.0)));
-        if theme::icon_button(ui, ic::X, false, "Retirer").clicked() {
+        if theme::icon_button(ui, ic::X, false, "Remove").clicked() {
             remove = true;
         }
     });
@@ -225,36 +265,37 @@ fn moment_editor(ui: &mut Ui, m: &mut Moment, hint: &str) -> bool {
 }
 
 impl App {
-    /// Recharge l'état du coaching côté joueur (demandes, panneau).
+    /// Reloads the player-side coaching state (requests, panel).
     pub(super) fn coaching_reload(&mut self) {
         self.coaching.requests = self.db.review_requests();
         self.coaching.panel = None;
     }
 
-    /// Notes modifiées par l'autre côté (`CoachEvent::NotesChanged`).
+    /// Notes were changed by the other side (`CoachEvent::NotesChanged`).
     pub(super) fn coaching_notes_event(&mut self, video: String, _by: Option<String>) {
         self.coaching.panel = None;
         self.notes_changed(&video);
     }
 
+    /// The pending review request of a local video, if any.
     fn local_request(&self, video: &str) -> Option<&ReviewRequest> {
         self.coaching.requests.iter().find(|r| r.video == video)
     }
 
-    /// Boutons de la barre d'outils du lecteur liés au coaching (vidéo locale
-    /// ou vidéo d'un joueur suivi). La barre est disposée de droite à gauche.
+    /// Coaching buttons of the player toolbar (local video or a followed
+    /// player's video). The toolbar is laid out right to left.
     pub(super) fn coaching_toolbar(&mut self, ui: &mut Ui, pl: &mut Player, v: &VideoRow) {
         if is_remote(v) {
-            // Case cochée par le coach : le joueur voit « Analysée » sur la vidéo.
+            // Toggle ticked by the coach: the player then sees "Reviewed" on the video.
             if let Some(s) = self.coach.remote.clone() {
                 let done = s.reviewed(&v.uuid);
                 let (kind, icon) = if done { (Kind::Primary, icf::CHECK_SQUARE) } else { (Kind::Secondary, ic::SQUARE) };
                 let hover = if done {
-                    "Décoche pour annuler l'analyse (les points clés restent)"
+                    "Untick to undo the review (key points are kept)"
                 } else {
-                    "Points clés et devoir, puis le joueur voit « Analysée » sur la vidéo"
+                    "Key points and homework, then the player sees \"Reviewed\" on the video"
                 };
-                if theme::button(ui, kind, Some(icon), "Analyse terminée").on_hover_text(hover).clicked() {
+                if theme::button(ui, kind, Some(icon), "Review done").on_hover_text(hover).clicked() {
                     if done {
                         s.set_reviewed(&v.uuid, false);
                     } else {
@@ -265,21 +306,21 @@ impl App {
             return;
         }
         if self.local_request(&v.uuid).is_some() {
-            if theme::button(ui, Kind::Primary, Some(ic::HAND_WAVING), "Review demandée").on_hover_text("Modifier ou retirer la demande").clicked() {
+            if theme::button(ui, Kind::Primary, Some(ic::HAND_WAVING), "Review requested").on_hover_text("Edit or withdraw the request").clicked() {
                 self.open_ask(v, pl.position());
             }
         } else if self.has_allowed_coach()
-            && theme::button(ui, Kind::Secondary, Some(ic::HAND_WAVING), "Demander une review")
-                .on_hover_text("Choisis le ou les coachs qui verront ta question")
+            && theme::button(ui, Kind::Secondary, Some(ic::HAND_WAVING), "Request a review")
+                .on_hover_text("Choose which coaches will see your question")
                 .clicked()
         {
             self.open_ask(v, pl.position());
         }
     }
 
-    // ---------------------------------------------------------------- Panneau latéral
+    // ---------------------------------------------------------------- Side panel
 
-    /// Haut du panneau latéral du lecteur (synthèse, devoir, demande).
+    /// Top of the player's side panel (wrap-up, homework, request).
     pub(super) fn coaching_panel(&mut self, ui: &mut Ui, pl: &mut Player, v: &VideoRow) {
         if is_remote(v) {
             self.coach_panel(ui, pl, v);
@@ -288,13 +329,15 @@ impl App {
         }
     }
 
-    /// Côté joueur : analyses reçues (points clés, devoir) et demande envoyée.
+    /// Player side: reviews received (key points, homework) and the request sent.
     fn player_panel(&mut self, ui: &mut Ui, pl: &mut Player, v: &VideoRow) {
         let reviews: Vec<Review> = self.reviews.iter().filter(|r| r.video == v.uuid).cloned().collect();
         let request = self.local_request(&v.uuid).cloned();
         if reviews.is_empty() && request.is_none() {
             return;
         }
+        // The notes are cached for two seconds: reading them from the database
+        // on every frame would be wasteful, but a coach may edit them live.
         let stale = self.coaching.panel.as_ref().is_none_or(|(id, at, _)| *id != v.uuid || at.elapsed() > Duration::from_secs(2));
         if stale {
             let notes: Vec<Note> = self.db.notes_of(&v.uuid).into_iter().filter(|n| matches!(n.kind, NoteKind::Key | NoteKind::Ask)).collect();
@@ -302,15 +345,17 @@ impl App {
         }
         let notes = self.coaching.panel.as_ref().map(|p| p.2.clone()).unwrap_or_default();
         let c = p();
+        // Actions are collected here and applied after the cards are drawn: the
+        // closures only borrow `self` immutably.
         let mut seek = None;
         let mut read: Option<(String, bool)> = None;
         let mut edit = false;
         for r in &reviews {
             card(ui, |ui| {
-                card_title(ui, ic::CHECK_CIRCLE, &format!("Analyse de {}", util::truncate(&r.coach_name, 24)));
+                card_title(ui, ic::CHECK_CIRCLE, &format!("Review by {}", util::truncate(&r.coach_name, 24)));
                 let keys: Vec<&Note> = notes.iter().filter(|n| n.kind == NoteKind::Key && n.author_id == r.coach_id).collect();
                 if keys.is_empty() && r.homework.is_empty() {
-                    ui.label(theme::secondary("Analyse terminée.", 12.0));
+                    ui.label(theme::secondary("Review done.", 12.0));
                 }
                 for n in keys {
                     if moment_row(ui, n.t, &n.text).clicked() {
@@ -319,18 +364,18 @@ impl App {
                 }
                 if !r.homework.is_empty() {
                     ui.add_space(6.0);
-                    ui.label(theme::bold("Devoir pour la prochaine partie", 12.0).color(c.text2));
+                    ui.label(theme::bold("Homework for the next game", 12.0).color(c.text2));
                     ui.add_space(2.0);
                     ui.add(egui::Label::new(RichText::new(&r.homework).size(12.5).color(c.text)).wrap());
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         let mut on = r.homework_read;
-                        if ui.checkbox(&mut on, "Lu").changed() {
+                        if ui.checkbox(&mut on, "Read").changed() {
                             read = Some((r.coach_id.clone(), on));
                         }
                         match r.homework_kept {
-                            Some(true) => ui.label(RichText::new(format!("{} Tenu", icf::CHECK_CIRCLE)).size(12.0).color(c.green)),
-                            Some(false) => ui.label(RichText::new(format!("{} Pas tenu", icf::X_CIRCLE)).size(12.0).color(c.red)),
+                            Some(true) => ui.label(RichText::new(format!("{} Kept", icf::CHECK_CIRCLE)).size(12.0).color(c.green)),
+                            Some(false) => ui.label(RichText::new(format!("{} Not kept", icf::X_CIRCLE)).size(12.0).color(c.red)),
                             None => ui.label(""),
                         };
                     });
@@ -339,18 +384,19 @@ impl App {
         }
         if let Some(req) = &request {
             card(ui, |ui| {
-                card_title(ui, ic::HAND_WAVING, "Review demandée");
+                card_title(ui, ic::HAND_WAVING, "Review requested");
                 ui.label(theme::secondary(recipients_label(&req.to, &self.coach.allowed), 11.5));
                 ui.add_space(2.0);
                 ui.add(egui::Label::new(RichText::new(&req.question).size(12.5).color(c.text)).wrap());
                 ui.add_space(4.0);
+                // An empty author id marks the player's own notes.
                 for n in notes.iter().filter(|n| n.kind == NoteKind::Ask && n.author_id.is_empty()) {
                     if moment_row(ui, n.t, &n.text).clicked() {
                         seek = Some(n.t);
                     }
                 }
                 ui.add_space(4.0);
-                if theme::button(ui, Kind::Secondary, None, "Modifier").clicked() {
+                if theme::button(ui, Kind::Secondary, None, "Edit").clicked() {
                     edit = true;
                 }
             });
@@ -363,15 +409,15 @@ impl App {
         }
         if let Some((coach, on)) = read {
             if let Err(e) = self.db.set_homework_read(&v.uuid, &coach, on) {
-                self.toast(format!("Enregistrement impossible : {e}"), true);
+                self.toast(format!("Could not save: {e}"), true);
             }
             self.reviews = self.db.reviews();
-            // Le coach connecté voit « lu » à la prochaine liste.
+            // A connected coach sees "read" the next time the library is listed.
             host::library_changed();
         }
     }
 
-    /// Côté coach : demande du joueur et ma synthèse sur cette vidéo.
+    /// Coach side: the player's request and my wrap-up for this video.
     fn coach_panel(&mut self, ui: &mut Ui, pl: &mut Player, v: &VideoRow) {
         let Some(s) = self.coach.remote.clone() else { return };
         let request = s.requests().into_iter().find(|r| r.video == v.uuid);
@@ -386,7 +432,7 @@ impl App {
         let mut seek = None;
         if let Some(req) = &request {
             card(ui, |ui| {
-                card_title(ui, ic::HAND_WAVING, &format!("{} demande une review", util::truncate(&player, 20)));
+                card_title(ui, ic::HAND_WAVING, &format!("{} requests a review", util::truncate(&player, 20)));
                 ui.add(egui::Label::new(RichText::new(&req.question).size(12.5).color(c.text)).wrap());
                 ui.add_space(4.0);
                 for n in notes.iter().filter(|n| n.kind == NoteKind::Ask && n.author_id.is_empty()) {
@@ -398,7 +444,7 @@ impl App {
         }
         if let Some(r) = &review {
             card(ui, |ui| {
-                card_title(ui, ic::CHECK_CIRCLE, "Ton analyse");
+                card_title(ui, ic::CHECK_CIRCLE, "Your review");
                 for n in notes.iter().filter(|n| n.kind == NoteKind::Key && n.author_id == me) {
                     if moment_row(ui, n.t, &n.text).clicked() {
                         seek = Some(n.t);
@@ -406,10 +452,10 @@ impl App {
                 }
                 if !r.homework.is_empty() {
                     ui.add_space(6.0);
-                    ui.label(theme::bold("Devoir", 12.0).color(c.text2));
+                    ui.label(theme::bold("Homework", 12.0).color(c.text2));
                     ui.add(egui::Label::new(RichText::new(&r.homework).size(12.5).color(c.text)).wrap());
                     ui.add_space(4.0);
-                    let (txt, col) = if r.homework_read { ("Lu par le joueur", c.green) } else { ("Pas encore lu", c.text3) };
+                    let (txt, col) = if r.homework_read { ("Read by the player", c.green) } else { ("Not read yet", c.text3) };
                     ui.label(RichText::new(txt).size(11.5).color(col));
                 }
             });
@@ -419,7 +465,7 @@ impl App {
         }
     }
 
-    /// Icônes en bas à gauche de la miniature (demande de review…).
+    /// Icons at the bottom left of the thumbnail (review request…).
     pub(super) fn coaching_badges(&self, v: &VideoRow) -> Vec<&'static str> {
         let requested = if is_remote(v) {
             self.coach.remote.as_ref().is_some_and(|s| s.has_request(&v.uuid))
@@ -429,27 +475,30 @@ impl App {
         if requested { vec![ic::HAND_WAVING] } else { vec![] }
     }
 
-    // ---------------------------------------------------------------- Bibliothèque du joueur (coach)
+    // ---------------------------------------------------------------- The player's library (coach)
 
-    /// Boutons de la barre de la bibliothèque distante (de droite à gauche).
+    /// Buttons of the remote library bar (laid out right to left).
     pub(super) fn coaching_library_bar(&mut self, ui: &mut Ui, s: &Arc<client::Session>) {
+        // Only count requests whose video is still in the player's library.
         let n = s.requests().iter().filter(|r| self.coach.videos.iter().any(|v| v.uuid == r.video)).count();
+        // Keep the button while the filter is on, so it can always be turned off.
         if n > 0 || self.coaching.only_requests {
             let kind = if self.coaching.only_requests { Kind::Primary } else { Kind::Secondary };
-            if theme::button(ui, kind, Some(ic::HAND_WAVING), &format!("À analyser · {n}")).on_hover_text("Vidéos où le joueur demande une review").clicked() {
+            if theme::button(ui, kind, Some(ic::HAND_WAVING), &format!("To review · {n}")).on_hover_text("Videos the player wants reviewed").clicked() {
                 self.coaching.only_requests = !self.coaching.only_requests;
             }
         }
-        if theme::icon_button(ui, ic::IDENTIFICATION_CARD, self.coaching.profile, "Fiche du joueur").clicked() {
+        if theme::icon_button(ui, ic::IDENTIFICATION_CARD, self.coaching.profile, "Player profile").clicked() {
             self.open_profile();
         }
     }
 
-    /// Filtre « À analyser » de la bibliothèque distante.
+    /// "To review" filter of the remote library.
     pub(super) fn coaching_filter(&mut self, s: &Arc<client::Session>, rows: Vec<VideoRow>) -> Vec<VideoRow> {
         if !self.coaching.only_requests {
             return rows;
         }
+        // Nothing left to review: drop the filter rather than show an empty list.
         if s.requests().is_empty() {
             self.coaching.only_requests = false;
             return rows;
@@ -457,14 +506,18 @@ impl App {
         rows.into_iter().filter(|v| s.has_request(&v.uuid)).collect()
     }
 
+    /// Opens the followed player's profile sheet (only while following one).
     pub(super) fn open_profile(&mut self) {
         if self.coach.remote.is_some() {
             self.coaching.profile = true;
         }
     }
 
-    // ---------------------------------------------------------------- Ouverture des fenêtres
+    // ---------------------------------------------------------------- Opening the dialogs
 
+    /// Opens the "Finish review" dialog, pre-filled with the key points and
+    /// homework this coach already sent for the video, plus the previous
+    /// homework still waiting for a verdict.
     fn open_finish(&mut self, s: &Arc<client::Session>, v: &VideoRow, now: f64) {
         let me = self.coach.code.clone();
         let notes = s.notes(&v.uuid);
@@ -476,7 +529,7 @@ impl App {
         };
         let reviews = s.reviews();
         let prev = pending_homework(&reviews, &v.uuid).map(|r| {
-            let title = self.coach.videos.iter().find(|x| x.uuid == r.video).map(|x| self.title_of(x)).unwrap_or_else(|| "Vidéo retirée".into());
+            let title = self.coach.videos.iter().find(|x| x.uuid == r.video).map(|x| self.title_of(x)).unwrap_or_else(|| "Video removed".into());
             (r.video.clone(), title, r.homework.clone())
         });
         let homework = reviews.iter().find(|r| r.video == v.uuid).map(|r| r.homework.clone()).unwrap_or_default();
@@ -493,10 +546,12 @@ impl App {
         });
     }
 
+    /// Opens the "Request a review" dialog, pre-filled from the pending request
+    /// when there is one.
     fn open_ask(&mut self, v: &VideoRow, now: f64) {
         let req = self.local_request(&v.uuid).cloned();
-        // Les questions d'une demande déjà close restent en historique : une
-        // nouvelle demande repart de zéro.
+        // The questions of a closed request stay as history: a new request
+        // starts from scratch.
         let old: Vec<Note> = if req.is_some() {
             self.db.notes_of(&v.uuid).into_iter().filter(|n| n.kind == NoteKind::Ask && n.author_id.is_empty()).collect()
         } else {
@@ -504,6 +559,7 @@ impl App {
         };
         let moments = old.iter().map(|n| Moment { id: Some(n.id.clone()), time: fmt_t(n.t), text: n.text.clone() }).collect();
         let sent_to = req.as_ref().map(|r| r.to.clone()).unwrap_or_default();
+        // An empty `sent_to` means "all my coaches": tick everyone.
         let to = self
             .coach
             .allowed
@@ -523,10 +579,12 @@ impl App {
         });
     }
 
-    // ---------------------------------------------------------------- Fenêtres
+    // ---------------------------------------------------------------- Dialogs
 
-    /// Fenêtres du coaching ; `true` si l'une d'elles est ouverte.
+    /// Draws the coaching dialogs; `true` when one of them is open.
     pub(super) fn coaching_dialogs_ui(&mut self, ctx: &egui::Context) -> bool {
+        // The state is taken out while the dialog is drawn (it needs `&mut self`)
+        // and put back by the dialog itself unless it was closed.
         if let Some(f) = self.coaching.finish.take() {
             self.finish_ui(ctx, f);
             return true;
@@ -542,63 +600,66 @@ impl App {
         false
     }
 
+    /// "Finish review" dialog: verdict on the previous homework, key points and
+    /// new homework.
     fn finish_ui(&mut self, ctx: &egui::Context, mut f: Finish) {
         let c = p();
         let (mut keep, mut go) = (true, false);
         super::coach::sheet(ctx, "coaching-finish", 460.0, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(ic::CHECK_CIRCLE).size(20.0).color(c.accent));
-                ui.label(theme::bold("Terminer l'analyse", 16.0));
+                ui.label(theme::bold("Finish review", 16.0));
             });
             ui.add_space(4.0);
             ui.label(theme::secondary(util::truncate(&f.title, 60), 12.0));
             ui.add_space(12.0);
             if let Some((_, title, hw)) = &f.prev {
                 card(ui, |ui| {
-                    ui.label(theme::bold("Devoir précédent", 12.0).color(c.text2));
+                    ui.label(theme::bold("Previous homework", 12.0).color(c.text2));
                     ui.add_space(2.0);
-                    ui.add(egui::Label::new(RichText::new(format!("« {hw} »")).size(12.5).color(c.text)).wrap());
+                    ui.add(egui::Label::new(RichText::new(format!("\"{hw}\"")).size(12.5).color(c.text)).wrap());
                     ui.label(theme::secondary(util::truncate(title, 50), 11.0));
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.label(theme::text("Tenu ?", 12.5));
-                        for (val, label) in [(Some(true), "Oui"), (Some(false), "Non")] {
+                        ui.label(theme::text("Kept?", 12.5));
+                        for (val, label) in [(Some(true), "Yes"), (Some(false), "No")] {
                             let kind = if f.kept == val { Kind::Primary } else { Kind::Secondary };
                             if theme::button(ui, kind, None, label).clicked() {
+                                // Clicking the selected answer again clears it.
                                 f.kept = if f.kept == val { None } else { val };
                             }
                         }
                     });
                 });
             }
-            ui.label(theme::bold("Points clés", 13.0));
-            ui.label(theme::secondary("Jusqu'à 3. Le joueur les voit en haut de la vidéo.", 11.5));
+            ui.label(theme::bold("Key points", 13.0));
+            ui.label(theme::secondary("Up to 3. The player sees them at the top of the video.", 11.5));
             ui.add_space(6.0);
             let mut remove = None;
             for (i, m) in f.keys.iter_mut().enumerate() {
-                if moment_editor(ui, m, "Ce qu'il faut retenir") {
+                if moment_editor(ui, m, "What to remember") {
                     remove = Some(i);
                 }
             }
             if let Some(i) = remove {
                 f.keys.remove(i);
             }
-            if f.keys.len() < MAX_KEYS && theme::button(ui, Kind::Plain, Some(ic::PLUS), &format!("Ajouter un point clé (à {})", fmt_t(f.now))).clicked() {
+            if f.keys.len() < MAX_KEYS && theme::button(ui, Kind::Plain, Some(ic::PLUS), &format!("Add a key point (at {})", fmt_t(f.now))).clicked() {
                 f.keys.push(Moment::at(f.now));
             }
             ui.add_space(12.0);
-            ui.label(theme::bold("Devoir pour la prochaine partie", 13.0));
+            ui.label(theme::bold("Homework for the next game", 13.0));
             ui.add_space(4.0);
             let hw = ui.add(
                 egui::TextEdit::multiline(&mut f.homework)
-                    .hint_text("Ex. : regarder la minimap à chaque retour de vague")
+                    .hint_text("E.g. look at the minimap every time the wave comes back")
                     .desired_rows(2)
                     .desired_width(ui.available_width() - 16.0)
                     .char_limit(notes::MAX_QUESTION)
                     .margin(vec2(8.0, 6.0)),
             );
-            // Un champ a toujours le clavier : les raccourcis du lecteur
-            // (espace, D…) ne passent pas sous la fenêtre.
+            // A field always holds the keyboard: the player's shortcuts (space, D…)
+            // must not act on the video underneath the dialog.
             if ui.memory(|m| m.focused().is_none()) {
                 hw.request_focus();
             }
@@ -608,10 +669,10 @@ impl App {
             }
             ui.add_space(16.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::button(ui, Kind::Primary, None, "Terminer l'analyse").clicked() {
+                if theme::button(ui, Kind::Primary, None, "Finish review").clicked() {
                     go = true;
                 }
-                if theme::button(ui, Kind::Secondary, None, "Annuler").clicked() {
+                if theme::button(ui, Kind::Secondary, None, "Cancel").clicked() {
                     keep = false;
                 }
             });
@@ -620,7 +681,7 @@ impl App {
             keep = false;
         }
         if go {
-            match parse_moments(&f.keys, "Point clé") {
+            match parse_moments(&f.keys, "Key point") {
                 Ok(keys) => return self.send_finish(f, keys),
                 Err(e) => f.error = Some(e),
             }
@@ -630,12 +691,15 @@ impl App {
         }
     }
 
+    /// Sends the wrap-up to the player: verdict on the previous homework, key
+    /// points (added, edited, removed) and the review itself.
     fn send_finish(&mut self, f: Finish, keys: Parsed) {
         let Some(s) = self.coach.remote.clone() else { return };
         let (me, name) = (self.coach.code.clone(), self.author_name());
         if let (Some((video, ..)), Some(kept)) = (&f.prev, f.kept) {
             s.homework_kept(video, Some(kept));
         }
+        // Key points that were in the dialog at opening and are gone now.
         let kept_ids: Vec<String> = keys.iter().filter_map(|k| k.0.clone()).collect();
         for id in f.old_keys.iter().filter(|id| !kept_ids.contains(id)) {
             s.remove_note(id);
@@ -657,13 +721,14 @@ impl App {
         self.notes_changed(&f.video);
     }
 
+    /// "Request a review" dialog: question, recipients and optional moments.
     fn ask_ui(&mut self, ctx: &egui::Context, mut a: Ask) {
         let c = p();
         let (mut keep, mut go, mut withdraw) = (true, false, false);
         super::coach::sheet(ctx, "coaching-ask", 460.0, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(ic::HAND_WAVING).size(20.0).color(c.accent));
-                ui.label(theme::bold("Demander une review", 16.0));
+                ui.label(theme::bold("Request a review", 16.0));
             });
             ui.add_space(4.0);
             ui.label(theme::secondary(util::truncate(&a.title, 60), 12.0));
@@ -672,18 +737,19 @@ impl App {
             ui.add_space(4.0);
             let q = ui.add(
                 egui::TextEdit::multiline(&mut a.question)
-                    .hint_text("Ex. : comment mieux gérer ma lane ?")
+                    .hint_text("E.g. how can I manage my lane better?")
                     .desired_rows(2)
                     .desired_width(ui.available_width() - 16.0)
                     .char_limit(notes::MAX_QUESTION)
                     .margin(vec2(8.0, 6.0)),
             );
+            // Same as in `finish_ui`: keep the keyboard away from the player shortcuts.
             if ui.memory(|m| m.focused().is_none()) {
                 q.request_focus();
             }
             if !a.to.is_empty() {
                 ui.add_space(12.0);
-                ui.label(theme::bold("Envoyer à", 13.0));
+                ui.label(theme::bold("Send to", 13.0));
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     for (_, name, on) in a.to.iter_mut() {
@@ -693,18 +759,18 @@ impl App {
             }
             ui.add_space(12.0);
             ui.label(theme::bold("Moments", 13.0));
-            ui.label(theme::secondary("Facultatif. Une question précise à un instant de la vidéo.", 11.5));
+            ui.label(theme::secondary("Optional. A specific question about one moment of the video.", 11.5));
             ui.add_space(6.0);
             let mut remove = None;
             for (i, m) in a.moments.iter_mut().enumerate() {
-                if moment_editor(ui, m, "Qu'aurais-je dû faire ?") {
+                if moment_editor(ui, m, "What should I have done?") {
                     remove = Some(i);
                 }
             }
             if let Some(i) = remove {
                 a.moments.remove(i);
             }
-            if a.moments.len() < MAX_MOMENTS && theme::button(ui, Kind::Plain, Some(ic::PLUS), &format!("Ajouter un moment (à {})", fmt_t(a.now))).clicked() {
+            if a.moments.len() < MAX_MOMENTS && theme::button(ui, Kind::Plain, Some(ic::PLUS), &format!("Add a moment (at {})", fmt_t(a.now))).clicked() {
                 a.moments.push(Moment::at(a.now));
             }
             if let Some(e) = &a.error {
@@ -713,16 +779,16 @@ impl App {
             }
             ui.add_space(16.0);
             ui.horizontal(|ui| {
-                if a.existing && theme::button(ui, Kind::Destructive, None, "Retirer la demande").clicked() {
+                if a.existing && theme::button(ui, Kind::Destructive, None, "Withdraw the request").clicked() {
                     withdraw = true;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_enabled_ui(!a.question.trim().is_empty(), |ui| {
-                        if theme::button(ui, Kind::Primary, None, if a.existing { "Mettre à jour" } else { "Envoyer" }).clicked() {
+                        if theme::button(ui, Kind::Primary, None, if a.existing { "Update" } else { "Send" }).clicked() {
                             go = true;
                         }
                     });
-                    if theme::button(ui, Kind::Secondary, None, "Annuler").clicked() {
+                    if theme::button(ui, Kind::Secondary, None, "Cancel").clicked() {
                         keep = false;
                     }
                 });
@@ -734,23 +800,26 @@ impl App {
         if withdraw {
             let _ = self.db.close_review_request(&a.video);
             for id in &a.old_ids {
+                // Empty author id: only the player's own notes can be deleted this way.
                 self.db.delete_note_by(id, "");
             }
             self.after_ask(&a.video);
-            self.toast("Demande de review retirée".into(), false);
+            self.toast("Review request withdrawn".into(), false);
             return;
         }
         if go {
             let question = notes::clean(&a.question, notes::MAX_QUESTION);
             match parse_moments(&a.moments, "Moment") {
-                _ if question.is_empty() => a.error = Some("Écris ta question.".into()),
-                _ if !a.to.is_empty() && a.to.iter().all(|(_, _, on)| !on) => a.error = Some("Choisis au moins un coach.".into()),
+                // The guards run first so an empty question is reported before a
+                // malformed moment.
+                _ if question.is_empty() => a.error = Some("Write your question.".into()),
+                _ if !a.to.is_empty() && a.to.iter().all(|(_, _, on)| !on) => a.error = Some("Choose at least one coach.".into()),
                 Ok(moments) => match self.save_ask(&a, &question, moments) {
                     Ok(()) => {
-                        self.toast(if a.existing { "Demande de review mise à jour".into() } else { "Demande de review envoyée".into() }, false);
+                        self.toast(if a.existing { "Review request updated".into() } else { "Review request sent".into() }, false);
                         return;
                     }
-                    Err(e) => a.error = Some(format!("Enregistrement impossible : {e}")),
+                    Err(e) => a.error = Some(format!("Could not save: {e}")),
                 },
                 Err(e) => a.error = Some(e),
             }
@@ -760,10 +829,13 @@ impl App {
         }
     }
 
+    /// Saves the request and its moments, and notifies the coaches who have not
+    /// been told yet.
     fn save_ask(&mut self, a: &Ask, question: &str, moments: Parsed) -> rusqlite::Result<()> {
-        // Tous cochés : « tous mes coachs », y compris ceux acceptés plus tard.
+        // Everyone ticked: stored as "all my coaches" (empty list), which also
+        // covers coaches accepted later.
         let to: Vec<String> = if a.to.iter().all(|(_, _, on)| *on) { Vec::new() } else { a.to.iter().filter(|(_, _, on)| *on).map(|(id, _, _)| id.clone()).collect() };
-        // Coachs déjà prévenus (demande modifiée) : pas d'avis en double.
+        // Coaches already notified (edited request): no duplicate notice.
         let told: Option<Vec<String>> = a.existing.then(|| self.local_request(&a.video).map(|r| r.to.clone()).unwrap_or_default());
         self.db.set_review_request(&a.video, question, &to)?;
         let notice = remote::notice::Notice::Review { video: a.video.clone(), title: a.title.clone(), question: question.to_string() };
@@ -773,7 +845,7 @@ impl App {
                 Some(prev) => prev.is_empty() || prev.contains(id),
             };
             if *on && !already {
-                // En cas d'échec, le coach la verra quand même à sa prochaine relève.
+                // If sending fails, the coach still sees it at their next poll.
                 let _ = remote::notice::send(&self.db, id, &notice);
             }
         }
@@ -799,27 +871,27 @@ impl App {
         Ok(())
     }
 
-    /// Côté coach : un joueur suivi vient de demander une review. La relève
-    /// de ce joueur part tout de suite (pastille dans la barre latérale,
-    /// vidéo téléchargée d'avance) et le coach est prévenu.
+    /// Coach side: a followed player just requested a review. That player is
+    /// polled right away (badge in the sidebar, video downloaded ahead of time)
+    /// and the coach is notified.
     pub(super) fn review_asked(&mut self, from: String, _video: String, title: String, question: String) {
         let Some(name) = self.db.coach_peers().into_iter().find(|(id, _)| *id == from).map(|(_, n)| n) else { return };
         self.inbox_poll_now(&from);
         if let Some(s) = self.coach.remote.clone().filter(|s| s.id == from) {
             s.refresh();
         }
-        let what = if title.trim().is_empty() { String::new() } else { format!(" sur « {} »", util::truncate(&title, 60)) };
-        let ask = if question.trim().is_empty() { String::new() } else { format!(" : {}", util::truncate(&question, 80)) };
-        self.toast(format!("{name} demande une review{what}{ask}"), false);
-        // Fenêtre dans la zone de notification : son bouton clignote dans la
-        // barre des tâches, sans passer devant ce qui est ouvert.
+        let what = if title.trim().is_empty() { String::new() } else { format!(" on \"{}\"", util::truncate(&title, 60)) };
+        let ask = if question.trim().is_empty() { String::new() } else { format!(": {}", util::truncate(&question, 80)) };
+        self.toast(format!("{name} requests a review{what}{ask}"), false);
+        // Window hidden in the notification area: show its taskbar button, which
+        // flashes without stealing the foreground from what is open.
         if !window::is_visible() && !window::hidden_for_game() {
             window::show_in_taskbar();
         }
     }
 
-    /// Après une demande envoyée ou retirée : les coachs connectés rechargent
-    /// la bibliothèque (demandes et questions), le panneau se met à jour.
+    /// After a request was sent or withdrawn: connected coaches reload the
+    /// library (requests and questions) and the panel is refreshed.
     fn after_ask(&mut self, video: &str) {
         host::library_changed();
         host::notes_changed(video);
@@ -827,6 +899,8 @@ impl App {
         self.notes_changed(video);
     }
 
+    /// The followed player's profile sheet: pending homework, past reviews and
+    /// what the player's deaths were tagged with.
     fn profile_ui(&mut self, ctx: &egui::Context) {
         let Some(s) = self.coach.remote.clone() else {
             self.coaching.profile = false;
@@ -837,6 +911,7 @@ impl App {
         let mut reviews = s.reviews();
         reviews.sort_by(|a, b| b.done_ms.total_cmp(&a.done_ms));
         let notes = s.all_notes();
+        // Only the player's own death notes (empty author id) feed the chart.
         let deaths = tag_counts(notes.iter().filter(|n| n.author_id.is_empty() && n.kind == NoteKind::Death), 6);
         let pending = pending_homework(&reviews, "").cloned();
         let titles: HashMap<String, String> = self.coach.videos.iter().map(|v| (v.uuid.clone(), self.title_of(v))).collect();
@@ -844,46 +919,47 @@ impl App {
         super::coach::sheet(ctx, "coaching-profile", 520.0, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(ic::IDENTIFICATION_CARD).size(20.0).color(c.accent));
-                ui.label(theme::bold(format!("Fiche de {}", util::truncate(&name, 30)), 16.0));
+                ui.label(theme::bold(format!("{}'s profile", util::truncate(&name, 30)), 16.0));
             });
             ui.add_space(12.0);
+            // Cap the scroll area so the sheet fits small windows.
             let max_h = (ctx.screen_rect().height() - 200.0).clamp(200.0, 560.0);
             egui::ScrollArea::vertical().id_salt("profile-scroll").max_height(max_h).show(ui, |ui| {
                 if let Some(r) = &pending {
                     card(ui, |ui| {
-                        ui.label(theme::bold("Dernier devoir", 12.0).color(c.text2));
+                        ui.label(theme::bold("Latest homework", 12.0).color(c.text2));
                         ui.add_space(2.0);
-                        ui.add(egui::Label::new(RichText::new(format!("« {} »", r.homework)).size(12.5).color(c.text)).wrap());
+                        ui.add(egui::Label::new(RichText::new(format!("\"{}\"", r.homework)).size(12.5).color(c.text)).wrap());
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            ui.label(theme::text("Tenu ?", 12.5));
-                            if theme::button(ui, Kind::Secondary, None, "Oui").clicked() {
+                            ui.label(theme::text("Kept?", 12.5));
+                            if theme::button(ui, Kind::Secondary, None, "Yes").clicked() {
                                 judge = Some((r.video.clone(), true));
                             }
-                            if theme::button(ui, Kind::Secondary, None, "Non").clicked() {
+                            if theme::button(ui, Kind::Secondary, None, "No").clicked() {
                                 judge = Some((r.video.clone(), false));
                             }
                         });
                     });
                 }
-                ui.label(theme::bold("Analyses", 13.0));
+                ui.label(theme::bold("Reviews", 13.0));
                 ui.add_space(4.0);
                 if reviews.is_empty() {
-                    ui.label(theme::secondary("Aucune analyse terminée pour l'instant.", 12.0));
+                    ui.label(theme::secondary("No finished review yet.", 12.0));
                 }
                 for r in reviews.iter().take(30) {
-                    let title = titles.get(&r.video).cloned().unwrap_or_else(|| "Vidéo retirée".into());
+                    let title = titles.get(&r.video).cloned().unwrap_or_else(|| "Video removed".into());
                     ui.horizontal(|ui| {
                         ui.label(theme::secondary(util::day_label(r.done_ms), 11.5));
                         ui.label(theme::text(util::truncate(&title, 34), 12.5));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             match r.homework_kept {
-                                Some(true) => ui.label(RichText::new("Tenu").size(11.5).color(c.green)),
-                                Some(false) => ui.label(RichText::new("Pas tenu").size(11.5).color(c.red)),
+                                Some(true) => ui.label(RichText::new("Kept").size(11.5).color(c.green)),
+                                Some(false) => ui.label(RichText::new("Not kept").size(11.5).color(c.red)),
                                 None => ui.label(""),
                             };
                             if !r.homework.is_empty() {
-                                let (t, col) = if r.homework_read { ("Lu", c.text2) } else { ("Non lu", c.text3) };
+                                let (t, col) = if r.homework_read { ("Read", c.text2) } else { ("Unread", c.text3) };
                                 ui.label(RichText::new(t).size(11.5).color(col));
                             }
                         });
@@ -891,23 +967,23 @@ impl App {
                     if !r.homework.is_empty() {
                         ui.horizontal(|ui| {
                             ui.add_space(12.0);
-                            ui.add(egui::Label::new(RichText::new(format!("Devoir : {}", r.homework)).size(11.5).color(c.text2)).wrap());
+                            ui.add(egui::Label::new(RichText::new(format!("Homework: {}", r.homework)).size(11.5).color(c.text2)).wrap());
                         });
                     }
                     ui.add_space(6.0);
                 }
                 ui.add_space(10.0);
-                ui.label(theme::bold("Causes de ses morts", 13.0));
+                ui.label(theme::bold("Causes of their deaths", 13.0));
                 ui.add_space(4.0);
                 if deaths.is_empty() {
-                    ui.label(theme::secondary("Le joueur n'a pas encore passé ses morts en revue.", 12.0));
+                    ui.label(theme::secondary("The player has not reviewed their deaths yet.", 12.0));
                 } else {
                     bars(ui, &deaths, c.red);
                 }
             });
             ui.add_space(16.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::button(ui, Kind::Primary, None, "Fermer").clicked() {
+                if theme::button(ui, Kind::Primary, None, "Close").clicked() {
                     close = true;
                 }
             });
@@ -927,14 +1003,15 @@ mod tests {
 
     #[test]
     fn recipients_are_named() {
-        let coaches = vec![("a".to_string(), "Léa".to_string()), ("b".to_string(), "Max".to_string()), ("c".to_string(), "Tom".to_string())];
-        assert_eq!(recipients_label(&[], &coaches), "Envoyée à tous tes coachs");
-        assert_eq!(recipients_label(&["b".into()], &coaches), "Envoyée à Max");
-        assert_eq!(recipients_label(&["a".into(), "c".into()], &coaches), "Envoyée à Léa et Tom");
-        assert_eq!(recipients_label(&[], &coaches[..1]), "Envoyée à Léa");
-        assert_eq!(recipients_label(&["zz".into()], &coaches), "Envoyée à un coach que tu n'as plus");
+        let coaches = vec![("a".to_string(), "Lea".to_string()), ("b".to_string(), "Max".to_string()), ("c".to_string(), "Tom".to_string())];
+        assert_eq!(recipients_label(&[], &coaches), "Sent to all your coaches");
+        assert_eq!(recipients_label(&["b".into()], &coaches), "Sent to Max");
+        assert_eq!(recipients_label(&["a".into(), "c".into()], &coaches), "Sent to Lea and Tom");
+        assert_eq!(recipients_label(&[], &coaches[..1]), "Sent to Lea");
+        assert_eq!(recipients_label(&["zz".into()], &coaches), "Sent to a coach you no longer have");
     }
 
+    /// A death note with the given tag.
     fn note(tag: &str) -> Note {
         Note {
             id: notes::new_id(),
@@ -949,6 +1026,7 @@ mod tests {
         }
     }
 
+    /// A review with only the fields `pending_homework` looks at.
     fn review(video: &str, done_ms: f64, homework: &str, kept: Option<bool>) -> Review {
         Review {
             video: video.into(),
@@ -977,7 +1055,7 @@ mod tests {
 
     #[test]
     fn tags_are_counted() {
-        let notes = [note("Vision"), note("Vision"), note("Placement"), note(""), note(" Vague ")];
+        let notes = [note("Vision"), note("Vision"), note("Placement"), note(""), note(" Wave ")];
         let c = tag_counts(notes.iter(), 2);
         assert_eq!(c, vec![("Vision".to_string(), 2), ("Placement".to_string(), 1)]);
     }
@@ -985,9 +1063,9 @@ mod tests {
     #[test]
     fn pending_homework_is_the_latest_unjudged() {
         let r = [
-            review("a", 1.0, "ancien", None),
-            review("b", 3.0, "jugé", Some(true)),
-            review("c", 2.0, "récent", None),
+            review("a", 1.0, "old", None),
+            review("b", 3.0, "judged", Some(true)),
+            review("c", 2.0, "recent", None),
             review("d", 4.0, "", None),
         ];
         assert_eq!(pending_homework(&r, "x").map(|r| r.video.as_str()), Some("c"));
@@ -997,10 +1075,12 @@ mod tests {
 
     #[test]
     fn moments_are_checked() {
+        // The text is cleaned (trimmed, control characters dropped) and the empty
+        // second line is skipped.
         let ok = [Moment { id: None, time: "1:00".into(), text: " Ward \u{202e}".into() }, Moment::at(5.0)];
-        let got = parse_moments(&ok, "Point clé").unwrap();
+        let got = parse_moments(&ok, "Key point").unwrap();
         assert_eq!(got, vec![(None, 60.0, "Ward".to_string())]);
         let bad = [Moment { id: None, time: "x".into(), text: "a".into() }];
-        assert!(parse_moments(&bad, "Point clé").is_err());
+        assert!(parse_moments(&bad, "Key point").is_err());
     }
 }

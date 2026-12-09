@@ -1,15 +1,29 @@
+//! Small shared helpers used all over the app: the app name constants, unique
+//! file naming, human-readable formatting (durations, sizes, dates, day
+//! headers), and thin wrappers around Windows shell tools (Explorer, the
+//! default browser, the "run at startup" registry value).
+//!
+//! Everything here is stateless; the UI modules call these directly.
+
 use chrono::{Datelike, Local, TimeZone};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Display name of the app (window titles, registry "Run" value name).
 pub const APP_NAME: &str = "Lookout";
-pub const APP_ID: &str = "Lookout"; // sans espace : dossiers, exe, clés
+/// Identifier without spaces: used for folders, the exe name and keys.
+pub const APP_ID: &str = "Lookout"; // no space: folders, exe, keys
 
+/// Current time as Unix milliseconds (UTC), the timestamp unit used by the database.
 pub fn now_ms() -> f64 {
     chrono::Utc::now().timestamp_millis() as f64
 }
 
+/// Builds a path `dir/prefix YYYY-MM-DD HH-MM-SS.ext` that does not exist yet.
+/// Two files created within the same second get a " (2)", " (3)"… suffix
+/// instead of overwriting each other.
 pub fn unique_path(dir: &Path, prefix: &str, ext: &str) -> PathBuf {
+    // Dashes instead of colons in the time: ':' is not allowed in Windows file names.
     let stamp = Local::now().format("%Y-%m-%d %H-%M-%S");
     let mut p = dir.join(format!("{prefix} {stamp}.{ext}"));
     let mut n = 2;
@@ -20,6 +34,8 @@ pub fn unique_path(dir: &Path, prefix: &str, ext: &str) -> PathBuf {
     p
 }
 
+/// Formats a duration in seconds as `m:ss`, or `h:mm:ss` from one hour up.
+/// Negative values are clamped to zero.
 pub fn fmt_dur(secs: f64) -> String {
     let s = secs.max(0.0).floor() as u64;
     if s >= 3600 {
@@ -29,74 +45,89 @@ pub fn fmt_dur(secs: f64) -> String {
     }
 }
 
+/// Formats a byte count with decimal units ("1.4 GB", "250 MB", "12 KB"),
+/// matching what Windows Explorer users expect for disk space.
 pub fn fmt_size(bytes: i64) -> String {
     let b = bytes.max(0) as f64;
     if b >= 1e9 {
-        format!("{:.1} Go", b / 1e9).replace('.', ",")
+        format!("{:.1} GB", b / 1e9)
     } else if b >= 1e6 {
-        format!("{:.0} Mo", b / 1e6)
+        format!("{:.0} MB", b / 1e6)
     } else {
-        format!("{:.0} Ko", b / 1e3)
+        format!("{:.0} KB", b / 1e3)
     }
 }
 
+/// Month names, indexed by `month0()` (0 = January).
 const MOIS: [&str; 12] =
-    ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"];
-const JOURS: [&str; 7] = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"];
+    ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+/// Weekday names, indexed by `num_days_from_monday()` (0 = Monday).
+const JOURS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 
+/// Local time of day of a Unix-ms timestamp, as `HH:MM` (24-hour clock).
+/// Returns an empty string for an out-of-range timestamp.
 pub fn fmt_time(ms: f64) -> String {
     Local.timestamp_millis_opt(ms as i64).single().map(|d| d.format("%H:%M").to_string()).unwrap_or_default()
 }
 
+/// Full local date and time of a Unix-ms timestamp: "December 8, 2026 at 18:17".
+/// Returns an empty string for an out-of-range timestamp.
 pub fn fmt_date_long(ms: f64) -> String {
     match Local.timestamp_millis_opt(ms as i64).single() {
-        Some(d) => format!("{} {} {} à {}", d.day(), MOIS[d.month0() as usize], d.year(), d.format("%H:%M")),
+        Some(d) => format!("{} {}, {} at {}", MOIS[d.month0() as usize], d.day(), d.year(), d.format("%H:%M")),
         None => String::new(),
     }
 }
 
-/// Clé de regroupement par jour (aaaammjj).
+/// Grouping key for a calendar day (yyyymmdd), in local time.
 pub fn day_key(ms: f64) -> i32 {
     Local.timestamp_millis_opt(ms as i64).single().map(|d| d.year() * 10000 + d.month() as i32 * 100 + d.day() as i32).unwrap_or(0)
 }
 
-/// « Aujourd'hui », « Hier », « samedi 22 novembre ».
+/// Header shown above a day of videos: "Today", "Yesterday", or
+/// "Saturday, November 22" (with the year appended when it is not the current one).
 pub fn day_label(ms: f64) -> String {
     let Some(d) = Local.timestamp_millis_opt(ms as i64).single() else { return String::new() };
     let today = Local::now().date_naive();
     let day = d.date_naive();
     if day == today {
-        return "Aujourd'hui".into();
+        return "Today".into();
     }
     if Some(day) == today.pred_opt() {
-        return "Hier".into();
+        return "Yesterday".into();
     }
     let wd = JOURS[d.weekday().num_days_from_monday() as usize];
-    let mut s = format!("{wd} {} {}", d.day(), MOIS[d.month0() as usize]);
+    let mut s = format!("{wd}, {} {}", MOIS[d.month0() as usize], d.day());
     if d.year() != today.year() {
-        s.push_str(&format!(" {}", d.year()));
+        s.push_str(&format!(", {}", d.year()));
     }
+    // Capitalise the first letter (a no-op now that the day names are already
+    // capitalised, kept so the label stays correct whatever the name tables hold).
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
 
+/// Display name of a video kind. The `kind` values are the ones stored in the
+/// database ("replay", "recording", "clip"); anything else falls back to "Video".
 pub fn kind_label(kind: &str) -> &'static str {
     match kind {
         "replay" => "Replay",
-        "recording" => "Enregistrement",
+        "recording" => "Recording",
         "clip" => "Clip",
-        _ => "Vidéo",
+        _ => "Video",
     }
 }
 
-/// Ouvre la vidéo avec le lecteur par défaut de Windows.
+/// Opens the video with the default Windows player.
 #[allow(dead_code)]
 pub fn open_external(path: &str) {
     let _ = Command::new(system_tool("explorer.exe")).arg(path).spawn();
 }
 
-/// Ouvre un lien http(s) dans le navigateur par défaut (lien déjà vérifié).
+/// Opens an http(s) link in the default browser (link already checked).
 pub fn open_url(url: &str) {
+    // Only web links are handed to the shell: anything else (file paths,
+    // custom protocols) could launch an arbitrary program.
     if url.starts_with("https://") || url.starts_with("http://") {
         let mut c = Command::new(system_tool("rundll32.exe"));
         c.args(["url.dll,FileProtocolHandler", url]);
@@ -104,21 +135,24 @@ pub fn open_url(url: &str) {
     }
 }
 
-/// Ouvre l'Explorateur avec le fichier sélectionné.
+/// Opens Explorer with the file selected.
 pub fn reveal(path: &str) {
     let mut c = Command::new(system_tool("explorer.exe"));
     #[cfg(windows)]
     {
+        // `raw_arg` because Explorer parses "/select," itself: the standard
+        // Rust quoting would wrap the whole argument and break the switch.
         use std::os::windows::process::CommandExt;
         c.raw_arg(format!("/select,\"{path}\""));
     }
     let _ = c.spawn();
 }
 
-/// Chemin absolu d'un outil de Windows (System32), pour ne jamais lancer un
-/// homonyme posé dans le dossier courant ou dans le PATH.
+/// Absolute path of a Windows tool (System32), so a same-named program dropped
+/// in the current folder or in the PATH is never launched instead.
 pub fn system_tool(exe: &str) -> std::path::PathBuf {
     let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
+    // explorer.exe lives directly in the Windows folder, not in System32.
     if exe == "explorer.exe" {
         root.join(exe)
     } else {
@@ -126,6 +160,8 @@ pub fn system_tool(exe: &str) -> std::path::PathBuf {
     }
 }
 
+/// Shortens `s` to at most `max` characters, ending with "…" when it was cut.
+/// Counts characters, not bytes, so accented text is never split mid-character.
 pub fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() > max {
         format!("{}…", s.chars().take(max.saturating_sub(1)).collect::<String>())
@@ -134,10 +170,13 @@ pub fn truncate(s: &str, max: usize) -> String {
     }
 }
 
+/// Per-user registry key listing the programs Windows starts at sign-in.
 const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
-/// Ajoute / retire l'app du lancement au démarrage de Windows (démarrage réduit).
+/// Adds the app to / removes it from Windows startup (it then starts minimized).
 pub fn set_autostart(on: bool) {
+    // `reg.exe` is used rather than a registry crate: no extra dependency, and
+    // HKCU needs no elevation.
     let mut c = Command::new(system_tool("reg.exe"));
     crate::ffmpeg::no_window(&mut c);
     if on {
@@ -149,7 +188,8 @@ pub fn set_autostart(on: bool) {
         c.args(["delete", RUN_KEY, "/v", APP_NAME, "/f"]);
     }
     let _ = c.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
-    // Nettoyage de l'ancienne valeur de registre (avant le renommage).
+    // Clean up the old registry value (from before the rename). "Capture Lite"
+    // is the legacy value name: it is data, do not change it.
     let mut old = Command::new(system_tool("reg.exe"));
     crate::ffmpeg::no_window(&mut old);
     old.args(["delete", RUN_KEY, "/v", "Capture Lite", "/f"]);

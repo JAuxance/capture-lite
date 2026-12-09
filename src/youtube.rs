@@ -1,8 +1,8 @@
-//! Envoi sur YouTube via l'API officielle YouTube Data v3.
+//! Upload to YouTube through the official YouTube Data API v3.
 //!
-//! Connexion : OAuth 2.0 « application de bureau » avec redirection locale
-//! (http://127.0.0.1:<port>). L'utilisateur fournit son propre ID client
-//! Google Cloud (gratuit). Envoi : upload « resumable » par blocs de 8 Mo.
+//! Sign-in: OAuth 2.0 "desktop app" flow with a local redirect
+//! (http://127.0.0.1:<port>). The user supplies their own Google Cloud
+//! client ID (free). Upload: "resumable" upload in 8 MB chunks.
 
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -11,20 +11,29 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+/// OAuth scopes requested: upload videos, and read the channel name.
 const SCOPES: &str = "https://www.googleapis.com/auth/youtube.upload https://www.googleapis.com/auth/youtube.readonly";
-const CHUNK: usize = 8 * 1024 * 1024; // multiple de 256 Ko
+/// Size of one upload chunk. The resumable protocol requires every chunk but
+/// the last to be a multiple of 256 KB.
+const CHUNK: usize = 8 * 1024 * 1024; // multiple of 256 KB
 
+/// HTTP client for the Google APIs, using the Windows TLS stack.
 fn agent() -> Result<ureq::Agent, String> {
     let tls = native_tls::TlsConnector::new().map_err(|e| e.to_string())?;
     Ok(ureq::AgentBuilder::new()
         .tls_connector(Arc::new(tls))
+        // Redirects are never followed: the resumable upload answers 308 to
+        // mean "chunk received, continue", which must reach our code as is.
         .redirects(0)
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(120))
+        // Long write timeout: one 8 MB chunk on a slow uplink takes a while.
         .timeout_write(Duration::from_secs(300))
         .build())
 }
 
+/// Percent-encodes a URL query component (RFC 3986 unreserved characters
+/// are kept, everything else becomes %XX).
 fn enc(s: &str) -> String {
     let mut o = String::new();
     for b in s.bytes() {
@@ -36,12 +45,14 @@ fn enc(s: &str) -> String {
     o
 }
 
-/// Base64 URL sans remplissage (RFC 4648 §5).
+/// URL-safe Base64 without padding (RFC 4648 §5).
 fn b64url(data: &[u8]) -> String {
+    /// The URL-safe alphabet ('-' and '_' instead of '+' and '/').
     const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
     let mut out = String::new();
     for c in data.chunks(3) {
         let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        // k input bytes give k + 1 output characters: no padding is emitted.
         for i in 0..=c.len() {
             out.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
         }
@@ -49,6 +60,9 @@ fn b64url(data: &[u8]) -> String {
     out
 }
 
+/// Decodes a percent-encoded query value ('+' means a space). Works on bytes
+/// so that a stray '%' next to a multi-byte character can never panic on a
+/// char boundary; invalid sequences are kept literally.
 fn dec(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::new();
@@ -71,10 +85,14 @@ fn dec(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Turns an HTTP error into a message for the user, preferring the
+/// explanation Google puts in the JSON body over the bare status code.
 fn err_text(e: ureq::Error) -> String {
     match e {
         ureq::Error::Status(code, resp) => {
             let body = resp.into_string().unwrap_or_default();
+            // The API uses {"error":{"message":…}}; the OAuth endpoints use
+            // {"error":…,"error_description":…}.
             let msg = serde_json::from_str::<Value>(&body)
                 .ok()
                 .and_then(|v| {
@@ -85,29 +103,34 @@ fn err_text(e: ureq::Error) -> String {
                         .map(String::from)
                 })
                 .unwrap_or(body);
-            format!("HTTP {code} : {msg}")
+            format!("HTTP {code}: {msg}")
         }
         e => e.to_string(),
     }
 }
 
+/// Opens the URL in the default browser (through an absolute System32 path).
 fn open_browser(url: &str) {
     let mut c = std::process::Command::new(crate::util::system_tool("rundll32.exe"));
     c.args(["url.dll,FileProtocolHandler", url]);
     let _ = c.spawn();
 }
 
-/// Résultat d'une connexion : (refresh_token, nom de la chaîne).
+/// Signs in to Google in the browser. Blocks until the user finishes (or for
+/// 2 minutes). Result of a sign-in: (refresh_token, channel name).
 pub fn connect(client_id: &str, client_secret: &str) -> Result<(String, String), String> {
     if client_id.trim().is_empty() {
-        return Err("Renseigne d'abord l'ID client Google".into());
+        return Err("Enter the Google client ID first".into());
     }
+    // Port 0: the OS picks a free port, which Google accepts for loopback
+    // redirects of desktop apps.
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     let redirect = format!("http://127.0.0.1:{port}");
+    // Random value echoed back by Google: proves the redirect answers *this* request.
     let state = uuid::Uuid::new_v4().simple().to_string();
-    // PKCE (RFC 7636) : un autre programme qui intercepterait le code ne peut
-    // pas l'échanger sans ce secret.
+    // PKCE (RFC 7636): another program that intercepted the code could not
+    // exchange it without this secret.
     let verifier = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
     let challenge = b64url(&<sha2::Sha256 as sha2::Digest>::digest(verifier.as_bytes()));
     let url = format!(
@@ -118,15 +141,15 @@ pub fn connect(client_id: &str, client_secret: &str) -> Result<(String, String),
     );
     open_browser(&url);
 
-    // Attend la redirection (2 min max). Une connexion sans le bon `state`
-    // (onglet parasite, autre programme local) est ignorée, pas fatale.
+    // Wait for the redirect (2 min max). A connection without the right
+    // `state` (stray tab, other local program) is ignored, not fatal.
     listener.set_nonblocking(true).ok();
     let start = std::time::Instant::now();
     let code = loop {
-        // Vérifié à chaque tour : des connexions locales répétées ne
-        // prolongent pas l'attente.
+        // Checked on every pass: repeated local connections do not extend
+        // the wait.
         if start.elapsed() >= Duration::from_secs(120) {
-            return Err("Connexion annulée (délai dépassé)".into());
+            return Err("Sign-in canceled (timed out)".into());
         }
         let mut stream = match listener.accept() {
             Ok((s, _)) => s,
@@ -137,6 +160,8 @@ pub fn connect(client_id: &str, client_secret: &str) -> Result<(String, String),
         };
         stream.set_nonblocking(false).ok();
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        // Only the request line is needed ("GET /?code=…&state=… HTTP/1.1"),
+        // and its size is capped so a local client cannot feed us endlessly.
         let mut line = String::new();
         if BufReader::new((&stream).take(8192)).read_line(&mut line).is_err() {
             continue;
@@ -145,24 +170,28 @@ pub fn connect(client_id: &str, client_secret: &str) -> Result<(String, String),
         let get = |k: &str| query.split('&').find_map(|kv| kv.split_once('=').filter(|(a, _)| *a == k).map(|(_, v)| dec(v)));
         let state_ok = get("state").as_deref() == Some(state.as_str());
         let code = get("code").filter(|_| state_ok);
+        // Page shown in the user's browser tab.
         let page = if code.is_some() {
             format!(
-                "<html><meta charset=utf-8><body style=\"font-family:system-ui;text-align:center;padding-top:80px\"><h2>Connecté à YouTube</h2><p>Tu peux fermer cet onglet et revenir dans {}.</p></body></html>",
+                "<html><meta charset=utf-8><body style=\"font-family:system-ui;text-align:center;padding-top:80px\"><h2>Connected to YouTube</h2><p>You can close this tab and go back to {}.</p></body></html>",
                 crate::util::APP_NAME
             )
         } else {
-            "<html><meta charset=utf-8><body style=\"font-family:system-ui;text-align:center;padding-top:80px\"><h2>Connexion refusée</h2></body></html>".into()
+            "<html><meta charset=utf-8><body style=\"font-family:system-ui;text-align:center;padding-top:80px\"><h2>Sign-in refused</h2></body></html>".into()
         };
         let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
         drop(stream);
         if let Some(c) = code {
             break c;
         }
+        // Right `state` but no code: Google reported a refusal (e.g. the
+        // user clicked "Cancel"). Anything else was not our redirect.
         if state_ok {
-            return Err(get("error").unwrap_or_else(|| "Connexion refusée".into()));
+            return Err(get("error").unwrap_or_else(|| "Sign-in refused".into()));
         }
     };
 
+    // Exchange the one-time code for tokens.
     let a = agent()?;
     let tok: Value = a
         .post("https://oauth2.googleapis.com/token")
@@ -177,8 +206,10 @@ pub fn connect(client_id: &str, client_secret: &str) -> Result<(String, String),
         .map_err(err_text)?
         .into_json()
         .map_err(|e| e.to_string())?;
-    let refresh = tok.get("refresh_token").and_then(Value::as_str).ok_or("Google n'a pas renvoyé de jeton")?.to_string();
+    let refresh = tok.get("refresh_token").and_then(Value::as_str).ok_or("Google did not return a token")?.to_string();
     let access = tok.get("access_token").and_then(Value::as_str).unwrap_or("");
+    // The channel name is only cosmetic: a failure here falls back to a
+    // generic label rather than failing the sign-in.
     let channel = a
         .get("https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true")
         .set("Authorization", &format!("Bearer {access}"))
@@ -186,10 +217,11 @@ pub fn connect(client_id: &str, client_secret: &str) -> Result<(String, String),
         .ok()
         .and_then(|r| r.into_json::<Value>().ok())
         .and_then(|v| v.pointer("/items/0/snippet/title").and_then(Value::as_str).map(String::from))
-        .unwrap_or_else(|| "Chaîne YouTube".into());
+        .unwrap_or_else(|| "YouTube channel".into());
     Ok((refresh, channel))
 }
 
+/// Gets a short-lived access token from the stored refresh token.
 fn access_token(a: &ureq::Agent, id: &str, secret: &str, refresh: &str) -> Result<String, String> {
     let v: Value = a
         .post("https://oauth2.googleapis.com/token")
@@ -197,38 +229,53 @@ fn access_token(a: &ureq::Agent, id: &str, secret: &str, refresh: &str) -> Resul
         .map_err(err_text)?
         .into_json()
         .map_err(|e| e.to_string())?;
-    v.get("access_token").and_then(Value::as_str).map(String::from).ok_or_else(|| "Session YouTube expirée, reconnecte-toi".into())
+    v.get("access_token").and_then(Value::as_str).map(String::from).ok_or_else(|| "YouTube session expired, sign in again".into())
 }
 
+/// State of the current upload, shared with the UI.
 #[derive(Clone, Debug, Default)]
 pub enum Upload {
+    /// No upload in progress.
     #[default]
     Idle,
+    /// Uploading; the value is the progress (0..1).
     Running(f32),
+    /// Finished; the value is the URL of the video.
     Done(String),
+    /// Failed; the value is the message to show.
     Failed(String),
 }
 
+/// Everything needed for one upload.
 pub struct Request {
+    /// OAuth client ID of the user's Google Cloud project.
     pub client_id: String,
+    /// OAuth client secret of that project.
     pub client_secret: String,
+    /// Refresh token obtained by [`connect`].
     pub refresh_token: String,
+    /// Title of the video on YouTube.
     pub title: String,
+    /// Description of the video.
     pub description: String,
+    /// YouTube privacy status: "private", "unlisted" or "public" (API values).
     pub privacy: &'static str,
 }
 
-/// Envoi bloquant ; met à jour `state` au fil de la progression. Renvoie l'URL.
+/// Blocking upload; updates `state` as it progresses. Returns the URL.
 pub fn upload(req: &Request, file: &Path, state: &Arc<Mutex<Upload>>) -> Result<String, String> {
     let a = agent()?;
     let token = access_token(&a, &req.client_id, &req.client_secret, &req.refresh_token)?;
     let mut f = std::fs::File::open(file).map_err(|e| e.to_string())?;
     let total = f.metadata().map_err(|e| e.to_string())?.len();
+    // YouTube rejects titles containing '<' or '>' or longer than 100 characters.
     let title: String = req.title.replace(['<', '>'], "").chars().take(100).collect();
+    // categoryId 20 is "Gaming".
     let meta = json!({
         "snippet": { "title": if title.trim().is_empty() { "Capture".to_string() } else { title }, "description": req.description, "categoryId": "20" },
         "status": { "privacyStatus": req.privacy, "selfDeclaredMadeForKids": false }
     });
+    // Step 1: open the upload session; its URL comes back in `Location`.
     let init = a
         .post("https://www.googleapis.com/upload/youtube/v3/videos?uploadType=resumable&part=snippet,status")
         .set("Authorization", &format!("Bearer {token}"))
@@ -236,12 +283,17 @@ pub fn upload(req: &Request, file: &Path, state: &Arc<Mutex<Upload>>) -> Result<
         .set("X-Upload-Content-Length", &total.to_string())
         .send_json(meta)
         .map_err(err_text)?;
-    let session = init.header("Location").ok_or("YouTube n'a pas ouvert de session d'envoi")?.to_string();
+    let session = init.header("Location").ok_or("YouTube did not open an upload session")?.to_string();
 
+    // Step 2: send the file chunk by chunk, from wherever YouTube says it is.
     let mut sent: u64 = 0;
     let mut buf = vec![0u8; CHUNK];
     loop {
+        // Seek every time: after a partial acknowledgement, `sent` may be
+        // behind what was last read.
         f.seek(SeekFrom::Start(sent)).map_err(|e| e.to_string())?;
+        // `read` may return less than asked: fill the chunk completely so
+        // its size stays a multiple of 256 KB (except for the last one).
         let mut n = 0;
         while n < CHUNK {
             let r = f.read(&mut buf[n..]).map_err(|e| e.to_string())?;
@@ -251,13 +303,16 @@ pub fn upload(req: &Request, file: &Path, state: &Arc<Mutex<Upload>>) -> Result<
             n += r;
         }
         let end = sent + n as u64;
+        // An empty chunk with "bytes */total" just asks for the upload status.
         let range = if n == 0 { format!("bytes */{total}") } else { format!("bytes {sent}-{}/{total}", end - 1) };
         let mut tries = 0;
         let resp = loop {
             match a.put(&session).set("Authorization", &format!("Bearer {token}")).set("Content-Range", &range).send_bytes(&buf[..n]) {
                 Ok(r) => break r,
+                // 4xx: the request itself is wrong, retrying cannot help.
                 Err(ureq::Error::Status(c, r)) if c < 500 => return Err(err_text(ureq::Error::Status(c, r))),
                 Err(e) if tries >= 4 => return Err(err_text(e)),
+                // Server or network error: retry the same chunk, waiting longer each time.
                 Err(_) => {
                     tries += 1;
                     std::thread::sleep(Duration::from_secs(2 * tries));
@@ -267,11 +322,11 @@ pub fn upload(req: &Request, file: &Path, state: &Arc<Mutex<Upload>>) -> Result<
         match resp.status() {
             200 | 201 => {
                 let v: Value = resp.into_json().map_err(|e| e.to_string())?;
-                let id = v.get("id").and_then(Value::as_str).ok_or("Réponse YouTube inattendue")?;
+                let id = v.get("id").and_then(Value::as_str).ok_or("Unexpected response from YouTube")?;
                 return Ok(format!("https://youtu.be/{id}"));
             }
             308 => {
-                // « Range: bytes=0-N » = octets reçus par YouTube.
+                // "Range: bytes=0-N" = bytes received by YouTube.
                 sent = resp
                     .header("Range")
                     .and_then(|r| r.rsplit('-').next())
@@ -280,7 +335,7 @@ pub fn upload(req: &Request, file: &Path, state: &Arc<Mutex<Upload>>) -> Result<
                     .unwrap_or(end);
                 *state.lock().unwrap() = Upload::Running(sent as f32 / total.max(1) as f32);
             }
-            c => return Err(format!("Statut inattendu : {c}")),
+            c => return Err(format!("Unexpected status: {c}")),
         }
     }
 }
@@ -291,6 +346,7 @@ mod tests {
 
     #[test]
     fn pkce_challenge_is_base64url_sha256() {
+        // Test vector from RFC 7636, appendix B.
         let v = "dBjftJeZ4CVP-mB92K9uhvdojWlZ8Pcuo3t2BLasfJ8";
         assert_eq!(b64url(&<sha2::Sha256 as sha2::Digest>::digest(v.as_bytes())), "eCEeisNzLHcrsE5MLhnrBPoIZbli2vGW3C8XQVQNOfY");
     }
@@ -298,6 +354,7 @@ mod tests {
     #[test]
     fn dec_never_panics_on_multibyte() {
         assert_eq!(dec("a%41+b"), "aA b");
+        // The accented letter is test data: a multi-byte character right after '%'.
         let _ = dec("%é%");
         let _ = dec("%\u{1F600}x");
     }

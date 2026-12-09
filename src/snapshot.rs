@@ -1,21 +1,30 @@
-//! Mode « photos » pour vérifier l'interface sans cliquer : avec
-//! `LOOKOUT_SNAPSHOT=<dossier>` (et de préférence `CAPTURE_LITE_DATA` vers une
-//! copie des données), l'app ne lance ni capture, ni raccourcis, ni réseau ;
-//! elle passe par chaque écran de `LOOKOUT_SNAPSHOT_SHOTS` (ou la liste par
-//! défaut), en enregistre une image PNG, puis se ferme.
+//! Snapshot mode, to check the interface without clicking through it: with
+//! `LOOKOUT_SNAPSHOT=<folder>` (and preferably `CAPTURE_LITE_DATA` pointing to a
+//! copy of the data), the app starts no capture, no hotkeys and no network; it
+//! goes through each scene of `LOOKOUT_SNAPSHOT_SHOTS` (or the default list),
+//! saves a PNG image of it, then exits.
+//!
+//! This module holds the environment handling, the scene list, the progress
+//! state and the PNG writer. The code that drives the UI into each scene lives
+//! in `app/snap.rs`; `main.rs` checks `active()` to skip the background
+//! services.
 
 use eframe::egui;
 use std::path::PathBuf;
 
+/// Output folder for the screenshots, from `LOOKOUT_SNAPSHOT`; `None` when
+/// snapshot mode is off.
 pub fn dir() -> Option<PathBuf> {
     std::env::var_os("LOOKOUT_SNAPSHOT").map(PathBuf::from)
 }
 
+/// Whether the app runs in snapshot mode.
 pub fn active() -> bool {
     dir().is_some()
 }
 
-/// Écrans à photographier, dans l'ordre.
+/// Scenes to capture, in order: the comma-separated `LOOKOUT_SNAPSHOT_SHOTS`
+/// list if set, otherwise `DEFAULT`.
 pub fn shots() -> Vec<String> {
     match std::env::var("LOOKOUT_SNAPSHOT_SHOTS") {
         Ok(s) if !s.trim().is_empty() => s.split(',').map(|x| x.trim().to_string()).collect(),
@@ -23,36 +32,47 @@ pub fn shots() -> Vec<String> {
     }
 }
 
+/// Default scene list. Each name is also the PNG file name. A `light-` prefix
+/// selects the light theme; `settings-<tab>` opens a settings tab. Further
+/// scenes understood by `App::set_scene` but not captured by default:
+/// `sidebar-collapsed`, `tiles-small`, `tiles-large`.
 pub const DEFAULT: &[&str] = &[
-    "bibliotheque",
-    "bibliotheque-vide",
-    "lecteur",
-    "reglages-general",
-    "reglages-capture",
-    "reglages-lol",
-    "reglages-coach",
-    "reglages-avance",
-    "clair-bibliotheque",
-    "clair-reglages-general",
-    "dialogue-suivre",
-    "dialogue-stats",
-    "notification",
+    "library",
+    "library-empty",
+    "player",
+    "settings-general",
+    "settings-capture",
+    "settings-lol",
+    "settings-coach",
+    "settings-advanced",
+    "light-library",
+    "light-settings-general",
+    "dialog-follow",
+    "dialog-stats",
+    "toast",
 ];
 
-/// Avancement : écran en cours et images attendues avant la photo (le temps
-/// que les miniatures et les animations se posent).
+/// Progress through the scene list.
 #[derive(Default)]
 pub struct State {
+    /// Index of the current scene in `shots()`.
     pub index: usize,
+    /// Frames rendered since the current scene was set up; the screenshot is
+    /// requested only after a delay, to let thumbnails and animations settle.
     pub frames: u32,
+    /// Whether the screenshot of the current scene has been requested (so it is
+    /// asked for only once).
     pub requested: bool,
 }
 
-/// Enregistre l'image reçue (`Event::Screenshot`).
+/// Saves the received image (`Event::Screenshot`) as `<name>.png` in the
+/// snapshot folder. Errors are ignored: this is a developer tool.
 pub fn save(name: &str, img: &egui::ColorImage) {
     let Some(dir) = dir() else { return };
     let _ = std::fs::create_dir_all(&dir);
     let [w, h] = img.size;
+    // Flatten egui's Color32 pixels into the raw RGBA buffer the `image` crate
+    // expects.
     let mut buf = Vec::with_capacity(w * h * 4);
     for c in &img.pixels {
         buf.extend_from_slice(&c.to_array());

@@ -1,10 +1,20 @@
-//! Tout ce qui passe par FFmpeg : détection, encodeurs, concaténation, découpe, miniatures.
+//! Everything that goes through FFmpeg: locating the binary, probing which
+//! encoders really work, probing files, concatenation, trimming, thumbnails
+//! and progress-tracked re-encodes.
+//!
+//! FFmpeg is always run as a separate process (never linked): the recorder,
+//! the library, the export and the "slim" background re-encoder all build
+//! their command lines on top of the helpers here. Everything FFmpeg tells us
+//! is parsed from its stderr / `-progress` output, which is why several
+//! string constants below are FFmpeg output fragments, not UI text.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
+/// Prevents Windows from opening a console window for a child process
+/// (the app is a GUI app; every FFmpeg run would otherwise flash a terminal).
 pub fn no_window(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
@@ -14,12 +24,14 @@ pub fn no_window(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-/// Rattache un processus enfant à un Job Object « kill on close » : si l'app
-/// plante ou est tuée, Windows termine aussi FFmpeg.
+/// Attaches a child process to a "kill on close" Job Object: if the app
+/// crashes or is killed, Windows terminates FFmpeg too.
 #[cfg(windows)]
 pub fn bind_to_app_lifetime(child: &std::process::Child) {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::JobObjects::*;
+    // One job for the whole app, created on first use. Stored as usize
+    // because a raw HANDLE is not Sync; 0 means the job could not be created.
     static JOB: OnceLock<usize> = OnceLock::new();
     let job = *JOB.get_or_init(|| unsafe {
         let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
@@ -36,6 +48,8 @@ pub fn bind_to_app_lifetime(child: &std::process::Child) {
         );
         h as usize
     });
+    // The job handle is never closed on purpose: Windows closes it when our
+    // process ends, which is exactly what triggers the kill.
     if job != 0 {
         unsafe {
             AssignProcessToJobObject(job as _, child.as_raw_handle() as _);
@@ -43,9 +57,12 @@ pub fn bind_to_app_lifetime(child: &std::process::Child) {
     }
 }
 
+/// Non-Windows stub: no Job Objects.
 #[cfg(not(windows))]
 pub fn bind_to_app_lifetime(_child: &std::process::Child) {}
 
+/// Base FFmpeg command: no console window, no stdin (FFmpeg would otherwise
+/// read keys from it and could stall or react to stray input).
 pub fn command(ffmpeg: &Path) -> Command {
     let mut c = Command::new(ffmpeg);
     no_window(&mut c);
@@ -53,6 +70,7 @@ pub fn command(ffmpeg: &Path) -> Command {
     c
 }
 
+/// True if `p` is an executable that answers `-version` successfully.
 fn works(p: &Path) -> bool {
     let mut c = Command::new(p);
     no_window(&mut c);
@@ -65,7 +83,8 @@ fn works(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Ordre : chemin choisi, à côté de l'exécutable, puis PATH.
+/// Finds a working FFmpeg. Order: the path chosen in settings, next to our
+/// executable (where the installer puts it), then PATH.
 pub fn find_ffmpeg(custom: &str) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if !custom.trim().is_empty() {
@@ -81,18 +100,21 @@ pub fn find_ffmpeg(custom: &str) -> Option<PathBuf> {
     candidates.into_iter().find(|p| works(p))
 }
 
+/// Last `lines` non-empty lines of FFmpeg's stderr: that is where the actual
+/// error is, after the banner and stream dumps.
 fn tail(bytes: &[u8], lines: usize) -> String {
     let s = String::from_utf8_lossy(bytes);
     let v: Vec<&str> = s.lines().filter(|l| !l.trim().is_empty()).collect();
     v[v.len().saturating_sub(lines)..].join("\n")
 }
 
+/// Runs FFmpeg to completion; on failure returns the end of its stderr.
 fn run(mut cmd: Command) -> Result<(), String> {
     let out = cmd
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("Impossible de lancer FFmpeg : {e}"))?;
+        .map_err(|e| format!("Could not start FFmpeg: {e}"))?;
     if out.status.success() {
         Ok(())
     } else {
@@ -100,62 +122,74 @@ fn run(mut cmd: Command) -> Result<(), String> {
     }
 }
 
-// ---------- Encodeurs ----------
+// ---------- Encoders ----------
 
-/// Encodeurs H.264, du meilleur au plus sûr (le dernier est logiciel).
+/// H.264 encoders, from best to safest (the last one is software).
 pub const ENCODER_ORDER: [&str; 4] = ["h264_nvenc", "h264_amf", "h264_qsv", "libx264"];
-/// Encodeurs HEVC matériels utilisables à l'enregistrement. `libx265` est trop
-/// lourd pour enregistrer en jouant : il ne sert qu'à l'allègement (voir `slim`).
+/// Hardware HEVC encoders usable for recording. `libx265` is too heavy to
+/// record while playing: it is only used for slimming (see `slim`).
 pub const HEVC_ORDER: [&str; 3] = ["hevc_nvenc", "hevc_amf", "hevc_qsv"];
-/// Encodeurs AV1 matériels (allègement des vieilles parties seulement).
+/// Hardware AV1 encoders (only for slimming old games).
 pub const AV1_ORDER: [&str; 3] = ["av1_nvenc", "av1_amf", "av1_qsv"];
-/// Enregistrement : toujours le meilleur encodeur matériel, en HEVC s'il existe.
+/// Recording: always the best hardware encoder, in HEVC when available.
 pub const RECORD_ENCODER: &str = "auto";
+/// Codec requested for recording (falls back to H.264, see `pick_encoder`).
 pub const RECORD_CODEC: &str = "hevc";
 
-/// Le réglage « Encodeur » désigne la carte ; le codec est choisi à part.
+/// Display name of an encoder. The "Encoder" setting designates the graphics
+/// card; the codec is chosen separately.
 pub fn encoder_label(name: &str) -> &'static str {
     match name {
         "h264_nvenc" => "NVIDIA NVENC",
         "h264_amf" => "AMD AMF",
         "h264_qsv" => "Intel Quick Sync",
-        "libx264" => "Processeur (H.264 seulement)",
+        "libx264" => "CPU (H.264 only)",
         "hevc_nvenc" => "NVIDIA NVENC (HEVC)",
         "hevc_amf" => "AMD AMF (HEVC)",
         "hevc_qsv" => "Intel Quick Sync (HEVC)",
-        "libx265" => "Processeur (HEVC)",
+        "libx265" => "CPU (HEVC)",
         "av1_nvenc" => "NVIDIA NVENC (AV1)",
         "av1_amf" => "AMD AMF (AV1)",
         "av1_qsv" => "Intel Quick Sync (AV1)",
-        "auto" => "Automatique",
-        _ => "Inconnu",
+        "auto" => "Automatic",
+        _ => "Unknown",
     }
 }
 
+/// True for any HEVC encoder, hardware or software.
 pub fn is_hevc(encoder: &str) -> bool {
     encoder.starts_with("hevc_") || encoder == "libx265"
 }
 
+/// Pixel format to feed the encoder: Quick Sync wants NV12, the others take
+/// planar 4:2:0.
 pub fn pix_fmt(encoder: &str) -> &'static str {
     if encoder.ends_with("_qsv") { "nv12" } else { "yuv420p" }
 }
 
+/// Encoder-specific FFmpeg options for recording.
 pub fn encoder_opts(encoder: &str) -> Vec<&'static str> {
-    // Réglages équilibrés qualité / charge pour un enregistrement en jeu.
+    // Settings balanced between quality and load for recording while playing.
     match encoder {
         "h264_nvenc" | "hevc_nvenc" => vec!["-preset", "p4", "-tune", "hq", "-rc", "cbr"],
         "h264_amf" | "hevc_amf" => vec!["-quality", "balanced", "-rc", "cbr"],
         "h264_qsv" | "hevc_qsv" => vec!["-preset", "faster"],
         "libx265" => vec!["-preset", "fast", "-x265-params", "log-level=error"],
+        // libx264: fastest usable preset; no scene-cut keyframes so the
+        // keyframe cadence stays regular (segments and trimming rely on it).
         _ => vec!["-preset", "superfast", "-sc_threshold", "0"],
     }
 }
 
+/// Working H.264 encoders, detected once per run.
 static ENCODERS: OnceLock<Vec<String>> = OnceLock::new();
-/// (HEVC, AV1) matériels réellement utilisables.
+/// Hardware (HEVC, AV1) encoders that really work.
 static EXTRA: OnceLock<(Vec<String>, Vec<String>)> = OnceLock::new();
+/// Whether `libx265` works, detected on demand.
 static X265: OnceLock<bool> = OnceLock::new();
 
+/// Encodes five black 720p frames with `enc` to see whether it really works
+/// on this machine (driver present, GPU supports it, session limit not hit).
 fn encoder_works(ffmpeg: &Path, enc: &str) -> bool {
     let mut c = command(ffmpeg);
     c.args(["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i"])
@@ -164,51 +198,57 @@ fn encoder_works(ffmpeg: &Path, enc: &str) -> bool {
     run(c).is_ok()
 }
 
+/// Filters `list` down to the encoders that pass `encoder_works`, keeping order.
 fn working(ffmpeg: &Path, list: &[&str]) -> Vec<String> {
     list.iter().filter(|e| encoder_works(ffmpeg, e)).map(|s| s.to_string()).collect()
 }
 
-/// Teste réellement chaque encodeur matériel (un encodeur listé n'est pas forcément utilisable).
-/// Renvoie les encodeurs H.264 ; HEVC et AV1 sont détectés dans la foulée.
+/// Actually tests each hardware encoder (a listed encoder is not necessarily usable).
+/// Returns the H.264 encoders; HEVC and AV1 are detected along the way.
+/// Slow (several FFmpeg runs) the first time, cached afterwards.
 pub fn detect_encoders(ffmpeg: &Path) -> &'static Vec<String> {
     let h264 = ENCODERS.get_or_init(|| working(ffmpeg, &ENCODER_ORDER));
     detect_extra(ffmpeg);
     h264
 }
 
+/// Detects the hardware HEVC and AV1 encoders once.
 fn detect_extra(ffmpeg: &Path) -> &'static (Vec<String>, Vec<String>) {
     EXTRA.get_or_init(|| (working(ffmpeg, &HEVC_ORDER), working(ffmpeg, &AV1_ORDER)))
 }
 
+/// Working hardware HEVC encoders (runs the detection if needed).
 pub fn detect_hevc(ffmpeg: &Path) -> &'static Vec<String> {
     &detect_extra(ffmpeg).0
 }
 
+/// Working hardware AV1 encoders (runs the detection if needed).
 pub fn detect_av1(ffmpeg: &Path) -> &'static Vec<String> {
     &detect_extra(ffmpeg).1
 }
 
-/// `libx265` utilisable (dernier recours de l'allègement, testé à la demande).
+/// `libx265` is usable (last resort for slimming, tested on demand).
 pub fn has_x265(ffmpeg: &Path) -> bool {
     *X265.get_or_init(|| encoder_works(ffmpeg, "libx265"))
 }
 
+/// Working H.264 encoders if the detection has already run (never blocks).
 pub fn cached_encoders() -> Option<&'static Vec<String>> {
     ENCODERS.get()
 }
 
-/// Encodeurs HEVC matériels détectés (None : détection pas encore faite).
+/// Detected hardware HEVC encoders (None: detection not done yet).
 pub fn cached_hevc() -> Option<&'static Vec<String>> {
     EXTRA.get().map(|e| &e.0)
 }
 
-/// Choix de l'encodeur pour un codec donné, sans effet de bord.
-/// `choice` : réglage « Encodeur » (« auto » ou un encodeur H.264, qui désigne
-/// alors la carte). En HEVC on garde la même carte ; « auto » prend le meilleur
-/// HEVC. Sans HEVC utilisable, retour au H.264.
+/// Picks the encoder for a given codec, with no side effect.
+/// `choice`: the "Encoder" setting ("auto" or an H.264 encoder, which then
+/// designates the card). For HEVC the same card is kept; "auto" takes the best
+/// HEVC. With no usable HEVC, falls back to H.264.
 pub fn pick_encoder(choice: &str, codec: &str, h264: &[String], hevc: &[String]) -> String {
     let auto = choice.is_empty() || choice == "auto";
-    // Ancienne valeur ou saisie directe d'un encodeur HEVC : on retrouve la carte.
+    // Old setting value or an HEVC encoder typed in directly: map it back to the card.
     let h264_choice = match choice.strip_prefix("hevc_") {
         Some(v) => format!("h264_{v}"),
         None if choice == "libx265" => "libx264".into(),
@@ -218,6 +258,7 @@ pub fn pick_encoder(choice: &str, codec: &str, h264: &[String], hevc: &[String])
     if codec != "hevc" {
         return h264_pick;
     }
+    // Same vendor suffix (nvenc/amf/qsv) in HEVC, if that card supports it.
     if let Some(v) = h264_pick.strip_prefix("h264_").map(|v| format!("hevc_{v}")) {
         if hevc.contains(&v) {
             return v;
@@ -229,16 +270,16 @@ pub fn pick_encoder(choice: &str, codec: &str, h264: &[String], hevc: &[String])
     }
 }
 
-/// Encodeur d'enregistrement pour le codec demandé. Le booléen indique un
-/// retour au H.264 faute d'encodeur HEVC utilisable.
+/// Recording encoder for the requested codec. The boolean reports a fallback
+/// to H.264 for lack of a usable HEVC encoder.
 pub fn resolve_encoder_for(ffmpeg: &Path, choice: &str, codec: &str) -> (String, bool) {
     let enc = pick_encoder(choice, codec, detect_encoders(ffmpeg), detect_hevc(ffmpeg));
     let fell_back = codec == "hevc" && !is_hevc(&enc);
     (enc, fell_back)
 }
 
-/// Variante HEVC de l'encodeur affiché si le codec HEVC est choisi (pour
-/// l'estimation des réglages, à partir des détections déjà faites).
+/// HEVC variant of the displayed encoder when the HEVC codec is chosen (for
+/// the settings estimate, from the detections already made; never blocks).
 pub fn with_codec(enc: &str, codec: &str) -> String {
     if codec != "hevc" || is_hevc(enc) {
         return enc.to_string();
@@ -249,14 +290,14 @@ pub fn with_codec(enc: &str, codec: &str) -> String {
     }
 }
 
-/// Variante H.264 de l'encodeur choisi (export pour Discord : HEVC y est mal lu).
+/// H.264 variant of the chosen encoder (export for Discord: HEVC plays badly there).
 pub fn h264_encoder(ffmpeg: &Path, choice: &str) -> String {
     let list = detect_encoders(ffmpeg);
     let h264 = pick_encoder(choice, "h264", list, &[]);
     if h264 == "libx264" || list.contains(&h264) { h264 } else { list.first().cloned().unwrap_or_else(|| "libx264".into()) }
 }
 
-/// Encodeur choisi, sans lancer de détection (pour l'affichage).
+/// Chosen encoder, without triggering a detection (for display).
 pub fn resolved_encoder_cached(choice: &str) -> Option<String> {
     if choice != "auto" && !choice.is_empty() {
         return Some(choice.to_string());
@@ -264,70 +305,83 @@ pub fn resolved_encoder_cached(choice: &str) -> Option<String> {
     cached_encoders().and_then(|l| l.first().cloned())
 }
 
-/// Capture 100 % GPU : les textures de `ddagrab` vont directement à NVENC, sans
-/// recopie vers le processeur ni mise à l'échelle (la vidéo est donc en
-/// résolution native). `scale_d3d11` ne fonctionne pas sur ces textures avec le
-/// FFmpeg fourni, d'où l'absence de redimensionnement. AMF accepte aussi le
-/// D3D11 mais n'a pas été vérifié : il garde le chemin par le processeur.
-/// `hevc_nvenc` accepte les mêmes textures (vérifié avec le FFmpeg fourni).
+/// 100 % GPU capture: the `ddagrab` textures go straight to NVENC, with no
+/// copy to the CPU and no scaling (so the video is at native resolution).
+/// `scale_d3d11` does not work on these textures with the bundled FFmpeg,
+/// hence no resizing. AMF also accepts D3D11 but has not been verified: it
+/// keeps the CPU path. `hevc_nvenc` accepts the same textures (verified with
+/// the bundled FFmpeg).
 pub fn gpu_direct(capture_dda: bool, encoder: &str) -> bool {
     capture_dda && (encoder == "h264_nvenc" || encoder == "hevc_nvenc")
 }
 
+/// Native size of each monitor, by `ddagrab` output index.
 static SCREENS: OnceLock<std::sync::Mutex<std::collections::HashMap<u32, (u32, u32)>>> = OnceLock::new();
 
-/// Taille native de l'écran `output_idx` telle que la voit `ddagrab` (mise en cache).
+/// Native size of screen `output_idx` as `ddagrab` sees it (cached).
+/// Costs one short FFmpeg run the first time.
 pub fn screen_size(ffmpeg: &Path, monitor: u32) -> Option<(u32, u32)> {
     let cache = SCREENS.get_or_init(Default::default);
     if let Some(s) = cache.lock().unwrap().get(&monitor) {
         return Some(*s);
     }
+    // Grab a single frame to nowhere and read the size FFmpeg prints for the stream.
     let mut c = command(ffmpeg);
     c.args(["-hide_banner", "-f", "lavfi", "-i"])
         .arg(format!("ddagrab=output_idx={monitor}:framerate=5"))
         .args(["-frames:v", "1", "-f", "null", "-"]);
     let out = c.stdout(Stdio::null()).stderr(Stdio::piped()).output().ok()?;
     let s = String::from_utf8_lossy(&out.stderr);
+    // FFmpeg output, parsed: e.g. "Stream #0:0: Video: wrapped_avframe, d3d11(…), 2560x1440, …".
     let line = s.lines().find(|l| l.contains(" Video: "))?;
     let size = line.split([',', ' ', '(', ')']).find_map(|tok| {
         let (w, h) = tok.split_once('x')?;
         let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
-        (w > 0 && h > 0).then_some((w, h)) // écarte « 0x1234… »
+        (w > 0 && h > 0).then_some((w, h)) // rules out "0x1234…" (hex addresses)
     })?;
     cache.lock().unwrap().insert(monitor, size);
     Some(size)
 }
 
+/// Monitor size if `screen_size` already measured it (never blocks).
 pub fn cached_screen_size(monitor: u32) -> Option<(u32, u32)> {
     SCREENS.get()?.lock().unwrap().get(&monitor).copied()
 }
 
-// ---------- Analyse ----------
+// ---------- Probing ----------
 
+/// What `probe` could read about a media file.
 #[derive(Clone, Debug, Default)]
 pub struct Probe {
+    /// Duration in seconds.
     pub duration: f64,
+    /// Video width in pixels (0 if there is no video stream).
     pub width: u32,
+    /// Video height in pixels.
     pub height: u32,
+    /// Average frame rate; 30 when FFmpeg does not print one.
     pub fps: f64,
-    /// Fréquence nominale (`tbr`), 0 si inconnue.
+    /// Nominal frame rate (`tbr`), 0 if unknown.
     pub nominal_fps: f64,
+    /// The file has at least one audio stream.
     pub has_audio: bool,
-    /// Codec vidéo tel que l'écrit FFmpeg (« h264 », « hevc », « av1 »…).
+    /// Video codec as FFmpeg writes it ("h264", "hevc", "av1"…).
     pub codec: String,
 }
 
-/// Vidéo servie par un joueur (mode Coach) : son contenu n'est pas de
-/// confiance. Seul le démultiplexeur MP4 et le protocole HTTP sont permis, pour
-/// qu'une playlist ou un « concat » forgé ne fasse pas lire un fichier local ou
-/// une autre adresse à FFmpeg (M5).
+/// Video served by a player (Coach mode): its content is not trusted.
+/// Only the MP4 demuxer and the HTTP protocol are allowed, so that a forged
+/// playlist or "concat" cannot make FFmpeg read a local file or another
+/// address (M5).
 pub fn remote_input_args(c: &mut Command, path: &Path) {
     if path.to_string_lossy().starts_with("http://") {
         c.args(["-protocol_whitelist", "http,tcp", "-f", "mp4"]);
     }
 }
 
-/// Lit durée, résolution, fréquence d'images et présence d'audio depuis `ffmpeg -i`.
+/// Reads duration, resolution, frame rate and audio presence from `ffmpeg -i`.
+/// (No ffprobe is shipped: FFmpeg exits with an error because no output is
+/// given, but prints the stream description first.)
 pub fn probe(ffmpeg: &Path, file: &Path) -> Option<Probe> {
     let mut c = command(ffmpeg);
     c.arg("-hide_banner");
@@ -335,6 +389,9 @@ pub fn probe(ffmpeg: &Path, file: &Path) -> Option<Probe> {
     c.arg("-i").arg(file);
     let out = c.stdout(Stdio::null()).stderr(Stdio::piped()).output().ok()?;
     let s = String::from_utf8_lossy(&out.stderr);
+    // Everything below parses FFmpeg's English stderr, e.g.
+    //   Duration: 00:12:34.56, start: …
+    //   Stream #0:0: Video: hevc (Main), yuv420p, 1920x1080, 60 fps, 60 tbr, …
     let mut p = Probe { fps: 30.0, ..Default::default() };
     let i = s.find("Duration: ")?;
     let t = s[i + 10..].split(',').next()?.trim();
@@ -347,12 +404,14 @@ pub fn probe(ffmpeg: &Path, file: &Path) -> Option<Probe> {
         if line.contains(" Audio: ") {
             p.has_audio = true;
         }
+        // Only the first video stream counts.
         if line.contains(" Video: ") && p.width == 0 {
             if let Some(rest) = line.split(" Video: ").nth(1) {
                 p.codec = rest.split([' ', ',']).next().unwrap_or("").to_string();
             }
             for tok in line.split(", ") {
                 let first = tok.split_whitespace().next().unwrap_or("");
+                // "1920x1080" possibly followed by " [SAR 1:1 DAR 16:9]".
                 if let Some((w, hh)) = first.split_once('x') {
                     if let (Ok(w), Ok(hh)) = (w.parse::<u32>(), hh.parse::<u32>()) {
                         p.width = w;
@@ -375,10 +434,13 @@ pub fn probe(ffmpeg: &Path, file: &Path) -> Option<Probe> {
     Some(p)
 }
 
-// ---------- Post-traitement ----------
+// ---------- Post-processing ----------
 
+/// Writes a 480-px-wide thumbnail of the frame at `at` seconds (image format
+/// from `out`'s extension).
 pub fn thumbnail(ffmpeg: &Path, video: &Path, out: &Path, at: f64) -> Result<(), String> {
     let mut c = command(ffmpeg);
+    // `-ss` before `-i`: fast keyframe seek, good enough for a thumbnail.
     c.args(["-y", "-hide_banner", "-loglevel", "error", "-ss"])
         .arg(format!("{at:.2}"))
         .arg("-i")
@@ -388,28 +450,33 @@ pub fn thumbnail(ffmpeg: &Path, video: &Path, out: &Path, at: f64) -> Result<(),
     run(c)
 }
 
-/// Assemble les segments MPEG-TS bout à bout dans FFmpeg, sans ré-encodage.
-/// Leurs timestamps sont continus : le démuxeur `concat` n'est pas utilisé car
-/// il estime la durée de chaque fichier et ajoute ~40 ms de vide par jonction.
+/// Joins the MPEG-TS segments end to end inside FFmpeg, without re-encoding.
+/// Their timestamps are continuous: the `concat` demuxer is not used because
+/// it estimates each file's duration and adds ~40 ms of gap per junction.
 pub fn concat(ffmpeg: &Path, segments: &[PathBuf], out: &Path, has_audio: bool) -> Result<(), String> {
     let hevc = segments.first().and_then(|s| probe(ffmpeg, s)).is_some_and(|p| p.codec == "hevc");
     let mut c = command(ffmpeg);
+    // MPEG-TS can simply be byte-concatenated: we stream the files one after
+    // the other into FFmpeg's stdin and let it remux to MP4.
     c.args(["-y", "-hide_banner", "-loglevel", "error", "-f", "mpegts", "-i", "pipe:0", "-c", "copy"]);
     if has_audio {
+        // AAC in TS carries ADTS headers; MP4 wants the raw form.
         c.args(["-bsf:a", "aac_adtstoasc"]);
     }
     if hevc {
         c.args(HVC1);
     }
+    // faststart moves the index to the front so playback (and HTTP serving
+    // in Coach mode) can begin without reading the whole file.
     c.args(["-avoid_negative_ts", "make_zero", "-movflags", "+faststart"])
         .arg(out)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut child = c.spawn().map_err(|e| format!("Impossible de lancer FFmpeg : {e}"))?;
-    let mut stdin = child.stdin.take().ok_or("Entrée FFmpeg indisponible")?;
+    let mut child = c.spawn().map_err(|e| format!("Could not start FFmpeg: {e}"))?;
+    let mut stdin = child.stdin.take().ok_or("FFmpeg input unavailable")?;
     let stderr = child.stderr.take();
-    // Lu en parallèle : un tube d'erreurs plein bloquerait FFmpeg.
+    // Read in parallel: a full error pipe would block FFmpeg.
     let log = std::thread::spawn(move || {
         let mut bytes = Vec::new();
         if let Some(mut e) = stderr {
@@ -420,20 +487,22 @@ pub fn concat(ffmpeg: &Path, segments: &[PathBuf], out: &Path, has_audio: bool) 
     let mut copy_error = None;
     for seg in segments {
         if let Err(e) = std::fs::File::open(seg).and_then(|mut f| std::io::copy(&mut f, &mut stdin)) {
-            copy_error = Some(format!("{} : {e}", seg.display()));
+            copy_error = Some(format!("{}: {e}", seg.display()));
             break;
         }
     }
-    drop(stdin); // fin du flux : FFmpeg finalise le MP4
+    drop(stdin); // end of stream: FFmpeg finalises the MP4
     let status = child.wait().map_err(|e| e.to_string())?;
     let log = log.join().unwrap_or_default();
     if !status.success() {
         return Err(tail(&log, 4));
     }
+    // FFmpeg succeeded on what it received, but a segment was missing or
+    // unreadable: still report it.
     copy_error.map_or(Ok(()), Err)
 }
 
-/// Découpe sans ré-encodage (précision ≈ 1 s grâce aux images clés chaque seconde).
+/// Trims without re-encoding (accuracy ≈ 1 s thanks to a keyframe every second).
 pub fn trim(ffmpeg: &Path, src: &Path, start: f64, end: f64, out: &Path) -> Result<(), String> {
     let hevc = probe(ffmpeg, src).is_some_and(|p| p.codec == "hevc");
     let mut c = command(ffmpeg);
@@ -451,12 +520,12 @@ pub fn trim(ffmpeg: &Path, src: &Path, start: f64, end: f64, out: &Path) -> Resu
     run(c)
 }
 
-/// Étiquette MP4 du HEVC lue par le lecteur de Windows et par Apple (« hev1 » par défaut).
+/// MP4 tag for HEVC that the Windows player and Apple can read ("hev1" by default).
 pub const HVC1: [&str; 2] = ["-tag:v", "hvc1"];
 
-// ---------- Réencodage suivi (export, allègement) ----------
+// ---------- Tracked re-encoding (export, slimming) ----------
 
-/// Priorité basse pour un travail de fond (allègement) : le jeu passe avant.
+/// Low priority for background work (slimming): the game comes first.
 pub fn low_priority(cmd: &mut Command) -> &mut Command {
     #[cfg(windows)]
     {
@@ -466,18 +535,18 @@ pub fn low_priority(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
-/// Avancement lu sur `-progress pipe:1` : « out_time_us=… » (ou `out_time_ms`,
-/// qui est aussi en microsecondes), en secondes.
+/// Progress read from `-progress pipe:1`: "out_time_us=…" (or `out_time_ms`,
+/// which is also in microseconds), in seconds.
 pub fn parse_progress_line(line: &str) -> Option<f64> {
     let v = line.strip_prefix("out_time_us=").or_else(|| line.strip_prefix("out_time_ms="))?;
     let us: i64 = v.trim().parse().ok()?;
     (us >= 0).then_some(us as f64 / 1e6)
 }
 
-/// Lance `cmd` (qui doit contenir `-progress pipe:1 -nostats`) et suit son
-/// avancement : `progress` reçoit des millièmes de `duration`. `stop` est
-/// consulté toutes les 100 ms : s'il répond vrai, FFmpeg est tué et l'appel
-/// renvoie `Err(STOPPED)`.
+/// Runs `cmd` (which must contain `-progress pipe:1 -nostats`) and tracks its
+/// progress: `progress` receives thousandths of `duration`. `stop` is polled
+/// every 100 ms: if it returns true, FFmpeg is killed and the call returns
+/// `Err(STOPPED)`.
 pub fn run_progress(
     mut cmd: Command,
     duration: f64,
@@ -487,8 +556,10 @@ pub fn run_progress(
     use std::io::BufRead;
     use std::sync::atomic::Ordering;
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("Impossible de lancer FFmpeg : {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("Could not start FFmpeg: {e}"))?;
     bind_to_app_lifetime(&child);
+    // stderr is drained on its own thread so a chatty FFmpeg cannot block on
+    // a full pipe while we are reading stdout.
     let stderr = child.stderr.take();
     let log = std::thread::spawn(move || {
         let mut bytes = Vec::new();
@@ -497,6 +568,8 @@ pub fn run_progress(
         }
         bytes
     });
+    // The reader thread publishes here; the loop below copies it to the
+    // caller's atomic (which is borrowed and cannot move into the thread).
     let shared = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
     let reader = child.stdout.take().map(|out| {
         let shared = shared.clone();
@@ -526,6 +599,7 @@ pub fn run_progress(
             Err(e) => return Err(e.to_string()),
         }
     };
+    // Wait for the reader to see the last progress line before reporting.
     if let Some(r) = reader {
         let _ = r.join();
     }
@@ -538,13 +612,15 @@ pub fn run_progress(
     }
 }
 
-/// Erreur renvoyée par `run_progress` après une annulation.
-pub const STOPPED: &str = "Annulé";
+/// Error returned by `run_progress` after a cancellation. Callers compare
+/// against this constant, never against the literal text.
+pub const STOPPED: &str = "Cancelled";
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Shorthand: `&[&str]` → `Vec<String>`.
     fn v(l: &[&str]) -> Vec<String> {
         l.iter().map(|s| s.to_string()).collect()
     }
@@ -555,7 +631,7 @@ mod tests {
         assert_eq!(pick_encoder("auto", "h264", &h, &[]), "h264_nvenc");
         assert_eq!(pick_encoder("", "h264", &[], &[]), "libx264");
         assert_eq!(pick_encoder("h264_amf", "h264", &h, &[]), "h264_amf");
-        // Ancienne valeur HEVC : retour à la carte en H.264.
+        // Old HEVC value: back to the same card in H.264.
         assert_eq!(pick_encoder("hevc_amf", "h264", &h, &[]), "h264_amf");
     }
 
@@ -563,14 +639,14 @@ mod tests {
     fn pick_hevc() {
         let h = v(&["h264_nvenc", "h264_amf"]);
         let x = v(&["hevc_amf"]);
-        // Auto : même carte si possible, sinon le meilleur HEVC.
+        // Auto: same card if possible, otherwise the best HEVC.
         assert_eq!(pick_encoder("auto", "hevc", &h, &v(&["hevc_nvenc", "hevc_amf"])), "hevc_nvenc");
         assert_eq!(pick_encoder("auto", "hevc", &h, &x), "hevc_amf");
-        // Carte imposée : la même en HEVC, sinon H.264.
+        // Forced card: the same one in HEVC, otherwise H.264.
         assert_eq!(pick_encoder("h264_amf", "hevc", &h, &x), "hevc_amf");
         assert_eq!(pick_encoder("h264_nvenc", "hevc", &h, &x), "h264_nvenc");
         assert_eq!(pick_encoder("libx264", "hevc", &h, &x), "libx264");
-        // Aucun HEVC : H.264.
+        // No HEVC at all: H.264.
         assert_eq!(pick_encoder("auto", "hevc", &h, &[]), "h264_nvenc");
     }
 

@@ -1,48 +1,53 @@
-//! Côté joueur : revue des morts, et repères sous la timeline des notes liées
-//! au coaching (morts passées en revue, points clés du coach, questions d'une
-//! demande de review). Les notes libres ne sont plus proposées : celles
-//! écrites avant restent en base mais ne s'affichent plus.
-//! (Périmètre de l'agent « Revue joueur ».)
+//! Player side: the death review, and the marks under the timeline for the
+//! coaching notes (reviewed deaths, the coach's key points, the questions of a
+//! review request). Free-form notes are no longer offered: the ones written
+//! before stay in the database but are not displayed any more.
 //!
-//! Les notes de la vidéo ouverte sont gardées en cache (`NotesUi::list`) :
-//! rechargées à l'ouverture, après chaque modification et sur
-//! `notes_changed`. Pour une vidéo distante (coach), elles viennent de la
-//! session et sont relues au plus deux fois par seconde.
+//! The notes of the open video are cached (`NotesUi::list`): reloaded when the
+//! video opens, after every change and on `notes_changed`. For a remote video
+//! (coach side) they come from the session and are re-read at most twice a
+//! second.
 
 use super::*;
 use crate::notes::{self, Note, NoteKind};
 
-/// Nombre maximal de notes gardées pour une vidéo.
+/// Maximum number of notes kept for one video.
 const MAX_SHOWN: usize = 500;
-/// Revue guidée : lecture à partir de t − BEFORE, pause à t + AFTER.
+/// Guided review: playback starts this many seconds before the event…
 const BEFORE: f64 = 20.0;
+/// …and pauses this many seconds after it.
 const AFTER: f64 = 3.0;
-/// Une note de revue appartient à l'événement si elle est à moins de ça.
+/// A review note belongs to an event when it is within this many seconds of it.
 const MATCH_WINDOW: f64 = 1.0;
 
-/// Ce qu'on passe en revue, un événement après l'autre. Seulement les morts
-/// pour l'instant ; d'autres types se rangent ici.
+/// What is being reviewed, one event after another. Only deaths for now;
+/// other kinds would be added here.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Target {
+    /// The player's deaths.
     Deaths,
 }
 
 impl Target {
+    /// Value of `GameEvent::kind` for the events to review (data, not UI).
     fn event_kind(self) -> &'static str {
         match self {
             Target::Deaths => "death",
         }
     }
+    /// Kind of the note saved for each reviewed event.
     fn note_kind(self) -> NoteKind {
         match self {
             Target::Deaths => NoteKind::Death,
         }
     }
+    /// Singular label of one event, for the card heading ("Death 2/5").
     fn one(self) -> &'static str {
         match self {
-            Target::Deaths => "Mort",
+            Target::Deaths => "Death",
         }
     }
+    /// Filled icon shown in the card heading.
     fn icon(self) -> &'static str {
         match self {
             Target::Deaths => icf::SKULL,
@@ -50,35 +55,51 @@ impl Target {
     }
 }
 
-/// Revue guidée en cours.
+/// A guided review in progress.
 pub(super) struct Guided {
+    /// Uuid of the video being reviewed.
     video: String,
+    /// Kind of event being reviewed.
     target: Target,
-    /// Instants des événements, triés.
+    /// Positions of the events in seconds, sorted.
     points: Vec<f64>,
+    /// Index in `points` of the event being reviewed.
     i: usize,
-    /// Pause automatique à cet instant (None : plus rien à faire).
+    /// Automatic pause at this position (`None`: nothing left to do).
     stop_at: Option<f64>,
+    /// Cause chosen for the current event (a suggested tag or the custom one).
     tag: String,
+    /// Content of the free-text tag field (empty when a suggested tag is used).
     custom: String,
+    /// Optional short note for the current event.
     text: String,
 }
 
+/// Notes state kept on `App`: the cache for the open video and the guided
+/// review.
 #[derive(Default)]
 pub(super) struct NotesUi {
-    /// Vidéo dont les notes sont en cache.
+    /// Video whose notes are cached.
     video: String,
+    /// Cached notes, sorted by position.
     list: Vec<Note>,
+    /// The cache must be reloaded before its next use.
     dirty: bool,
+    /// When the cache was last loaded (remote notes are re-read periodically).
     loaded_at: Option<Instant>,
-    /// Identité de l'auteur ici : vide côté joueur, code du coach sinon.
+    /// The author's identity here: empty on the player side, the coach's code
+    /// otherwise.
     me: String,
+    /// Guided review in progress, if any.
     guided: Option<Guided>,
 }
 
 impl App {
     // ================================================================ Cache
 
+    /// Makes sure `self.notes.list` holds the notes of `v`, reloading them when
+    /// the video changed, the cache is dirty, or (remote video) it is older than
+    /// half a second.
     fn ensure_notes(&mut self, v: &VideoRow) {
         let remote = is_remote(v);
         let same = self.notes.video == v.uuid;
@@ -88,6 +109,7 @@ impl App {
         }
         if !same {
             self.notes.video = v.uuid.clone();
+            // A guided review does not survive a change of video.
             if self.notes.guided.as_ref().is_some_and(|g| g.video != v.uuid) {
                 self.notes.guided = None;
             }
@@ -98,9 +120,10 @@ impl App {
         } else {
             self.db.notes_of(&v.uuid)
         };
+        // Free-form notes (`NoteKind::Note`) are legacy data and stay hidden.
         list.retain(|n| n.t.is_finite() && n.kind != NoteKind::Note);
-        // Les notes du joueur (et les miennes côté coach) d'abord : celles
-        // des autres coachs ne peuvent pas les chasser.
+        // The player's notes (and mine, on the coach side) come first: the ones
+        // from other coaches cannot push them out of the `MAX_SHOWN` budget.
         let me = self.notes.me.clone();
         let (mut list, others): (Vec<Note>, Vec<Note>) = list.into_iter().partition(|n| n.author_id.is_empty() || (!me.is_empty() && n.author_id == me));
         let room = MAX_SHOWN.saturating_sub(list.len());
@@ -111,6 +134,8 @@ impl App {
         self.notes.loaded_at = Some(Instant::now());
     }
 
+    /// Validates and saves a note: through the session for a remote video,
+    /// otherwise in the database (connected coaches are then told).
     fn save_note(&mut self, v: &VideoRow, n: Note) {
         if let Err(e) = notes::validate(&n) {
             self.toast(e.into(), true);
@@ -119,7 +144,7 @@ impl App {
         if is_remote(v) {
             match self.coach.remote.clone() {
                 Some(s) => s.upsert_note(n),
-                None => self.toast("Joueur déconnecté".into(), true),
+                None => self.toast("Player disconnected".into(), true),
             }
         } else {
             match self.db.upsert_note(&n) {
@@ -127,17 +152,19 @@ impl App {
                     host::library_changed();
                     host::notes_changed(&v.uuid);
                 }
-                Err(e) => self.toast(format!("Note non enregistrée : {e}"), true),
+                Err(e) => self.toast(format!("Note not saved: {e}"), true),
             }
         }
         self.notes.dirty = true;
     }
 
+    /// Deletes one of my notes, on the player's machine or in the database.
     fn delete_note(&mut self, v: &VideoRow, id: &str) {
         if is_remote(v) {
             if let Some(s) = self.coach.remote.clone() {
                 s.remove_note(id);
             }
+        // Empty author: locally, only the player's own notes can be deleted.
         } else if self.db.delete_note_by(id, "").is_some() {
             host::library_changed();
             host::notes_changed(&v.uuid);
@@ -145,9 +172,9 @@ impl App {
         self.notes.dirty = true;
     }
 
-    // ================================================================ Points d'accroche
+    // ================================================================ Hooks called by the player view
 
-    /// Boutons de la barre d'outils du lecteur (vidéo locale, non recyclée).
+    /// Buttons of the player toolbar (local video, not in the trash).
     pub(super) fn review_toolbar(&mut self, ui: &mut Ui, pl: &mut Player, v: &VideoRow) {
         let target = Target::Deaths;
         let points = self.review_points(v, target);
@@ -157,11 +184,11 @@ impl App {
         let active = self.notes.guided.as_ref().is_some_and(|g| g.video == v.uuid && g.target == target);
         let kind = if active { Kind::Primary } else { Kind::Secondary };
         let tip = if active {
-            "Terminer la revue (Échap)".to_string()
+            "Finish the review (Esc)".to_string()
         } else {
-            format!("{} : revoir chacune et noter la cause", plural(points.len(), "mort"))
+            format!("{}: rewatch each one and note the cause", plural(points.len(), "death"))
         };
-        if theme::button(ui, kind, Some(ic::SKULL), "Revoir mes morts").on_hover_text(tip).clicked() {
+        if theme::button(ui, kind, Some(ic::SKULL), "Review my deaths").on_hover_text(tip).clicked() {
             if active {
                 self.end_review(v);
             } else {
@@ -170,8 +197,8 @@ impl App {
         }
     }
 
-    /// Contenu du panneau latéral du lecteur, sous la partie coaching : la
-    /// revue des morts (en cours, liste des morts ou état vide soigné).
+    /// Content of the player's side panel, below the coaching part: the death
+    /// review (in progress, the list of deaths, or a polished empty state).
     pub(super) fn notes_panel(&mut self, ui: &mut Ui, pl: &mut Player, v: &VideoRow) {
         self.ensure_notes(v);
         if self.notes.guided.as_ref().is_some_and(|g| g.video == v.uuid) {
@@ -182,14 +209,15 @@ impl App {
         self.deaths_overview_card(ui, pl, v);
     }
 
-    /// Les notes d'une vidéo ont changé (coach, autre fenêtre) : à recharger.
+    /// The notes of a video changed (coach, another window): reload them.
     pub(super) fn notes_changed(&mut self, video: &str) {
         if self.notes.video == video {
             self.notes.dirty = true;
         }
     }
 
-    /// Appelé à chaque image du lecteur (revue des morts : enchaînement).
+    /// Called on every frame of the player: makes the guided review pause the
+    /// video shortly after the event being reviewed.
     pub(super) fn notes_tick(&mut self, pl: &mut Player, v: &VideoRow) {
         let Some(g) = self.notes.guided.as_mut() else { return };
         if g.video != v.uuid {
@@ -199,16 +227,17 @@ impl App {
         let Some(stop) = g.stop_at else { return };
         let t = g.points.get(g.i).copied().unwrap_or(0.0);
         let pos = pl.position();
+        // One second of tolerance on both sides: a seek never lands exactly.
         if pos > stop + 1.0 || pos < t - BEFORE - 1.0 {
-            g.stop_at = None; // l'utilisateur est allé ailleurs
+            g.stop_at = None; // the user went somewhere else
         } else if pos >= stop {
             pl.set_paused(true);
             g.stop_at = None;
         }
     }
 
-    /// Raccourci du lecteur : Échap quitte la revue des morts.
-    /// Renvoie true si Échap a servi.
+    /// Player shortcut: Esc leaves the death review.
+    /// Returns true when Esc was consumed.
     pub(super) fn review_keys(&mut self, ui: &Ui, v: &VideoRow) -> bool {
         let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
         if esc && self.notes.guided.as_ref().is_some_and(|g| g.video == v.uuid) {
@@ -218,7 +247,8 @@ impl App {
         false
     }
 
-    /// Repères des notes sous la barre de progression (clic : arrêt sur la note).
+    /// Marks of the notes under the progress bar (click: stop on the note).
+    /// `overlay` is set when the bar is drawn over the video.
     pub(super) fn note_marks(&mut self, ui: &mut Ui, pl: &mut Player, v: &VideoRow, track: Rect, dur: f64, overlay: bool) {
         self.ensure_notes(v);
         if self.notes.list.is_empty() {
@@ -229,6 +259,7 @@ impl App {
         let mut jump = None;
         for n in &self.notes.list {
             let center = pos2(x_of(n.t), track.bottom() + 5.0);
+            // The hit area is larger than the dot, which would be hard to click.
             let hit = Rect::from_center_size(center, vec2(9.0, 10.0));
             let resp = ui.interact(hit, ui.id().with(("note_mark", &n.id)), Sense::click());
             let col = match n.kind {
@@ -254,6 +285,7 @@ impl App {
                 }
             });
         }
+        // Applied after the loop, which borrows the note list.
         if let Some(t) = jump {
             pl.seek(t);
             pl.set_paused(true);
@@ -261,14 +293,15 @@ impl App {
         }
     }
 
-    // ================================================================ Revue guidée
+    // ================================================================ Guided review
 
-    /// Instants (s) des événements à passer en revue dans cette vidéo.
+    /// Positions (s) of the events to review in this video.
     fn review_points(&self, v: &VideoRow, target: Target) -> Vec<f64> {
         let evs: Vec<f64> = self.video_events(v).into_iter().filter(|(_, e)| e.kind == target.event_kind()).map(|(t, _)| t).collect();
         review_points_of(evs)
     }
 
+    /// Starts a guided review at the first event and opens the side panel.
     fn start_review(&mut self, pl: &mut Player, v: &VideoRow, target: Target, points: Vec<f64>) {
         self.ensure_notes(v);
         self.notes.guided = Some(Guided {
@@ -285,12 +318,14 @@ impl App {
         self.review_go(pl, 0);
     }
 
+    /// Ends the guided review, saving the current event first.
     fn end_review(&mut self, v: &VideoRow) {
         self.review_commit(v);
         self.notes.guided = None;
     }
 
-    /// Note existante pour l'événement `t` (la sienne, du bon type).
+    /// Existing note for the event at `t` (mine, of the right kind): the closest
+    /// one within `MATCH_WINDOW`.
     fn review_note_at(&self, target: Target, t: f64) -> Option<&Note> {
         self.notes
             .list
@@ -299,7 +334,8 @@ impl App {
             .min_by(|a, b| (a.t - t).abs().total_cmp(&(b.t - t).abs()))
     }
 
-    /// Va à l'événement `i` : lecture depuis t − 20 s, pause à t + 3 s.
+    /// Goes to event `i`: plays from t − 20 s and pauses at t + 3 s, with the
+    /// form pre-filled from the note already saved for it.
     fn review_go(&mut self, pl: &mut Player, i: usize) {
         let Some(g) = self.notes.guided.as_ref() else { return };
         let Some(&t) = g.points.get(i) else { return };
@@ -307,6 +343,7 @@ impl App {
         let (tag, text) = self.review_note_at(target, t).map(|n| (n.tag.clone(), n.text.clone())).unwrap_or_default();
         if let Some(g) = self.notes.guided.as_mut() {
             g.i = i;
+            // A tag that is not one of the suggestions goes back in the free field.
             g.custom = if notes::TAGS.contains(&tag.as_str()) { String::new() } else { tag.clone() };
             g.tag = tag;
             g.text = text;
@@ -316,7 +353,8 @@ impl App {
         pl.set_paused(false);
     }
 
-    /// Enregistre la cause et la note de l'événement courant si elles ont changé.
+    /// Saves the cause and the note of the current event if they changed. An
+    /// emptied entry deletes the note.
     fn review_commit(&mut self, v: &VideoRow) {
         let Some(g) = self.notes.guided.as_ref() else { return };
         let Some(&t) = g.points.get(g.i) else { return };
@@ -344,10 +382,12 @@ impl App {
                 self.save_note(v, n);
             }
         }
-        // La liste doit refléter la note tout de suite (navigation, pastilles).
+        // The list must reflect the note right away (navigation, dots).
         self.ensure_notes(v);
     }
 
+    /// Card listing the deaths of the video with their cause, or an empty state
+    /// when none was detected. Clicking a death replays it.
     fn deaths_overview_card(&mut self, ui: &mut Ui, pl: &mut Player, v: &VideoRow) {
         let c = p();
         let target = Target::Deaths;
@@ -362,9 +402,10 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let icon_col = if points.is_empty() { c.text2 } else { c.red };
                 ui.label(RichText::new(icf::SKULL).font(FontId::new(16.0, theme::fill_family())).color(icon_col));
-                ui.label(theme::bold("Revue des morts", 15.5));
+                ui.label(theme::bold("Death review", 15.5));
                 if !points.is_empty() {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // Counter turns green once every death has a note.
                         let col = if noted_count == points.len() { c.green } else { c.accent };
                         theme::pill(ui, &format!("{noted_count}/{}", points.len()), col);
                     });
@@ -384,11 +425,11 @@ impl App {
                         c.accent,
                     );
                     ui.add_space(10.0);
-                    ui.label(theme::bold("Aucune mort sur cette vidéo", 13.5));
+                    ui.label(theme::bold("No deaths in this video", 13.5));
                     ui.add_space(4.0);
                     ui.add(
                         egui::Label::new(
-                            RichText::new("Les morts détectées en partie s'affichent ici pour revoir l'action et noter leur cause.")
+                            RichText::new("Deaths detected during the game show up here so you can rewatch the action and note their cause.")
                                 .size(12.0)
                                 .color(c.text2),
                         )
@@ -400,7 +441,7 @@ impl App {
             }
 
             ui.add_space(4.0);
-            ui.label(theme::secondary("Clique sur une mort pour revoir l'action.", 12.0));
+            ui.label(theme::secondary("Click a death to rewatch the action.", 12.0));
             ui.add_space(12.0);
 
             for (idx, &pt) in points.iter().enumerate() {
@@ -419,12 +460,12 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             ui.label(RichText::new(util::fmt_dur(pt)).monospace().size(12.0).color(c.accent));
-                            ui.label(theme::bold(format!("Mort {}", idx + 1), 13.0));
+                            ui.label(theme::bold(format!("Death {}", idx + 1), 13.0));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if !tag.is_empty() {
                                     theme::pill(ui, &util::truncate(&tag, 16), c.red);
                                 } else {
-                                    ui.label(RichText::new("À noter").size(11.5).color(c.text3));
+                                    ui.label(RichText::new("Not noted").size(11.5).color(c.text3));
                                 }
                             });
                         });
@@ -439,13 +480,15 @@ impl App {
                     ui.painter().rect_stroke(resp.rect, Rounding::same(8.0), Stroke::new(1.0_f32, c.control_hi));
                 }
                 if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    // Start a few seconds earlier to see what led to the death.
                     seek_to = Some((pt - 3.0).max(0.0));
                 }
             }
 
+            // The guided review writes notes: not on a coach's view, not in the trash.
             if !is_remote(v) && !v.recycled() {
                 ui.add_space(12.0);
-                if theme::button(ui, Kind::Primary, Some(ic::SKULL), "Revoir mes morts").clicked() {
+                if theme::button(ui, Kind::Primary, Some(ic::SKULL), "Review my deaths").clicked() {
                     start = true;
                 }
             }
@@ -461,8 +504,12 @@ impl App {
         }
     }
 
+    /// Card of the guided review: progress dots, cause picker, short note and
+    /// navigation.
     fn guided_card(&mut self, ui: &mut Ui, pl: &mut Player, v: &VideoRow) {
         let c = p();
+        // The state is taken out while the card is drawn (the closures need
+        // `self` for other things) and put back right after.
         let Some(mut g) = self.notes.guided.take() else { return };
         let n = g.points.len();
         let t = g.points.get(g.i).copied().unwrap_or(0.0);
@@ -479,12 +526,12 @@ impl App {
                 ui.label(theme::bold(format!("{} {}/{}", g.target.one(), g.i + 1, n), 15.0));
                 theme::pill(ui, &util::fmt_dur(t), c.red);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if small_icon(ui, ic::X, "Terminer (Échap)").clicked() {
+                    if small_icon(ui, ic::X, "Finish (Esc)").clicked() {
                         finish = true;
                     }
                 });
             });
-            // Une pastille par événement : pleine si déjà noté ; clic = y aller.
+            // One dot per event: filled when already noted; click to go there.
             if n > 1 {
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
@@ -515,8 +562,9 @@ impl App {
                     .desired_width(f32::INFINITY)
                     .margin(vec2(8.0, 6.0))
                     .char_limit(notes::MAX_NOTE)
-                    .hint_text(RichText::new("Note courte (facultatif)").color(c.text3)),
+                    .hint_text(RichText::new("Short note (optional)").color(c.text3)),
             );
+            // Save as soon as the field is left, not only on navigation.
             if r.lost_focus() {
                 commit = true;
             }
@@ -524,18 +572,18 @@ impl App {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let prev = ui.add_enabled_ui(g.i > 0, |ui| theme::button(ui, Kind::Secondary, Some(ic::CARET_LEFT), "")).inner;
-                if prev.on_hover_text("Précédente").clicked() {
+                if prev.on_hover_text("Previous").clicked() {
                     go = Some(g.i.saturating_sub(1));
                 }
-                if theme::button(ui, Kind::Secondary, Some(ic::ARROW_COUNTER_CLOCKWISE), "Revoir").clicked() {
+                if theme::button(ui, Kind::Secondary, Some(ic::ARROW_COUNTER_CLOCKWISE), "Replay").clicked() {
                     replay = true;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if g.i + 1 < n {
-                        if theme::button(ui, Kind::Primary, None, "Suivante").clicked() {
+                        if theme::button(ui, Kind::Primary, None, "Next").clicked() {
                             go = Some(g.i + 1);
                         }
-                    } else if theme::button(ui, Kind::Primary, None, "Terminer").clicked() {
+                    } else if theme::button(ui, Kind::Primary, None, "Finish").clicked() {
                         finish = true;
                     }
                 });
@@ -543,13 +591,14 @@ impl App {
         });
         let i = g.i;
         self.notes.guided = Some(g);
+        // Save the current event before moving away from it.
         if commit || go.is_some() || finish {
             self.review_commit(v);
         }
         if finish {
             let noted = self.notes.guided.as_ref().map(|g| g.points.iter().filter(|&&pt| self.review_note_at(g.target, pt).is_some()).count()).unwrap_or(0);
             self.notes.guided = None;
-            self.toast(format!("Revue terminée · {noted}/{n} notées"), false);
+            self.toast(format!("Death review finished · {noted}/{n} noted"), false);
             return;
         }
         if replay {
@@ -562,7 +611,8 @@ impl App {
 
 // ==================================================================== Helpers
 
-/// Instants triés, sans doublons (deux événements à moins d'une demi-seconde).
+/// Sorted positions without duplicates (two events less than half a second
+/// apart count as one).
 fn review_points_of(mut pts: Vec<f64>) -> Vec<f64> {
     pts.retain(|t| t.is_finite());
     pts.sort_by(f64::total_cmp);
@@ -570,6 +620,7 @@ fn review_points_of(mut pts: Vec<f64>) -> Vec<f64> {
     pts
 }
 
+/// Filled icon of a note kind, for the timeline tooltip.
 fn kind_icon(k: NoteKind) -> &'static str {
     match k {
         NoteKind::Note => icf::NOTE_PENCIL,
@@ -579,6 +630,7 @@ fn kind_icon(k: NoteKind) -> &'static str {
     }
 }
 
+/// Color of a note kind (timeline mark and tooltip icon).
 fn kind_color(k: NoteKind) -> Color32 {
     let c = p();
     match k {
@@ -589,19 +641,23 @@ fn kind_color(k: NoteKind) -> Color32 {
     }
 }
 
+/// Display name of a note kind, used when the note has no tag.
 fn kind_label(k: NoteKind) -> &'static str {
     match k {
         NoteKind::Note => "Note",
-        NoteKind::Key => "Point clé",
+        NoteKind::Key => "Key point",
         NoteKind::Ask => "Question",
-        NoteKind::Death => "Mort",
+        NoteKind::Death => "Death",
     }
 }
 
+/// "1 death", "7 deaths": the count followed by `word`, with an "s" added
+/// above one. Only suits words with a regular plural.
 pub(super) fn plural(n: usize, word: &str) -> String {
     if n > 1 { format!("{n} {word}s") } else { format!("{n} {word}") }
 }
 
+/// Small borderless icon button with a tooltip (card headings).
 fn small_icon(ui: &mut Ui, icon: &str, tip: &str) -> egui::Response {
     let c = p();
     let (r, resp) = ui.allocate_exact_size(vec2(22.0, 20.0), Sense::click());
@@ -613,7 +669,7 @@ fn small_icon(ui: &mut Ui, icon: &str, tip: &str) -> egui::Response {
     resp.on_hover_text(tip)
 }
 
-/// Pastille cliquable (choix d'un thème, suggestion).
+/// Clickable pill (tag choice, suggestion).
 pub(super) fn pill(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
     let c = p();
     let fg = if selected { c.on_accent } else { c.text };
@@ -632,8 +688,9 @@ pub(super) fn pill(ui: &mut Ui, label: &str, selected: bool) -> egui::Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Thèmes proposés en pastilles + saisie libre. Renvoie true si le thème a
-/// été choisi (clic sur une pastille, ou saisie libre validée).
+/// Suggested tags as pills, plus a free-text field. Returns true when the tag
+/// was chosen (click on a pill, or free text confirmed). `salt` keeps the
+/// text field's id unique when several pickers exist.
 fn tag_picker(ui: &mut Ui, tag: &mut String, custom: &mut String, salt: &str) -> bool {
     let c = p();
     let mut changed = false;
@@ -641,6 +698,7 @@ fn tag_picker(ui: &mut Ui, tag: &mut String, custom: &mut String, salt: &str) ->
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
         for t in notes::TAGS {
             if pill(ui, t, tag.as_str() == t).clicked() {
+                // Clicking the selected pill again clears the tag.
                 if tag.as_str() == t {
                     tag.clear();
                 } else {
@@ -655,11 +713,13 @@ fn tag_picker(ui: &mut Ui, tag: &mut String, custom: &mut String, salt: &str) ->
                 .id(ui.make_persistent_id(("tag_custom", salt)))
                 .desired_width(84.0)
                 .char_limit(notes::MAX_TAG)
-                .hint_text(RichText::new("Autre…").color(c.text3)),
+                .hint_text(RichText::new("Other…").color(c.text3)),
         );
         if r.changed() {
             *tag = notes::clean(custom, notes::MAX_TAG);
         }
+        // Typing updates the tag live; it only counts as chosen once the field
+        // loses focus (Enter or click elsewhere).
         if r.lost_focus() {
             changed = true;
         }
@@ -679,7 +739,7 @@ mod tests {
 
     #[test]
     fn plurals() {
-        assert_eq!(plural(1, "mort"), "1 mort");
-        assert_eq!(plural(7, "mort"), "7 morts");
+        assert_eq!(plural(1, "death"), "1 death");
+        assert_eq!(plural(7, "death"), "7 deaths");
     }
 }

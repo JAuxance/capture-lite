@@ -1,58 +1,86 @@
-//! Annotations dans le lecteur : barre d'outils, dessin à la souris, pointeur
-//! laser, affichage autour de l'instant annoté.
+//! Annotations in the player: the floating toolbar, drawing with the mouse,
+//! the laser pointer, and showing each annotation around the moment it was
+//! drawn at.
+//!
+//! Shapes, their serialization and their painting live in `crate::annotate`;
+//! positions are stored relative to the video rectangle so they survive any
+//! window size. This file is the interactive layer on top. On a followed
+//! player's video the annotations go through the coach session instead of the
+//! local database.
 
 use super::*;
 use crate::annotate::{self, Annotation, Shape};
 
+/// Drawing tool selected in the toolbar.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Tool {
+    /// Arrow from the press point to the release point.
     Arrow,
+    /// Straight line.
     Line,
+    /// Rectangle between two corners.
     Rect,
+    /// Triangle inscribed in the dragged box.
     Triangle,
+    /// Circle or ellipse inscribed in the dragged box.
     Circle,
+    /// Freehand stroke.
     Pen,
+    /// Text typed at the clicked position.
     Text,
+    /// Laser pointer: a fading trail that is never saved.
     Laser,
 }
 
+/// Toolbar entries in display order: (tool, icon, tooltip). The index + 1 is
+/// also the number key that selects the tool.
 const TOOLS: [(Tool, &str, &str); 8] = [
-    (Tool::Arrow, ic::ARROW_UP_RIGHT, "Flèche (1)"),
-    (Tool::Line, ic::LINE_SEGMENT, "Ligne (2)"),
+    (Tool::Arrow, ic::ARROW_UP_RIGHT, "Arrow (1)"),
+    (Tool::Line, ic::LINE_SEGMENT, "Line (2)"),
     (Tool::Rect, ic::RECTANGLE, "Rectangle (3)"),
     (Tool::Triangle, ic::TRIANGLE, "Triangle (4)"),
-    (Tool::Circle, ic::CIRCLE, "Cercle (5)"),
-    (Tool::Pen, ic::SCRIBBLE, "Trait libre (6)"),
-    (Tool::Text, ic::TEXT_T, "Texte : clique où écrire, Entrée pour valider (7)"),
-    (Tool::Laser, ic::CURSOR_CLICK, "Pointeur laser, ne laisse pas de trace (8)"),
+    (Tool::Circle, ic::CIRCLE, "Circle (5)"),
+    (Tool::Pen, ic::SCRIBBLE, "Freehand (6)"),
+    (Tool::Text, ic::TEXT_T, "Text: click where to write, Enter to confirm (7)"),
+    (Tool::Laser, ic::CURSOR_CLICK, "Laser pointer, leaves no trace (8)"),
 ];
 
-/// Durée de vie d'un point du pointeur laser.
+/// Lifetime of one point of the laser pointer trail.
 const LASER_LIFE: Duration = Duration::from_millis(900);
 
 impl Drawing {
+    /// The laser tool is selected (nothing drawn is kept).
     pub(super) fn is_laser(&self) -> bool {
         self.tool == Tool::Laser
     }
 }
 
+/// State of drawing mode while it is on.
 pub(super) struct Drawing {
+    /// Selected tool.
     tool: Tool,
+    /// Selected color, as an index into `annotate::COLORS`.
     color: u8,
+    /// Shape being dragged, not committed yet.
     current: Option<Shape>,
-    /// Texte en cours de saisie : position, contenu, focus à donner.
+    /// Text being typed: position, content, and whether the field still has
+    /// to be given the keyboard focus.
     text: Option<([f32; 2], String, bool)>,
+    /// Recent laser points with the time they were added.
     laser: Vec<([f32; 2], Instant)>,
 }
 
+/// Annotation state kept on `App`.
 pub(super) struct AnnUi {
-    /// Annotations de la vidéo ouverte.
+    /// Annotations of the open video.
     pub(super) list: Vec<Annotation>,
+    /// Drawing mode, when on.
     pub(super) drawing: Option<Drawing>,
-    /// Vidéos locales annotées (pastille sur les miniatures).
+    /// Local videos that have annotations (badge on the thumbnails).
     pub(super) annotated: HashSet<String>,
-    /// Vidéos pour lesquelles on a déjà prévenu d'une annotation du coach.
+    /// Videos for which a coach's annotation was already announced.
     pub(super) notified: HashSet<String>,
+    /// Tool and color last used, restored the next time drawing mode opens.
     last: (Tool, u8),
 }
 
@@ -62,13 +90,16 @@ impl Default for AnnUi {
     }
 }
 
-/// Retire le texte en cours de saisie et le renvoie s'il n'est pas vide.
+/// Takes the text being typed out of the drawing state and returns it as a
+/// shape, unless it is empty.
 fn take_text(d: &mut Drawing) -> Option<Shape> {
     let (p, s, _) = d.text.take()?;
     Some(Shape::Text { c: d.color, p, s: annotate::clean_text(&s) }).filter(annotate::is_meaningful)
 }
 
-/// Position affichée par le lecteur (image figée en pause).
+/// Position shown by the player. While paused, the frozen frame may be ahead
+/// of the reported position: annotations must be attached to what is on
+/// screen.
 pub(super) fn shown_pos(pl: &Player) -> f64 {
     if pl.paused {
         pl.shown.max(pl.position())
@@ -78,6 +109,8 @@ pub(super) fn shown_pos(pl: &Player) -> f64 {
 }
 
 impl App {
+    /// Loads the annotations of the open video (from the session for a remote
+    /// one).
     pub(super) fn load_annotations(&mut self) {
         self.ann.list = match &self.player_video {
             None => vec![],
@@ -86,20 +119,24 @@ impl App {
         };
     }
 
-    /// Identité de l'auteur pour les annotations dessinées ici.
+    /// Author identity for the annotations drawn here: empty for the owner of
+    /// the video, the coach's code on a followed player's video.
     fn author_id_for(&self, v: &VideoRow) -> String {
         if is_remote(v) { self.coach.code.clone() } else { String::new() }
     }
 
+    /// Whether drawing is allowed on this video.
     pub(super) fn can_annotate(&self, v: &VideoRow) -> bool {
         if is_remote(v) {
-            // 1.6.0 offline : hors ligne, les annotations attendent la reconnexion.
+            // 1.6.0 offline: when offline, annotations wait for the reconnection.
             self.coach.remote.as_ref().is_some_and(|s| s.status() == client::Status::Connected || s.offline())
         } else {
             !v.recycled()
         }
     }
 
+    /// Enters or leaves drawing mode. Leaving commits a text still being typed;
+    /// entering pauses the video and closes the trim bar.
     pub(super) fn toggle_drawing(&mut self, pl: &mut Player, v: &VideoRow) {
         if let Some(mut d) = self.ann.drawing.take() {
             self.ann.last = (d.tool, d.color);
@@ -117,6 +154,8 @@ impl App {
         self.ann.drawing = Some(Drawing { tool, color, current: None, text: None, laser: vec![] });
     }
 
+    /// Saves a finished shape at position `t`: sent to the player for a remote
+    /// video, written to the database (and to a live session) otherwise.
     fn commit(&mut self, v: &VideoRow, t: f64, shape: Shape) {
         let a = Annotation {
             id: uuid::Uuid::new_v4().to_string(),
@@ -133,7 +172,7 @@ impl App {
             }
         } else {
             if let Err(e) = self.db.add_annotation(&a) {
-                self.toast(format!("Annotation non enregistrée : {e}"), true);
+                self.toast(format!("Annotation not saved: {e}"), true);
                 return;
             }
             self.ann.annotated.insert(v.uuid.clone());
@@ -142,6 +181,7 @@ impl App {
         self.ann.list.push(a);
     }
 
+    /// Deletes annotations by id, on the right side, and updates the badge.
     fn remove(&mut self, v: &VideoRow, ids: &[String]) {
         for id in ids {
             if is_remote(v) {
@@ -159,7 +199,7 @@ impl App {
         }
     }
 
-    /// Annule la dernière annotation dessinée ici.
+    /// Undoes the last annotation drawn here (never someone else's).
     fn undo(&mut self, v: &VideoRow) {
         let me = self.author_id_for(v);
         if let Some(a) = self.ann.list.iter().rev().find(|a| a.author_id == me) {
@@ -168,8 +208,8 @@ impl App {
         }
     }
 
-    /// Efface ce qui est affiché : tout sur ses propres vidéos, seulement ses
-    /// annotations sur celles d'un joueur.
+    /// Erases what is on screen: everything on your own videos, only your own
+    /// annotations on a player's.
     fn clear_visible(&mut self, v: &VideoRow, pos: f64) {
         let me = self.author_id_for(v);
         let remote = is_remote(v);
@@ -177,12 +217,13 @@ impl App {
         self.remove(v, &ids);
     }
 
-    /// Raccourcis du mode dessin. Renvoie `true` si Échap a été utilisé.
+    /// Shortcuts of drawing mode. Returns `true` when Esc was consumed.
     pub(super) fn drawing_keys(&mut self, ui: &Ui, pl: &mut Player, v: &VideoRow) -> bool {
         let (d, esc, undo, del, num) = ui.input(|i| {
             let keys = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6, egui::Key::Num7, egui::Key::Num8];
             let num = keys.iter().position(|k| i.key_pressed(*k));
             (
+                // Plain D only: Ctrl+D and the like belong to other shortcuts.
                 i.key_pressed(egui::Key::D) && !i.modifiers.any(),
                 i.key_pressed(egui::Key::Escape),
                 i.key_pressed(egui::Key::Z) && i.modifiers.command,
@@ -199,6 +240,7 @@ impl App {
         }
         if let (Some(n), Some(dr)) = (num, self.ann.drawing.as_mut()) {
             dr.tool = TOOLS[n].0;
+            // Switching tools abandons a text being typed.
             dr.text = None;
         }
         if undo {
@@ -214,12 +256,13 @@ impl App {
         false
     }
 
-    /// Affiche les annotations de l'instant et, en mode dessin, gère la souris.
+    /// Paints the annotations of the current moment and, in drawing mode,
+    /// handles the mouse. `vr` is the video rectangle on screen.
     pub(super) fn annotation_layer(&mut self, ui: &mut Ui, vr: Rect, pl: &mut Player, v: &VideoRow, interactive: bool) {
         let pos = shown_pos(pl);
         let painter = ui.painter_at(vr);
         for a in self.ann.list.iter().filter(|a| a.visible_at(pos)) {
-            // Fondu à la fin de la fenêtre d'affichage pendant la lecture.
+            // Fade out at the end of the display window during playback.
             let left = a.t + annotate::SHOW_AFTER - pos;
             let alpha = if pl.paused { 1.0 } else { (left / 0.4).clamp(0.0, 1.0) as f32 };
             annotate::paint(&painter, vr, &a.shape, alpha);
@@ -230,13 +273,16 @@ impl App {
         }
         let resp = ui.interact(vr, ui.id().with("annotate"), Sense::click_and_drag());
         let hover = resp.hover_pos();
+        // Shapes are stored in coordinates relative to the video rectangle.
         let point = resp.interact_pointer_pos().map(|p| annotate::to_rel(vr, p));
+        // A drag is only recognized after a few pixels: start the shape at the
+        // press position, not where the drag was detected.
         let origin = ui.input(|i| i.pointer.press_origin()).map(|p| annotate::to_rel(vr, p));
         let mut done: Option<Shape> = None;
         match dr.tool {
             Tool::Text => {
                 if resp.clicked() {
-                    // Un clic ailleurs valide le texte en cours et en commence un autre.
+                    // A click elsewhere commits the current text and starts a new one.
                     done = take_text(dr);
                     if let Some(p) = point {
                         dr.text = Some((p, String::new(), true));
@@ -244,6 +290,7 @@ impl App {
                 }
             }
             Tool::Laser => {
+                // The laser only draws while the button is held.
                 if let Some(p) = point.filter(|_| resp.dragged() || resp.drag_started()) {
                     dr.laser.push((p, Instant::now()));
                 }
@@ -264,6 +311,8 @@ impl App {
                 if let (Some(p), Some(cur)) = (point, dr.current.as_mut()) {
                     match cur {
                         Shape::Pen { p: pts, .. } => {
+                            // Skip points too close to the last one and cap their number, to
+                            // keep freehand strokes small on disk and over the network.
                             let far = pts.last().is_none_or(|l| ((l[0] - p[0]).powi(2) + (l[1] - p[1]).powi(2)).sqrt() >= annotate::MIN_STEP);
                             if far && pts.len() < annotate::MAX_POINTS {
                                 pts.push(p);
@@ -274,19 +323,21 @@ impl App {
                     }
                 }
                 if resp.drag_stopped() {
+                    // A bare click (no real drag) leaves nothing behind.
                     done = dr.current.take().filter(annotate::is_meaningful);
                 }
             }
         }
-        // Aperçu du tracé en cours et traînée du laser.
+        // Preview of the shape in progress, and the laser trail.
         if let Some(cur) = &dr.current {
             annotate::paint(&painter, vr, cur, 1.0);
         }
         if dr.tool == Tool::Text {
             if let Some((p, s, focus)) = dr.text.as_mut() {
                 let color = annotate::COLORS[dr.color as usize].1;
-                // Le texte est dessiné comme l'annotation finale ; le champ de
-                // saisie, transparent, est posé exactement dessus (curseur).
+                // The text is painted like the final annotation; the input field,
+                // transparent, sits exactly on top of it (for the caret).
+                // An empty string has no galley height: lay out a space instead.
                 let shown = if s.is_empty() { " ".to_string() } else { s.clone() };
                 annotate::paint(&painter, vr, &Shape::Text { c: dr.color, p: *p, s: shown.clone() }, 1.0);
                 let (g, top_left) = annotate::text_galley(&painter, vr, *p, &shown, color);
@@ -307,6 +358,7 @@ impl App {
                     *focus = false;
                 }
                 if r.lost_focus() {
+                    // Esc cancels the text; any other loss of focus (Enter, click) commits it.
                     let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
                     let text = take_text(dr);
                     if !cancel {
@@ -315,6 +367,8 @@ impl App {
                 }
             }
         }
+        // Drop the laser points that have expired, then paint the rest as a
+        // trail that thins and fades with age.
         dr.laser.retain(|(_, t)| t.elapsed() < LASER_LIFE);
         if !dr.laser.is_empty() {
             let color = annotate::COLORS[dr.color as usize].1;
@@ -329,6 +383,7 @@ impl App {
                 painter.circle_filled(c, w * 2.2, color.gamma_multiply(0.35));
                 painter.circle_filled(c, w, color);
             }
+            // Keep repainting so the trail fades even when the mouse stops.
             ui.ctx().request_repaint();
         }
         if hover.is_some() {
@@ -340,15 +395,18 @@ impl App {
         }
     }
 
-    /// Barre d'outils flottante en haut de l'image (carte aux coins 12, outil actif turquoise).
+    /// Floating toolbar at the top of the picture (card with 12 px corners, the
+    /// active tool highlighted in the accent color).
     pub(super) fn drawing_bar(&mut self, ui: &mut Ui, vr: Rect, pl: &mut Player, v: &VideoRow) {
         let Some(dr) = self.ann.drawing.as_ref() else { return };
         let (tool, color) = (dr.tool, dr.color);
         let c = p();
+        // The bar is laid out by hand: its width is computed first so it can be
+        // centered over the video.
         const BTN: f32 = 32.0;
         const SWATCH: f32 = 28.0;
         const GAP: f32 = 4.0;
-        let done_g = ui.painter().layout_no_wrap("Terminé".to_string(), FontId::new(13.5, theme::bold_family()), c.on_accent);
+        let done_g = ui.painter().layout_no_wrap("Done".to_string(), FontId::new(13.5, theme::bold_family()), c.on_accent);
         let done_w = (28.0 + done_g.size().x).max(32.0);
         let tools_w = TOOLS.len() as f32 * BTN + (TOOLS.len() - 1) as f32 * GAP;
         let colors_w = annotate::COLORS.len() as f32 * SWATCH + (annotate::COLORS.len() - 1) as f32 * GAP;
@@ -361,9 +419,12 @@ impl App {
         ui.painter().add(shadow.as_shape(bar, Rounding::same(12.0)));
         ui.painter().rect_filled(bar, Rounding::same(12.0), c.group);
 
+        // A child UI confined to the bar; from here on `ui` is that child.
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(10.0, 6.0))).layout(Layout::left_to_right(Align::Center)));
         let ui = &mut child;
         ui.spacing_mut().item_spacing.x = GAP;
+        // Clicks are recorded and applied after the widgets, once the immutable
+        // borrow of the drawing state is over.
         let (mut new_tool, mut new_color, mut undo, mut clear, mut close) = (None, None, false, false, false);
 
         for (t, icon, tip) in TOOLS {
@@ -386,15 +447,15 @@ impl App {
             }
         }
         theme::separator_v(ui, BTN);
-        if theme::icon_button(ui, ic::ARROW_U_UP_LEFT, false, "Annuler (Ctrl+Z)").clicked() {
+        if theme::icon_button(ui, ic::ARROW_U_UP_LEFT, false, "Undo (Ctrl+Z)").clicked() {
             undo = true;
         }
-        let tip = if is_remote(v) { "Effacer mes annotations de ce moment (Suppr)" } else { "Effacer les annotations de ce moment (Suppr)" };
+        let tip = if is_remote(v) { "Erase my annotations at this moment (Del)" } else { "Erase the annotations at this moment (Del)" };
         if theme::icon_button(ui, ic::ERASER, false, tip).clicked() {
             clear = true;
         }
         theme::separator_v(ui, BTN);
-        if theme::button(ui, Kind::Primary, None, "Terminé").on_hover_text("Quitter le mode dessin (D ou Échap)").clicked() {
+        if theme::button(ui, Kind::Primary, None, "Done").on_hover_text("Leave drawing mode (D or Esc)").clicked() {
             close = true;
         }
 
@@ -402,6 +463,7 @@ impl App {
         if let Some(dr) = self.ann.drawing.as_mut() {
             if let Some(t) = new_tool {
                 dr.tool = t;
+                // Changing tools commits a text being typed rather than losing it.
                 pending = take_text(dr);
             }
             if let Some(c) = new_color {
@@ -422,11 +484,12 @@ impl App {
         }
     }
 
-    /// Instants annotés (pour la timeline), avec leurs auteurs.
+    /// Annotated positions (for the timeline), with their authors. Annotations
+    /// less than half a second apart share one mark.
     pub(super) fn annotation_marks(&self) -> Vec<(f64, String)> {
         let mut marks: Vec<(f64, String)> = Vec::new();
         for a in &self.ann.list {
-            let who = if a.author.is_empty() { "Toi".to_string() } else { a.author.clone() };
+            let who = if a.author.is_empty() { "You".to_string() } else { a.author.clone() };
             match marks.iter_mut().find(|(t, _)| (t - a.t).abs() < 0.5) {
                 Some((_, names)) if !names.split(", ").any(|n| n == who) => names.push_str(&format!(", {who}")),
                 Some(_) => {}

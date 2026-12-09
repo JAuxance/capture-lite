@@ -1,57 +1,90 @@
-//! Base SQLite locale : vidéos (video, video_favorited_at, video_recycled_at,
-//! video_clip), réglages (setting) et colonne `game`.
+//! Local SQLite database: videos (video, video_favorited_at,
+//! video_recycled_at, video_clip), settings (setting) and the `game` column.
+//!
+//! This is the app's only persistent store besides the video files
+//! themselves: the library, the game events placed on the timeline, the
+//! Coach-mode data (allowed coaches, followed players, annotations, notes,
+//! reviews, review requests, queued notices) and the settings blob all live
+//! here. Each thread opens its own `Db` (SQLite handles the locking, with a
+//! 5 s busy timeout).
+//!
+//! Table and column names, and the values stored in them ("recording",
+//! "replay", "clip"…), are data shared with existing installs: never rename
+//! or translate them.
 
 use crate::settings::Settings;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use std::time::Duration;
 
-/// Les modules peuvent ajouter leurs requêtes dans leur propre `impl Db`.
+/// A connection to the app database.
+/// Modules can add their queries in their own `impl Db` (see `slim.rs`).
 pub struct Db {
+    /// The SQLite connection, visible to the crate for those per-module queries.
     pub(crate) conn: Connection,
 }
 
-/// Analyse d'une vidéo marquée terminée par un coach.
+/// A coach's review of a video, marked as finished by that coach.
+/// Serialised as is over the Coach protocol: field names are part of it.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Review {
+    /// Uuid of the reviewed video.
     pub video: String,
+    /// Network identity of the coach.
     pub coach_id: String,
+    /// Display name of the coach at the time of the review.
     pub coach_name: String,
+    /// When the review was marked done, in ms since the Unix epoch.
     pub done_ms: f64,
-    /// Côté joueur : déjà vue (vidéo ouverte depuis).
+    /// Player side: already seen (the video was opened since).
     #[serde(default)]
     pub seen: bool,
-    /// Devoir pour la prochaine partie, laissé par le coach (1.6.0).
+    /// Homework for the next game, left by the coach (1.6.0).
     #[serde(default)]
     pub homework: String,
-    /// Le joueur a coché « lu » sur le devoir.
+    /// The player ticked "read" on the homework.
     #[serde(default)]
     pub homework_read: bool,
-    /// Bilan du devoir posé par le coach à la review suivante : tenu ou non.
+    /// Outcome of the homework, set by the coach at the next review: kept or not.
     #[serde(default)]
     pub homework_kept: Option<bool>,
 }
 
+/// One video of the library, as listed by `Db::list`.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct VideoRow {
+    /// Primary key.
     pub uuid: String,
+    /// Database value: "recording", "replay" or "clip".
     pub kind: String,
+    /// Creation time, in ms since the Unix epoch.
     pub created_ms: f64,
+    /// Duration in seconds.
     pub duration: f64,
+    /// Absolute path of the video file.
     pub path: String,
+    /// File size in bytes.
     pub size: i64,
+    /// Title typed by the user, if any.
     pub name: Option<String>,
+    /// Game detected while recording, if any.
     pub game: Option<String>,
+    /// Marked as a favorite (never deleted automatically).
     pub favorite: bool,
+    /// When it was moved to "Recently deleted" (ms), None if it is not there.
     pub recycled_ms: Option<f64>,
+    /// Wall-clock time of the first frame (ms), used to place game events.
     pub start_ms: Option<f64>,
 }
 
 impl VideoRow {
+    /// The video is in "Recently deleted".
     pub fn recycled(&self) -> bool {
         self.recycled_ms.is_some()
     }
 
+    /// Title to show: the user's name if set, otherwise the file name
+    /// without its extension.
     pub fn display_name(&self) -> String {
         if let Some(n) = self.name.as_ref().filter(|n| !n.trim().is_empty()) {
             return n.clone();
@@ -63,25 +96,44 @@ impl VideoRow {
     }
 }
 
+/// A video to insert (see `Db::insert_video`). Same fields as `VideoRow`.
 pub struct NewVideo<'a> {
+    /// Primary key.
     pub uuid: &'a str,
+    /// Database value: "recording", "replay" or "clip".
     pub kind: &'a str,
+    /// Creation time, in ms since the Unix epoch.
     pub created_ms: f64,
+    /// Duration in seconds.
     pub duration: f64,
+    /// Absolute path of the video file.
     pub path: &'a str,
+    /// File size in bytes.
     pub size: i64,
+    /// Game detected while recording, if any.
     pub game: Option<&'a str>,
+    /// For a clip: (source video uuid, start, end in seconds within the source).
     pub clip_of: Option<(&'a str, f64, f64)>,
+    /// Wall-clock time of the first frame (ms).
     pub start_ms: Option<f64>,
 }
 
+/// Something that happened in a game (kill, death, objective…), on the
+/// wall clock so it can be mapped onto any video covering that moment.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct GameEvent {
+    /// Wall-clock time, in ms since the Unix epoch.
     pub ts: f64,
+    /// Event type (data, produced by the game integration).
     pub kind: String,
+    /// Text shown on the timeline.
     pub label: String,
 }
 
+/// Tables created on first run. Later additions are made by the migrations in
+/// `Db::open`, since `CREATE TABLE IF NOT EXISTS` never alters an existing
+/// table. The `message` table is a leftover of the old chat feature, now used
+/// as the outgoing notice queue.
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS video (
     uuid TEXT NOT NULL PRIMARY KEY,
@@ -193,38 +245,47 @@ CREATE TABLE IF NOT EXISTS message (
 CREATE INDEX IF NOT EXISTS message_peer ON message(peer, created_ms);
 "#;
 
+/// Current time in ms since the Unix epoch (the unit of every `*_ms` /
+/// `*_at` column).
 pub fn now_ms() -> f64 {
     chrono::Utc::now().timestamp_millis() as f64
 }
 
 impl Db {
+    /// Opens (and creates or migrates if needed) the database at `path`.
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let conn = Connection::open(path)?;
+        // Several threads and background jobs write to the same file: wait
+        // for the lock instead of failing immediately with SQLITE_BUSY.
+        // Foreign keys are off by default in SQLite; the ON DELETE CASCADE
+        // clauses of the schema need them.
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(SCHEMA)?;
-        // Migration : colonne `game`.
+        // Migration: `game` column.
         let has_game: bool = conn
             .prepare("SELECT 1 FROM pragma_table_info('video') WHERE name = 'game'")?
             .exists([])?;
         if !has_game {
             conn.execute_batch("ALTER TABLE video ADD COLUMN game TEXT")?;
         }
+        // Migration: `start_ms` column.
         let has_start: bool = conn.prepare("SELECT 1 FROM pragma_table_info('video') WHERE name = 'start_ms'")?.exists([])?;
         if !has_start {
             conn.execute_batch("ALTER TABLE video ADD COLUMN start_ms REAL")?;
         }
-        // Migrations 1.6.0 : devoirs du coach, vidéos allégées.
+        // 1.6.0 migrations: coach homework, slimmed videos.
         for (table, col, def) in [
             ("coach_review", "homework", "TEXT NOT NULL DEFAULT ''"),
             ("coach_review", "homework_read", "INTEGER NOT NULL DEFAULT 0"),
             ("coach_review", "homework_kept", "INTEGER"),
             ("video", "slim", "INTEGER NOT NULL DEFAULT 0"),
-            // Demande close par l'analyse d'un coach (id), rouverte s'il l'annule.
+            // Request closed by a coach's review (id), reopened if they undo it.
             ("review_request", "closed_by", "TEXT"),
-            // 1.7.1 : coachs destinataires (identités séparées par des virgules, vide = tous).
+            // 1.7.1: recipient coaches (comma-separated identities, empty = all).
             ("review_request", "to_ids", "TEXT NOT NULL DEFAULT ''"),
         ] {
+            // SQLite has no "ADD COLUMN IF NOT EXISTS": look the column up first.
             let has: bool = conn.prepare(&format!("SELECT 1 FROM pragma_table_info('{table}') WHERE name = '{col}'"))?.exists([])?;
             if !has {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {def}"))?;
@@ -233,6 +294,8 @@ impl Db {
         Ok(Self { conn })
     }
 
+    /// Loads the settings (a JSON blob under the 'app' key); defaults if
+    /// missing or unreadable.
     pub fn load_settings(&self) -> Settings {
         self.conn
             .query_row("SELECT value FROM setting WHERE path = 'app'", [], |r| r.get::<_, String>(0))
@@ -243,6 +306,7 @@ impl Db {
             .unwrap_or_default()
     }
 
+    /// Saves the settings as JSON under the 'app' key.
     pub fn save_settings(&self, s: &Settings) -> rusqlite::Result<()> {
         let json = serde_json::to_string(s).unwrap_or_default();
         self.conn.execute(
@@ -253,6 +317,7 @@ impl Db {
         Ok(())
     }
 
+    /// Adds a video to the library, with its clip link if it is a clip.
     pub fn insert_video(&self, v: &NewVideo) -> rusqlite::Result<()> {
         self.conn.execute(
             "INSERT INTO video(uuid, type, created_at, duration, file_path, size, game, start_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -267,6 +332,7 @@ impl Db {
         Ok(())
     }
 
+    /// Every video, newest first, including the recycled ones.
     pub fn list(&self) -> Vec<VideoRow> {
         let sql = "SELECT v.uuid, v.type, v.created_at, v.duration, v.file_path, v.size, v.user_provided_name, v.game,
                           f.video_uuid IS NOT NULL, r.recycled_at, v.start_ms
@@ -296,10 +362,12 @@ impl Db {
         }
     }
 
+    /// Wall-clock start (ms) of a video, if known.
     pub fn start_of(&self, uuid: &str) -> Option<f64> {
         self.conn.query_row("SELECT start_ms FROM video WHERE uuid = ?1", params![uuid], |r| r.get::<_, Option<f64>>(0)).ok().flatten()
     }
 
+    /// Stores game events; duplicates (same time, kind and label) are ignored.
     pub fn insert_events(&self, evs: &[GameEvent]) -> rusqlite::Result<()> {
         for e in evs {
             self.conn.execute("INSERT OR IGNORE INTO game_event(ts, kind, label) VALUES(?1, ?2, ?3)", params![e.ts, e.kind, e.label])?;
@@ -307,16 +375,19 @@ impl Db {
         Ok(())
     }
 
+    /// Remembers the YouTube URL a video was published to.
     pub fn set_youtube(&self, uuid: &str, url: &str) -> rusqlite::Result<()> {
         self.conn.execute("INSERT OR REPLACE INTO video_youtube(video_uuid, url) VALUES(?1, ?2)", params![uuid, url])?;
         Ok(())
     }
 
+    /// Video uuid → YouTube URL, for every published video.
     pub fn youtube_urls(&self) -> std::collections::HashMap<String, String> {
         let Ok(mut stmt) = self.conn.prepare("SELECT video_uuid, url FROM video_youtube") else { return Default::default() };
         stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.filter_map(Result::ok).collect()).unwrap_or_default()
     }
 
+    /// Every game event, in chronological order.
     pub fn all_events(&self) -> Vec<GameEvent> {
         let Ok(mut stmt) = self.conn.prepare("SELECT ts, kind, label FROM game_event ORDER BY ts") else { return vec![] };
         stmt.query_map([], |r| Ok(GameEvent { ts: r.get(0)?, kind: r.get(1)?, label: r.get(2)? }))
@@ -324,13 +395,14 @@ impl Db {
             .unwrap_or_default()
     }
 
-    // ---------- Mode Coach ----------
+    // ---------- Coach mode ----------
 
-    /// Coachs autorisés sans confirmation (côté joueur) : (id, nom).
+    /// Coaches allowed without confirmation (player side): (id, name).
     pub fn coaches_allowed(&self) -> Vec<(String, String)> {
         self.pairs("SELECT id, name FROM coach_allowed ORDER BY added_ms DESC")
     }
 
+    /// Allows a coach to connect without asking again.
     pub fn allow_coach(&self, id: &str, name: &str) -> rusqlite::Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO coach_allowed(id, name, added_ms) VALUES(?1, ?2, ?3)",
@@ -339,11 +411,13 @@ impl Db {
         Ok(())
     }
 
+    /// Removes a coach from the allowed list.
     pub fn revoke_coach(&self, id: &str) -> rusqlite::Result<()> {
         self.conn.execute("DELETE FROM coach_allowed WHERE id = ?1", params![id])?;
         Ok(())
     }
 
+    /// Removes every allowed coach.
     pub fn revoke_all_coaches(&self) -> rusqlite::Result<()> {
         self.conn.execute("DELETE FROM coach_allowed", [])?;
         Ok(())
@@ -351,9 +425,14 @@ impl Db {
 
     // ------------------------------------------------------------ Annotations
 
+    /// Annotations matching `sql_where` (a full `WHERE …` clause or empty),
+    /// oldest first. Rows whose shape cannot be decoded are skipped.
     fn annotations_where(&self, sql_where: &str, p: &[&dyn rusqlite::ToSql]) -> Vec<crate::annotate::Annotation> {
         let sql = format!("SELECT id, video_uuid, t, author, author_id, created_ms, shape FROM annotation {sql_where} ORDER BY created_ms");
         let Ok(mut st) = self.conn.prepare(&sql) else { return vec![] };
+        // The shape is stored as JSON. It is decoded after the query (below)
+        // so that one bad row is dropped instead of failing the whole read;
+        // the `Pen` here is only a placeholder until then.
         st.query_map(p, |r| {
             let shape: String = r.get(6)?;
             Ok((
@@ -380,21 +459,23 @@ impl Db {
         .unwrap_or_default()
     }
 
+    /// Annotations drawn on one video.
     pub fn annotations_of(&self, video: &str) -> Vec<crate::annotate::Annotation> {
         self.annotations_where("WHERE video_uuid = ?1", &[&video])
     }
 
+    /// Every annotation in the database.
     pub fn all_annotations(&self) -> Vec<crate::annotate::Annotation> {
         self.annotations_where("", &[])
     }
 
-    /// Vidéos qui ont au moins une annotation.
+    /// Videos that have at least one annotation.
     pub fn annotated_videos(&self) -> std::collections::HashSet<String> {
         let Ok(mut st) = self.conn.prepare("SELECT DISTINCT video_uuid FROM annotation") else { return Default::default() };
         st.query_map([], |r| r.get::<_, String>(0)).map(|r| r.flatten().collect()).unwrap_or_default()
     }
 
-    /// Ajoute une annotation ; un identifiant déjà pris est ignoré.
+    /// Adds an annotation; an identifier already taken is ignored.
     pub fn add_annotation(&self, a: &crate::annotate::Annotation) -> rusqlite::Result<()> {
         let shape = serde_json::to_string(&a.shape).unwrap_or_default();
         self.conn.execute(
@@ -404,12 +485,14 @@ impl Db {
         Ok(())
     }
 
+    /// Deletes an annotation whoever its author is (local user).
     pub fn delete_annotation(&self, id: &str) -> rusqlite::Result<()> {
         self.conn.execute("DELETE FROM annotation WHERE id = ?1", params![id])?;
         Ok(())
     }
 
-    /// Supprime une annotation de cet auteur ; renvoie l'uuid de sa vidéo.
+    /// Deletes an annotation by this author; returns the uuid of its video.
+    /// Used for requests coming from the network: a peer can only delete its own.
     pub fn delete_annotation_by(&self, id: &str, author_id: &str) -> Option<String> {
         let video: String = self
             .conn
@@ -420,7 +503,7 @@ impl Db {
         Some(video)
     }
 
-    /// Analyses terminées par les coachs, la plus récente d'abord.
+    /// Reviews finished by coaches, most recent first.
     pub fn reviews(&self) -> Vec<Review> {
         let Ok(mut st) = self
             .conn
@@ -444,7 +527,7 @@ impl Db {
         .unwrap_or_default()
     }
 
-    /// Le coach marque (ou démarque) son analyse d'une vidéo comme terminée.
+    /// The coach marks (or unmarks) their review of a video as finished.
     pub fn set_review(&self, video: &str, coach_id: &str, coach_name: &str, done: bool) -> rusqlite::Result<()> {
         if done {
             self.conn.execute(
@@ -457,7 +540,8 @@ impl Db {
         Ok(())
     }
 
-    /// Devoir laissé par le coach avec son analyse (vide = aucun).
+    /// Homework left by the coach with their review (empty = none).
+    /// Changing it resets the player's "read" tick.
     pub fn set_homework(&self, video: &str, coach_id: &str, homework: &str) -> rusqlite::Result<()> {
         self.conn.execute(
             "UPDATE coach_review SET homework = ?3, homework_read = 0 WHERE video_uuid = ?1 AND coach_id = ?2",
@@ -466,7 +550,7 @@ impl Db {
         Ok(())
     }
 
-    /// Le joueur coche « lu » sur un devoir.
+    /// The player ticks "read" on a homework.
     pub fn set_homework_read(&self, video: &str, coach_id: &str, read: bool) -> rusqlite::Result<()> {
         self.conn.execute(
             "UPDATE coach_review SET homework_read = ?3 WHERE video_uuid = ?1 AND coach_id = ?2",
@@ -475,7 +559,7 @@ impl Db {
         Ok(())
     }
 
-    /// Le coach indique si le devoir a été tenu (None = pas encore jugé).
+    /// The coach says whether the homework was kept (None = not judged yet).
     pub fn set_homework_kept(&self, video: &str, coach_id: &str, kept: Option<bool>) -> rusqlite::Result<()> {
         self.conn.execute(
             "UPDATE coach_review SET homework_kept = ?3 WHERE video_uuid = ?1 AND coach_id = ?2",
@@ -486,10 +570,14 @@ impl Db {
 
     // ------------------------------------------------------------ Notes
 
+    /// Notes matching `sql_where` (a full `WHERE …` clause or empty), by
+    /// position in the video. Rows with an unknown kind are skipped.
     fn notes_where(&self, sql_where: &str, p: &[&dyn rusqlite::ToSql]) -> Vec<crate::notes::Note> {
         let sql = format!("SELECT id, video_uuid, t, author, author_id, kind, tag, text, created_ms FROM note {sql_where} ORDER BY t");
         let Ok(mut st) = self.conn.prepare(&sql) else { return vec![] };
         st.query_map(p, |r| {
+        // Same two-step decoding as for annotations: the kind is a serde
+        // string, resolved after the query.
             let kind: String = r.get(5)?;
             Ok((
                 crate::notes::Note {
@@ -517,27 +605,29 @@ impl Db {
         .unwrap_or_default()
     }
 
+    /// Notes written on one video.
     pub fn notes_of(&self, video: &str) -> Vec<crate::notes::Note> {
         self.notes_where("WHERE video_uuid = ?1", &[&video])
     }
 
+    /// Every note in the database.
     pub fn all_notes(&self) -> Vec<crate::notes::Note> {
         self.notes_where("", &[])
     }
 
-    /// Nombre de notes d'un auteur sur une vidéo (plafond par coach).
+    /// Number of notes by one author on a video (per-coach cap).
     pub fn note_count(&self, video: &str, author_id: &str) -> usize {
         self.conn
             .query_row("SELECT COUNT(*) FROM note WHERE video_uuid = ?1 AND author_id = ?2", params![video, author_id], |r| r.get::<_, i64>(0))
             .unwrap_or(0) as usize
     }
 
-    /// Ajoute ou remplace une note (même identifiant et même auteur).
+    /// Adds or replaces a note (same identifier and same author).
     pub fn upsert_note(&self, n: &crate::notes::Note) -> rusqlite::Result<()> {
         let kind = serde_json::to_value(n.kind).ok().and_then(|v| v.as_str().map(String::from)).unwrap_or_default();
         let owner: Option<String> = self.conn.query_row("SELECT author_id FROM note WHERE id = ?1", params![n.id], |r| r.get(0)).optional()?;
         if owner.is_some_and(|o| o != n.author_id) {
-            return Ok(()); // identifiant d'un autre auteur : ignoré
+            return Ok(()); // identifier belongs to another author: ignored
         }
         self.conn.execute(
             "INSERT OR REPLACE INTO note(id, video_uuid, t, author, author_id, kind, tag, text, created_ms) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -546,7 +636,7 @@ impl Db {
         Ok(())
     }
 
-    /// Supprime une note de cet auteur ; renvoie l'uuid de sa vidéo.
+    /// Deletes a note by this author; returns the uuid of its video.
     pub fn delete_note_by(&self, id: &str, author_id: &str) -> Option<String> {
         let video: String = self
             .conn
@@ -557,8 +647,9 @@ impl Db {
         Some(video)
     }
 
-    // ------------------------------------------------------------ Demandes de review
+    // ------------------------------------------------------------ Review requests
 
+    /// Open review requests (not closed by a coach's review), newest first.
     pub fn review_requests(&self) -> Vec<crate::notes::ReviewRequest> {
         let Ok(mut st) = self.conn.prepare("SELECT video_uuid, question, created_ms, to_ids FROM review_request WHERE closed_by IS NULL ORDER BY created_ms DESC") else {
             return vec![];
@@ -576,7 +667,7 @@ impl Db {
             .unwrap_or_default()
     }
 
-    /// `to` : coachs destinataires, vide = tous.
+    /// Asks coaches to review a video. `to`: recipient coaches, empty = all.
     pub fn set_review_request(&self, video: &str, question: &str, to: &[String]) -> rusqlite::Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO review_request(video_uuid, question, created_ms, to_ids) VALUES(?1, ?2, ?3, ?4)",
@@ -585,13 +676,14 @@ impl Db {
         Ok(())
     }
 
+    /// The player withdraws the request: it is deleted for good.
     pub fn close_review_request(&self, video: &str) -> rusqlite::Result<()> {
         self.conn.execute("DELETE FROM review_request WHERE video_uuid = ?1", params![video])?;
         Ok(())
     }
 
-    /// Analyse terminée par un coach : la demande est close à son nom (gardée,
-    /// pour la rouvrir s'il annule son analyse).
+    /// Review finished by a coach: the request is closed in their name (kept,
+    /// so it can be reopened if they undo their review).
     pub fn close_review_request_by(&self, video: &str, coach_id: &str) -> rusqlite::Result<()> {
         self.conn.execute(
             "UPDATE review_request SET closed_by = ?2 WHERE video_uuid = ?1 AND closed_by IS NULL",
@@ -600,38 +692,40 @@ impl Db {
         Ok(())
     }
 
-    /// Le coach qui avait clos la demande annule son analyse : elle est rouverte.
+    /// The coach who had closed the request undoes their review: it is reopened.
     pub fn reopen_review_request_by(&self, video: &str, coach_id: &str) -> rusqlite::Result<()> {
         self.conn.execute("UPDATE review_request SET closed_by = NULL WHERE video_uuid = ?1 AND closed_by = ?2", params![video, coach_id])?;
         Ok(())
     }
 
-    // ------------------------------------------------------------ Vidéos allégées
+    // ------------------------------------------------------------ Slimmed videos
 
-    /// Vidéos allégées (réencodées plus légères).
+    /// Slimmed videos (re-encoded to a lighter file, see `slim.rs`).
     pub fn slim_videos(&self) -> std::collections::HashSet<String> {
         let Ok(mut st) = self.conn.prepare("SELECT uuid FROM video WHERE slim = 1") else { return Default::default() };
         st.query_map([], |r| r.get::<_, String>(0)).map(|r| r.flatten().collect()).unwrap_or_default()
     }
 
-    /// Remplace le fichier d'une vidéo par sa version allégée (même durée).
-    /// Nombre de lignes modifiées : 0 si la vidéo a été supprimée entre-temps.
+    /// Replaces a video's file with its slimmed version (same duration).
+    /// Returns the number of rows changed: 0 if the video was deleted in the meantime.
     pub fn set_slim(&self, uuid: &str, path: &str, size: i64) -> rusqlite::Result<usize> {
         self.conn.execute("UPDATE video SET slim = 1, file_path = ?2, size = ?3 WHERE uuid = ?1", params![uuid, path, size])
     }
 
-    /// Le joueur a ouvert la vidéo : ses analyses ne sont plus « nouvelles ».
+    /// The player opened the video: its reviews are no longer "new".
     pub fn mark_reviews_seen(&self, video: &str) -> rusqlite::Result<usize> {
         self.conn.execute("UPDATE coach_review SET seen = 1 WHERE video_uuid = ?1 AND seen = 0", params![video])
     }
 
-    /// Joueurs déjà suivis (côté coach), le plus récent d'abord : (id, nom).
+    /// Players already followed (coach side), most recent first: (id, name).
+    /// The name is the coach's alias when one was set.
     pub fn coach_peers(&self) -> Vec<(String, String)> {
         self.pairs(
             "SELECT p.id, COALESCE(a.alias, p.name) FROM coach_peer p LEFT JOIN coach_peer_alias a ON a.id = p.id ORDER BY p.last_ms DESC",
         )
     }
 
+    /// Records (or refreshes) a player the coach connected to.
     pub fn remember_peer(&self, id: &str, name: &str) -> rusqlite::Result<()> {
         self.conn.execute(
             "INSERT OR REPLACE INTO coach_peer(id, name, last_ms) VALUES(?1, ?2, ?3)",
@@ -640,7 +734,8 @@ impl Db {
         Ok(())
     }
 
-    /// Nom choisi par le coach pour ce joueur ; vide = nom donné par le joueur.
+    /// Name chosen by the coach for this player; empty = name given by the player.
+    /// Kept in its own table so reconnecting (`remember_peer`) does not erase it.
     pub fn rename_peer(&self, id: &str, alias: &str) -> rusqlite::Result<()> {
         let alias = alias.trim();
         if alias.is_empty() {
@@ -651,17 +746,20 @@ impl Db {
         Ok(())
     }
 
+    /// Forgets a followed player and its alias.
     pub fn forget_peer(&self, id: &str) -> rusqlite::Result<()> {
         self.conn.execute("DELETE FROM coach_peer_alias WHERE id = ?1", params![id])?;
         self.conn.execute("DELETE FROM coach_peer WHERE id = ?1", params![id])?;
         Ok(())
     }
 
+    /// Runs a two-text-column query into a list of pairs.
     fn pairs(&self, sql: &str) -> Vec<(String, String)> {
         let Ok(mut stmt) = self.conn.prepare(sql) else { return vec![] };
         stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.filter_map(Result::ok).collect()).unwrap_or_default()
     }
 
+    /// Sets the user's title for a video; empty goes back to the file name.
     pub fn rename(&self, uuid: &str, name: &str) -> rusqlite::Result<()> {
         let name = name.trim();
         let value: Option<&str> = if name.is_empty() { None } else { Some(name) };
@@ -669,6 +767,7 @@ impl Db {
         Ok(())
     }
 
+    /// Adds or removes a video from the favorites.
     pub fn set_favorite(&self, uuid: &str, fav: bool) -> rusqlite::Result<()> {
         if fav {
             self.conn.execute(
@@ -681,6 +780,7 @@ impl Db {
         Ok(())
     }
 
+    /// Moves a video to "Recently deleted", or restores it.
     pub fn set_recycled(&self, uuid: &str, recycled: bool) -> rusqlite::Result<()> {
         if recycled {
             self.conn.execute(
@@ -693,7 +793,8 @@ impl Db {
         Ok(())
     }
 
-    /// Supprime fichier, miniature et ligne.
+    /// Deletes the file, the thumbnail and the row. `auto`: deleted by the
+    /// automatic cleanup, which is recorded in `video_auto_deleted`.
     pub fn delete_forever(&self, v: &VideoRow, auto: bool) -> rusqlite::Result<()> {
         let _ = std::fs::remove_file(&v.path);
         let _ = std::fs::remove_file(crate::paths::get().thumbs.join(format!("{}.jpg", v.uuid)));
@@ -703,25 +804,28 @@ impl Db {
                 params![v.uuid, v.path, now_ms()],
             )?;
         }
+        // These tables have no foreign key to `video`: clean them by hand.
         self.conn.execute("DELETE FROM annotation WHERE video_uuid = ?1", params![v.uuid])?;
         self.conn.execute("DELETE FROM coach_review WHERE video_uuid = ?1", params![v.uuid])?;
         self.conn.execute("DELETE FROM note WHERE video_uuid = ?1", params![v.uuid])?;
         self.conn.execute("DELETE FROM review_request WHERE video_uuid = ?1", params![v.uuid])?;
         self.conn.execute("DELETE FROM video_goal WHERE video_uuid = ?1", params![v.uuid])?;
-        // Table créée par l'allègement ; absente tant qu'il n'a jamais tourné.
+        // Table created by the slimming module; absent until it has run once.
         let _ = self.conn.execute("DELETE FROM slim_job WHERE uuid = ?1", params![v.uuid]);
         self.conn.execute("DELETE FROM video WHERE uuid = ?1", params![v.uuid])?;
         Ok(())
     }
 
-    /// Suppression automatique. Les favoris ne sont jamais supprimés.
-    /// Ordre : corbeille expirée, vidéos trop anciennes, puis les plus
-    /// anciennes jusqu'à repasser sous la limite d'espace.
+    /// Automatic deletion. Favorites are never deleted.
+    /// Order: expired trash, videos that are too old, then the oldest ones
+    /// until the library is back under the storage limit.
+    /// Returns the number of videos deleted.
     pub fn auto_delete(&self, s: &Settings) -> usize {
         let rows = self.list();
         let now = now_ms();
         let day = 86_400_000.0;
         let mut doomed: Vec<&VideoRow> = Vec::new();
+        // The trash is purged even when automatic deletion is off.
         if s.purge_trash_days > 0 {
             doomed.extend(rows.iter().filter(|v| v.recycled_ms.is_some_and(|t| t < now - s.purge_trash_days as f64 * day)));
         }
@@ -733,11 +837,12 @@ impl Db {
                     }
                 }
             }
+        // Storage limit in bytes (decimal GB, at least 1).
             let limit = (s.max_storage_gb.max(1.0) as f64 * 1e9) as i64;
             let mut total: i64 =
                 rows.iter().filter(|v| !doomed.iter().any(|d| d.uuid == v.uuid)).map(|v| v.size).sum();
             if total > limit {
-                // Corbeille d'abord, puis les plus anciennes.
+                // Trash first, then the oldest.
                 let mut candidates: Vec<&VideoRow> = rows
                     .iter()
                     .filter(|v| !v.favorite && !doomed.iter().any(|d| d.uuid == v.uuid))
@@ -761,9 +866,9 @@ impl Db {
         n
     }
 
-    // ------------------------------------------------------------ Avis
+    // ------------------------------------------------------------ Notices
 
-    /// Contacts liés par le mode Coach : joueurs suivis et coachs acceptés (identité, nom).
+    /// Contacts linked through Coach mode: followed players and accepted coaches (identity, name).
     pub fn contacts(&self) -> Vec<(String, String)> {
         let mut out = self.coach_peers();
         for (id, name) in self.coaches_allowed() {
@@ -774,8 +879,8 @@ impl Db {
         out
     }
 
-    /// Met un avis en file d'envoi (table `message`, héritée de l'ancienne
-    /// messagerie) ; `false` s'il y était déjà (même identifiant).
+    /// Queues a notice for sending (`message` table, inherited from the old
+    /// chat); `false` if it was already there (same identifier).
     pub fn queue_notice(&self, n: &OutNotice) -> rusqlite::Result<bool> {
         let k = self.conn.execute(
             "INSERT OR IGNORE INTO message(id, peer, outgoing, text, created_ms, delivered, read) VALUES(?1, ?2, 1, ?3, ?4, 0, 1)",
@@ -784,8 +889,8 @@ impl Db {
         Ok(k > 0)
     }
 
-    /// Avis pas encore remis. Les anciens messages de la messagerie (texte
-    /// libre, pas du JSON) ne repartent pas.
+    /// Notices not delivered yet. Old chat messages (free text, not JSON) are
+    /// not sent again: only bodies starting with `{` are picked up.
     pub fn pending_notices(&self) -> Vec<OutNotice> {
         let sql = "SELECT id, peer, text, created_ms FROM message WHERE outgoing = 1 AND delivered = 0 AND text LIKE '{%' ORDER BY created_ms, rowid";
         let Ok(mut st) = self.conn.prepare(sql) else { return vec![] };
@@ -794,6 +899,7 @@ impl Db {
             .unwrap_or_default()
     }
 
+    /// Marks notices as delivered so they are not sent again.
     pub fn mark_delivered(&self, ids: &[String]) -> rusqlite::Result<()> {
         for id in ids {
             self.conn.execute("UPDATE message SET delivered = 1 WHERE id = ?1 AND outgoing = 1", params![id])?;
@@ -802,14 +908,16 @@ impl Db {
     }
 }
 
-/// Avis à remettre à un coach ou à un joueur (voir `remote::notice`).
+/// A notice to deliver to a coach or a player (see `remote::notice`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct OutNotice {
+    /// Unique identifier (deduplication on both sides).
     pub id: String,
-    /// Identité du destinataire.
+    /// Identity of the recipient.
     pub peer: String,
-    /// Avis en JSON.
+    /// The notice, as JSON.
     pub body: String,
+    /// When it was queued, in ms since the Unix epoch.
     pub created_ms: f64,
 }
 
@@ -824,8 +932,9 @@ mod peer_tests {
         let db = Db::open(&path).unwrap();
         let n = |id: &str| OutNotice { id: id.into(), peer: "coach".into(), body: r#"{"t":"review"}"#.into(), created_ms: 1.0 };
         assert!(db.queue_notice(&n("a")).unwrap());
-        assert!(!db.queue_notice(&n("a")).unwrap(), "doublon ignoré");
-        // Ancien message de la messagerie, jamais remis : il ne repart pas.
+        assert!(!db.queue_notice(&n("a")).unwrap(), "duplicate ignored");
+        // Old chat message, never delivered: it is not sent again.
+        // ('Salut' is just sample free text, i.e. not JSON.)
         db.conn.execute("INSERT INTO message(id, peer, outgoing, text, created_ms) VALUES('old', 'coach', 1, 'Salut', 0)", []).unwrap();
         assert_eq!(db.pending_notices().iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["a"]);
         db.mark_delivered(&["a".into()]).unwrap();
@@ -840,7 +949,7 @@ mod peer_tests {
         let db = Db::open(&path).unwrap();
         db.remember_peer("p1", "Pseudo").unwrap();
         db.rename_peer("p1", "  Max (top)  ").unwrap();
-        db.remember_peer("p1", "Pseudo2").unwrap(); // reconnexion : le joueur a changé de pseudo
+        db.remember_peer("p1", "Pseudo2").unwrap(); // reconnection: the player changed their name
         assert_eq!(db.coach_peers(), vec![("p1".to_string(), "Max (top)".to_string())]);
         db.rename_peer("p1", "").unwrap();
         assert_eq!(db.coach_peers(), vec![("p1".to_string(), "Pseudo2".to_string())]);
@@ -856,14 +965,14 @@ mod peer_tests {
     fn review_request_reopens_when_the_closing_coach_undoes() {
         let path = std::env::temp_dir().join(format!("cl-db-rr-{}.sqlite3", std::process::id()));
         let db = Db::open(&path).unwrap();
-        db.set_review_request("v", "Pourquoi ?", &[]).unwrap();
+        db.set_review_request("v", "Why?", &[]).unwrap();
         db.close_review_request_by("v", "c1").unwrap();
         assert!(db.review_requests().is_empty());
-        db.reopen_review_request_by("v", "c2").unwrap(); // un autre coach : sans effet
+        db.reopen_review_request_by("v", "c2").unwrap(); // another coach: no effect
         assert!(db.review_requests().is_empty());
         db.reopen_review_request_by("v", "c1").unwrap();
         assert_eq!(db.review_requests().len(), 1);
-        db.close_review_request("v").unwrap(); // retrait par le joueur : définitif
+        db.close_review_request("v").unwrap(); // withdrawn by the player: final
         db.reopen_review_request_by("v", "c1").unwrap();
         assert!(db.review_requests().is_empty());
         drop(db);

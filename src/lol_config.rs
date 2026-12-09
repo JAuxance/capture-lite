@@ -1,27 +1,41 @@
-//! Lecture et mise à jour ciblée de la configuration de League of Legends
-//! (minimap, mode fenêtré sans bordure, langue du jeu) depuis le dossier `Config`.
+//! Reads, and updates in a targeted way, the League of Legends configuration
+//! (minimap, borderless windowed mode, game language) from the game's `Config`
+//! folder.
+//!
+//! The overlay needs to know where the minimap and the chat are drawn (HUD
+//! scales, flipped minimap), whether the game runs borderless (the only mode
+//! in which the overlay can be shown on top) and whether chat timestamps are
+//! on. The same settings live in two files that the game keeps in sync:
+//! `game.cfg` (INI) and `PersistedSettings.json` (which takes precedence).
+//!
+//! Writes only ever happen when the user clicks "Fix" in the settings. They
+//! are surgical text replacements that preserve the rest of each file byte
+//! for byte, are preceded by a one-time backup, and are refused if either
+//! file is read-only.
+//!
+//! All section, key and file names in this module ("HUD", "WindowMode",
+//! "game.cfg"…) are the game's own identifiers: data, never to be translated.
 
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// Réglages d'interface du jeu utiles à l'overlay.
+/// Game interface settings the overlay depends on.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct LolHud {
-    /// `[HUD] MinimapScale` (ex. 2.34 ; défaut du jeu si absent : 1.0).
+    /// `[HUD] MinimapScale` (e.g. 2.34; the game's default when absent is 1.0).
     pub minimap_scale: f32,
-    /// `[HUD] FlipMiniMap` = 1 : minimap à gauche.
+    /// `[HUD] FlipMiniMap` = 1: minimap on the left.
     pub flip: bool,
-    /// `[HUD] GlobalScale` (taille de l'interface, défaut 0.0 si absent).
+    /// `[HUD] GlobalScale` (interface size, 0.0 when absent).
     #[allow(dead_code)]
     pub global_scale: f32,
-    /// `[HUD] ChatScale` : taille du chat en % (défaut 100).
+    /// `[HUD] ChatScale`: chat size in % (default 100).
     pub chat_scale: f32,
 }
 
-/// Recherche le dossier `Config` de League of Legends : celui du jeu en cours
-/// d'exécution, sinon celui déclaré par le client Riot. Aucun disque n'est
-/// parcouru. Renvoie le premier dossier qui contient `game.cfg` ou
-/// `PersistedSettings.json`.
+/// Finds the League of Legends `Config` folder: the one of the running game,
+/// otherwise the one declared by the Riot client. No disk is scanned. Returns
+/// the first folder that contains `game.cfg` or `PersistedSettings.json`.
 pub fn config_dir() -> Option<PathBuf> {
     if let Some(dir) = running_config_dir() {
         if has_config_file(&dir) {
@@ -31,27 +45,29 @@ pub fn config_dir() -> Option<PathBuf> {
     riot_metadata_config_dir().filter(|dir| has_config_file(dir))
 }
 
-/// Réglages du jeu dont dépend l'overlay.
+/// Game settings the overlay depends on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LolCfgStatus {
-    /// Fenêtré sans bordure (`WindowMode=2`) : seul mode où l'overlay s'affiche.
+    /// Borderless windowed (`WindowMode=2`): the only mode in which the overlay shows.
     pub borderless: bool,
-    /// Heure devant chaque message du chat (`ShowTimestamps=1`).
+    /// Timestamp in front of each chat message (`ShowTimestamps=1`).
     pub timestamps: bool,
 }
 
-/// État actuel de la config du jeu, sans rien écrire. `None` si introuvable.
+/// Current state of the game config, without writing anything. `None` if not found.
 pub fn status() -> Option<LolCfgStatus> {
     status_in(&config_dir()?)
 }
 
+/// Same as [`status`] for a given `Config` folder (testable without a real install).
 fn status_in(dir: &Path) -> Option<LolCfgStatus> {
     let persisted = std::fs::read_to_string(dir.join("PersistedSettings.json")).ok();
     let cfg = std::fs::read_to_string(dir.join("game.cfg")).ok();
     if persisted.is_none() && cfg.is_none() {
         return None;
     }
-    // `PersistedSettings.json` fait foi (le jeu le relit en priorité).
+    // `PersistedSettings.json` is authoritative (the game reads it first);
+    // `game.cfg` is the fallback for settings missing from it.
     let get = |section: &str, key: &str| {
         persisted
             .as_deref()
@@ -64,15 +80,16 @@ fn status_in(dir: &Path) -> Option<LolCfgStatus> {
     })
 }
 
-/// Valeur d'un réglage de `Game.cfg` dans `PersistedSettings.json`.
+/// Value of a `Game.cfg` setting as stored in `PersistedSettings.json`.
 fn persisted_value(json: &str, section: &str, setting: &str) -> Option<String> {
     let (a, b) = find_persisted_span(json, section, setting)?;
     serde_json::from_str(&json[a..b]).ok()
 }
 
-/// Valeur de `key` dans la section `[section]` de `game.cfg`.
+/// Value of `key` in the `[section]` section of `game.cfg`.
 fn cfg_value(text: &str, section: &str, key: &str) -> Option<String> {
     let mut inside = false;
+    // The file may start with a UTF-8 BOM.
     for raw in text.trim_start_matches('\u{feff}').lines() {
         let line = raw.trim();
         if line.starts_with('[') && line.ends_with(']') {
@@ -90,49 +107,55 @@ fn cfg_value(text: &str, section: &str, key: &str) -> Option<String> {
     None
 }
 
-/// Dossier d'installation déclaré par le client Riot (marche quel que soit
-/// l'emplacement choisi à l'installation).
+/// Install folder declared by the Riot client (works wherever the user chose
+/// to install the game).
 fn riot_metadata_config_dir() -> Option<PathBuf> {
     let root = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
     let yaml = std::fs::read_to_string(root.join(r"Riot Games\Metadata\league_of_legends.live\league_of_legends.live.product_settings.yaml")).ok()?;
     parse_install_path(&yaml).map(|p| p.join("Config"))
 }
 
-/// `product_install_full_path: "C:/Riot Games/League of Legends"` → chemin.
+/// `product_install_full_path: "C:/Riot Games/League of Legends"` → path.
+/// A one-key lookup, so no YAML parser is pulled in for it.
 fn parse_install_path(yaml: &str) -> Option<PathBuf> {
     let line = yaml.lines().find_map(|l| l.trim().strip_prefix("product_install_full_path:"))?;
     let v = line.trim().trim_matches(|c| c == '"' || c == '\'').trim();
     (!v.is_empty()).then(|| PathBuf::from(v.replace('/', "\\")))
 }
 
+/// Whether `dir` exists and holds at least one of the two config files.
 fn has_config_file(dir: &Path) -> bool {
     dir.is_dir() && (dir.join("game.cfg").is_file() || dir.join("PersistedSettings.json").is_file())
 }
 
-/// Lit la config du jeu. `None` si introuvable ou illisible.
+/// Reads the game config. `None` if not found or unreadable.
 pub fn read() -> Option<LolHud> {
     let dir = config_dir()?;
     read_from_dir(&dir)
 }
 
-/// Passe le jeu League of Legends en mode fenêtré sans bordure (`WindowMode=2`)
-/// dans `game.cfg` et `PersistedSettings.json`.
+/// Switches League of Legends to borderless windowed mode (`WindowMode=2`)
+/// in `game.cfg` and `PersistedSettings.json`.
 ///
-/// Renvoie `Ok(true)` si au moins un fichier a été modifié, `Ok(false)` si tout
-/// était déjà en sans bordure, ou une erreur lisible en français.
+/// Returns `Ok(true)` if at least one file was modified, `Ok(false)` if
+/// everything was already borderless, or an error message meant to be shown
+/// to the user.
 pub fn ensure_borderless() -> Result<bool, String> {
     let dir = config_dir()
-        .ok_or_else(|| "Dossier de configuration League of Legends introuvable.".to_string())?;
+        .ok_or_else(|| "League of Legends config folder not found.".to_string())?;
     ensure_borderless_in(&dir)
 }
 
-/// Lit la langue configurée du client League of Legends depuis `LeagueClientSettings.yaml`.
+/// Reads the configured language of the League of Legends client from
+/// `LeagueClientSettings.yaml` (e.g. "fr_FR", "zh_MY").
 pub fn game_locale() -> Option<String> {
     let dir = config_dir()?;
     let yaml = std::fs::read_to_string(dir.join("LeagueClientSettings.yaml")).ok()?;
     parse_locale(&yaml)
 }
 
+/// `Config` folder of the game currently running, derived from its
+/// executable path. The process name is data.
 fn running_config_dir() -> Option<PathBuf> {
     let pid = crate::games::pid_of("league of legends.exe")?;
     let exe = exe_path_of(pid)?;
@@ -140,6 +163,7 @@ fn running_config_dir() -> Option<PathBuf> {
     dir.is_dir().then_some(dir)
 }
 
+/// Full path of the executable of process `pid`.
 #[cfg(windows)]
 fn exe_path_of(pid: u32) -> Option<PathBuf> {
     use std::ffi::OsString;
@@ -150,6 +174,8 @@ fn exe_path_of(pid: u32) -> Option<PathBuf> {
     };
 
     unsafe {
+        // "Limited information" access is enough for the image path and is
+        // granted even for the game process, which runs behind anti-cheat.
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
             return None;
@@ -165,11 +191,14 @@ fn exe_path_of(pid: u32) -> Option<PathBuf> {
     }
 }
 
+/// Stub for other platforms.
 #[cfg(not(windows))]
 fn exe_path_of(_pid: u32) -> Option<PathBuf> {
     None
 }
 
+/// Reads the HUD settings from a `Config` folder: `PersistedSettings.json`
+/// first, `game.cfg` as a fallback.
 fn read_from_dir(dir: &Path) -> Option<LolHud> {
     if let Ok(json) = std::fs::read_to_string(dir.join("PersistedSettings.json")) {
         if let Some(hud) = parse_persisted(&json) {
@@ -184,7 +213,7 @@ fn read_from_dir(dir: &Path) -> Option<LolHud> {
     None
 }
 
-/// Déduit `<racine>\Config` depuis `<racine>\Game\League of Legends.exe`.
+/// Derives `<root>\Config` from `<root>\Game\League of Legends.exe`.
 fn config_dir_from_exe(exe: &Path) -> Option<PathBuf> {
     let game_dir = exe.parent()?;
     let root = game_dir.parent()?;
@@ -194,6 +223,8 @@ fn config_dir_from_exe(exe: &Path) -> Option<PathBuf> {
     Some(root.join("Config"))
 }
 
+/// Reads a boolean as the game writes them: "true"/"false", or a number
+/// where anything non-zero is true. Unparseable text is false.
 fn parse_bool(s: &str) -> bool {
     let t = s.trim();
     if t.eq_ignore_ascii_case("true") {
@@ -205,22 +236,27 @@ fn parse_bool(s: &str) -> bool {
     t.parse::<f32>().is_ok_and(|v| v != 0.0)
 }
 
+/// Reads a finite float (the game writes e.g. "2.3400").
 fn parse_f32(s: &str) -> Option<f32> {
     s.trim().parse::<f32>().ok().filter(|v| v.is_finite())
 }
 
-/// Extrait les réglages `[HUD]` de `Game.cfg` depuis le contenu de `PersistedSettings.json`.
+/// Extracts the `[HUD]` settings of `Game.cfg` from the contents of `PersistedSettings.json`.
+/// `None` if `MinimapScale` is missing: without it the overlay cannot be placed.
 fn parse_persisted(json: &str) -> Option<LolHud> {
     let root: Value = serde_json::from_str(json.trim_start_matches('\u{feff}')).ok()?;
     let files = root.get("files")?.as_array()?;
 
     let mut minimap_scale = None;
     let mut flip = false;
+    // Defaults the game uses when a key is absent.
     let mut global_scale = 0.0;
     let mut chat_scale = 100.0;
 
     for file in files {
         let Some(name) = file.get("name").and_then(Value::as_str) else { continue };
+        // The JSON also holds other files (Input.ini…) whose sections may
+        // reuse the same names: only `Game.cfg` → `HUD` counts.
         if !name.eq_ignore_ascii_case("Game.cfg") {
             continue;
         }
@@ -254,7 +290,7 @@ fn parse_persisted(json: &str) -> Option<LolHud> {
     Some(LolHud { minimap_scale: minimap_scale?, flip, global_scale, chat_scale })
 }
 
-/// Extrait les réglages `[HUD]` depuis le contenu INI de `game.cfg`.
+/// Extracts the `[HUD]` settings from the INI contents of `game.cfg`.
 fn parse_game_cfg(text: &str) -> Option<LolHud> {
     let mut in_hud = false;
     let mut minimap_scale = None;
@@ -264,6 +300,7 @@ fn parse_game_cfg(text: &str) -> Option<LolHud> {
 
     for raw in text.trim_start_matches('\u{feff}').lines() {
         let line = raw.trim();
+        // Skip blanks and comments (both `;` and `#` styles).
         if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
             continue;
         }
@@ -296,17 +333,22 @@ fn parse_game_cfg(text: &str) -> Option<LolHud> {
     Some(LolHud { minimap_scale: minimap_scale?, flip, global_scale, chat_scale })
 }
 
-/// Modifie `WindowMode=` dans la section `[General]` de `game.cfg`.
+/// Changes `WindowMode=` in the `[General]` section of `game.cfg`.
 ///
-/// Remplace la valeur existante par `mode`, ou ajoute `WindowMode=<mode>` en fin
-/// de section `[General]` si la clé est absente. Conserve exactement le reste du
-/// texte et le style de fin de ligne (`\r\n` ou `\n`). Renvoie `None` si rien ne change.
+/// Replaces the existing value with `mode`, or appends `WindowMode=<mode>` at
+/// the end of the `[General]` section if the key is absent. Keeps the rest of
+/// the text and the line-ending style (`\r\n` or `\n`) exactly as they were.
+/// Returns `None` if nothing changes.
 fn set_window_mode_cfg(text: &str, mode: u8) -> Option<String> {
     set_cfg_value(text, "General", "WindowMode", &mode.to_string())
 }
 
-/// Modifie `key=` dans la section `[section]` de `game.cfg` (même règles que
-/// `set_window_mode_cfg`).
+/// Changes `key=` in the `[section]` section of `game.cfg` (same rules as
+/// `set_window_mode_cfg`). If the section itself is missing, it is appended
+/// at the end of the file.
+///
+/// Works on byte offsets of the original text rather than re-serialising
+/// lines, so everything outside the replaced value is preserved verbatim.
 fn set_cfg_value(text: &str, section: &str, key_name: &str, target: &str) -> Option<String> {
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let target = target.to_string();
@@ -315,9 +357,13 @@ fn set_cfg_value(text: &str, section: &str, key_name: &str, target: &str) -> Opt
     let mut pos = 0usize;
     let mut is_first_line = true;
     let mut in_general = false;
-    // Point d'insertion en fin de section `[General]` : (offset_fin_ligne, la_ligne_a_un_eol)
+    // Insertion point at the end of the target section: (offset of the end of
+    // its last non-empty line, whether that line has a line ending). The
+    // variable names say "general" for historical reasons; any section works.
     let mut general_insert: Option<(usize, bool)> = None;
 
+    // Manual line walk: we need the byte offsets of each line with and
+    // without its terminator, which `str::lines` does not give.
     while pos < bytes.len() {
         let line_start = pos;
         let mut line_end_no_eol = pos;
@@ -341,6 +387,8 @@ fn set_cfg_value(text: &str, section: &str, key_name: &str, target: &str) -> Opt
             (line_end_no_eol, false)
         };
 
+        // A BOM on the first line must not prevent recognising `[Section]`,
+        // but `raw` keeps it so offsets stay those of the original text.
         let raw = &text[line_start..line_end_no_eol];
         let match_raw = if is_first_line {
             is_first_line = false;
@@ -357,6 +405,8 @@ fn set_cfg_value(text: &str, section: &str, key_name: &str, target: &str) -> Opt
                 general_insert = Some((line_end_with_eol, has_eol));
             }
         } else if in_general {
+            // Track the last non-empty line so a new key goes before the
+            // blank line that usually separates sections.
             if !trimmed.is_empty() {
                 general_insert = Some((line_end_with_eol, has_eol));
             }
@@ -365,9 +415,12 @@ fn set_cfg_value(text: &str, section: &str, key_name: &str, target: &str) -> Opt
                     if key.trim().eq_ignore_ascii_case(key_name) {
                         let eq_idx = raw.find('=')?;
                         let after_eq = &raw[eq_idx + 1..];
+                        // Already the wanted value: report "no change".
                         if after_eq.trim() == target {
                             return None;
                         }
+                        // Replace only the value itself, keeping any spaces
+                        // around it; an empty value is replaced in full.
                         let (val_start, val_end) = if after_eq.trim().is_empty() {
                             (line_start + eq_idx + 1, line_end_no_eol)
                         } else {
@@ -391,6 +444,7 @@ fn set_cfg_value(text: &str, section: &str, key_name: &str, target: &str) -> Opt
         pos = line_end_with_eol;
     }
 
+    // Key absent: insert it at the end of the section.
     if let Some((insert_pos, has_eol)) = general_insert {
         let mut out = String::with_capacity(text.len() + 20);
         out.push_str(&text[..insert_pos]);
@@ -400,6 +454,7 @@ fn set_cfg_value(text: &str, section: &str, key_name: &str, target: &str) -> Opt
             out.push_str(&target);
             out.push_str(eol);
         } else {
+            // The section's last line is also the file's last, unterminated line.
             out.push_str(eol);
             out.push_str(key_name);
             out.push('=');
@@ -409,6 +464,7 @@ fn set_cfg_value(text: &str, section: &str, key_name: &str, target: &str) -> Opt
         return Some(out);
     }
 
+    // Section absent: append it (after making sure the file ends with a newline).
     let mut out = String::with_capacity(text.len() + 32);
     out.push_str(text);
     if !text.is_empty() && !text.ends_with('\n') && !text.ends_with('\r') {
@@ -425,20 +481,24 @@ fn set_cfg_value(text: &str, section: &str, key_name: &str, target: &str) -> Opt
     Some(out)
 }
 
-/// Modifie `"value"` du réglage `"WindowMode"` (dans `Game.cfg`, section `General`)
-/// de `PersistedSettings.json` par remplacement de texte ciblé, sans réécrire le reste
-/// du fichier. Renvoie `None` si le réglage est absent ou a déjà la bonne valeur.
+/// Changes the `"value"` of the `"WindowMode"` setting (in `Game.cfg`, section
+/// `General`) of `PersistedSettings.json` by targeted text replacement, without
+/// rewriting the rest of the file. Returns `None` if the setting is absent or
+/// already has the right value.
 fn set_window_mode_persisted(json: &str, mode: u8) -> Option<String> {
     set_persisted_value(json, "General", "WindowMode", &mode.to_string())
 }
 
-/// Même chose pour n'importe quel réglage de `Game.cfg`.
+/// Same thing for any `Game.cfg` setting. Unlike the INI variant, a missing
+/// setting is not added: the game regenerates this file and falls back to
+/// `game.cfg` for anything absent.
 fn set_persisted_value(json: &str, section: &str, setting: &str, target: &str) -> Option<String> {
     let (val_start, val_end) = find_persisted_span(json, section, setting)?;
     let current: String = serde_json::from_str(&json[val_start..val_end]).ok()?;
     if current == target {
         return None;
     }
+    // `target` is only ever a short number here, so no JSON escaping is needed.
     let mut out = String::with_capacity(json.len() + target.len());
     out.push_str(&json[..val_start]);
     out.push('"');
@@ -448,20 +508,31 @@ fn set_persisted_value(json: &str, section: &str, setting: &str, target: &str) -
     Some(out)
 }
 
+/// Minimal JSON scanner that walks a document while tracking byte offsets.
+///
+/// `serde_json` can parse the file but cannot tell *where* a value sits in
+/// the source text, and re-serialising would reorder or reformat the game's
+/// file. This scanner only locates spans; it validates just enough structure
+/// to stay in sync.
 struct JsonScanner<'a> {
+    /// The whole JSON text.
     src: &'a str,
+    /// Current byte offset in `src`.
     pos: usize,
 }
 
 impl<'a> JsonScanner<'a> {
+    /// Starts scanning `src` at byte offset `pos`.
     fn new(src: &'a str, pos: usize) -> Self {
         Self { src, pos }
     }
 
+    /// The source as bytes (JSON structure is ASCII, so byte scanning is safe).
     fn bytes(&self) -> &'a [u8] {
         self.src.as_bytes()
     }
 
+    /// Advances past JSON whitespace.
     fn skip_ws(&mut self) {
         let b = self.bytes();
         while self.pos < b.len() && matches!(b[self.pos], b' ' | b'\t' | b'\r' | b'\n') {
@@ -469,11 +540,13 @@ impl<'a> JsonScanner<'a> {
         }
     }
 
+    /// Next significant byte, without consuming it.
     fn peek(&mut self) -> Option<u8> {
         self.skip_ws();
         self.bytes().get(self.pos).copied()
     }
 
+    /// Consumes `expected` if it is the next significant byte.
     fn eat(&mut self, expected: u8) -> Option<()> {
         if self.peek() == Some(expected) {
             self.pos += 1;
@@ -483,6 +556,7 @@ impl<'a> JsonScanner<'a> {
         }
     }
 
+    /// Consumes a string and returns its byte span, quotes included.
     fn parse_string_span(&mut self) -> Option<(usize, usize)> {
         self.skip_ws();
         let b = self.bytes();
@@ -495,6 +569,8 @@ impl<'a> JsonScanner<'a> {
         while self.pos < b.len() {
             let ch = b[self.pos];
             self.pos += 1;
+            // A backslash escapes the next byte, whatever it is (enough to
+            // find the closing quote; decoding is left to serde).
             if escaped {
                 escaped = false;
             } else if ch == b'\\' {
@@ -506,11 +582,14 @@ impl<'a> JsonScanner<'a> {
         None
     }
 
+    /// Consumes a string and returns its decoded value.
     fn parse_string(&mut self) -> Option<String> {
         let (s, e) = self.parse_string_span()?;
         serde_json::from_str(&self.src[s..e]).ok()
     }
 
+    /// Skips one JSON value of any type. `depth` bounds the recursion so a
+    /// corrupt file cannot overflow the stack.
     fn skip_value(&mut self, depth: usize) -> Option<()> {
         if depth > 128 {
             return None;
@@ -558,6 +637,7 @@ impl<'a> JsonScanner<'a> {
                     }
                 }
             }
+            // Number, true, false or null: runs until a delimiter.
             _ => {
                 let start = self.pos;
                 let b = self.bytes();
@@ -571,6 +651,8 @@ impl<'a> JsonScanner<'a> {
         }
     }
 
+    /// Walks an object, calling `f(key, scanner)` with the scanner positioned
+    /// on each value. `f` must consume that value.
     fn visit_object(&mut self, mut f: impl FnMut(&str, &mut Self) -> Option<()>) -> Option<()> {
         self.eat(b'{')?;
         if self.peek() == Some(b'}') {
@@ -592,6 +674,8 @@ impl<'a> JsonScanner<'a> {
         }
     }
 
+    /// Walks an array, calling `f(scanner)` with the scanner positioned on
+    /// each element. `f` must consume that element.
     fn visit_array(&mut self, mut f: impl FnMut(&mut Self) -> Option<()>) -> Option<()> {
         self.eat(b'[')?;
         if self.peek() == Some(b']') {
@@ -613,13 +697,20 @@ impl<'a> JsonScanner<'a> {
 }
 
 
-/// Valeur du réglage `key` de la section `section` de `Game.cfg` dans
-/// `PersistedSettings.json` (position de la chaîne JSON, guillemets compris).
+/// Location of the value of setting `setting`, section `section`, of
+/// `Game.cfg` inside `PersistedSettings.json` (byte span of the JSON string,
+/// quotes included).
+///
+/// The document is shaped as `files[] → { name, sections[] → { name,
+/// settings[] → { name, value } } }`. Because `name` may come after the
+/// nested array in an object, each level first records where the array
+/// starts, then descends only once the name is known to match.
 fn find_persisted_span(json: &str, section: &str, setting: &str) -> Option<(usize, usize)> {
     let start_pos = if json.starts_with('\u{feff}') { '\u{feff}'.len_utf8() } else { 0 };
     let mut sc = JsonScanner::new(json, start_pos);
     let mut files_pos = None;
 
+    // Pass 1: find where the top-level `files` array starts.
     sc.visit_object(|key, sc| {
         if key == "files" && sc.peek() == Some(b'[') {
             files_pos = Some(sc.pos);
@@ -629,6 +720,7 @@ fn find_persisted_span(json: &str, section: &str, setting: &str) -> Option<(usiz
 
     let mut found = None;
     let mut files_sc = JsonScanner::new(json, files_pos?);
+    // Pass 2: among the files, find the one named `Game.cfg`.
     files_sc.visit_array(|sc| {
         if found.is_some() || sc.peek() != Some(b'{') {
             return sc.skip_value(0);
@@ -658,6 +750,8 @@ fn find_persisted_span(json: &str, section: &str, setting: &str) -> Option<(usiz
     found
 }
 
+/// Second level of [`find_persisted_span`]: finds the section named `section`
+/// in the `sections` array starting at `sections_pos`.
 fn find_setting_in_sections(json: &str, sections_pos: usize, section: &str, setting: &str) -> Option<(usize, usize)> {
     let mut found = None;
     let mut sec_sc = JsonScanner::new(json, sections_pos);
@@ -689,6 +783,9 @@ fn find_setting_in_sections(json: &str, sections_pos: usize, section: &str, sett
     found
 }
 
+/// Third level of [`find_persisted_span`]: finds the setting named `wanted`
+/// in the `settings` array starting at `settings_pos`, and returns the span
+/// of its `value` string.
 fn find_setting(json: &str, settings_pos: usize, wanted: &str) -> Option<(usize, usize)> {
     let mut found = None;
     let mut set_sc = JsonScanner::new(json, settings_pos);
@@ -720,23 +817,31 @@ fn find_setting(json: &str, settings_pos: usize, wanted: &str) -> Option<(usize,
     found
 }
 
+/// Outcome of trying to update one config file.
 enum FileUpdate {
+    /// The file does not exist.
     Missing,
+    /// The file already had the wanted value (or lacks the setting).
     Unchanged,
+    /// The file was rewritten.
     Updated,
 }
 
+/// [`ensure_borderless`] for a given `Config` folder.
 fn ensure_borderless_in(dir: &Path) -> Result<bool, String> {
     ensure_in(dir, |text| set_window_mode_cfg(text, 2), |text| set_window_mode_persisted(text, 2))
 }
 
-/// Affiche l'heure devant chaque message du chat (`ShowTimestamps=1`, section
-/// `HUD`) : l'overlay sait alors quand un sort ennemi a été signalé.
+/// Shows the time in front of each chat message (`ShowTimestamps=1`, section
+/// `HUD`): the overlay then knows when an enemy spell was called out.
+///
+/// Same return convention as [`ensure_borderless`].
 pub fn ensure_timestamps() -> Result<bool, String> {
-    let dir = config_dir().ok_or_else(|| "Dossier de configuration League of Legends introuvable.".to_string())?;
+    let dir = config_dir().ok_or_else(|| "League of Legends config folder not found.".to_string())?;
     ensure_timestamps_in(&dir)
 }
 
+/// [`ensure_timestamps`] for a given `Config` folder.
 fn ensure_timestamps_in(dir: &Path) -> Result<bool, String> {
     ensure_in(
         dir,
@@ -745,7 +850,9 @@ fn ensure_timestamps_in(dir: &Path) -> Result<bool, String> {
     )
 }
 
-/// Applique une modification à `game.cfg` et `PersistedSettings.json`.
+/// Applies one change to both `game.cfg` and `PersistedSettings.json`.
+/// `cfg` and `persisted` each return the new file contents, or `None` when
+/// the file needs no change.
 fn ensure_in(
     dir: &Path,
     cfg: impl FnOnce(&str) -> Option<String>,
@@ -754,8 +861,8 @@ fn ensure_in(
     let mut found_any = false;
     let mut changed = false;
 
-    // Rien n'est écrit si l'un des deux fichiers est en lecture seule : le
-    // jeu ne doit pas garder des réglages à moitié changés.
+    // Nothing is written if either file is read-only: the game must not be
+    // left with half-changed settings.
     for p in [dir.join("game.cfg"), dir.join("PersistedSettings.json")] {
         if is_readonly(&p) {
             return Err(readonly_error(&p));
@@ -784,7 +891,7 @@ fn ensure_in(
 
     if !found_any {
         return Err(format!(
-            "Aucun fichier de configuration (game.cfg ou PersistedSettings.json) trouvé dans {}.",
+            "No config file (game.cfg or PersistedSettings.json) found in {}.",
             dir.display()
         ));
     }
@@ -792,6 +899,9 @@ fn ensure_in(
     Ok(changed)
 }
 
+/// Reads `path`, applies `transform`, and writes the result back if it
+/// changed. The first modification of a file leaves a `.lookout-backup` copy
+/// of the original next to it.
 fn update_config_file(
     path: &Path,
     transform: impl FnOnce(&str) -> Option<String>,
@@ -800,19 +910,21 @@ fn update_config_file(
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(FileUpdate::Missing),
         Err(e) => {
-            return Err(format!("Impossible de lire {} : {e}", path.display()));
+            return Err(format!("Could not read {}: {e}", path.display()));
         }
     };
 
     let Some(updated) = transform(&original) else {
         return Ok(FileUpdate::Unchanged);
     };
-    // Lecture seule : un choix du joueur (souvent pour figer ses réglages).
-    // Lookout ne le contourne pas.
+    // Read-only: a choice made by the player (often to freeze their
+    // settings). Lookout does not work around it.
     if is_readonly(path) {
         return Err(readonly_error(path));
     }
 
+    // `create_new` makes the backup a one-time thing: the very first original
+    // is kept, and later fixes never overwrite it.
     let backup_path = append_filename_suffix(path, ".lookout-backup");
     match std::fs::OpenOptions::new().write(true).create_new(true).open(&backup_path) {
         Ok(mut f) => {
@@ -820,7 +932,7 @@ fn update_config_file(
             if let Err(e) = f.write_all(original.as_bytes()) {
                 let _ = std::fs::remove_file(&backup_path);
                 return Err(format!(
-                    "Impossible d'écrire la sauvegarde {} : {e}",
+                    "Could not write the backup {}: {e}",
                     backup_path.display()
                 ));
             }
@@ -828,7 +940,7 @@ fn update_config_file(
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => {
             return Err(format!(
-                "Impossible de créer la sauvegarde {} : {e}",
+                    "Could not create the backup {}: {e}",
                 backup_path.display()
             ));
         }
@@ -840,36 +952,45 @@ fn update_config_file(
 }
 
 
+/// Whether the file exists and has the read-only attribute.
 fn is_readonly(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.permissions().readonly())
 }
 
+/// User-facing message explaining why a read-only file was left alone.
 fn readonly_error(path: &Path) -> String {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    format!("{name} est en lecture seule : Lookout ne le modifie pas. Change ce réglage dans les options de LoL.")
+    format!("{name} is read-only: Lookout won't modify it. Change this setting in LoL's options.")
 }
+/// `path` with `suffix` appended to the file name (keeps the extension:
+/// `game.cfg` → `game.cfg.lookout-backup`).
 fn append_filename_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(suffix);
     PathBuf::from(os)
 }
 
+/// Test helper: sets or clears the read-only attribute.
 #[cfg(test)]
 fn set_readonly(path: &Path, readonly: bool) -> Result<(), String> {
     let mut perms = std::fs::metadata(path)
-        .map_err(|e| format!("Impossible de lire les permissions de {} : {e}", path.display()))?
+        .map_err(|e| format!("Could not read the permissions of {}: {e}", path.display()))?
         .permissions();
     perms.set_readonly(readonly);
     std::fs::set_permissions(path, perms).map_err(|e| {
-        let action = if readonly { "remettre" } else { "retirer" };
-        format!("Impossible de {action} la lecture seule sur {} : {e}", path.display())
+        let action = if readonly { "set" } else { "clear" };
+        format!("Could not {action} the read-only flag on {}: {e}", path.display())
     })
 }
 
+/// Replaces `path` with `data` atomically: write a temporary file next to it,
+/// flush it to disk, then rename over the target. A crash mid-way can never
+/// leave the game with a truncated config.
 fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    // Unique temp name per process and per call.
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let suffix = format!(".lookout-tmp-{}-{seq}", std::process::id());
@@ -888,20 +1009,21 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(format!(
-            "Impossible d'écrire le fichier temporaire {} : {e}",
+            "Could not write the temporary file {}: {e}",
             tmp_path.display()
         ));
     }
 
     if let Err(e) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("Impossible de remplacer {} : {e}", path.display()));
+        return Err(format!("Could not replace {}: {e}", path.display()));
     }
 
     Ok(())
 }
 
-/// Extrait la valeur de la première clé exactement nommée `locale` dans un YAML.
+/// Extracts the value of the first key named exactly `locale` in a YAML text
+/// (not `locales`, which is the list of installed languages).
 fn parse_locale(yaml: &str) -> Option<String> {
     for raw in yaml.trim_start_matches('\u{feff}').lines() {
         let trimmed = raw.trim();
@@ -915,6 +1037,7 @@ fn parse_locale(yaml: &str) -> Option<String> {
             continue;
         }
         let val = rest.trim();
+        // Quoted value, or bare value up to a trailing comment.
         let extracted = if let Some(inner) = val.strip_prefix('"') {
             inner.split_once('"')?.0
         } else if let Some(inner) = val.strip_prefix('\'') {
@@ -933,6 +1056,8 @@ fn parse_locale(yaml: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// The install path is read from the Riot client metadata. The French
+    /// folder name ("Jeux") and the "autre" key are fixture data.
     #[test]
     fn parses_riot_install_path() {
         let yaml = "product_install_full_path: \"D:/Jeux/League of Legends\"\nproduct_install_root: \"D:/Jeux/\"\n";
@@ -940,6 +1065,7 @@ mod tests {
         assert_eq!(parse_install_path("autre: 1\n"), None);
     }
 
+    /// Only `Game.cfg` → `HUD` is read; same-named keys elsewhere are ignored.
     #[test]
     fn parses_persisted_settings() {
         let json = r#"{
@@ -972,6 +1098,7 @@ mod tests {
         assert!((hud.global_scale - 0.07).abs() < 1e-6);
     }
 
+    /// Same from the INI file, with CRLF line endings as the game writes them.
     #[test]
     fn parses_game_cfg_ini() {
         let ini = "[General]\r\nMinimapScale=0.5000\r\n\r\n[HUD]\r\nMinimapScale=2.3400\r\nFlipMiniMap=1\r\nGlobalScale=0.5000\r\n[Performance]\r\nFlipMiniMap=0\r\n";
@@ -981,6 +1108,7 @@ mod tests {
         assert!((hud.global_scale - 0.5).abs() < 1e-6);
     }
 
+    /// Without `MinimapScale` there is nothing usable.
     #[test]
     fn returns_none_when_minimap_scale_missing() {
         let json = r#"{
@@ -999,6 +1127,7 @@ mod tests {
         assert_eq!(parse_game_cfg(ini), None);
     }
 
+    /// Optional keys fall back to the game's defaults.
     #[test]
     fn defaults_flip_and_global_scale_when_absent() {
         let ini = "[HUD]\r\nMinimapScale=1.5000\r\n";
@@ -1008,6 +1137,7 @@ mod tests {
         assert_eq!(hud.global_scale, 0.0);
     }
 
+    /// `<root>\Game\<exe>` → `<root>\Config`.
     #[test]
     fn derives_config_dir_from_exe_path() {
         let exe = Path::new(r"D:\Riot Games\League of Legends\Game\League of Legends.exe");
@@ -1017,6 +1147,8 @@ mod tests {
         );
     }
 
+    /// The value is replaced in `[General]` only, line endings untouched, and
+    /// a second call reports no change.
     #[test]
     fn set_window_mode_cfg_crlf_and_lf() {
         let crlf = "[General]\r\nWidth=1920\r\nWindowMode=0\r\nHeight=1080\r\n\r\n[Performance]\r\nWindowMode=0\r\n";
@@ -1030,6 +1162,8 @@ mod tests {
         assert_eq!(set_window_mode_cfg(expected_lf, 2), None);
     }
 
+    /// A missing key is appended at the end of `[General]`, wherever that
+    /// section is, even when the file has no final newline.
     #[test]
     fn set_window_mode_cfg_inserts_in_general_only() {
         let crlf = "[General]\r\nWidth=1920\r\nHeight=1080\r\n\r\n[Other]\r\nWindowMode=0\r\n";
@@ -1042,6 +1176,8 @@ mod tests {
         assert_eq!(set_window_mode_cfg(lf_no_trailing_eol, 2).as_deref(), Some(expected_lf));
     }
 
+    /// Only the `Game.cfg` → `General` → `WindowMode` value changes; the rest
+    /// of the JSON, formatting included, is byte-identical.
     #[test]
     fn set_window_mode_persisted_targeted_replacement() {
         let json = concat!(
@@ -1126,6 +1262,7 @@ mod tests {
         assert_eq!(set_window_mode_persisted(absent, 2), None);
     }
 
+    /// End-to-end on a temp folder: read-only refusal, backups, idempotence.
     #[test]
     fn ensure_borderless_refuses_readonly_files() {
         use std::time::{SystemTime, UNIX_EPOCH};
@@ -1169,17 +1306,17 @@ mod tests {
         let cfg_backup = dir.join("game.cfg.lookout-backup");
         let persisted_backup = dir.join("PersistedSettings.json.lookout-backup");
 
-        // Un seul fichier en lecture seule : rien n'est modifié, ni sauvegardé.
+        // Only one file is read-only: nothing is modified, nothing backed up.
         set_readonly(&persisted_path, true).unwrap();
         let err = ensure_borderless_in(&dir).unwrap_err();
-        assert!(err.contains("lecture seule"), "{err}");
+        assert!(err.contains("read-only"), "{err}");
         assert!(std::fs::metadata(&persisted_path).unwrap().permissions().readonly());
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), cfg_orig);
         assert_eq!(std::fs::read_to_string(&persisted_path).unwrap(), persisted_orig);
         assert!(!cfg_backup.exists() && !persisted_backup.exists());
         assert_eq!(status_in(&dir), Some(LolCfgStatus { borderless: false, timestamps: false }));
 
-        // Fichiers modifiables : les deux passent en sans bordure, avec sauvegardes.
+        // Writable files: both switch to borderless, with backups.
         set_readonly(&persisted_path, false).unwrap();
         assert_eq!(ensure_borderless_in(&dir), Ok(true));
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), "[General]\r\nWidth=1920\r\nWindowMode=2\r\nHeight=1080\r\n");
@@ -1188,18 +1325,19 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&persisted_backup).unwrap(), persisted_orig);
         assert_eq!(status_in(&dir).map(|s| s.borderless), Some(true));
 
-        // Déjà en sans bordure : rien à faire.
+        // Already borderless: nothing to do.
         assert_eq!(ensure_borderless_in(&dir), Ok(false));
 
-        // Repassé en mode 1 : la sauvegarde initiale n'est pas écrasée.
+        // Switched back to mode 1: the initial backup is not overwritten.
         std::fs::write(&cfg_path, "[General]\r\nWidth=1920\r\nWindowMode=1\r\nHeight=1080\r\n").unwrap();
         assert_eq!(ensure_borderless_in(&dir), Ok(true));
         assert_eq!(std::fs::read_to_string(&cfg_backup).unwrap(), cfg_orig);
 
-        // Nettoyage.
+        // Cleanup.
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// End-to-end for chat timestamps on a temp folder.
     #[test]
     fn ensure_timestamps_in_temp_dir() {
         let dir = std::env::temp_dir().join(format!("lookout-timestamps-test-{}", std::process::id()));
@@ -1212,8 +1350,8 @@ mod tests {
             {"name":"General","settings":[{"name":"ShowTimestamps","value":"0"}]},
             {"name":"HUD","settings":[{"name":"ChatScale","value":"100"},{"name":"ShowTimestamps","value":"0"}]}]}]}"#;
         std::fs::write(&persisted_path, persisted).unwrap();
-        // Section General : même nom de réglage, ignorée ; WindowMode absent du
-        // JSON, lu dans game.cfg.
+        // General section: same setting name, ignored; WindowMode is absent
+        // from the JSON and read from game.cfg.
         assert_eq!(status_in(&dir), Some(LolCfgStatus { borderless: true, timestamps: false }));
 
         assert_eq!(ensure_timestamps_in(&dir), Ok(true));
@@ -1221,17 +1359,18 @@ mod tests {
             std::fs::read_to_string(&cfg_path).unwrap(),
             "[General]\r\nWindowMode=2\r\n\r\n[HUD]\r\nShowTimestamps=1\r\nChatScale=100\r\n"
         );
-        // Seul le réglage de la section HUD change.
+        // Only the setting of the HUD section changes.
         let after = std::fs::read_to_string(&persisted_path).unwrap();
         assert_eq!(after, persisted.replacen(r#""ShowTimestamps","value":"0"}]}]"#, r#""ShowTimestamps","value":"1"}]}]"#, 1));
         assert_eq!(ensure_timestamps_in(&dir), Ok(false));
         assert_eq!(status_in(&dir).map(|s| s.timestamps), Some(true));
-        // Clé absente de game.cfg : ajoutée dans [HUD].
+        // Key absent from game.cfg: added to [HUD].
         assert_eq!(set_cfg_value("[HUD]\nChatScale=100\n", "HUD", "ShowTimestamps", "1").as_deref(), Some("[HUD]\nChatScale=100\nShowTimestamps=1\n"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `locale` is found whether it comes before or after `locales`.
     #[test]
     fn parses_locale_from_yaml() {
         let yaml = "\
@@ -1255,19 +1394,21 @@ install:
         assert_eq!(parse_locale("install:\n    locales:\n    - \"en_US\"\n"), None);
     }
 
+    /// Manual test against the real install.
     #[test]
     #[ignore]
     fn reads_real_config() {
         let hud = read();
         println!("{hud:?}");
-        assert!(hud.is_some(), "config LoL introuvable");
+        assert!(hud.is_some(), "LoL config not found");
     }
 
+    /// Manual test: really switches the installed game to borderless.
     #[test]
     #[ignore]
     fn makes_real_game_borderless() {
         let res = ensure_borderless();
         println!("{res:?}");
-        assert!(res.is_ok(), "échec ensure_borderless : {res:?}");
+        assert!(res.is_ok(), "ensure_borderless failed: {res:?}");
     }
 }

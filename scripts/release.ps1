@@ -1,20 +1,20 @@
 ﻿<#
 .SYNOPSIS
-    Publie une nouvelle version de Lookout sur GitHub.
+    Publishes a new version of Lookout on GitHub.
 
 .DESCRIPTION
-    1. Met à jour le numéro de version (app + installeur).
-    2. Lance les tests, compile l'app puis l'installeur (qui embarque l'app et FFmpeg).
-    3. Écrit dist\Lookout-Setup.exe (et une copie CaptureLite-Setup.exe pour les mises à jour
-       depuis la 1.6.0), leurs empreintes SHA-256 et leurs signatures.
-    4. Commite, crée le tag vX.Y.Z, pousse, puis publie la release avec gh.
+    1. Updates the version number (app + installer).
+    2. Runs the tests, builds the app and then the installer (which embeds the app and FFmpeg).
+    3. Writes dist\Lookout-Setup.exe (and a CaptureLite-Setup.exe copy for updates
+       from 1.6.0), their SHA-256 hashes and their signatures.
+    4. Commits, creates the vX.Y.Z tag, pushes, then publishes the release with gh.
 
-    Les installations existantes voient la release via l'API GitHub et la proposent.
+    Existing installations see the release through the GitHub API and offer it.
 
 .EXAMPLE
     .\scripts\release.ps1 -Version 1.2.0
     .\scripts\release.ps1 -Version 1.2.0 -NotesFile notes.md
-    .\scripts\release.ps1 -Version 1.2.0 -SkipPublish   # compile seulement
+    .\scripts\release.ps1 -Version 1.2.0 -SkipPublish   # build only
 #>
 param(
     [Parameter(Mandatory)] [ValidatePattern('^\d+\.\d+\.\d+$')] [string] $Version,
@@ -26,36 +26,42 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
+# Prints a section heading.
 function Step($msg) { Write-Host "`n==> $msg" -ForegroundColor Cyan }
+# Runs a native command and stops the script if it fails ($ErrorActionPreference
+# does not apply to exit codes of native programs).
 function Run($exe, [string[]] $argv) {
     & $exe @argv
-    if ($LASTEXITCODE -ne 0) { throw "$exe $($argv -join ' ') a échoué ($LASTEXITCODE)" }
+    if ($LASTEXITCODE -ne 0) { throw "$exe $($argv -join ' ') failed ($LASTEXITCODE)" }
 }
 
 $tag = "v$Version"
-if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = 'C:\t' }  # chemins courts (LNK1104)
-# C:\ laisse les autres comptes créer et modifier des fichiers dans ses sous-dossiers :
-# un autre utilisateur du PC pourrait remplacer l'exe avant qu'il soit signé et publié.
+if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = 'C:\t' }  # short paths (LNK1104)
+# C:\ lets other accounts create and modify files in its subfolders:
+# another user of the PC could replace the exe before it is signed and published.
+# Inheritance is removed and access granted only to the current user, SYSTEM
+# (S-1-5-18) and Administrators (S-1-5-32-544).
 New-Item -ItemType Directory -Force -Path $env:CARGO_TARGET_DIR | Out-Null
 & icacls $env:CARGO_TARGET_DIR /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "Impossible de restreindre les droits de $env:CARGO_TARGET_DIR" }
+if ($LASTEXITCODE -ne 0) { throw "Could not restrict the permissions of $env:CARGO_TARGET_DIR" }
 $target = Join-Path $env:CARGO_TARGET_DIR 'release'
 
 if (-not $SkipPublish) {
-    Step 'Vérifications'
-    if (git status --porcelain) { throw 'Le dépôt a des modifications non commitées.' }
-    if ((git branch --show-current) -ne 'main') { throw 'Publie depuis la branche main.' }
-    if (git tag --list $tag) { throw "Le tag $tag existe déjà." }
+    Step 'Checks'
+    if (git status --porcelain) { throw 'The repository has uncommitted changes.' }
+    if ((git branch --show-current) -ne 'main') { throw 'Publish from the main branch.' }
+    if (git tag --list $tag) { throw "The tag $tag already exists." }
     Run gh @('auth', 'status')
 }
 $ffmpeg = Join-Path $root 'installer\payload\ffmpeg.exe'
-if (-not (Test-Path $ffmpeg)) { throw "FFmpeg manquant : copie ffmpeg.exe dans installer\payload\." }
+if (-not (Test-Path $ffmpeg)) { throw "FFmpeg is missing: copy ffmpeg.exe into installer\payload\." }
 
 Step "Version $Version"
 foreach ($toml in 'Cargo.toml', 'installer\Cargo.toml') {
     $path = Join-Path $root $toml
-    $utf8 = New-Object System.Text.UTF8Encoding $false  # sans BOM, comme cargo
+    $utf8 = New-Object System.Text.UTF8Encoding $false  # no BOM, like cargo
     $text = [IO.File]::ReadAllText($path, $utf8)
+    # Only the first "version =" line: the package's own, not a dependency's.
     $text = ([regex]'(?m)^version = "[^"]*"').Replace($text, "version = `"$Version`"", 1)
     [IO.File]::WriteAllText($path, $text, $utf8)
 }
@@ -63,18 +69,21 @@ foreach ($toml in 'Cargo.toml', 'installer\Cargo.toml') {
 Step 'Tests'
 Run cargo @('test', '--release')
 
-Step "Compilation de l'app"
+Step 'Building the app'
 Run cargo @('build', '--release')
+# The installer embeds the app from its payload folder.
 Copy-Item (Join-Path $target 'lookout.exe') (Join-Path $root 'installer\payload\Lookout.exe') -Force
 
-Step "Compilation de l'installeur"
+Step 'Building the installer'
 Run cargo @('test', '--release', '--manifest-path', 'installer\Cargo.toml')
 Run cargo @('build', '--release', '--manifest-path', 'installer\Cargo.toml')
 
-Step 'Fichiers de la release'
+Step 'Release files'
 $dist = Join-Path $root 'dist'
 New-Item -ItemType Directory -Force $dist | Out-Null
 $setup = Join-Path $dist 'Lookout-Setup.exe'
+# Same installer under the former name: versions from before the rename look
+# for exactly this asset when they update.
 $legacySetup = Join-Path $dist 'CaptureLite-Setup.exe'
 Copy-Item (Join-Path $target 'Lookout-Setup.exe') $setup -Force
 Copy-Item $setup $legacySetup -Force
@@ -82,31 +91,33 @@ $hash = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
 $utf8 = New-Object System.Text.UTF8Encoding $false
 [IO.File]::WriteAllText("$setup.sha256", "$hash  Lookout-Setup.exe`n", $utf8)
 [IO.File]::WriteAllText("$legacySetup.sha256", "$hash  CaptureLite-Setup.exe`n", $utf8)
-Write-Host "SHA-256 : $hash"
-# Signature des mises à jour : clé privée hors du dépôt (voir src/signing.rs).
+Write-Host "SHA-256: $hash"
+# Update signature: private key outside the repository (see src/signing.rs).
 $signKey = if ($env:CL_UPDATE_KEY) { $env:CL_UPDATE_KEY } else { Join-Path $env:USERPROFILE 'capture-lite-security\update-signing.key' }
-if (-not (Test-Path $signKey)) { throw "Clé de signature introuvable : $signKey" }
+if (-not (Test-Path $signKey)) { throw "Signing key not found: $signKey" }
 Remove-Item "$setup.sig", "$legacySetup.sig" -ErrorAction SilentlyContinue
+# The app is a GUI program with no console: Start-Process -Wait is needed to
+# get its exit code, and it writes any error to a log file in %TEMP%.
 $p = Start-Process -FilePath (Join-Path $target 'lookout.exe') -ArgumentList @('--sign-update', $Version, $hash, "`"$signKey`"", "`"$setup.sig`"") -Wait -PassThru
 if ($p.ExitCode -ne 0 -or -not (Test-Path "$setup.sig")) {
-    throw "Signature impossible : $(Get-Content (Join-Path $env:TEMP 'capture-lite-sign.log') -ErrorAction SilentlyContinue)"
+    throw "Signing failed: $(Get-Content (Join-Path $env:TEMP 'capture-lite-sign.log') -ErrorAction SilentlyContinue)"
 }
 Copy-Item "$setup.sig" "$legacySetup.sig" -Force
 
 if ($SkipPublish) {
-    Write-Host "`nCompilé dans $dist (non publié)." -ForegroundColor Green
+    Write-Host "`nBuilt in $dist (not published)." -ForegroundColor Green
     return
 }
 
-Step 'Commit et tag'
+Step 'Commit and tag'
 Run git @('add', 'Cargo.toml', 'Cargo.lock', 'installer/Cargo.toml', 'installer/Cargo.lock')
 git diff --cached --quiet
-if ($LASTEXITCODE -ne 0) { Run git @('commit', '-m', "Version $Version") }  # rien si déjà à ce numéro
+if ($LASTEXITCODE -ne 0) { Run git @('commit', '-m', "chore(release): $Version") }  # nothing if already at this number
 Run git @('tag', '-a', $tag, '-m', "Lookout $Version")
 Run git @('push', 'origin', 'main', $tag)
 
-Step 'Release GitHub'
+Step 'GitHub release'
 $notes = if ($NotesFile) { @('--notes-file', $NotesFile) } else { @('--generate-notes') }
 Run gh (@('release', 'create', $tag, $setup, "$setup.sha256", "$setup.sig", $legacySetup, "$legacySetup.sha256", "$legacySetup.sig", '--title', "Lookout $Version") + $notes)
 
-Write-Host "`nVersion $Version publiée." -ForegroundColor Green
+Write-Host "`nVersion $Version published." -ForegroundColor Green

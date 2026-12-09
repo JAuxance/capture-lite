@@ -1,8 +1,14 @@
-//! Côté joueur : accepte les coachs et sert la bibliothèque en lecture seule.
+//! Player side: accepts coaches and serves the library read-only.
 //!
-//! Seuls les fichiers des vidéos de la base (hors corbeille) sont servis, par
-//! leur uuid : un coach ne peut jamais demander un chemin. Toute requête autre
-//! que `Hello` exige une session acceptée sur cette connexion.
+//! Only the files of the videos in the database (not in the bin) are served,
+//! by their uuid: a coach can never ask for a path. Every request other than
+//! `Hello` requires a session accepted on this connection.
+//!
+//! The only writes a coach can make are its own annotations, notes, reviews
+//! and homework verdicts; each is validated, capped and signed with the
+//! identity of the connection, never with what the coach claims to be.
+//! State lives in one process-wide `Host`; the UI drives it through the
+//! public functions below and hears back through `CoachEvent`s.
 
 use super::{decode, encode, err_frame, id_string, ok_frame, CoachEvent, HelloReply, Library, LiveMsg, Notify, Request, BLOCK, DECISION_TIMEOUT, MAX_REQUEST};
 use crate::db::{Db, GameEvent, VideoRow};
@@ -17,55 +23,67 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::oneshot;
 
+/// The player's answer to a coach asking for access.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Decision {
+    /// Access denied.
     Refuse,
+    /// Access for this connection only; the coach will have to ask again.
     Once,
+    /// Access now and for later connections (the coach is remembered).
     Always,
 }
 
+/// Process-wide state of the player side.
 #[derive(Default)]
 struct Host {
+    /// Coach mode is switched on in the settings.
     enabled: AtomicBool,
-    /// Une partie est en cours : la lecture des vidéos est suspendue.
+    /// A game is in progress (playback is suspended only if `pause_in_game` too).
     in_game: AtomicBool,
-    /// Le joueur a choisi de suspendre la lecture pendant ses parties.
+    /// The player chose to suspend playback during their games.
     pause_in_game: AtomicBool,
+    /// Channel to the UI, set by `configure`.
     notify: Mutex<Option<Notify>>,
+    /// Name announced to the coaches.
     name: Mutex<String>,
-    /// Par coach : (n° de connexion, …). Le numéro évite qu'une ancienne
-    /// connexion qui se termine efface la nouvelle du même coach.
+    /// Access requests waiting for the player's decision. Per coach:
+    /// (connection number, answer channel). The number prevents an old
+    /// connection that is ending from erasing the new one of the same coach.
     pending: Mutex<HashMap<String, (u64, oneshot::Sender<Decision>)>>,
+    /// Accepted coaches: (connection number, name, connection).
     sessions: Mutex<HashMap<String, (u64, String, Connection)>>,
-    /// Demandes de visionnage ensemble en attente (coach → (n° de connexion, réponse)).
+    /// Pending watch-together offers (coach → (connection number, answer)).
     live_pending: Mutex<HashMap<String, (u64, oneshot::Sender<bool>)>>,
-    /// Visionnage ensemble en cours : (coach, n° de connexion, connexion).
+    /// Watch-together session in progress: (coach, connection number, connection).
     live: Mutex<Option<(String, u64, Connection)>>,
-    /// Version de la bibliothèque : change à chaque modification, ce qui vide
-    /// les chemins mémorisés par les connexions.
+    /// Version of the library: it changes on every modification, which empties
+    /// the paths remembered by the connections.
     library_gen: AtomicU64,
 }
 
+/// The single `Host`, created on first use.
 fn host() -> &'static Host {
     static H: OnceLock<Host> = OnceLock::new();
     H.get_or_init(Host::default)
 }
 
+/// Sends a Coach event to the UI, if it is listening yet.
 fn notify(ev: CoachEvent) {
     if let Some(n) = host().notify.lock().unwrap().as_ref() {
         n.send(ev);
     }
 }
 
-/// Réglages venant de l'app : canal d'événements, activation, nom affiché.
-/// Désactiver coupe les sessions en cours.
+/// Settings coming from the app: event channel, on/off switch, display name.
+/// Switching off drops the sessions in progress.
 pub fn configure(n: Notify, enabled: bool, name: &str) {
     let h = host();
     *h.notify.lock().unwrap() = Some(n);
     *h.name.lock().unwrap() = name.to_string();
     let was = h.enabled.swap(enabled, Ordering::Relaxed);
     if enabled && !was {
-        // L'endpoint publie l'adresse du joueur : il doit exister pour être joignable.
+        // The endpoint publishes the player's address: it must exist for them to be reachable.
         std::thread::spawn(|| {
             if let Err(e) = super::endpoint() {
                 notify_error(&e);
@@ -76,6 +94,8 @@ pub fn configure(n: Notify, enabled: bool, name: &str) {
         for (_, (_, _, conn)) in h.sessions.lock().unwrap().drain() {
             conn.close(1u32.into(), b"disabled");
         }
+        // Coaches still waiting for an answer are refused, and their
+        // prompts are removed from the UI.
         for (id, (_, tx)) in h.pending.lock().unwrap().drain() {
             let _ = tx.send(Decision::Refuse);
             notify(CoachEvent::RequestClosed { id });
@@ -84,41 +104,49 @@ pub fn configure(n: Notify, enabled: bool, name: &str) {
     }
 }
 
+/// Shows an error to the user through the UI's error channel.
 fn notify_error(e: &str) {
     if let Some(n) = host().notify.lock().unwrap().as_ref() {
         n.app(crate::recorder::AppEvent::Error(e.to_string()));
     }
 }
 
-/// Message renvoyé au coach pendant une partie du joueur.
+/// Message sent back to the coach while the player is in a game.
+///
+/// French on purpose: this exact text travels on the wire and every version
+/// of the coach side recognises it by string equality (`client`, `offline`).
+/// It is protocol data; translating it would break that detection.
 pub const IN_GAME: &str = "Le joueur est en partie : lecture en pause jusqu'à la fin";
 
+/// Tells the host whether a game is in progress.
 pub fn set_in_game(on: bool) {
     host().in_game.store(on, Ordering::Relaxed);
 }
 
-/// Réglage du joueur : suspendre la lecture pendant ses parties (désactivé par
-/// défaut, la lecture coûte très peu au jeu).
+/// Player's setting: suspend playback during their games (off by default,
+/// playback costs the game very little).
 pub fn set_pause_in_game(on: bool) {
     host().pause_in_game.store(on, Ordering::Relaxed);
 }
 
+/// Are video reads refused right now?
 fn reads_paused() -> bool {
     let h = host();
     h.in_game.load(Ordering::Relaxed) && h.pause_in_game.load(Ordering::Relaxed)
 }
 
-/// Réponse du joueur à une proposition de visionnage ensemble.
+/// The player's answer to a watch-together offer.
 pub fn live_answer(id: &str, yes: bool) {
     if let Some((_, tx)) = host().live_pending.lock().unwrap().remove(id) {
         let _ = tx.send(yes);
     }
 }
 
-/// Envoie un message au coach du visionnage en cours (sans attendre).
+/// Sends a message to the coach of the current watch-together session (fire and forget).
 pub fn live_send(m: LiveMsg) {
     let Some((_, _, conn)) = host().live.lock().unwrap().clone() else { return };
     super::runtime().spawn(async move {
+        // One unidirectional stream per message (see `LiveMsg`).
         if let Ok(mut s) = conn.open_uni().await {
             let _ = s.write_all(&encode(&m)).await;
             let _ = s.finish();
@@ -126,31 +154,33 @@ pub fn live_send(m: LiveMsg) {
     });
 }
 
+/// Test hook: identity of the coach currently watching together.
 #[cfg(test)]
 pub fn live_peer_for_test() -> Option<String> {
     host().live.lock().unwrap().as_ref().map(|(id, ..)| id.clone())
 }
 
-/// Termine le visionnage ensemble (prévient le coach).
+/// Ends the watch-together session (tells the coach).
 pub fn live_stop() {
     live_send(LiveMsg::Stop);
     host().live.lock().unwrap().take();
 }
 
-/// Réponse du joueur à une demande.
+/// The player's answer to an access request.
 pub fn decide(id: &str, d: Decision) {
     if let Some((_, tx)) = host().pending.lock().unwrap().remove(id) {
         let _ = tx.send(d);
     }
 }
 
-/// Coachs connectés : (id, nom).
+/// Connected coaches: (id, name).
 pub fn sessions() -> Vec<(String, String)> {
     let mut v: Vec<_> = host().sessions.lock().unwrap().iter().map(|(id, (_, n, _))| (id.clone(), n.clone())).collect();
     v.sort();
     v
 }
 
+/// Disconnects one coach.
 pub fn disconnect(id: &str) {
     if let Some((_, _, conn)) = host().sessions.lock().unwrap().remove(id) {
         conn.close(2u32.into(), b"bye");
@@ -158,6 +188,7 @@ pub fn disconnect(id: &str) {
     notify(CoachEvent::SessionsChanged);
 }
 
+/// Disconnects every coach.
 pub fn disconnect_all() {
     let ids: Vec<String> = host().sessions.lock().unwrap().keys().cloned().collect();
     for id in ids {
@@ -165,14 +196,19 @@ pub fn disconnect_all() {
     }
 }
 
-/// Bornes contre l'inondation (M2) : connexions ouvertes, requêtes en cours
-/// par connexion, demandes d'accès affichées.
+/// Flood limits (M2): open connections, requests in progress per connection,
+/// access requests shown at once.
 const MAX_CONNS: usize = 64;
+/// See `MAX_CONNS`: requests in progress per connection.
 const MAX_STREAMS: usize = 16;
+/// See `MAX_CONNS`: access requests shown at once.
 const MAX_PENDING: usize = 3;
 
+/// Accepts every incoming connection of the endpoint and routes it by ALPN
+/// (Coach protocol or notices). Runs for the life of the endpoint.
 pub(super) async fn accept_loop(ep: Endpoint) {
     static CONNS: AtomicUsize = AtomicUsize::new(0);
+    // Guard that gives the connection slot back however the task ends.
     struct Slot;
     impl Drop for Slot {
         fn drop(&mut self) {
@@ -182,14 +218,14 @@ pub(super) async fn accept_loop(ep: Endpoint) {
     while let Some(incoming) = ep.accept().await {
         if CONNS.fetch_add(1, Ordering::Relaxed) >= MAX_CONNS {
             CONNS.fetch_sub(1, Ordering::Relaxed);
-            drop(incoming); // refusée
+            drop(incoming); // refused
             continue;
         }
         let slot = Slot;
         tokio::spawn(async move {
             let _slot = slot;
             let Ok(conn) = incoming.await else { return };
-            // Avis : indépendants du mode Coach (contacts déjà liés).
+            // Notices: independent of Coach mode (contacts already linked).
             if conn.alpn() == super::notice::ALPN {
                 super::notice::serve(conn).await;
                 return;
@@ -203,19 +239,23 @@ pub(super) async fn accept_loop(ep: Endpoint) {
     }
 }
 
-/// État d'une connexion de coach.
+/// State of one coach connection.
 struct Peer {
+    /// The coach's identity (from the connection, hence authenticated).
     id: String,
-    /// Numéro unique de la connexion.
+    /// Unique number of the connection.
     n: u64,
+    /// The connection itself, to close it or open streams towards the coach.
     conn: Connection,
+    /// The player accepted this connection: requests other than `Hello` are served.
     accepted: AtomicBool,
-    /// Le coach comprend les formes ajoutées en 1.4.2 (texte, rectangle, ligne).
+    /// The coach understands the shapes added in 1.4.2 (text, rectangle, line).
     new_shapes: AtomicBool,
-    /// Chemins des vidéos déjà servies, valables pour une version de la bibliothèque.
+    /// Paths of the videos already served, valid for one version of the library.
     files: Mutex<(u64, HashMap<String, PathBuf>)>,
 }
 
+/// Serves one coach connection until it closes, then cleans up after it.
 async fn serve(conn: Connection) {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let peer = Arc::new(Peer {
@@ -232,7 +272,7 @@ async fn serve(conn: Connection) {
             s = conn.accept_bi() => {
                 let Ok((mut send, mut recv)) = s else { break };
                 let Ok(permit) = streams.clone().try_acquire_owned() else {
-                    // Trop de requêtes en même temps : flux abandonné, sans attendre.
+                    // Too many requests at once: the stream is dropped, without waiting.
                     drop((send, recv));
                     continue;
                 };
@@ -242,6 +282,8 @@ async fn serve(conn: Connection) {
                     let reply = match recv.read_to_end(MAX_REQUEST).await {
                         Ok(bytes) => match decode::<Request>(&bytes) {
                             Ok(req) => handle(&peer, req).await,
+                            // Unparseable request (newer coach): the error text tells
+                            // the coach this Lookout is too old (see `remote::decode`).
                             Err(e) => err_frame(&e),
                         },
                         Err(_) => return,
@@ -253,7 +295,7 @@ async fn serve(conn: Connection) {
             _ = conn.closed() => break,
         }
     }
-    // Connexion terminée : session, demandes et visionnage éventuels retirés.
+    // Connection over: its session, requests and watch-together session, if any, are removed.
     let live_ended = {
         let mut l = host().live.lock().unwrap();
         if l.as_ref().is_some_and(|(id, n, _)| *id == peer.id && *n == peer.n) {
@@ -278,7 +320,7 @@ async fn serve(conn: Connection) {
     }
 }
 
-/// Retire `id` seulement si l'entrée appartient bien à cette connexion.
+/// Removes `id` only if the entry really belongs to this connection.
 fn remove_if<V>(map: &Mutex<HashMap<String, V>>, id: &str, mine: impl Fn(&V) -> bool) -> bool {
     let mut m = map.lock().unwrap();
     if m.get(id).is_some_and(mine) {
@@ -288,32 +330,34 @@ fn remove_if<V>(map: &Mutex<HashMap<String, V>>, id: &str, mine: impl Fn(&V) -> 
     false
 }
 
+/// Answers one request. Returns the whole reply frame.
 async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
     match req {
         Request::Hello { name, version } => {
+            // The version decides which annotation shapes this coach can parse.
             peer.new_shapes.store(at_least(&version, [1, 4, 2]), Ordering::Relaxed);
             ok_frame(&encode(&hello(peer, clean_name(&name)).await))
         }
-        _ if !peer.accepted.load(Ordering::Relaxed) => err_frame("Accès non autorisé"),
-        // Mode Coach coupé entre-temps : plus rien n'est servi (M1).
+        _ if !peer.accepted.load(Ordering::Relaxed) => err_frame("Access not allowed"),
+        // Coach mode switched off in the meantime: nothing more is served (M1).
         _ if !host().enabled.load(Ordering::Relaxed) => {
             peer.conn.close(1u32.into(), b"disabled");
-            err_frame("Mode Coach désactivé")
+            err_frame("Coach mode is off")
         }
         Request::List => {
             let mut lib = tokio::task::spawn_blocking(library).await.unwrap_or_default();
-            // Une 1.4.0/1.4.1 refuserait toute la liste à cause d'une forme inconnue.
+            // A 1.4.0/1.4.1 would reject the whole list because of one unknown shape.
             if !peer.new_shapes.load(Ordering::Relaxed) {
                 lib.annotations.retain(|a| a.shape.is_v1());
             }
-            // Chaque coach ne voit que ses propres analyses, notes et dessins
-            // (et ceux du joueur), jamais ceux des autres coachs.
+            // Each coach only sees its own reviews, notes and drawings (and the
+            // player's), never those of the other coaches.
             lib.reviews.retain(|r| r.coach_id == peer.id);
             lib.notes.retain(|n| n.author_id.is_empty() || n.author_id == peer.id);
             lib.annotations.retain(|a| a.author_id.is_empty() || a.author_id == peer.id);
-            // Demandes de review : seulement celles adressées à ce coach (ou à
-            // tous), sans la liste des autres destinataires ; les questions
-            // horodatées d'une demande qui ne le vise pas restent cachées.
+            // Review requests: only those addressed to this coach (or to
+            // everyone), without the list of the other recipients; the timestamped
+            // questions of a request that does not target it stay hidden.
             let hidden = hidden_requests(&lib.requests, &peer.id);
             lib.requests.retain(|r| !hidden.contains(&r.video));
             for r in &mut lib.requests {
@@ -322,47 +366,50 @@ async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
             lib.notes.retain(|n| !(n.kind == crate::notes::NoteKind::Ask && n.author_id.is_empty() && hidden.contains(&n.video)));
             ok_frame(&encode(&lib))
         }
+        // `file_of` is the access check: the thumbnail is only served for a
+        // video this coach may see.
         Request::Thumb { uuid } => match file_of(peer, &uuid) {
             Some(_) => match tokio::fs::read(paths::get().thumbs.join(format!("{uuid}.jpg"))).await {
                 Ok(b) => ok_frame(&b),
-                Err(_) => err_frame("Pas de miniature"),
+                Err(_) => err_frame("No thumbnail"),
             },
-            None => err_frame("Vidéo inconnue"),
+            None => err_frame("Unknown video"),
         },
         Request::Read { .. } if reads_paused() => err_frame(IN_GAME),
         Request::Read { uuid, offset, len } => match file_of(peer, &uuid) {
             Some(path) => {
+                // Never more than one block per request, whatever the coach asks.
                 let len = (len as u64).min(BLOCK) as usize;
                 match tokio::task::spawn_blocking(move || read_at(&path, offset, len)).await {
                     Ok(Ok(b)) => ok_frame(&b),
-                    _ => err_frame("Lecture impossible"),
+                    _ => err_frame("Read failed"),
                 }
             }
-            None => err_frame("Vidéo inconnue"),
+            None => err_frame("Unknown video"),
         },
         Request::Annotate { mut a } => {
             if file_of(peer, &a.video).is_none() {
-                return err_frame("Vidéo inconnue");
+                return err_frame("Unknown video");
             }
             if let Err(e) = crate::annotate::validate(&a) {
                 return err_frame(e);
             }
-            // L'auteur est celui de la connexion, jamais celui annoncé.
+            // The author is the one of the connection, never the one announced.
             let name = session_name(peer);
             a.author_id = peer.id.clone();
             a.author = name.clone();
             a.created_ms = crate::db::now_ms();
             let video = a.video.clone();
-            // Nombre d'annotations borné par coach et par vidéo (M3).
+            // Number of annotations capped per coach and per video (M3).
             let saved = tokio::task::spawn_blocking(move || {
-                let db = Db::open(&paths::get().db).map_err(|_| "Annotation non enregistrée")?;
+                let db = Db::open(&paths::get().db).map_err(|_| "Annotation not saved")?;
                 if db.annotation_count(&a.video, &a.author_id) >= MAX_COACH_ANNOTATIONS {
-                    return Err("Trop d'annotations sur cette vidéo (500 au maximum)");
+                    return Err("Too many annotations on this video (500 at most)");
                 }
-                db.add_annotation(&a).map_err(|_| "Annotation non enregistrée")
+                db.add_annotation(&a).map_err(|_| "Annotation not saved")
             })
             .await
-            .unwrap_or(Err("Annotation non enregistrée"));
+            .unwrap_or(Err("Annotation not saved"));
             if let Err(e) = saved {
                 return err_frame(e);
             }
@@ -371,6 +418,7 @@ async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
         }
         Request::Unannotate { id } => {
             let author = peer.id.clone();
+            // Deleting by (id, author) means a coach can only remove its own drawings.
             let video = tokio::task::spawn_blocking(move || Db::open(&paths::get().db).ok().and_then(|db| db.delete_annotation_by(&id, &author)))
                 .await
                 .ok()
@@ -383,7 +431,7 @@ async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
         Request::Live { m } => live(peer, m).await,
         Request::Review { uuid, done, homework } => {
             if file_of(peer, &uuid).is_none() {
-                return err_frame("Vidéo inconnue");
+                return err_frame("Unknown video");
             }
             let name = session_name(peer);
             let homework = notes::clean(&homework, notes::MAX_QUESTION);
@@ -392,8 +440,8 @@ async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
                 let db = Db::open(&paths::get().db)?;
                 db.set_review(&video, &id, &n2, done)?;
                 if done {
-                    // 1.6.0 : devoir, et la demande de review du joueur est close
-                    // au nom de ce coach : rouverte s'il annule son analyse.
+                    // 1.6.0: homework, and the player's review request is closed
+                    // in this coach's name: reopened if it undoes its review.
                     db.set_homework(&video, &id, &homework)?;
                     db.close_review_request_by(&video, &id)?;
                 } else {
@@ -407,7 +455,7 @@ async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
                     notify(CoachEvent::ReviewChanged { video: uuid, by: name, done });
                     ok_frame(b"")
                 }
-                _ => err_frame("Enregistrement impossible chez le joueur"),
+                _ => err_frame("Could not save on the player's side"),
             }
         }
         Request::Note { n } => note(peer, n).await,
@@ -426,12 +474,12 @@ async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
             let id = peer.id.clone();
             let video = uuid.clone();
             let saved = tokio::task::spawn_blocking(move || {
-                let db = Db::open(&paths::get().db).map_err(|_| "Enregistrement impossible chez le joueur")?;
-                // Seulement le devoir d'une analyse de ce coach.
+                let db = Db::open(&paths::get().db).map_err(|_| "Could not save on the player's side")?;
+                // Only the homework of one of this coach's reviews.
                 if !db.reviews().iter().any(|r| r.video == video && r.coach_id == id) {
-                    return Err("Analyse inconnue");
+                    return Err("Unknown review");
                 }
-                db.set_homework_kept(&video, &id, kept).map_err(|_| "Enregistrement impossible chez le joueur")
+                db.set_homework_kept(&video, &id, kept).map_err(|_| "Could not save on the player's side")
             })
             .await;
             match saved {
@@ -440,28 +488,28 @@ async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
                     ok_frame(b"")
                 }
                 Ok(Err(e)) => err_frame(e),
-                Err(_) => err_frame("Enregistrement impossible chez le joueur"),
+                Err(_) => err_frame("Could not save on the player's side"),
             }
         }
     }
 }
 
-/// Nom de session du coach (celui accepté par le joueur).
+/// Session name of the coach (the one the player accepted).
 fn session_name(peer: &Peer) -> String {
     host().sessions.lock().unwrap().get(&peer.id).map(|(_, n, _)| n.clone()).unwrap_or_else(|| "Coach".into())
 }
 
-/// Note d'un coach (1.6.0) : vérifiée, signée du nom de la connexion,
-/// limitée aux notes libres et points clés, plafonnée par vidéo.
+/// A coach's note (1.6.0): checked, signed with the connection's name,
+/// limited to free notes and key points, capped per video.
 async fn note(peer: &Arc<Peer>, mut n: Note) -> Vec<u8> {
     if let Err(e) = notes::validate(&n) {
         return err_frame(e);
     }
     if !matches!(n.kind, NoteKind::Note | NoteKind::Key) {
-        return err_frame("Type de note non autorisé");
+        return err_frame("Note type not allowed");
     }
     if file_of(peer, &n.video).is_none() {
-        return err_frame("Vidéo inconnue");
+        return err_frame("Unknown video");
     }
     let name = session_name(peer);
     n.author_id = peer.id.clone();
@@ -469,14 +517,16 @@ async fn note(peer: &Arc<Peer>, mut n: Note) -> Vec<u8> {
     n.created_ms = crate::db::now_ms();
     let video = n.video.clone();
     let saved = tokio::task::spawn_blocking(move || {
-        let db = Db::open(&paths::get().db).map_err(|_| "Note non enregistrée")?;
+        let db = Db::open(&paths::get().db).map_err(|_| "Note not saved")?;
+        // An existing id may only be overwritten by its own author, on the
+        // same video; a new id counts against the cap.
         match db.note_owner(&n.id) {
-            Some((author, v)) if author != n.author_id || v != n.video => return Err("Note inconnue"),
+            Some((author, v)) if author != n.author_id || v != n.video => return Err("Unknown note"),
             Some(_) => {}
-            None if db.note_count(&n.video, &n.author_id) >= MAX_COACH_NOTES => return Err("Trop de notes sur cette vidéo (300 au maximum)"),
+            None if db.note_count(&n.video, &n.author_id) >= MAX_COACH_NOTES => return Err("Too many notes on this video (300 at most)"),
             None => {}
         }
-        db.upsert_note(&n).map_err(|_| "Note non enregistrée")
+        db.upsert_note(&n).map_err(|_| "Note not saved")
     })
     .await;
     match saved {
@@ -485,22 +535,24 @@ async fn note(peer: &Arc<Peer>, mut n: Note) -> Vec<u8> {
             ok_frame(b"")
         }
         Ok(Err(e)) => err_frame(e),
-        Err(_) => err_frame("Note non enregistrée"),
+        Err(_) => err_frame("Note not saved"),
     }
 }
 
-/// Notes au plus par coach et par vidéo.
+/// Maximum number of notes per coach and per video.
 pub const MAX_COACH_NOTES: usize = 300;
+/// Maximum number of annotations per coach and per video.
 pub const MAX_COACH_ANNOTATIONS: usize = 500;
 
 impl Db {
+    /// Number of annotations by `author_id` on `video`.
     fn annotation_count(&self, video: &str, author_id: &str) -> usize {
         self.conn
             .query_row("SELECT COUNT(*) FROM annotation WHERE video_uuid = ?1 AND author_id = ?2", [video, author_id], |r| r.get::<_, i64>(0))
             .unwrap_or(0) as usize
     }
 
-    /// Auteur et vidéo d'une note existante.
+    /// Author and video of an existing note.
     fn note_owner(&self, id: &str) -> Option<(String, String)> {
         use rusqlite::OptionalExtension;
         self.conn
@@ -511,9 +563,9 @@ impl Db {
     }
 }
 
-/// Le joueur a modifié ses notes sur `video` (ajout, modification, retrait) :
-/// les coachs connectés reçoivent la nouvelle liste de ses notes sur cette
-/// vidéo. À appeler après chaque écriture locale de notes du joueur.
+/// The player changed their notes on `video` (added, edited, removed): the
+/// connected coaches receive the new list of the player's notes on that
+/// video. Call after every local write of the player's notes.
 pub fn notes_changed(video: &str) {
     let conns: Vec<(String, Connection)> = host().sessions.lock().unwrap().iter().map(|(id, (_, _, c))| (id.clone(), c.clone())).collect();
     if conns.is_empty() || !notes::valid_uuid(video) {
@@ -524,7 +576,7 @@ pub fn notes_changed(video: &str) {
         let v = video.clone();
         let notes = tokio::task::spawn_blocking(move || {
             let db = Db::open(&paths::get().db).ok()?;
-            // Vidéo à la corbeille : plus servie, rien à envoyer.
+            // Video in the bin: no longer served, nothing to send.
             db.list().iter().find(|x| x.uuid == v && !x.recycled())?;
             Some((player_notes(db.notes_of(&v)), db.review_requests().into_iter().filter(|r| r.video == v).collect::<Vec<_>>()))
         })
@@ -533,7 +585,7 @@ pub fn notes_changed(video: &str) {
         .flatten();
         let Some((notes, requests)) = notes else { return };
         for (id, conn) in conns {
-            // Questions d'une demande adressée à d'autres coachs : cachées.
+            // Questions of a request addressed to other coaches: hidden.
             let notes = if hidden_requests(&requests, &id).is_empty() {
                 notes.clone()
             } else {
@@ -541,7 +593,7 @@ pub fn notes_changed(video: &str) {
             };
             let msg = encode(&LiveMsg::PlayerNotes { video: video.clone(), notes });
             tokio::spawn(async move {
-                // Un coach en 1.5 ignore ce message.
+                // A coach on 1.5 ignores this message.
                 let send = async {
                     let mut s = conn.open_uni().await.ok()?;
                     s.write_all(&msg).await.ok()?;
@@ -553,31 +605,33 @@ pub fn notes_changed(video: &str) {
     });
 }
 
-/// Vidéos dont la demande de review ne vise pas le coach `peer`.
+/// Videos whose review request does not target the coach `peer`.
 fn hidden_requests(requests: &[crate::notes::ReviewRequest], peer: &str) -> std::collections::HashSet<String> {
     requests.iter().filter(|r| !r.to.is_empty() && !r.to.iter().any(|t| t == peer)).map(|r| r.video.clone()).collect()
 }
 
-/// Notes du joueur (pas celles des coachs), plafonnées.
+/// The player's notes (not the coaches'), capped.
 fn player_notes(all: Vec<Note>) -> Vec<Note> {
     all.into_iter().filter(|n| n.author_id.is_empty()).take(super::MAX_PLAYER_NOTES).collect()
 }
 
-/// Visionnage ensemble, côté joueur.
+/// Watching together, player side.
 async fn live(peer: &Arc<Peer>, m: LiveMsg) -> Vec<u8> {
     let h = host();
     match m {
         LiveMsg::Start { uuid } => {
+            // Never interrupt a game with a prompt, whatever the playback setting.
             if h.in_game.load(Ordering::Relaxed) {
                 return err_frame(IN_GAME);
             }
             if file_of(peer, &uuid).is_none() {
-                return err_frame("Vidéo inconnue");
+                return err_frame("Unknown video");
             }
             let name = h.sessions.lock().unwrap().get(&peer.id).map(|(_, n, _)| n.clone()).unwrap_or_else(|| "Coach".into());
             let (tx, rx) = oneshot::channel();
             h.live_pending.lock().unwrap().insert(peer.id.clone(), (peer.n, tx));
             notify(CoachEvent::LiveRequest { id: peer.id.clone(), name, uuid });
+            // Wait for the player's click; no answer in time counts as a refusal.
             let yes = matches!(tokio::time::timeout(DECISION_TIMEOUT, rx).await, Ok(Ok(true)));
             if remove_if(&h.live_pending, &peer.id, |(n, _)| *n == peer.n) {
                 notify(CoachEvent::RequestClosed { id: peer.id.clone() });
@@ -593,7 +647,7 @@ async fn live(peer: &Arc<Peer>, m: LiveMsg) -> Vec<u8> {
         LiveMsg::State { .. } | LiveMsg::Pointer { .. } | LiveMsg::Stop => {
             let mine = h.live.lock().unwrap().as_ref().is_some_and(|(id, n, _)| *id == peer.id && *n == peer.n);
             if !mine {
-                return err_frame("Pas de visionnage en cours");
+                return err_frame("No watch-together session in progress");
             }
             if m == LiveMsg::Stop {
                 h.live.lock().unwrap().take();
@@ -601,20 +655,23 @@ async fn live(peer: &Arc<Peer>, m: LiveMsg) -> Vec<u8> {
             notify(CoachEvent::Live { from: peer.id.clone(), m });
             ok_frame(b"")
         }
-        // Le coach annote par `Annotate` ; le reste ne vient que du joueur.
-        _ => err_frame("Message inattendu"),
+        // The coach annotates through `Annotate`; the rest only comes from the player.
+        _ => err_frame("Unexpected message"),
     }
 }
 
+/// Cleans a coach's announced name, falling back to "Coach".
 fn clean_name(s: &str) -> String {
     super::clean_name(s, "Coach")
 }
 
+/// Handles `Hello`: asks the player (unless the coach is already allowed)
+/// and registers the session if accepted.
 async fn hello(peer: &Arc<Peer>, name: String) -> HelloReply {
     let me = host().name.lock().unwrap().clone();
     let id = peer.id.clone();
-    // Coach « toujours accepté » : nom enregistré à l'acceptation, jamais celui
-    // annoncé à la connexion (sinon il pourrait se faire passer pour un autre).
+    // "Always accepted" coach: the name saved when accepted, never the one
+    // announced on connection (otherwise it could pass itself off as another).
     let known = {
         let id = id.clone();
         tokio::task::spawn_blocking(move || Db::open(&paths::get().db).ok().and_then(|db| db.coaches_allowed().into_iter().find(|(i, _)| *i == id).map(|(_, n)| n)))
@@ -631,8 +688,8 @@ async fn hello(peer: &Arc<Peer>, name: String) -> HelloReply {
     } else {
         let (tx, rx) = oneshot::channel();
         {
-            // Une identité de coach ne coûte rien : on borne les demandes
-            // affichées en même temps (M2).
+            // A coach identity costs nothing: we cap the requests shown at
+            // the same time (M2).
             let mut p = host().pending.lock().unwrap();
             if p.len() >= MAX_PENDING && !p.contains_key(&id) {
                 return HelloReply::NoAnswer;
@@ -652,6 +709,7 @@ async fn hello(peer: &Arc<Peer>, name: String) -> HelloReply {
     match decision {
         Decision::Refuse => {
             let conn = peer.conn.clone();
+            // Leave the reply time to reach the coach before closing.
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                 conn.close(3u32.into(), b"refused");
@@ -663,10 +721,12 @@ async fn hello(peer: &Arc<Peer>, name: String) -> HelloReply {
                 let (id, name) = (id.clone(), name.clone());
                 let _ = tokio::task::spawn_blocking(move || Db::open(&paths::get().db).and_then(|db| db.allow_coach(&id, &name))).await;
             }
+            // Coach mode may have been switched off while the prompt was open.
             if !host().enabled.load(Ordering::Relaxed) {
                 return HelloReply::Refused;
             }
             peer.accepted.store(true, Ordering::Relaxed);
+            // A coach has one session: a newer connection replaces the older one.
             if let Some((_, _, old)) = host().sessions.lock().unwrap().insert(id, (peer.n, name, peer.conn.clone())) {
                 old.close(2u32.into(), b"replaced");
             }
@@ -676,7 +736,7 @@ async fn hello(peer: &Arc<Peer>, name: String) -> HelloReply {
     }
 }
 
-/// Version `a.b.c` au moins égale à `min`.
+/// Is version `a.b.c` at least `min`?
 fn at_least(version: &str, min: [u32; 3]) -> bool {
     let mut v = [0u32; 3];
     for (slot, part) in v.iter_mut().zip(version.trim().split('.')) {
@@ -685,8 +745,8 @@ fn at_least(version: &str, min: [u32; 3]) -> bool {
     v >= min
 }
 
-/// Vidéos hors corbeille, sans chemin local, et les événements de jeu qui les
-/// concernent (deux heures avant leur début pour retrouver le champion).
+/// Videos not in the bin, without their local path, and the game events that
+/// concern them (from two hours before their start, to find the champion).
 pub fn library() -> Library {
     let Ok(db) = Db::open(&paths::get().db) else { return Library::default() };
     let videos: Vec<VideoRow> = db
@@ -694,6 +754,7 @@ pub fn library() -> Library {
         .into_iter()
         .filter(|v| !v.recycled())
         .map(|mut v| {
+            // Local paths and the player's favorites are private.
             v.path = String::new();
             v.favorite = false;
             v
@@ -712,10 +773,10 @@ pub fn library() -> Library {
     Library { videos, events, annotations, reviews, notes, requests }
 }
 
-/// Chemin d'une vidéo servie (uuid connu, hors corbeille), mis en cache par connexion.
-/// Fichier d'une vidéo servie (hors corbeille). Les chemins sont mémorisés
-/// jusqu'à la prochaine modification de la bibliothèque : une vidéo mise à la
-/// corbeille n'est plus lisible, même si le coach l'avait déjà ouverte.
+/// File of a served video (known uuid, not in the bin), cached per
+/// connection. The paths are remembered until the next change of the
+/// library: a video moved to the bin is no longer readable, even if the coach
+/// had already opened it.
 fn file_of(peer: &Peer, uuid: &str) -> Option<PathBuf> {
     let gen = host().library_gen.load(Ordering::SeqCst);
     {
@@ -727,23 +788,25 @@ fn file_of(peer: &Peer, uuid: &str) -> Option<PathBuf> {
             return Some(p.clone());
         }
     }
-    // Lecture de la base : bloquante, on prévient le runtime (2 fils
-    // seulement) pour qu'il ne gèle pas les autres connexions (L7).
+    // Database read: blocking, so we warn the runtime (only 2 threads)
+    // so that it does not freeze the other connections (L7).
     let lookup = || {
         let db = Db::open(&paths::get().db).ok()?;
         db.list().into_iter().find(|v| v.uuid == uuid && !v.recycled()).map(|v| PathBuf::from(v.path))
     };
+    // `block_in_place` panics on a current-thread runtime (unit tests).
     let multi = tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
     let p = if multi { tokio::task::block_in_place(lookup)? } else { lookup()? };
     let mut f = peer.files.lock().unwrap();
+    // Do not cache a path looked up for a library version that is already stale.
     if f.0 == gen {
         f.1.insert(uuid.to_string(), p.clone());
     }
     Some(p)
 }
 
-/// La bibliothèque a changé : les coachs connectés la rechargent, et plus
-/// aucune lecture ne passe par un chemin mémorisé avant.
+/// The library changed: the connected coaches reload it, and no read goes
+/// through a path remembered before any more.
 pub fn library_changed() {
     let h = host();
     h.library_gen.fetch_add(1, Ordering::SeqCst);
@@ -756,7 +819,7 @@ pub fn library_changed() {
         for conn in conns {
             let msg = msg.clone();
             tokio::spawn(async move {
-                // Un coach en 1.4 n'accepte pas ces flux : on n'insiste pas.
+                // A coach on 1.4 does not accept these streams: we do not insist.
                 let send = async {
                     let mut s = conn.open_uni().await.ok()?;
                     s.write_all(&msg).await.ok()?;
@@ -768,6 +831,7 @@ pub fn library_changed() {
     });
 }
 
+/// Reads up to `len` bytes of `path` from `offset` (fewer at the end of the file).
 fn read_at(path: &std::path::Path, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
     let mut f = std::fs::File::open(path)?;
     f.seek(SeekFrom::Start(offset))?;
@@ -780,15 +844,17 @@ fn read_at(path: &std::path::Path, offset: u64, len: usize) -> std::io::Result<V
 mod tests {
     use super::*;
 
+    /// A request addressed to some coaches is hidden from the others.
     #[test]
     fn requests_only_reach_their_coaches() {
         let r = |video: &str, to: &[&str]| crate::notes::ReviewRequest { video: video.into(), question: "?".into(), created_ms: 0.0, to: to.iter().map(|s| s.to_string()).collect() };
-        let reqs = [r("tous", &[]), r("lea", &["lea"]), r("max-lea", &["max", "lea"])];
+        let reqs = [r("all", &[]), r("lea", &["lea"]), r("max-lea", &["max", "lea"])];
         assert!(hidden_requests(&reqs, "lea").is_empty());
         assert_eq!(hidden_requests(&reqs, "max"), ["lea".to_string()].into_iter().collect());
-        assert_eq!(hidden_requests(&reqs, "autre").len(), 2);
+        assert_eq!(hidden_requests(&reqs, "other").len(), 2);
     }
 
+    /// Version comparison is numeric, per component.
     #[test]
     fn versions() {
         assert!(at_least("1.4.2", [1, 4, 2]));
@@ -798,6 +864,7 @@ mod tests {
         assert!(!at_least("", [1, 4, 2]));
     }
 
+    /// Reads return the requested range, truncated at the end of the file.
     #[test]
     fn reads_ranges_and_end_of_file() {
         let dir = std::env::temp_dir().join(format!("cl-host-{}", std::process::id()));
@@ -810,6 +877,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Only the player's own notes are pushed to coaches, up to the cap.
     #[test]
     fn only_player_notes_are_pushed() {
         let n = |id: &str, author_id: &str| Note {
@@ -830,6 +898,7 @@ mod tests {
         assert!(out.iter().all(|x| x.author_id.is_empty()) && out[0].id == "p");
     }
 
+    /// Announced names are trimmed, stripped of control characters and capped.
     #[test]
     fn names_are_cleaned() {
         assert_eq!(clean_name("  Max\u{0}\n  "), "Max");

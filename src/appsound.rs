@@ -1,35 +1,43 @@
-//! Son du système sans certaines applis (Windows 10 2004 et plus récent).
+//! System sound minus selected apps (Windows 10 2004 and later).
 //!
-//! Windows ne sait exclure qu'une seule arborescence de processus par capture.
-//! Pour couper plusieurs applis, on fait l'inverse : on capture chaque appli
-//! qui a une session audio (capture « process loopback » en mode inclusion),
-//! sauf celles coupées, et on additionne les flux. Un seul thread lit toutes
-//! les captures toutes les 10 ms ; la liste des applis est revue chaque seconde
-//! pour suivre celles qui se lancent ou se ferment pendant l'enregistrement.
+//! Windows can only exclude a single process tree per capture. To mute
+//! several apps we do the opposite: we capture every app that has an audio
+//! session ("process loopback" capture in include mode), except the muted
+//! ones, and sum the streams. A single thread reads all the captures every
+//! 10 ms; the app list is re-scanned every second to follow apps that start
+//! or quit during the recording.
 //!
-//! Windows convertit lui-même le son de chaque appli en 48 kHz stéréo : rien
-//! n'est rééchantillonné ici.
+//! Windows itself converts each app's sound to 48 kHz stereo: nothing is
+//! resampled here.
+//!
+//! How it fits in: `audio.rs` calls `start` when the user has muted at least
+//! one app, then mixes the `Rings` it publishes into the PCM pipe fed to
+//! FFmpeg. The settings UI calls `apps_with_sound` to list what can be muted.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Sample rate of every captured stream, in Hz (Windows converts for us).
 pub const RATE: u32 = 48_000;
+/// Channel count of every captured stream (interleaved stereo).
 pub const CHANNELS: u16 = 2;
 
-/// Une appli qui a (ou a eu) du son.
+/// An app that has (or had) sound.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SoundApp {
-    /// Nom de l'exécutable en minuscules (`spotify.exe`) : c'est la clé enregistrée.
+    /// Lowercase executable name (`spotify.exe`): this is the key saved in settings.
     pub exe: String,
-    /// Nom lisible (`Spotify`).
+    /// Human-readable name (`Spotify`).
     pub name: String,
 }
 
-/// Nom lisible d'un exécutable : `spotify.exe` → `Spotify`.
+/// Human-readable name of an executable: `spotify.exe` → `Spotify`.
+/// Fallback used when the executable carries no file description.
 pub fn display_name(exe: &str) -> String {
     let stem = exe.strip_suffix(".exe").or_else(|| exe.strip_suffix(".EXE")).unwrap_or(exe);
+    // Our own executable is shown under the product name, not the binary name.
     if stem.eq_ignore_ascii_case(crate::util::APP_ID) {
         return crate::util::APP_NAME.into();
     }
@@ -40,15 +48,17 @@ pub fn display_name(exe: &str) -> String {
     }
 }
 
-/// Parmi les processus à capturer, garde ceux dont aucun ancêtre n'est déjà
-/// capturé (la capture inclut toute l'arborescence : sinon le son compterait
-/// deux fois).
+/// Among the processes to capture, keeps those with no ancestor already
+/// captured (a capture includes the whole process tree: otherwise the sound
+/// would be counted twice). `parent` maps pid → parent pid. Sorted output.
 pub(crate) fn roots(pids: &HashSet<u32>, parent: &HashMap<u32, u32>) -> Vec<u32> {
     let mut out: Vec<u32> = pids
         .iter()
         .copied()
         .filter(|&pid| {
             let mut cur = pid;
+            // `seen` guards against parent cycles: Windows reuses pids, so a
+            // stale parent id can point back into the chain.
             let mut seen = HashSet::new();
             while let Some(&p) = parent.get(&cur) {
                 if p == 0 || p == pid || !seen.insert(p) {
@@ -66,22 +76,27 @@ pub(crate) fn roots(pids: &HashSet<u32>, parent: &HashMap<u32, u32>) -> Vec<u32>
     out
 }
 
+/// Interleaved f32 samples of one captured app, filled by the capture thread
+/// and drained by the pipe writer in `audio.rs`.
 pub type Ring = Arc<Mutex<VecDeque<f32>>>;
-/// Flux additionnés par l'écrivain du tube (un par appli capturée).
+/// Streams summed by the pipe writer (one per captured app).
 pub type Rings = Arc<Mutex<Vec<Ring>>>;
 
 #[cfg(windows)]
 pub use imp::{apps_with_sound, start};
 
+/// Non-Windows stub: per-app sound is a Windows-only feature.
 #[cfg(not(windows))]
 pub fn apps_with_sound() -> Vec<SoundApp> {
     Vec::new()
 }
+/// Non-Windows stub: always fails, so the caller falls back to full system sound.
 #[cfg(not(windows))]
 pub fn start(_: Vec<String>, _: Rings, _: Arc<AtomicBool>) -> Result<(), String> {
-    Err("Windows uniquement".into())
+    Err("Windows only".into())
 }
 
+/// Windows implementation (WASAPI process loopback + ToolHelp process list).
 #[cfg(windows)]
 mod imp {
     use super::*;
@@ -92,9 +107,11 @@ mod imp {
     use windows::Win32::System::Com::*;
     use windows::Win32::System::Variant::VT_BLOB;
 
-    /// COM initialisé pour le thread courant (MTA), libéré à la fin.
+    /// COM initialised for the current thread (MTA), released on drop.
+    /// The flag records whether *we* initialised it, so we only undo our own call.
     struct Com(bool);
     impl Com {
+        /// Initialises COM on the calling thread.
         fn init() -> Self {
             Com(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
         }
@@ -107,12 +124,14 @@ mod imp {
         }
     }
 
-    /// Processus de toutes les sessions audio de sortie (sauf les sons système).
+    /// Processes of every output audio session (except system sounds).
     fn session_pids() -> windows::core::Result<HashSet<u32>> {
         let mut out = HashSet::new();
         unsafe {
             let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let devs = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+            // Sessions live per output device: walk every active endpoint so
+            // an app playing on a headset *and* speakers is still found.
             for i in 0..devs.GetCount()? {
                 let Ok(dev) = devs.Item(i) else { continue };
                 let Ok(mgr) = dev.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
@@ -120,9 +139,12 @@ mod imp {
                 for j in 0..list.GetCount().unwrap_or(0) {
                     let Ok(s) = list.GetSession(j) else { continue };
                     let Ok(s2) = s.cast::<IAudioSessionControl2>() else { continue };
+                    // The Windows "system sounds" session has no real owner process.
                     if s2.IsSystemSoundsSession() == windows::Win32::Foundation::S_OK {
                         continue;
                     }
+                    // Expired = the app closed its stream; unreadable state is
+                    // treated the same way.
                     if s.GetState().map(|st| st == AudioSessionStateExpired).unwrap_or(true) {
                         continue;
                     }
@@ -137,7 +159,7 @@ mod imp {
         Ok(out)
     }
 
-    /// pid → (parent, exécutable en minuscules).
+    /// pid → (parent pid, lowercase executable name), for every running process.
     fn processes() -> HashMap<u32, (u32, String)> {
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
@@ -147,6 +169,7 @@ mod imp {
             if snap == INVALID_HANDLE_VALUE {
                 return out;
             }
+            // ToolHelp requires dwSize to be set before the first call.
             let mut e: PROCESSENTRY32W = std::mem::zeroed();
             e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
             let mut ok = Process32FirstW(snap, &mut e) != 0;
@@ -161,14 +184,17 @@ mod imp {
         out
     }
 
-    /// Description de l'exécutable d'un processus (celle du Gestionnaire des
-    /// tâches : « League of Legends », « Microsoft Edge WebView2 »…).
+    /// File description of a process's executable (the one Task Manager
+    /// shows: "League of Legends", "Microsoft Edge WebView2"…).
     fn describe(pid: u32) -> Option<String> {
         use windows_sys::Win32::Foundation::CloseHandle;
         use windows_sys::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW};
         use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+        // NUL-terminated UTF-16, as the W APIs expect.
         let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
         unsafe {
+            // LIMITED_INFORMATION is enough for the image path and also works
+            // on processes we could not open with broader rights.
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if h.is_null() {
                 return None;
@@ -180,7 +206,7 @@ mod imp {
             if !ok {
                 return None;
             }
-            let path = &path[..=len as usize]; // avec le zéro final
+            let path = &path[..=len as usize]; // including the trailing NUL
             let size = GetFileVersionInfoSizeW(path.as_ptr(), std::ptr::null_mut());
             if size == 0 {
                 return None;
@@ -191,6 +217,9 @@ mod imp {
             }
             let mut p = std::ptr::null_mut();
             let mut n = 0u32;
+            // The version resource lists its own language/codepage pairs; try
+            // those first, then US English (Unicode, then Windows-1252) which
+            // most executables ship with.
             let key = wide("\\VarFileInfo\\Translation");
             let mut langs = Vec::new();
             if VerQueryValueW(data.as_ptr().cast(), key.as_ptr(), &mut p, &mut n) != 0 && n >= 4 {
@@ -213,13 +242,15 @@ mod imp {
         }
     }
 
-    /// Applis qui ont une session audio en ce moment, triées par nom.
+    /// Apps that currently have an audio session, sorted by name.
     pub fn apps_with_sound() -> Vec<SoundApp> {
-        // Thread dédié : COM y est initialisé proprement, quel que soit l'appelant.
+        // Dedicated thread: COM is initialised cleanly there, whatever the
+        // caller's apartment is (the UI thread may already be STA).
         std::thread::spawn(|| {
             let _com = Com::init();
             let pids = session_pids().unwrap_or_default();
             let procs = processes();
+            // Several processes of the same executable (browser tabs…) show up once.
             let mut seen = HashSet::new();
             let mut out: Vec<SoundApp> = pids
                 .iter()
@@ -234,19 +265,26 @@ mod imp {
         .unwrap_or_default()
     }
 
+    /// Completion handler for `ActivateAudioInterfaceAsync`: just wakes the
+    /// thread waiting in `activate`.
     #[implement(IActivateAudioInterfaceCompletionHandler)]
     struct Done(SyncSender<()>);
 
     impl IActivateAudioInterfaceCompletionHandler_Impl for Done_Impl {
+        /// Called by Windows on one of its own threads when activation finishes.
         fn ActivateCompleted(&self, _: Ref<IActivateAudioInterfaceAsyncOperation>) -> windows::core::Result<()> {
             let _ = self.0.try_send(());
             Ok(())
         }
     }
 
+    /// One running process-loopback capture.
     struct Capture {
+        /// Audio client; kept to stop the stream on drop.
         client: IAudioClient,
+        /// Service used to read captured packets.
         capture: IAudioCaptureClient,
+        /// Where the captured samples are queued for the pipe writer.
         ring: Ring,
     }
 
@@ -258,8 +296,9 @@ mod imp {
         }
     }
 
-    /// Capture du son d'un processus et de ses enfants, en 48 kHz stéréo f32.
+    /// Captures the sound of a process and its children, as 48 kHz stereo f32.
     fn activate(pid: u32) -> Result<Capture, String> {
+        // Errors are only shown as text (and mostly ignored by the caller).
         let err = |e: windows::core::Error| format!("{e}");
         unsafe {
             let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
@@ -271,7 +310,7 @@ mod imp {
                     },
                 },
             };
-            // Le blob pointe sur `params` (pile) : PROPVARIANT ne doit pas le libérer.
+            // The blob points at `params` (on the stack): PROPVARIANT must not free it.
             let mut pv = std::mem::ManuallyDrop::new(PROPVARIANT::default());
             {
                 let inner = &mut *pv.Anonymous.Anonymous;
@@ -279,6 +318,7 @@ mod imp {
                 inner.Anonymous.blob.cbSize = std::mem::size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32;
                 inner.Anonymous.blob.pBlobData = &mut params as *mut _ as *mut u8;
             }
+            // Activation is asynchronous; the handler signals this channel.
             let (tx, rx) = sync_channel(1);
             let handler: IActivateAudioInterfaceCompletionHandler = Done(tx).into();
             let op = ActivateAudioInterfaceAsync(
@@ -288,12 +328,14 @@ mod imp {
                 &handler,
             )
             .map_err(err)?;
-            rx.recv_timeout(Duration::from_secs(3)).map_err(|_| "Windows ne répond pas".to_string())?;
+            rx.recv_timeout(Duration::from_secs(3)).map_err(|_| "Windows is not responding".to_string())?;
             let mut hr = HRESULT(0);
             let mut unk = None;
             op.GetActivateResult(&mut hr, &mut unk).map_err(err)?;
             hr.ok().map_err(err)?;
-            let client: IAudioClient = unk.ok_or("capture indisponible")?.cast().map_err(err)?;
+            let client: IAudioClient = unk.ok_or("capture unavailable")?.cast().map_err(err)?;
+            // Process loopback has no mix format to query: we impose ours and
+            // let Windows convert (AUTOCONVERTPCM below).
             let block = CHANNELS * 4;
             let fmt = WAVEFORMATEX {
                 wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
@@ -308,7 +350,7 @@ mod imp {
                 .Initialize(
                     AUDCLNT_SHAREMODE_SHARED,
                     AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                    2_000_000, // 200 ms de tampon côté Windows
+                    2_000_000, // 200 ms buffer on the Windows side (unit: 100 ns)
                     0,
                     &fmt,
                     None,
@@ -320,7 +362,8 @@ mod imp {
         }
     }
 
-    /// Vide la capture dans son anneau. Faux si elle ne marche plus (appli fermée).
+    /// Empties the capture into its ring. False once it stops working (app closed).
+    /// `cap` is the maximum number of samples kept in the ring.
     fn drain(c: &Capture, cap: usize) -> bool {
         unsafe {
             loop {
@@ -338,11 +381,15 @@ mod imp {
                 let n = frames as usize * CHANNELS as usize;
                 {
                     let mut r = c.ring.lock().unwrap();
+                    // A silent packet may come with a null or garbage buffer:
+                    // write zeros so the stream keeps its timing.
                     if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
                         r.extend(std::iter::repeat_n(0.0, n));
                     } else {
                         r.extend(std::slice::from_raw_parts(data as *const f32, n));
                     }
+                    // Nobody is reading fast enough: drop the oldest samples
+                    // rather than grow without bound.
                     if r.len() > cap {
                         let extra = r.len() - cap;
                         r.drain(..extra);
@@ -355,17 +402,18 @@ mod imp {
         }
     }
 
-    /// Lance la capture de toutes les applis sauf `muted` (exécutables en
-    /// minuscules). Échoue tout de suite si Windows ne propose pas la capture
-    /// par appli : l'appelant revient alors au son du système complet.
+    /// Starts capturing every app except `muted` (lowercase executable
+    /// names). Fails right away if Windows does not offer per-app capture:
+    /// the caller then falls back to the full system sound.
+    /// `rings` receives the live list of streams; setting `stop` ends the thread.
     pub fn start(muted: Vec<String>, rings: Rings, stop: Arc<AtomicBool>) -> Result<(), String> {
         let (tx, rx) = sync_channel::<Result<(), String>>(1);
         let stop_on_timeout = stop.clone();
         std::thread::Builder::new()
-            .name("son-applis".into())
+            .name("app-sound".into())
             .spawn(move || {
                 let _com = Com::init();
-                // Vérifie que Windows sait faire (2004+) sur notre propre processus.
+                // Check that Windows supports it (2004+) by trying on our own process.
                 match activate(std::process::id()) {
                     Ok(_) => {
                         let _ = tx.send(Ok(()));
@@ -381,20 +429,23 @@ mod imp {
         match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(r) => r,
             Err(_) => {
-                // Le fil s'arrêtera de lui-même s'il finit par répondre.
+                // The thread will stop by itself if it ever answers.
                 stop_on_timeout.store(true, Ordering::SeqCst);
-                Err("Windows ne répond pas".to_string())
+                Err("Windows is not responding".to_string())
             }
         }
     }
 
+    /// Capture loop: keeps the set of captures in sync with the running apps
+    /// and drains them every 10 ms until `stop` is set.
     fn run(muted: &[String], rings: &Rings, stop: &AtomicBool) {
-        let cap = RATE as usize * CHANNELS as usize; // 1 s max par appli
+        let cap = RATE as usize * CHANNELS as usize; // 1 s max per app
         let mut caps: HashMap<u32, Capture> = HashMap::new();
-        // Processus dont la capture a échoué : on ne réessaie pas en boucle.
+        // Processes whose capture failed: do not retry them in a loop.
         let mut failed: HashSet<u32> = HashSet::new();
         let mut last_scan: Option<Instant> = None;
         while !stop.load(Ordering::SeqCst) {
+            // Once a second: rebuild the list of process trees to capture.
             if last_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
                 last_scan = Some(Instant::now());
                 let procs = processes();
@@ -406,11 +457,14 @@ mod imp {
                 let parents: HashMap<u32, u32> = procs.iter().map(|(&pid, &(parent, _))| (pid, parent)).collect();
                 let wanted: HashSet<u32> = roots(&pids, &parents).into_iter().collect();
                 let mut changed = false;
+                // Drop captures of apps that quit, were muted, or are now
+                // covered by a captured ancestor.
                 caps.retain(|pid, _| {
                     let keep = wanted.contains(pid);
                     changed |= !keep;
                     keep
                 });
+                // Forget failures of dead processes so a reused pid gets a new try.
                 failed.retain(|pid| procs.contains_key(pid));
                 for pid in &wanted {
                     if caps.contains_key(pid) || failed.contains(pid) {
@@ -430,6 +484,7 @@ mod imp {
                     publish(&caps, rings);
                 }
             }
+            // Every 10 ms: move the captured packets into the rings.
             let mut dead = Vec::new();
             for (pid, c) in &caps {
                 if !drain(c, cap) {
@@ -445,9 +500,11 @@ mod imp {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
+        // Recording over: the pipe writer must stop mixing stale streams.
         rings.lock().unwrap().clear();
     }
 
+    /// Publishes the current set of rings to the pipe writer.
     fn publish(caps: &HashMap<u32, Capture>, rings: &Rings) {
         *rings.lock().unwrap() = caps.values().map(|c| c.ring.clone()).collect();
     }
@@ -467,13 +524,13 @@ mod tests {
 
     #[test]
     fn children_of_a_captured_process_are_not_captured_twice() {
-        // 1 → 2 → 3, 4 seul ; 5 a pour parent un processus disparu (9).
+        // 1 → 2 → 3, 4 alone; 5's parent is a process that no longer exists (9).
         let parent: HashMap<u32, u32> = [(1, 0), (2, 1), (3, 2), (4, 0), (5, 9)].into();
         let pids: HashSet<u32> = [1, 3, 4, 5].into();
         assert_eq!(roots(&pids, &parent), vec![1, 4, 5]);
         let pids: HashSet<u32> = [2, 3].into();
         assert_eq!(roots(&pids, &parent), vec![2]);
-        // Boucle de parents (pid réutilisé) : pas de blocage.
+        // Parent cycle (reused pid): must not hang.
         let parent: HashMap<u32, u32> = [(7, 8), (8, 7)].into();
         let pids: HashSet<u32> = [7].into();
         assert_eq!(roots(&pids, &parent), vec![7]);

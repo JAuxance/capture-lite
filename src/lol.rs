@@ -1,7 +1,14 @@
-//! Événements de partie League of Legends via la Live Client Data API locale
-//! (https://127.0.0.1:2999, disponible uniquement pendant une partie).
-//! Chaque événement est horodaté en temps absolu pour pouvoir être placé sur
-//! la timeline de n'importe quelle vidéo (replay, enregistrement, clip).
+//! League of Legends game events, read from the local Live Client Data API
+//! (https://127.0.0.1:2999, only available while a game is running).
+//!
+//! Two consumers:
+//! - the video library: kills, deaths, objectives and the game result are
+//!   stored in the database with an absolute timestamp, so they can be placed
+//!   on the timeline of any video (replay, recording, clip);
+//! - the in-game overlay and the minimap beep: [`live`] exposes the latest
+//!   snapshot of the game (players, summoner spells, objective events).
+//!
+//! [`spawn`] starts the single background thread that polls the API.
 
 use crate::db::{Db, GameEvent};
 use crate::{paths, titles};
@@ -9,36 +16,46 @@ use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// Endpoint returning the whole game state in one JSON document (data: a URL).
 const URL: &str = "https://127.0.0.1:2999/liveclientdata/allgamedata";
 
+/// HTTP agent for the local API. Short timeout: the API answers in a few
+/// milliseconds when it is up, and we poll every second.
 fn agent() -> Option<ureq::Agent> {
     let tls = native_tls::TlsConnector::builder()
-        .danger_accept_invalid_certs(true) // certificat auto-signé de Riot, uniquement en local
+        .danger_accept_invalid_certs(true) // Riot's self-signed certificate, local loopback only
         .build()
         .ok()?;
     Some(ureq::AgentBuilder::new().tls_connector(Arc::new(tls)).timeout(Duration::from_millis(900)).build())
 }
 
+/// Normalises a player name for comparison: drops the "#TAG" of a Riot ID,
+/// trims and lowercases. The API uses several name formats depending on the field.
 fn base_name(s: &str) -> String {
     s.split('#').next().unwrap_or("").trim().to_lowercase()
 }
 
+/// String field `k` of a JSON object, or "" when missing or not a string.
 fn str_of<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
-/// Nom du champion en anglais. `championName` suit la langue du client (en
-/// chinois, il s'affichait en carrés) ; `rawChampionName` contient l'identifiant
-/// interne, ex. « game_character_displayname_MissFortune ».
+/// Champion name in English. `championName` follows the client language (in
+/// Chinese it rendered as empty squares with our font); `rawChampionName`
+/// holds the internal id, e.g. "game_character_displayname_MissFortune".
 fn champion_name(p: &Value) -> String {
     let id = str_of(p, "rawChampionName").strip_prefix("game_character_displayname_").unwrap_or("");
+    // Older or modded clients may not send the raw name: use the localised one.
     if id.is_empty() {
         return str_of(p, "championName").to_string();
     }
     pretty_champion(id)
 }
 
+/// Turns an internal champion id into its display name.
 fn pretty_champion(id: &str) -> String {
+    // Names that cannot be derived by splitting on capitals (apostrophes,
+    // internal ids that differ from the marketing name…).
     let special = match id {
         "MonkeyKing" => "Wukong",
         "KogMaw" => "Kog'Maw",
@@ -60,7 +77,7 @@ fn pretty_champion(id: &str) -> String {
     if !special.is_empty() {
         return special.into();
     }
-    // « MissFortune » → « Miss Fortune »
+    // "MissFortune" → "Miss Fortune": insert a space at each lower→upper boundary.
     let mut out = String::new();
     let mut prev_lower = false;
     for ch in id.chars() {
@@ -73,101 +90,123 @@ fn pretty_champion(id: &str) -> String {
     out
 }
 
-/// Un joueur de la partie, tel que l'overlay en a besoin.
+/// A player of the current game, reduced to what the overlay needs.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LivePlayer {
+    /// Champion name in English (see [`champion_name`]).
     pub champion: String,
-    /// « ORDER » (bleu) ou « CHAOS » (rouge).
+    /// "ORDER" (blue side) or "CHAOS" (red side), as sent by the API.
     pub team: String,
-    /// « TOP », « JUNGLE », « MIDDLE », « BOTTOM », « UTILITY », ou vide (partie sans rôles).
+    /// "TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY", or empty (game mode without roles).
     pub position: String,
-    /// Sorts d'invocateur, dans l'ordre du jeu (D puis F).
+    /// Summoner spells, in game order (D then F).
     pub spells: Vec<LiveSpell>,
-    /// Bottes ioniennes de lucidité : réduisent le délai des sorts d'invocateur.
+    /// Ionian Boots of Lucidity: they reduce summoner spell cooldowns.
     pub ionian: bool,
-    /// Arbre de runes Inspiration (primaire ou secondaire) : la Perspicacité
-    /// cosmique est probable (la rune elle-même n'est pas dans l'API).
+    /// Inspiration rune tree (primary or secondary): Cosmic Insight is likely
+    /// (the rune itself is not exposed by the API for other players).
     pub inspiration: bool,
+    /// Champion level (1 when the API does not report it).
     pub level: u32,
-    /// Identifiant interne (« MonkeyKing ») : nom des images Data Dragon.
+    /// Internal id ("MonkeyKing"): the name of the Data Dragon images.
     pub champ_id: String,
-    /// Nom dans la langue du jeu (« 飞斯 ») : celui des messages du chat.
+    /// Name in the game's language ("飞斯"): the one used in chat messages.
     pub local_name: String,
 }
 
-/// Sort d'invocateur d'un joueur.
+/// A player's summoner spell.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct LiveSpell {
-    /// Clé du jeu : « SummonerFlash », « SummonerDot »…
+    /// Game key: "SummonerFlash", "SummonerDot"…
     pub key: String,
-    /// Nom dans la langue du jeu (« 闪现 ») : celui des messages du chat.
+    /// Name in the game's language ("闪现"): the one used in chat messages.
     pub name: String,
 }
 
-/// Événement d'objectif (dragon, Baron, inhibiteur) en temps de partie.
+/// Structure event (turret or inhibitor destroyed), in game time. The overlay
+/// uses these for its respawn timers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LiveEvent {
+    /// API event name: "InhibKilled" or "TurretKilled".
     pub name: String,
+    /// Game time of the event, in seconds.
     pub time: f64,
-    /// Équipe du tueur, vide si inconnue (sbire, monstre…).
+    /// Killer's team, empty when unknown (minion, monster…).
     pub team: String,
-    /// Bâtiment détruit : « InhibKilled » ou « TurretKilled » selon l'événement.
+    /// Internal name of the destroyed building (e.g. "Barracks_T2_C1"), taken
+    /// from the `InhibKilled` or `TurretKilled` field depending on the event.
     pub detail: String,
 }
 
-/// Dernier état connu de la partie en cours.
+/// Last known state of the current game.
 #[derive(Clone, Debug)]
 pub struct LiveSnapshot {
+    /// Game time, in seconds, at the moment of the API read.
     pub game_time: f64,
+    /// When the API was read (used to extrapolate and to detect staleness).
     pub at: Instant,
+    /// Team of the local player ("ORDER"/"CHAOS"), empty if it could not be matched.
     pub my_team: String,
+    /// All ten players.
     pub players: Vec<LivePlayer>,
+    /// Structure events since the start of the game.
     pub events: Vec<LiveEvent>,
 }
 
 impl LiveSnapshot {
-    /// Temps de partie extrapolé depuis la dernière lecture de l'API.
+    /// Game time extrapolated from the last API read.
     pub fn now(&self) -> f64 {
         self.game_time + self.at.elapsed().as_secs_f64()
     }
 
+    /// Players of the opposing team (none while the local team is unknown).
     pub fn enemies(&self) -> impl Iterator<Item = &LivePlayer> {
         let mine = self.my_team.clone();
         self.players.iter().filter(move |p| !mine.is_empty() && p.team != mine)
     }
 }
 
+/// Latest snapshot, written by the poller thread and read by the overlay and the beep.
 static LIVE: Mutex<Option<LiveSnapshot>> = Mutex::new(None);
 
-/// État de la partie en cours, `None` hors partie ou si l'API ne répond plus.
+/// State of the current game; `None` out of game or when the API has stopped
+/// answering (a snapshot older than 5 s is considered stale).
 pub fn live() -> Option<LiveSnapshot> {
     LIVE.lock().ok()?.clone().filter(|s| s.at.elapsed() < Duration::from_secs(5))
 }
 
+/// Replaces the shared snapshot (`None` when leaving a game).
 fn set_live(s: Option<LiveSnapshot>) {
     if let Ok(mut g) = LIVE.lock() {
         *g = s;
     }
 }
 
+/// Item id of Ionian Boots of Lucidity.
 const IONIAN_BOOTS: i64 = 3158;
-/// Arbre de runes Inspiration (Perspicacité cosmique).
+/// Id of the Inspiration rune tree (Cosmic Insight).
 const INSPIRATION: i64 = 8300;
 
+/// Every normalised name the API gives for a player. The active player and the
+/// `allPlayers` entries do not always fill the same fields, so all are collected
+/// and matched by intersection.
 fn names_of(p: &Value) -> Vec<String> {
     ["riotIdGameName", "summonerName", "riotId"].iter().map(|k| base_name(str_of(p, k))).filter(|s| !s.is_empty()).collect()
 }
 
-/// Extrait de `allgamedata` ce dont l'overlay a besoin.
+/// Extracts from `allgamedata` what the overlay needs. `None` when the document
+/// has no game time (loading screen, API not ready).
 pub fn parse_snapshot(data: &Value) -> Option<LiveSnapshot> {
     let game_time = data.pointer("/gameData/gameTime").and_then(Value::as_f64)?;
     let me = data.get("activePlayer").map(names_of).unwrap_or_default();
     let mut my_team = String::new();
+    // (names, team) for every player, to resolve an event's killer to a team.
     let mut names: Vec<(Vec<String>, String)> = Vec::new();
     let mut players = Vec::new();
     for p in data.get("allPlayers").and_then(Value::as_array).into_iter().flatten() {
         let team = str_of(p, "team").to_string();
         let n = names_of(p);
+        // The first player sharing a name with `activePlayer` is the local one.
         if my_team.is_empty() && n.iter().any(|x| me.contains(x)) {
             my_team = team.clone();
         }
@@ -175,6 +214,7 @@ pub fn parse_snapshot(data: &Value) -> Option<LiveSnapshot> {
             .iter()
             .filter_map(|k| {
                 let s = p.pointer(&format!("/summonerSpells/{k}"))?;
+                // A spell with no recognisable key (placeholder) is skipped.
                 let key = spell_key(str_of(s, "rawDisplayName"))?;
                 Some(LiveSpell { key, name: str_of(s, "displayName").to_string() })
             })
@@ -187,6 +227,7 @@ pub fn parse_snapshot(data: &Value) -> Option<LiveSnapshot> {
             .get("items")
             .and_then(Value::as_array)
             .is_some_and(|a| a.iter().any(|i| i.get("itemID").and_then(Value::as_i64) == Some(IONIAN_BOOTS)));
+        // The API says "NONE" in modes without roles (ARAM…).
         let position = match str_of(p, "position") {
             "NONE" => "",
             x => x,
@@ -211,6 +252,7 @@ pub fn parse_snapshot(data: &Value) -> Option<LiveSnapshot> {
         let b = base_name(n);
         names.iter().find(|(ns, _)| ns.contains(&b)).map(|(_, t)| t.clone()).unwrap_or_default()
     };
+    // Only structure kills are kept: they are the ones with respawn timers.
     let mut events = Vec::new();
     for e in data.pointer("/events/Events").and_then(Value::as_array).into_iter().flatten() {
         let name = str_of(e, "EventName");
@@ -229,7 +271,7 @@ pub fn parse_snapshot(data: &Value) -> Option<LiveSnapshot> {
     Some(LiveSnapshot { game_time, at: Instant::now(), my_team, players, events })
 }
 
-/// « GeneratedTip_SummonerSpell_SummonerFlash_DisplayName » → « SummonerFlash ».
+/// "GeneratedTip_SummonerSpell_SummonerFlash_DisplayName" → "SummonerFlash".
 fn spell_key(raw: &str) -> Option<String> {
     let k = raw.strip_prefix("GeneratedTip_SummonerSpell_")?;
     let k = k.strip_suffix("_DisplayName").unwrap_or(k);
@@ -240,6 +282,8 @@ fn spell_key(raw: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// Full snapshot from a realistic API document. The player names "Moi" and
+    /// "Eux" ("me", "them") are arbitrary fixture data.
     #[test]
     fn snapshot_reads_players_and_objectives() {
         let data = serde_json::json!({
@@ -287,6 +331,7 @@ mod tests {
         assert_eq!(s.events[1].detail, "Barracks_T2_C1");
     }
 
+    /// Internal ids become readable English names whatever the client language.
     #[test]
     fn champion_names_are_readable() {
         let p = |raw: &str, name: &str| serde_json::json!({ "rawChampionName": raw, "championName": name });
@@ -298,23 +343,34 @@ mod tests {
     }
 }
 
+/// State of the event poller between two ticks.
 struct Poller {
+    /// HTTP agent for the local API.
     agent: ureq::Agent,
+    /// Highest `EventID` already processed, so events are stored only once.
     last_id: i64,
+    /// Game time at the previous tick, to detect that a new game has started.
     last_game_time: f64,
+    /// Whether the local player's champion has been stored for this game.
     champion_saved: bool,
 }
 
 impl Poller {
+    /// Reads the API once: refreshes the live snapshot and returns the new
+    /// events to store. `None` when the API is not answering.
     fn tick(&mut self) -> Option<Vec<GameEvent>> {
         let data: Value = self.agent.get(URL).call().ok()?.into_json().ok()?;
         set_live(parse_snapshot(&data));
         let game_time = data.pointer("/gameData/gameTime").and_then(Value::as_f64)?;
+        // Game time going backwards means a new game without the process
+        // having been seen closed (e.g. practice tool restart).
         if game_time + 5.0 < self.last_game_time {
-            self.last_id = -1; // nouvelle partie
+            self.last_id = -1; // new game
             self.champion_saved = false;
         }
         self.last_game_time = game_time;
+        // Wall-clock time of game second 0: events carry a game time, the
+        // database wants absolute timestamps.
         let anchor = crate::util::now_ms() - game_time * 1000.0;
 
         let active = data.get("activePlayer")?;
@@ -327,7 +383,7 @@ impl Poller {
             let n = base_name(n);
             !n.is_empty() && me_names.contains(&n)
         };
-        // nom → champion
+        // name → champion
         let players: Vec<(Vec<String>, String)> = data
             .get("allPlayers")
             .and_then(Value::as_array)
@@ -344,6 +400,8 @@ impl Poller {
                     .collect()
             })
             .unwrap_or_default();
+        // Champion of a player name; falls back to the raw name (e.g. a turret
+        // or minion as killer).
         let champ = |n: &str| {
             let b = base_name(n);
             players.iter().find(|(names, _)| names.contains(&b)).map(|(_, c)| c.clone()).unwrap_or_else(|| n.to_string())
@@ -351,6 +409,8 @@ impl Poller {
 
         let events = data.pointer("/events/Events").and_then(Value::as_array).cloned().unwrap_or_default();
         let mut out = Vec::new();
+        // Record once per game which champion the local player is on (used for
+        // automatic video titles).
         if !self.champion_saved {
             let mine = players.iter().find(|(names, c)| !c.is_empty() && names.iter().any(|n| me_names.contains(n)));
             if let Some((_, c)) = mine {
@@ -358,6 +418,8 @@ impl Poller {
                 self.champion_saved = true;
             }
         }
+        // Event labels below are shown on the video timeline and in automatic
+        // titles. The `kind` strings are database values: never change them.
         for e in &events {
             let id = e.get("EventID").and_then(Value::as_i64).unwrap_or(-1);
             if id <= self.last_id {
@@ -369,6 +431,7 @@ impl Poller {
             let killer = str_of(e, "KillerName");
             let ev = |kind: &str, label: String| GameEvent { ts, kind: kind.into(), label };
             match str_of(e, "EventName") {
+                // Champion kills are only kept when the local player is involved.
                 "ChampionKill" => {
                     let victim = str_of(e, "VictimName");
                     let assisted = e
@@ -379,7 +442,7 @@ impl Poller {
                     if is_me(killer) {
                         out.push(ev("kill", format!("Kill · {}", champ(victim))));
                     } else if is_me(victim) {
-                        out.push(ev("death", format!("Mort · {}", champ(killer))));
+                        out.push(ev("death", format!("Death · {}", champ(killer))));
                     } else if assisted {
                         out.push(ev("assist", format!("Assist · {}", champ(victim))));
                     }
@@ -399,20 +462,21 @@ impl Poller {
                     let kind = str_of(e, "DragonType");
                     let label = match kind {
                         "" => "Dragon".to_string(),
-                        "Elder" => "Dragon ancestral".to_string(),
+                        "Elder" => "Elder dragon".to_string(),
+                        // The API gives the element in English ("Fire", "Earth"…).
                         k => format!("Dragon {}", k.to_lowercase()),
                     };
                     out.push(ev("objective", label));
                 }
                 "BaronKill" => out.push(ev("objective", "Baron Nashor".into())),
-                "HeraldKill" => out.push(ev("objective", "Héraut".into())),
-                "HordeKill" => out.push(ev("objective", "Larves du Néant".into())),
+                "HeraldKill" => out.push(ev("objective", "Rift Herald".into())),
+                "HordeKill" => out.push(ev("objective", "Voidgrubs".into())),
                 "AtakhanKill" => out.push(ev("objective", "Atakhan".into())),
-                "TurretKilled" if is_me(killer) => out.push(ev("objective", "Tourelle".into())),
-                "InhibKilled" if is_me(killer) => out.push(ev("objective", "Inhibiteur".into())),
+                "TurretKilled" if is_me(killer) => out.push(ev("objective", "Turret".into())),
+                "InhibKilled" if is_me(killer) => out.push(ev("objective", "Inhibitor".into())),
                 "GameEnd" => match str_of(e, "Result") {
-                    "Win" => out.push(ev(titles::KIND_RESULT, "Victoire".into())),
-                    "Lose" => out.push(ev(titles::KIND_RESULT, "Défaite".into())),
+                    "Win" => out.push(ev(titles::KIND_RESULT, "Victory".into())),
+                    "Lose" => out.push(ev(titles::KIND_RESULT, "Defeat".into())),
                     _ => {}
                 },
                 _ => {}
@@ -422,14 +486,16 @@ impl Poller {
     }
 }
 
-/// Thread de fond : interroge l'API chaque seconde quand une partie est en cours.
+/// Background thread: polls the API every second while a game is running.
 pub fn spawn() {
     std::thread::spawn(|| {
         let Some(agent) = agent() else { return };
         let mut poller = Poller { agent, last_id: -1, last_game_time: 0.0, champion_saved: false };
         loop {
+            // Process name is data (compared against the process list).
             let in_game = crate::games::running_exes().contains("league of legends.exe");
             if !in_game {
+                // Out of game: reset everything and poll the process list slowly.
                 poller.last_id = -1;
                 poller.last_game_time = 0.0;
                 poller.champion_saved = false;
@@ -439,6 +505,8 @@ pub fn spawn() {
             }
             if let Some(evs) = poller.tick() {
                 if !evs.is_empty() {
+                    // Opened per batch: events are rare, and this avoids keeping
+                    // a second long-lived connection next to the UI's.
                     if let Ok(db) = Db::open(&paths::get().db) {
                         let _ = db.insert_events(&evs);
                     }

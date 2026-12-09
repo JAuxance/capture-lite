@@ -1,38 +1,54 @@
+//! User settings: the `Settings` struct persisted as JSON in the database,
+//! its defaults, and the small enums it uses (quality preset, capture method,
+//! appearance).
+//!
+//! The serde names of fields and variants are the storage format: renaming one
+//! would silently reset that setting for existing users. Unknown fields from
+//! older versions are ignored and missing ones take their default
+//! (`#[serde(default)]`), so old settings files keep loading.
+
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-/// Préréglages de qualité vidéo.
+/// Video quality presets.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum QualityPreset {
+    /// 720p at 30 fps: smallest files, lightest on the machine.
     Low,
+    /// 720p at 60 fps: the default.
     Standard,
+    /// 1080p at 60 fps.
     High,
+    /// Height, frame rate and bitrate taken from the `custom_*` settings.
     Custom,
 }
 
 impl QualityPreset {
+    /// Every preset, in the order shown in the settings.
     pub const ALL: [QualityPreset; 4] = [Self::Low, Self::Standard, Self::High, Self::Custom];
 
+    /// Full label shown in the quality picker.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Low => "Basse · 720p 30 i/s",
-            Self::Standard => "Standard · 720p 60 i/s",
-            Self::High => "Haute · 1080p 60 i/s",
-            Self::Custom => "Personnalisée",
+            Self::Low => "Low · 720p 30 fps",
+            Self::Standard => "Standard · 720p 60 fps",
+            Self::High => "High · 1080p 60 fps",
+            Self::Custom => "Custom",
         }
     }
 
+    /// Short label, for places too narrow for the full one.
     #[allow(dead_code)]
     pub fn short(self) -> &'static str {
         match self {
-            Self::Low => "Basse",
+            Self::Low => "Low",
             Self::Standard => "Standard",
-            Self::High => "Haute",
-            Self::Custom => "Perso",
+            Self::High => "High",
+            Self::Custom => "Custom",
         }
     }
 
-    /// (hauteur, fps, débit vidéo kbps)
+    /// (height, fps, video bitrate in kbps)
     pub fn params(self, s: &Settings) -> (u32, u32, u32) {
         match self {
             Self::Low => (720, 30, 5333),
@@ -43,20 +59,28 @@ impl QualityPreset {
     }
 }
 
+/// How the screen is grabbed.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum CaptureMethod {
+    /// Desktop Duplication API: GPU capture, the fast default.
     Dda,
+    /// GDI screen grab: slower fallback for machines where DDA fails.
     Gdi,
 }
 
+/// Color theme of the interface.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum Appearance {
+    /// Follow the Windows light/dark setting.
     System,
+    /// Always light.
     Light,
+    /// Always dark.
     Dark,
 }
 
-/// Jeux détectés pour l'enregistrement automatique : (nom, exécutable).
+/// Games detected for automatic recording: (name, executables).
+/// The names are also stored in `Settings::auto_games` and on videos.
 pub const KNOWN_GAMES: [(&str, &[&str]); 6] = [
     ("League of Legends", &["League of Legends.exe"]),
     ("VALORANT", &["VALORANT-Win64-Shipping.exe"]),
@@ -66,103 +90,143 @@ pub const KNOWN_GAMES: [(&str, &[&str]); 6] = [
     ("Apex Legends", &["r5apex.exe", "r5apex_dx12.exe"]),
 ];
 
+/// All user settings. Saved as one JSON document; see the module header for
+/// the compatibility rules.
 #[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct Settings {
+    /// Light, dark, or following Windows.
     pub appearance: Appearance,
+    /// Folder where videos are written.
     pub output_dir: PathBuf,
+    /// Selected quality preset.
     pub preset: QualityPreset,
+    /// Output height in pixels for the custom preset.
     pub custom_height: u32,
+    /// Frame rate for the custom preset.
     pub custom_fps: u32,
+    /// Video bitrate (kbps) for the custom preset.
     pub custom_kbps: u32,
-    /// Plus utilisé (encodage automatique), gardé pour les anciens réglages.
+    /// No longer used (encoding is automatic), kept for old settings files.
     pub encoder: String,
+    /// Screen capture method.
     pub capture: CaptureMethod,
+    /// Index of the monitor to capture (0 = primary).
     pub monitor: u32,
     // Audio
+    /// Record what the PC plays.
     pub system_audio: bool,
+    /// Output device to record, empty for the Windows default.
     pub system_device: String,
+    /// Gain applied to the system sound (1.0 = unchanged).
     pub system_volume: f32,
-    /// Applis dont le son n'est pas enregistré (exécutables en minuscules).
+    /// Apps whose sound is not recorded (lower-case executable names).
     pub muted_apps: Vec<String>,
+    /// Record the microphone.
     pub mic: bool,
+    /// Microphone device, empty for the Windows default.
     pub mic_device: String,
+    /// Gain applied to the microphone (1.0 = unchanged).
     pub mic_volume: f32,
+    /// Microphone noise reduction strength (0 = off).
     pub mic_denoise: u8,
     // Replay
+    /// Length of the replay buffer / instant clip, in seconds.
     pub replay_secs: u32,
+    /// Start the replay buffer when the app starts.
     pub auto_start_buffer: bool,
-    // Jeux
+    // Games
+    /// Record automatically when a selected game starts.
     pub auto_record: bool,
+    /// Names (from `KNOWN_GAMES`) of the games that trigger auto-recording.
     pub auto_games: Vec<String>,
+    /// Show automatic titles built from the game data.
     pub auto_titles: bool,
-    /// Lien vers une page de stats (U.GG, OP.GG, DPM.LOL…), vide si aucun.
+    /// Link to a stats page (U.GG, OP.GG, DPM.LOL…), empty if none.
     pub stats_link: String,
-    // Raccourcis
+    // Shortcuts
+    /// Global hotkey that saves the last seconds as a clip.
     pub hotkey_save_replay: String,
+    /// Global hotkey that starts / stops a recording.
     pub hotkey_toggle_record: String,
+    /// Global hotkey that toggles the replay buffer.
     pub hotkey_toggle_buffer: String,
-    // Stockage
+    // Storage
+    /// Delete the oldest videos automatically when a limit is reached.
     pub auto_delete: bool,
+    /// Maximum disk space used by videos, in GB.
     pub max_storage_gb: f32,
+    /// Maximum age of videos in days, 0 = no age limit.
     pub max_age_days: u32,
+    /// Days a video stays in "Recently deleted" before being purged.
     pub purge_trash_days: u32,
+    /// Custom path to ffmpeg.exe, empty to use the bundled / detected one.
     pub ffmpeg_path: String,
     // YouTube
+    /// OAuth client ID of the user's Google Cloud project.
     pub yt_client_id: String,
+    /// OAuth client secret of that project.
     pub yt_client_secret: String,
+    /// Refresh token obtained when the account was connected.
     pub yt_refresh_token: String,
+    /// Name of the connected channel, shown in the settings.
     pub yt_channel: String,
+    /// Start the app (minimized) when Windows starts.
     pub launch_at_startup: bool,
-    /// Fermer la fenêtre la cache dans la zone de notification.
+    /// Closing the window hides it in the notification area.
     pub close_to_tray: bool,
-    /// Cacher la fenêtre pendant une partie, la réafficher sur la vidéo à la fin.
+    /// Hide the window during a game, show it again on the video afterwards.
     pub hide_during_games: bool,
-    /// Recherche automatique des mises à jour (GitHub Releases).
+    /// Automatic update check (GitHub Releases).
     pub auto_update: bool,
-    /// Dernière version lancée (message « mis à jour » au démarrage suivant).
+    /// Last version launched (drives the "updated" message on the next start).
     pub last_version: String,
-    /// Mode Coach : un coach autorisé peut regarder les vidéos à distance.
+    /// Coach mode: an authorized coach can watch the videos remotely.
     pub coach_enabled: bool,
-    /// Suspendre la lecture des coachs pendant mes parties.
+    /// Suspend playback by coaches while I am in a game.
     pub coach_pause_in_game: bool,
-    /// Nom montré à l'autre personne (coach ou joueur).
+    /// Name shown to the other person (coach or player).
     pub display_name: String,
     // 1.6.0
-    /// Plus utilisé (encodage automatique), gardé pour les anciens réglages.
+    /// No longer used (encoding is automatic), kept for old settings files.
     pub codec: String,
-    /// Clip instantané : raccourci actif pendant un enregistrement.
+    /// Instant clip: the shortcut is active during a recording.
     pub instant_clip: bool,
-    /// Alléger (réencoder plus léger) les parties de plus de N jours, 0 = jamais.
+    /// Slim down (re-encode smaller) games older than N days, 0 = never.
     pub slim_after_days: u32,
-    /// Coach : télécharger à l'avance les nouvelles vidéos des joueurs suivis.
+    /// Coach: download new videos from followed players ahead of time.
     pub coach_auto_download: bool,
-    /// Coach : place maximale des vidéos téléchargées (Go).
+    /// Coach: maximum space used by downloaded videos (GB).
     pub coach_cache_gb: f32,
-    // Assistant LoL : bip minimap
+    // LoL assistant: minimap beep
+    /// Play a regular beep reminding the player to look at the minimap.
     pub map_beep_enabled: bool,
+    /// Seconds between two beeps.
     pub map_beep_interval_s: u32,
+    /// Beep volume (0.0–1.0).
     pub map_beep_volume: f32,
-    // Assistant LoL : overlay en partie
-    /// Overlay au-dessus du jeu (timers et panneau des sorts ennemis).
+    // LoL assistant: in-game overlay
+    /// Overlay on top of the game (timers and enemy spell panel).
     pub overlay_enabled: bool,
-    /// Timers de réapparition (inhibiteurs, tourelles du Nexus) sur la minimap.
+    /// Respawn timers (inhibitors, Nexus turrets) on the minimap.
     pub overlay_objectives: bool,
-    /// Panneau cliquable des sorts ennemis.
+    /// Clickable panel of enemy summoner spells.
     pub overlay_flash: bool,
-    /// Suit les sorts ennemis signalés dans le chat (lecture de l'écran).
+    /// Tracks enemy spells called out in the chat (by reading the screen).
     pub overlay_chat: bool,
-    /// Panneau des sorts visible seulement en maintenant Tab.
+    /// Spell panel visible only while Tab is held.
     pub overlay_flash_tab_only: bool,
     // Interface
-    /// Barre latérale réduite aux icônes.
+    /// Sidebar collapsed to icons.
     pub sidebar_collapsed: bool,
-    /// Taille des cartes de la bibliothèque : 0 petites, 1 moyennes, 2 grandes.
+    /// Size of the library cards: 0 small, 1 medium, 2 large.
     pub tile_size: u8,
 }
 
 impl Default for Settings {
     fn default() -> Self {
+        // Videos go to "Videos\Lookout", falling back to the home folder and
+        // then the current folder on unusual profiles.
         let output_dir = dirs::video_dir()
             .or_else(dirs::home_dir)
             .unwrap_or_else(|| PathBuf::from("."))
@@ -210,6 +274,7 @@ impl Default for Settings {
             last_version: String::new(),
             coach_enabled: false,
             coach_pause_in_game: false,
+            // The Windows account name is a sensible first display name.
             display_name: std::env::var("USERNAME").unwrap_or_default(),
             codec: "h264".into(),
             instant_clip: true,
@@ -231,8 +296,11 @@ impl Default for Settings {
 }
 
 impl Settings {
-    /// Paramètres qui imposent de relancer la capture s'ils changent.
+    /// Settings that require restarting the capture when they change.
     pub fn capture_changed(&self, o: &Settings) -> bool {
+        // Presets are compared through their resolved parameters, so switching
+        // to a custom preset with identical values does not restart FFmpeg.
+        // Volumes are floats coming from sliders: compare with a tolerance.
         self.preset.params(self) != o.preset.params(o)
             || self.capture != o.capture
             || self.monitor != o.monitor
@@ -247,14 +315,17 @@ impl Settings {
             || self.ffmpeg_path != o.ffmpeg_path
     }
 
+    /// True when at least one audio source is recorded.
     pub fn has_audio(&self) -> bool {
         self.system_audio || self.mic
     }
 
-    /// Estimation Go/heure (décimal) : vidéo + piste audio 192 kbps.
-    /// Même estimation pour un débit vidéo donné (débit ajusté en capture GPU).
+    /// Estimated GB per hour (decimal) for a given video bitrate: video plus
+    /// a 192 kbps audio track. Takes the bitrate as a parameter because GPU
+    /// capture adjusts it.
     pub fn estimate_gb_per_hour_at(&self, kbps: u32) -> f64 {
         let audio = if self.has_audio() { 192 } else { 0 };
+        // kbps -> bytes per second -> bytes per hour -> GB.
         (kbps + audio) as f64 * 1000.0 / 8.0 * 3600.0 / 1e9
     }
 }
@@ -263,8 +334,8 @@ impl Settings {
 mod tests {
     use super::*;
 
-    /// Réglages enregistrés par une ancienne version (champs retirés depuis) :
-    /// ils se chargent toujours, le reste garde sa valeur.
+    /// Settings saved by an old version (fields removed since): they still
+    /// load, and everything else keeps its default value.
     #[test]
     fn old_settings_still_load() {
         let json = r#"{"lol_force_borderless": true, "goal": "farm", "overlay_enabled": true}"#;

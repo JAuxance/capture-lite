@@ -1,56 +1,56 @@
-# Coaching : suite après les annotations (V1)
+# Coaching: what comes after annotations (V1)
 
-V1 (livrée) : flèche, ligne, rectangle, triangle, cercle, trait libre, texte sur l'image (1.4.2), pointeur laser, 4 couleurs, annuler / effacer, dessins rattachés à l'instant, repères sur la timeline, envoi chez le joueur en mode Coach.
+V1 (shipped): arrow, line, rectangle, triangle, circle, freehand stroke, text on the image (1.4.2), laser pointer, 4 colors, undo / erase, drawings attached to a moment, markers on the timeline, sent to the player in Coach mode.
 
-## V2 : commenter, pas seulement dessiner
+## V2: commenting, not just drawing
 
-Ordre proposé : du plus utile au moins utile pour une review.
+Proposed order: from most to least useful for a review.
 
-1. **Notes sur la timeline**
-   - Un commentaire écrit à un instant (« 14:32 — pas de vision avant d'avancer »), avec un repère sur la timeline et une liste dans le lecteur pour sauter d'une note à l'autre.
-   - Côté joueur : un compteur « 3 nouvelles notes du coach » sur la miniature et un état lu / non lu.
-   - Technique : nouvelle forme `Note { text }` (texte limité à 500 caractères, vérifié comme les autres formes), qui passe par le même `Annotate`. Aucun nouveau message réseau.
-2. ~~**Texte sur l'image**~~ : livré en 1.4.2 (`Shape::Text`).
-3. **Surligneur**
-   - Trait large semi-transparent, pour entourer une zone de la minimap ou une lane.
-   - Technique : `Shape::Pen` avec une épaisseur, ou une variante dédiée.
-4. **Marqueurs de vision**
-   - Icônes de ward et de ward de contrôle à poser sur la minimap.
-   - Technique : `Shape::Icon { kind, at }`, avec des icônes dessinées en vectoriel (pas d'images de Riot).
-5. **Partage d'une review**
-   - Exporter une vidéo avec ses annotations incrustées : FFmpeg `overlay` d'images PNG générées par moment.
-   - Utile pour Discord ou YouTube.
+1. **Notes on the timeline**
+   - A written comment at a given moment ("14:32 — no vision before moving up"), with a marker on the timeline and a list in the player to jump from one note to the next.
+   - Player side: a "3 new notes from the coach" counter on the thumbnail and a read / unread state.
+   - Technical: new shape `Note { text }` (text limited to 500 characters, validated like the other shapes), which goes through the same `Annotate`. No new network message.
+2. ~~**Text on the image**~~: shipped in 1.4.2 (`Shape::Text`).
+3. **Highlighter**
+   - Wide semi-transparent stroke, to circle an area of the minimap or a lane.
+   - Technical: `Shape::Pen` with a width, or a dedicated variant.
+4. **Vision markers**
+   - Ward and control ward icons to place on the minimap.
+   - Technical: `Shape::Icon { kind, at }`, with vector-drawn icons (no Riot images).
+5. **Sharing a review**
+   - Export a video with its annotations burned in: FFmpeg `overlay` of PNG images generated per moment.
+   - Useful for Discord or YouTube.
 
-Compatibilité : les nouvelles formes arrivent comme de nouvelles variantes de `Shape`. Un joueur en V1 refuse une forme inconnue (« Message illisible »), et le coach lui affiche « mets Capture Lite à jour ». Rien d'autre à prévoir.
+Compatibility: new shapes arrive as new variants of `Shape`. A player on V1 rejects an unknown shape ("Unreadable message"), and the coach is shown "update Capture Lite". Nothing else to plan for.
 
-## Regarder ensemble en direct (livré en 1.5.0)
+## Watching together live (shipped in 1.5.0)
 
-But : le coach et le joueur regardent la même vidéo en même temps pendant un appel vocal (Discord), et chacun voit les gestes de l'autre.
+Goal: the coach and the player watch the same video at the same time during a voice call (Discord), and each one sees what the other does.
 
-**Ce qui est synchronisé :**
+**What is synchronized:**
 
-- vidéo ouverte, lecture / pause, position ;
-- pointeur laser et curseur de l'autre, affichés en temps réel ;
-- dessins (déjà gérés par la V1, à diffuser tout de suite à l'autre).
+- open video, play / pause, position;
+- the other person's laser pointer and cursor, shown in real time;
+- drawings (already handled by V1, to be broadcast to the other person right away).
 
-**Technique :**
+**Technical:**
 
-- **Canal (tel que livré).** Coach → joueur : une requête `Request::Live { m }` par message. Joueur → coach : un flux QUIC unidirectionnel par message. Messages `LiveMsg` : `Start`, `Accepted`, `Refused`, `State { seq, at, paused, hb }` (au plus ~8 par seconde, rappel du coach toutes les 2 s en lecture), `Pointer { seq, p, laser }` (20 par seconde au maximum), `Annot` / `Unannot` (dessins du joueur), `Stop`. Les numéros `seq` écartent les messages arrivés dans le désordre.
-- **Relation à iroh.** La connexion existe déjà, rien à changer côté iroh.
-- **Horloge.** Celui qui agit envoie la position ; l'autre se recale si l'écart dépasse 0,3 s. Pas d'horloge partagée.
-- **Côté joueur.** Le joueur lit son fichier en local ; le coach lit à travers le proxy. Le coach peut donc charger plus lentement : la lecture démarre quand les deux ont signalé « prêt ».
-- **Qui pilote.** Les deux pilotent en même temps, sans demande ni bouton « Prendre la main » : le joueur peut mettre en pause, avancer ou dessiner quand il veut.
-  - **Conflits.** Le coach a toujours la priorité. Si les deux agissent presque en même temps (moins de 1 s d'écart), l'action du coach l'emporte et celle du joueur est annulée chez les deux.
-  - **Règle technique.** Chaque action porte son auteur et un numéro croissant. Une action du joueur qui arrive juste après une action du coach est ignorée.
-  - **Dessins et laser.** Pas de conflit : ils s'additionnent.
+- **Channel (as shipped).** Coach → player: one `Request::Live { m }` request per message. Player → coach: one unidirectional QUIC stream per message. `LiveMsg` messages: `Start`, `Accepted`, `Refused`, `State { seq, at, paused, hb }` (at most ~8 per second, reminder from the coach every 2 s during playback), `Pointer { seq, p, laser }` (20 per second at most), `Annot` / `Unannot` (the player's drawings), `Stop`. The `seq` numbers discard messages that arrive out of order.
+- **Relation to iroh.** The connection already exists, nothing to change on the iroh side.
+- **Clock.** Whoever acts sends the position; the other one resyncs if the gap exceeds 0.3 s. No shared clock.
+- **Player side.** The player plays their file locally; the coach plays through the proxy. The coach may therefore load more slowly: playback starts once both have reported "ready".
+- **Who drives.** Both drive at the same time, with no request and no "Take control" button: the player can pause, seek or draw whenever they want.
+  - **Conflicts.** The coach always has priority. If both act almost at the same time (less than 1 s apart), the coach's action wins and the player's is undone on both sides.
+  - **Technical rule.** Each action carries its author and an increasing number. A player action that arrives right after a coach action is ignored.
+  - **Drawings and laser.** No conflict: they add up.
 - **Interface.**
-  - Bouton « Regarder ensemble » sur une vidéo distante, puis demande chez le joueur avec Accepter / Refuser.
-  - Bandeau « En direct avec X » et curseur de l'autre affiché avec son nom.
+  - "Watch together" button on a remote video, then a request on the player's side with Accept / Refuse.
+  - "Live with X" banner and the other person's cursor shown with their name.
 
-**Hors sujet pour cette étape :** la voix dans l'app (Discord le fait déjà) et le partage d'écran.
+**Out of scope for this step:** voice in the app (Discord already does it) and screen sharing.
 
-## Plus tard
+## Later
 
-- **Qualité réduite pour le coach.** Transcodage NVENC à la volée chez le joueur quand son upload est trop faible.
-- **Relais auto-hébergé.** Un `iroh-relay` à nous, si les relais publics sont trop lents.
-- **Plusieurs joueurs par coach.** Une vue « équipe » avec les dernières parties de chacun.
+- **Reduced quality for the coach.** On-the-fly NVENC transcoding on the player's side when their upload is too slow.
+- **Self-hosted relay.** An `iroh-relay` of our own, if the public relays are too slow.
+- **Several players per coach.** A "team" view with everyone's latest games.

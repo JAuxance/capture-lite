@@ -1,40 +1,57 @@
+//! Where the app keeps its files: the database and thumbnails in the roaming
+//! profile, caches and temporary work in the local one.
+//!
+//! Also handles the one-time migration of the data folders from the app's
+//! former name ("CaptureLite") to the current one.
+
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+/// Folder name used before the app was renamed (data: must not change).
 const LEGACY_DIR: &str = "CaptureLite";
 
-/// Migre `parent/CaptureLite` vers `parent/<APP_ID>` au premier lancement.
-/// Si le renommage échoue, continue d'utiliser l'ancien dossier.
+/// Migrates `parent/CaptureLite` to `parent/<APP_ID>` on the first launch.
+/// If the rename fails, keeps using the old folder.
 pub(crate) fn migrate_dir(parent: &Path) -> PathBuf {
     let old = parent.join(LEGACY_DIR);
     let new = parent.join(crate::util::APP_ID);
+    // Never merge: when the new folder already exists it wins and the old
+    // one is left untouched. A failed rename (file locked by another
+    // process) must not lose the user's library, hence the fallback.
     if !new.exists() && old.exists() && std::fs::rename(&old, &new).is_err() {
         return old;
     }
     new
 }
 
+/// Every file and folder location used by the app.
 pub struct Paths {
+    /// SQLite database (videos, settings, notes…).
     pub db: PathBuf,
+    /// Thumbnails of the library videos.
     pub thumbs: PathBuf,
-    /// Segments du replay buffer (même volume que `jobs` pour les liens physiques).
+    /// Replay buffer segments (same volume as `jobs` so hard links work).
     pub segments: PathBuf,
+    /// Working folder for FFmpeg jobs (see `segments` for the volume constraint).
     pub jobs: PathBuf,
-    /// Journal de FFmpeg pendant la capture (diagnostic).
+    /// FFmpeg log during capture (diagnostics).
     pub capture_log: PathBuf,
-    /// Clé privée de l'identité réseau (mode Coach).
+    /// Private key of the network identity (Coach mode).
     pub identity: PathBuf,
-    /// Miniatures des joueurs suivis en tant que coach (cache, vidé à la déconnexion).
+    /// Thumbnails of the players followed as a coach (cache, emptied on disconnect).
     pub remote_cache: PathBuf,
-    /// Modèles audio locaux extraits à la demande (RNNoise).
+    /// Local audio models extracted on demand (RNNoise).
     pub models: PathBuf,
 }
 
+/// Computed once: the paths cannot change during a session.
 static PATHS: OnceLock<Paths> = OnceLock::new();
 
+/// Returns the app paths, creating the essential folders on the first call.
 pub fn get() -> &'static Paths {
     PATHS.get_or_init(|| {
-        // CAPTURE_LITE_DATA : dossier de données séparé (2e instance pour les tests).
+        // CAPTURE_LITE_DATA: separate data folder (2nd instance for testing).
+        // No migration there: it is never a real user profile.
         let (data, local) = match std::env::var_os("CAPTURE_LITE_DATA") {
             Some(d) => (PathBuf::from(&d).join("roaming"), PathBuf::from(d).join("local")),
             None => (
@@ -52,6 +69,7 @@ pub fn get() -> &'static Paths {
             remote_cache: local.join("remote"),
             models: local.join("models"),
         };
+        // The other folders are created by the code that first needs them.
         for d in [&data, &p.thumbs, &p.segments, &p.jobs] {
             let _ = std::fs::create_dir_all(d);
         }
@@ -63,6 +81,7 @@ pub fn get() -> &'static Paths {
 mod tests {
     use super::*;
 
+    /// Fresh, uniquely named folder under the system temp directory.
     fn temp_root(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("lookout-migrate-{tag}-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -110,6 +129,7 @@ mod tests {
         let root = temp_root("locked");
         let old = root.join(LEGACY_DIR);
         std::fs::create_dir_all(&old).unwrap();
+        // An open file inside the folder makes Windows refuse the rename.
         let lock_file = std::fs::File::create(old.join("lock")).unwrap();
 
         let chosen = migrate_dir(&root);

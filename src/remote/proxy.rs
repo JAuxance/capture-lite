@@ -1,12 +1,16 @@
-//! Côté coach : serveur HTTP local (127.0.0.1, jeton aléatoire) que le lecteur
-//! FFmpeg lit comme un fichier distant. Chaque requête `Range` est découpée en
-//! blocs de 512 Kio lus chez le joueur, gardés en mémoire (LRU) : les deux
-//! FFmpeg du lecteur (image et son) lisent ainsi les mêmes octets une seule fois.
-//! Petits blocs = première image rapide après un saut ; les blocs suivants sont
-//! préchargés en parallèle (~6 Mio, quelques secondes de vidéo) pour la fluidité.
+//! Coach side: local HTTP server (127.0.0.1, random token) that the FFmpeg
+//! player reads like a remote file. Each `Range` request is cut into 256 KiB
+//! blocks read from the player's PC and kept in memory (LRU): the video
+//! player's two FFmpeg processes (picture and sound) thus read the same bytes
+//! only once. Small blocks = fast first frame after a seek; the following
+//! blocks are prefetched in parallel (~6 MiB, a few seconds of video) for
+//! smooth playback.
 //!
-//! 1.6.0 : une vidéo téléchargée à l'avance (`offline`) est lue directement
-//! depuis le fichier local, sans réseau, avec les mêmes requêtes `Range`.
+//! 1.6.0: a video downloaded ahead of time (`offline`) is read straight from
+//! the local file, with no network, through the same `Range` requests.
+//!
+//! The proxy knows nothing about iroh: `client` gives it a `Fetch` closure
+//! that performs the remote read, and the table of file sizes.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
@@ -15,40 +19,54 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-/// Lecture distante : (uuid, position, longueur) → octets.
+/// Remote read: (uuid, offset, length) → bytes.
 pub type Fetch = Arc<dyn Fn(&str, u64, u32) -> Result<Vec<u8>, String> + Send + Sync>;
 
-/// Taille d'un bloc (le joueur accepte jusqu'à `super::BLOCK`).
+/// Size of one block (the player accepts up to `super::BLOCK`).
 pub const BLOCK: u64 = 256 * 1024;
+/// Blocks kept in memory (768 × 256 KiB = 192 MiB at most).
 const CACHE_BLOCKS: usize = 768;
-/// Préchargement devant la position lue (~6 Mio, quelques secondes de vidéo).
+/// Read-ahead in blocks past the position being read (~6 MiB, a few seconds of video).
 const READ_AHEAD: u64 = 24;
-/// Téléchargements de préchargement simultanés. Peu nombreux : le bloc dont
-/// le lecteur a besoin tout de suite ne doit pas partager le débit avec eux.
+/// Simultaneous prefetch downloads. Few of them: the block the video player
+/// needs right now must not share the bandwidth with them.
 const PREFETCH_WORKERS: usize = 2;
 
+/// One cache entry: `None` while its block is being downloaded. Whoever holds
+/// the lock is the one downloading; the others wait on it.
 type Slot = Arc<Mutex<Option<Arc<Vec<u8>>>>>;
 
-/// Zone à précharger : vidéo, prochain bloc, fin (exclue), taille du fichier.
+/// Zone to prefetch: video, next block, end (exclusive).
 #[derive(Default)]
 struct Want {
+    /// Video the zone belongs to.
     uuid: String,
+    /// Next block index to prefetch.
     next: u64,
+    /// Block index where prefetching stops (exclusive).
     until: u64,
 }
 
+/// Block cache shared by the HTTP threads and the prefetch workers.
 struct Cache {
+    /// Performs the remote read.
     fetch: Fetch,
+    /// Blocks by (uuid, block index).
     slots: Mutex<HashMap<(String, u64), Slot>>,
+    /// Insertion order of the blocks, oldest first, for eviction.
     order: Mutex<VecDeque<(String, u64)>>,
+    /// What the prefetch workers should download next.
     want: Mutex<Want>,
+    /// Wakes the prefetch workers when `want` changes or the proxy closes.
     wake: Condvar,
+    /// Set when the proxy is dropped: the workers exit.
     closed: AtomicBool,
-    /// Dossier des vidéos téléchargées (`<uuid>.mp4`), servies sans réseau.
+    /// Folder of the downloaded videos (`<uuid>.mp4`), served with no network.
     local: Option<PathBuf>,
 }
 
 impl Cache {
+    /// Entry for `key`, created empty if missing (evicting the oldest ones).
     fn slot(&self, key: &(String, u64)) -> Slot {
         let mut map = self.slots.lock().unwrap();
         if let Some(s) = map.get(key) {
@@ -58,6 +76,8 @@ impl Cache {
         map.insert(key.clone(), s.clone());
         let mut order = self.order.lock().unwrap();
         order.push_back(key.clone());
+        // Eviction is by insertion order, not by last use: good enough for
+        // playback, which moves forward through the file.
         while order.len() > CACHE_BLOCKS {
             if let Some(old) = order.pop_front() {
                 map.remove(&old);
@@ -66,13 +86,17 @@ impl Cache {
         s
     }
 
+    /// Is block `idx` already downloaded, or being downloaded right now?
+    /// (a locked slot counts as cached so two workers never fetch the same block).
     fn cached(&self, uuid: &str, idx: u64) -> bool {
         self.slots.lock().unwrap().get(&(uuid.to_string(), idx)).is_some_and(|s| s.try_lock().map(|g| g.is_some()).unwrap_or(true))
     }
 
-    /// Bloc `idx` (un seul téléchargement même si plusieurs lecteurs le demandent).
+    /// Block `idx` (a single download even if several readers ask for it).
     fn load(&self, uuid: &str, idx: u64) -> Result<Arc<Vec<u8>>, String> {
         let slot = self.slot(&(uuid.to_string(), idx));
+        // The slot's lock is held for the whole download: concurrent readers of
+        // the same block wait here and then find it filled.
         let mut g = slot.lock().unwrap();
         if let Some(d) = g.as_ref() {
             return Ok(d.clone());
@@ -82,18 +106,19 @@ impl Cache {
         Ok(d)
     }
 
-    /// Lecture demandée par le lecteur : prioritaire, puis préchargement à la suite.
+    /// Read requested by the video player: served first, then prefetching follows on.
     fn block(&self, uuid: &str, idx: u64, size: u64) -> Result<Arc<Vec<u8>>, String> {
+        // Index of the last block of the file: nothing is prefetched past it.
         let last = size.saturating_sub(1) / BLOCK;
         {
             let mut w = self.want.lock().unwrap();
             let until = (idx + 1 + READ_AHEAD).min(last + 1);
             let jumped = w.uuid != uuid || idx > w.until || idx + READ_AHEAD + 1 < w.next;
             if jumped {
-                // Saut : le préchargement repart de la nouvelle position.
+                // Seek: prefetching restarts from the new position.
                 *w = Want { uuid: uuid.to_string(), next: idx + 1, until };
             } else {
-                // Lecture continue : la zone avance avec le lecteur.
+                // Continuous playback: the zone moves forward with the reader.
                 w.next = w.next.max(idx + 1);
                 w.until = w.until.max(until);
             }
@@ -102,7 +127,7 @@ impl Cache {
         self.load(uuid, idx)
     }
 
-    /// Travailleur de préchargement : blocs suivants, dans l'ordre.
+    /// Prefetch worker: the following blocks, in order.
     fn prefetch_loop(self: Arc<Self>) {
         loop {
             let job = {
@@ -111,6 +136,7 @@ impl Cache {
                     if self.closed.load(Ordering::Relaxed) {
                         return;
                     }
+                    // Skip what is already there (or being fetched by the other worker).
                     while w.next < w.until && self.cached(&w.uuid, w.next) {
                         w.next += 1;
                     }
@@ -119,20 +145,28 @@ impl Cache {
                         w.next += 1;
                         break j;
                     }
+                    // The timeout is only a safety net against a missed wake-up.
                     w = self.wake.wait_timeout(w, Duration::from_millis(500)).unwrap().0;
                 }
             };
+            // Errors are ignored: if the block really matters, the reader will
+            // ask for it itself and get the error.
             let _ = self.load(&job.0, job.1);
         }
     }
 }
 
-/// Corps de réponse : lit les octets [pos, end) bloc par bloc.
+/// Response body: reads the bytes [pos, end) block by block.
 struct BlockReader {
+    /// The shared block cache.
     cache: Arc<Cache>,
+    /// Video being read.
     uuid: String,
+    /// Total size of the video file, in bytes.
     size: u64,
+    /// Next byte to return.
     pos: u64,
+    /// End of the requested range (exclusive).
     end: u64,
 }
 
@@ -144,8 +178,9 @@ impl Read for BlockReader {
         let idx = self.pos / BLOCK;
         let data = self.cache.block(&self.uuid, idx, self.size).map_err(std::io::Error::other)?;
         let off = (self.pos - idx * BLOCK) as usize;
+        // The player's file is shorter than the size it announced.
         if off >= data.len() {
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "fichier distant plus court"));
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "remote file is shorter"));
         }
         let n = buf.len().min(data.len() - off).min((self.end - self.pos) as usize);
         buf[..n].copy_from_slice(&data[off..off + n]);
@@ -154,9 +189,13 @@ impl Read for BlockReader {
     }
 }
 
+/// The running local server. Dropping it stops the server and its workers.
 pub struct Proxy {
+    /// The HTTP server, kept to unblock its accept loop on drop.
     server: Arc<tiny_http::Server>,
+    /// The block cache, kept to stop the prefetch workers on drop.
     cache: Arc<Cache>,
+    /// `http://127.0.0.1:<port>/<token>`: prefix of every video URL.
     pub base: String,
 }
 
@@ -169,16 +208,20 @@ impl Drop for Proxy {
 }
 
 impl Proxy {
-    /// `sizes` : taille de chaque vidéo servie (uuid → octets).
-    #[cfg(test)] // 1.6.0 : l'app passe par `start_local`.
+    /// `sizes`: size of each served video (uuid → bytes).
+    #[cfg(test)] // 1.6.0: the app goes through `start_local`.
     pub fn start(fetch: Fetch, sizes: Arc<Mutex<HashMap<String, u64>>>) -> Result<Self, String> {
         Self::start_local(fetch, sizes, None)
     }
 
-    /// `local` : dossier des copies complètes `<uuid>.mp4`, lues en priorité.
+    /// Starts the server on a free local port.
+    /// `sizes`: size of each served video (uuid → bytes).
+    /// `local`: folder of the complete copies `<uuid>.mp4`, read in priority.
     pub fn start_local(fetch: Fetch, sizes: Arc<Mutex<HashMap<String, u64>>>, local: Option<PathBuf>) -> Result<Self, String> {
         let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").map_err(|e| e.to_string())?);
-        let port = server.server_addr().to_ip().map(|a| a.port()).ok_or("Port local indisponible")?;
+        let port = server.server_addr().to_ip().map(|a| a.port()).ok_or("Local port unavailable")?;
+        // Random token in the URL: other programs on this PC cannot guess the
+        // address and read the player's videos through the proxy.
         let token = uuid::Uuid::new_v4().simple().to_string();
         let cache = Arc::new(Cache {
             fetch,
@@ -196,6 +239,8 @@ impl Proxy {
         let srv = server.clone();
         let cache_srv = cache.clone();
         let tok = token.clone();
+        // One thread per request: a response lasts as long as FFmpeg keeps
+        // reading, and both FFmpeg processes read at the same time.
         std::thread::spawn(move || {
             for req in srv.incoming_requests() {
                 let (cache, sizes, tok) = (cache_srv.clone(), sizes.clone(), tok.clone());
@@ -205,13 +250,16 @@ impl Proxy {
         Ok(Self { server, cache, base: format!("http://127.0.0.1:{port}/{token}") })
     }
 
+    /// URL the video player opens for `uuid`. The `.mp4` suffix lets FFmpeg
+    /// pick the right demuxer.
     pub fn url(&self, uuid: &str) -> String {
         format!("{}/v/{uuid}.mp4", self.base)
     }
 }
 
-/// `bytes=a-b` / `bytes=a-` / `bytes=-n` → [début, fin) borné à la taille.
+/// `bytes=a-b` / `bytes=a-` / `bytes=-n` → [start, end) clamped to the size.
 fn parse_range(h: &str, size: u64) -> Option<(u64, u64)> {
+    // Only the first range of a multi-range request is honoured.
     let spec = h.trim().strip_prefix("bytes=")?.split(',').next()?.trim();
     let (a, b) = spec.split_once('-')?;
     let (start, end) = match (a.trim(), b.trim()) {
@@ -225,6 +273,8 @@ fn parse_range(h: &str, size: u64) -> Option<(u64, u64)> {
     (start < end && start < size).then_some((start, end))
 }
 
+/// Answers one HTTP request: 404 for anything but a known video behind the
+/// token, 416 for an unsatisfiable range, otherwise 200/206 with the bytes.
 fn respond(req: tiny_http::Request, cache: &Arc<Cache>, sizes: &Mutex<HashMap<String, u64>>, token: &str) {
     use tiny_http::{Header, Response, StatusCode};
     let url = req.url().to_string();
@@ -258,7 +308,7 @@ fn respond(req: tiny_http::Request, cache: &Arc<Cache>, sizes: &Mutex<HashMap<St
     if status == 206 {
         headers.push(Header::from_bytes("Content-Range", format!("bytes {start}-{}/{size}", end - 1)).unwrap());
     }
-    // Taille annoncée (pas de « chunked ») : FFmpeg en a besoin pour se déplacer.
+    // Announced length (no "chunked"): FFmpeg needs it to seek.
     let len = Some((end - start) as usize);
     if let Some(file) = local_file(cache, &uuid, size, start) {
         let body = file.take(end - start);
@@ -270,12 +320,14 @@ fn respond(req: tiny_http::Request, cache: &Arc<Cache>, sizes: &Mutex<HashMap<St
     let _ = req.respond(resp);
 }
 
-/// Copie locale complète de la vidéo (taille identique), placée à `start`.
+/// Complete local copy of the video (same size), positioned at `start`.
 fn local_file(cache: &Cache, uuid: &str, size: u64, start: u64) -> Option<std::fs::File> {
+    // The uuid comes from the URL and becomes a file name.
     if !crate::notes::valid_uuid(uuid) {
         return None;
     }
     let mut f = std::fs::File::open(cache.local.as_ref()?.join(format!("{uuid}.mp4"))).ok()?;
+    // A partial download has a different size: the network takes over.
     if f.metadata().ok()?.len() != size {
         return None;
     }
@@ -289,6 +341,7 @@ mod tests {
     use std::io::Write;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// `Range` header parsing, including suffix ranges and invalid ones.
     #[test]
     fn ranges() {
         assert_eq!(parse_range("bytes=0-", 100), Some((0, 100)));
@@ -299,6 +352,7 @@ mod tests {
         assert_eq!(parse_range("octets=1-2", 100), None);
     }
 
+    /// Minimal HTTP client: (status, body) of a GET on the proxy.
     fn get(base: &str, path: &str, range: Option<&str>) -> (u16, Vec<u8>) {
         let addr = base.strip_prefix("http://").unwrap().split('/').next().unwrap().to_string();
         let mut s = std::net::TcpStream::connect(&addr).unwrap();
@@ -316,6 +370,7 @@ mod tests {
         (status, out[split + 4..].to_vec())
     }
 
+    /// Full and partial reads go through the cache, and each block is fetched once.
     #[test]
     fn serves_ranges_through_the_block_cache() {
         let size = (BLOCK * 3 + 12345) as usize;
@@ -343,17 +398,18 @@ mod tests {
         assert_eq!(st, 206);
         assert_eq!(body, data[a..a + 100]);
 
-        // Tout le fichier a déjà été lu : aucun nouveau bloc demandé au joueur.
+        // The whole file has already been read: no new block is asked from the player.
         let before = calls.load(Ordering::SeqCst);
         let _ = get(&p.base, &path, Some("bytes=0-"));
         assert_eq!(calls.load(Ordering::SeqCst), before);
         let blocks = (size as u64).div_ceil(BLOCK) as usize;
-        assert!(before <= blocks, "{before} lectures pour {blocks} blocs");
+        assert!(before <= blocks, "{before} reads for {blocks} blocks");
 
-        assert_eq!(get(&p.base, "/mauvais-jeton/v/abc.mp4", None).0, 404);
+        assert_eq!(get(&p.base, "/wrong-token/v/abc.mp4", None).0, 404);
         assert_eq!(get(&p.base, &path, Some(&format!("bytes={size}-"))).0, 416);
     }
 
+    /// A complete local copy is served without touching the network.
     #[test]
     fn serves_complete_local_copies_without_network() {
         let dir = std::env::temp_dir().join(format!("cl-proxy-local-{}", std::process::id()));
@@ -361,7 +417,7 @@ mod tests {
         let size = (BLOCK * 2 + 99) as usize;
         let data: Vec<u8> = (0..size).map(|i| (i % 241) as u8).collect();
         std::fs::write(dir.join("loc-1.mp4"), &data).unwrap();
-        // Copie incomplète : le réseau prend le relais.
+        // Incomplete copy: the network takes over.
         std::fs::write(dir.join("part-1.mp4"), &data[..100]).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let (c, d) = (calls.clone(), data.clone());
@@ -378,7 +434,7 @@ mod tests {
         let a = BLOCK as usize + 5;
         assert_eq!(get(&p.base, &path, Some(&format!("bytes={a}-{}", a + 999))), (206, data[a..a + 1000].to_vec()));
         assert_eq!(get(&p.base, &path, Some("bytes=-10")), (206, data[size - 10..].to_vec()));
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "copie locale : aucune lecture réseau");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "local copy: no network read");
         assert_eq!(get(&p.base, &format!("/{tok}/v/part-1.mp4"), Some("bytes=0-9")), (206, data[..10].to_vec()));
         assert!(calls.load(Ordering::SeqCst) > 0);
         drop(p);

@@ -1,4 +1,7 @@
-//! Raccourcis globaux (fonctionnent même quand le jeu a le focus).
+//! Global shortcuts (they work even while the game has the focus).
+//!
+//! Registers the hotkeys chosen in the settings with Windows and forwards
+//! each press to the recorder as an [`Action`].
 
 use crate::recorder::{self, Action, Shared};
 use crate::settings::Settings;
@@ -6,28 +9,38 @@ use global_hotkey::{hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyManager, HotK
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+/// Owns the registered global hotkeys and their mapping to recorder actions.
 pub struct Hotkeys {
+    /// Handle on the OS registration; dropping it unregisters everything.
     manager: GlobalHotKeyManager,
+    /// Hotkeys currently registered, so they can be released before re-applying.
     registered: Vec<HotKey>,
+    /// Hotkey id -> action, shared with the listener thread.
     map: Arc<Mutex<HashMap<u32, Action>>>,
 }
 
+/// Parses a shortcut as typed in the settings ("F9", "Ctrl+Shift+R"…).
+/// The error text comes from the hotkey library.
 pub fn parse(s: &str) -> Result<HotKey, String> {
     s.trim().parse::<HotKey>().map_err(|e| e.to_string())
 }
 
 impl Hotkeys {
-    /// Doit être créé sur le thread principal (boucle d'évènements Win32).
+    /// Must be created on the main thread (Win32 event loop).
     pub fn new(shared: Shared) -> Result<Self, String> {
         let manager = GlobalHotKeyManager::new().map_err(|e| e.to_string())?;
         let map: Arc<Mutex<HashMap<u32, Action>>> = Arc::new(Mutex::new(HashMap::new()));
         let m2 = map.clone();
+        // Events are delivered on a channel; a dedicated thread drains it so
+        // shortcuts keep working while the UI is hidden and not repainting.
         std::thread::spawn(move || {
             let rx = GlobalHotKeyEvent::receiver();
             while let Ok(ev) = rx.recv() {
+                // Act on key down only, otherwise each press would fire twice.
                 if ev.state != HotKeyState::Pressed {
                     continue;
                 }
+                // Copy the action out so the lock is not held during dispatch.
                 let action = m2.lock().unwrap().get(&ev.id).copied();
                 if let Some(a) = action {
                     recorder::dispatch(&shared, a);
@@ -37,15 +50,19 @@ impl Hotkeys {
         Ok(Self { manager, registered: Vec::new(), map })
     }
 
+    /// Re-registers the hotkeys from the settings. Returns one user-facing
+    /// message per shortcut that could not be parsed or registered (typically
+    /// because another app already owns it).
     pub fn apply(&mut self, s: &Settings) -> Vec<String> {
+        // Release everything first: a changed key must free the old one.
         for hk in self.registered.drain(..) {
             let _ = self.manager.unregister(hk);
         }
         let mut map = self.map.lock().unwrap();
         map.clear();
         let mut errors = Vec::new();
-        // Enregistrement, et clip instantané (dernières secondes d'un enregistrement
-        // en cours) s'il est activé : sinon sa touche reste libre pour les jeux.
+        // Recording, plus the instant clip (last seconds of a recording in
+        // progress) if it is enabled: otherwise its key stays free for games.
         let clip = if s.instant_clip { s.hotkey_save_replay.as_str() } else { "" };
         for (txt, action) in [(s.hotkey_toggle_record.as_str(), Action::ToggleRecord), (clip, Action::SaveReplay)] {
             if txt.trim().is_empty() {
@@ -57,9 +74,9 @@ impl Hotkeys {
                         map.insert(hk.id(), action);
                         self.registered.push(hk);
                     }
-                    Err(e) => errors.push(format!("Raccourci « {txt} » indisponible : {e}")),
+                    Err(e) => errors.push(format!("Shortcut \"{txt}\" unavailable: {e}")),
                 },
-                Err(e) => errors.push(format!("Raccourci « {txt} » invalide : {e}")),
+                Err(e) => errors.push(format!("Shortcut \"{txt}\" invalid: {e}")),
             }
         }
         errors

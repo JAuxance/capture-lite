@@ -1,3 +1,16 @@
+//! Main window of Lookout: the `App` state and nearly all of its egui UI.
+//!
+//! `App` is the `eframe::App` created by `main.rs`. It owns the database handle,
+//! the settings, the recorder's shared state and event channel, and draws the
+//! three top-level views: the library (sidebar + video grid), the player (video,
+//! timeline, trimming, game events, YouTube upload) and the settings tabs. It
+//! also runs the per-frame housekeeping: recorder events, toasts, global
+//! hotkeys, the tray icon, updates and page/hero animations.
+//!
+//! Larger features live in the child modules declared below (`coach`, `coaching`,
+//! `draw`, `export`, `inbox`, `live`, `notes_panel`, `snap`); each adds its own
+//! `impl App` block and keeps its UI state in a dedicated struct held by `App`.
+
 use crate::db::{Db, GameEvent, VideoRow};
 use crate::youtube::{self, Upload};
 use std::sync::{Arc, Mutex};
@@ -19,21 +32,29 @@ use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
+/// Collection shown in the library: one sidebar entry = one filter over the videos.
 #[derive(Clone, PartialEq)]
 enum Coll {
+    /// Every video that is not in the trash.
     All,
+    /// Instant replays saved from the rolling buffer.
     Replays,
+    /// Manual (start/stop) recordings.
     Recordings,
+    /// Clips cut out of another video.
     Clips,
+    /// Videos starred by the user.
     Favorites,
+    /// Recently deleted videos, kept until they are purged.
     Trash,
+    /// Videos of one game, by game name.
     Game(String),
-    /// Bibliothèque du joueur suivi (mode Coach).
+    /// Library of the followed player (Coach mode).
     Remote,
 }
 
 impl Coll {
-    /// Icône (pleine) du titre de page.
+    /// Icon (filled variant) of the page title.
     fn icon(&self) -> &'static str {
         match self {
             Coll::All => icf::SQUARES_FOUR,
@@ -47,19 +68,22 @@ impl Coll {
         }
     }
 
+    /// Page title shown above the grid.
     fn title(&self) -> String {
         match self {
-            Coll::All => "Toutes les vidéos".into(),
+            Coll::All => "All videos".into(),
             Coll::Replays => "Replays".into(),
-            Coll::Recordings => "Enregistrements".into(),
+            Coll::Recordings => "Recordings".into(),
             Coll::Clips => "Clips".into(),
-            Coll::Favorites => "Favoris".into(),
-            Coll::Trash => "Supprimés récemment".into(),
+            Coll::Favorites => "Favorites".into(),
+            Coll::Trash => "Recently deleted".into(),
             Coll::Game(g) => g.clone(),
-            Coll::Remote => "Joueur".into(),
+            Coll::Remote => "Player".into(),
         }
     }
 
+    /// Whether video `v` belongs to this collection. Trashed videos only ever
+    /// show up in `Trash`. The `kind` strings are database values.
     fn matches(&self, v: &VideoRow) -> bool {
         match self {
             Coll::Trash => v.recycled(),
@@ -75,65 +99,87 @@ impl Coll {
     }
 }
 
+/// Top-level page shown in the central area.
 #[derive(Clone, Copy, PartialEq)]
 enum View {
+    /// Video grid of the current collection.
     Library,
+    /// Video player for `App::player_video`.
     Player,
+    /// Settings tabs.
     Settings,
 }
 
-/// Onglets des réglages.
+/// Settings tabs.
 #[derive(Clone, Copy, PartialEq, Default)]
 enum SettingsTab {
+    /// Appearance, startup, storage, hotkeys.
     #[default]
     General,
+    /// Video and audio capture options.
     Capture,
+    /// League of Legends in-game assistant.
     Lol,
+    /// Coaching over the network.
     Coach,
+    /// Linked accounts and advanced options.
     Advanced,
 }
 
 impl SettingsTab {
+    /// Every tab in display order, with its icon and label.
     const ALL: [(SettingsTab, &'static str, &'static str); 5] = [
-        (SettingsTab::General, ic::SLIDERS_HORIZONTAL, "Général"),
+        (SettingsTab::General, ic::SLIDERS_HORIZONTAL, "General"),
         (SettingsTab::Capture, ic::VIDEO_CAMERA, "Capture"),
-        (SettingsTab::Lol, ic::CROSSHAIR, "Assistant LoL"),
+        (SettingsTab::Lol, ic::CROSSHAIR, "LoL assistant"),
         (SettingsTab::Coach, ic::CHALKBOARD_TEACHER, "Coach"),
-        (SettingsTab::Advanced, ic::WRENCH, "Comptes et avancé"),
+        (SettingsTab::Advanced, ic::WRENCH, "Accounts & advanced"),
     ];
 
-    /// Nom court utilisé par le mode photos (`reglages-<nom>`).
+    /// Short name used by snapshot mode (`settings-<name>`). Unknown names fall
+    /// back to the General tab.
     fn from_snapshot(name: &str) -> Self {
         match name {
             "capture" | "video" | "audio" => Self::Capture,
             "lol" => Self::Lol,
             "coach" => Self::Coach,
-            "avance" => Self::Advanced,
+            "advanced" => Self::Advanced,
             _ => Self::General,
         }
     }
 }
 
+/// Which end of the trim range is being dragged on the timeline.
 #[derive(Clone, Copy, PartialEq)]
 enum TrimHandle {
+    /// Start of the range.
     Start,
+    /// End of the range.
     End,
 }
 
-/// Miniature qui vole de la carte vers le lecteur (ouverture) ou l'inverse (retour).
+/// Thumbnail flying from the tile to the player (opening) or back (closing).
 struct Hero {
+    /// Video the animation belongs to.
     uuid: String,
+    /// Thumbnail texture; `None` if it was not loaded (nothing is drawn then).
     tex: Option<TextureId>,
+    /// Rectangle of the tile in the grid (start when opening, target when closing).
     from: Rect,
+    /// When the animation started.
     at: Instant,
+    /// `true` for the player-to-tile direction.
     closing: bool,
 }
 
+/// Duration of the hero animation, in seconds.
 const HERO_SECS: f32 = 0.30;
 
-/// Dessine la miniature en vol, au-dessus de la page.
+/// Paints the flying thumbnail above the page, interpolated between `from` and
+/// `to` by the eased progress `e`, with opacity `alpha`.
 fn paint_hero(ctx: &egui::Context, tex: TextureId, from: Rect, to: Rect, e: f32, alpha: f32) {
     let rect = Rect::from_min_max(from.min + (to.min - from.min) * e, from.max + (to.max - from.max) * e);
+    // Foreground layer: the thumbnail must pass over both the grid and the player.
     let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("hero")));
     let c = p();
     let shadow = egui::epaint::Shadow { offset: vec2(0.0, 10.0), blur: 30.0, spread: 0.0, color: c.shadow.gamma_multiply(alpha) };
@@ -142,116 +188,177 @@ fn paint_hero(ctx: &egui::Context, tex: TextureId, from: Rect, to: Rect, e: f32,
     img.fill_texture_id = tex;
     img.uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
     painter.add(img);
+    // Keep animating: egui only repaints on input unless asked to.
     ctx.request_repaint();
 }
 
+/// Transient message shown in a corner of the window.
 struct Toast {
+    /// Message text.
     text: String,
+    /// Error styling (and a longer display time).
     error: bool,
+    /// Start of the display period; drives expiry.
     at: Instant,
-    /// Création (animation d'entrée) ; `at` est repoussé quand le message se répète.
+    /// Creation time (entry animation); `at` is pushed back when the message repeats.
     born: Instant,
 }
 
+/// Snapshot of the recorder state, copied out of `Shared` once per frame.
 struct Status {
+    /// The replay buffer is running.
     buffer: bool,
+    /// Manual recording in progress: elapsed seconds and the game name, if known.
     recording: Option<(f64, Option<String>)>,
+    /// FFmpeg is available.
     ffmpeg: bool,
 }
 
+/// State of the main window. See the module header for the overall layout.
 pub struct App {
-    /// Mode photos (`LOOKOUT_SNAPSHOT`) : voir `snapshot.rs`.
+    /// Snapshot mode (`LOOKOUT_SNAPSHOT`): see `snapshot.rs`.
     snap: Option<crate::snapshot::State>,
+    /// Settings tab currently shown.
     settings_tab: SettingsTab,
+    /// egui context, kept so background threads and helpers can request repaints.
     ctx: egui::Context,
+    /// Video database.
     db: Db,
+    /// State shared with the recorder thread.
     shared: Shared,
+    /// Events sent by the recorder and other background workers.
     rx: Receiver<AppEvent>,
+    /// Registered global hotkeys; `None` until registered (or in snapshot mode).
     hotkeys: Option<Hotkeys>,
+    /// Settings in effect.
     settings: Settings,
+    /// Copy edited by the settings page; compared with `settings` to detect changes.
     draft: Settings,
+    /// Current top-level page.
     view: View,
+    /// Current library collection.
     coll: Coll,
+    /// Library search text.
     search: String,
+    /// Every video of the database, trash included, as last loaded.
     videos: Vec<VideoRow>,
+    /// Thumbnail textures by video UUID (`None` = no thumbnail could be loaded).
     thumbs: HashMap<String, Option<TextureHandle>>,
+    /// UUIDs whose thumbnail has already been requested, to ask only once.
     thumb_requested: HashSet<String>,
+    /// Messages currently on screen.
     toasts: Vec<Toast>,
-    // Lien de stats : texte en cours de saisie, logos des sites (None = absent ou en cours)
+    /// Stats link dialog: text being typed (`None` = dialog closed).
     stats_edit: Option<String>,
+    /// Logos of the stats sites by host (`None` = missing or still loading).
     site_icons: HashMap<String, Option<TextureHandle>>,
+    /// Logos downloaded by worker threads, waiting to be turned into textures
+    /// on the UI thread.
     icon_inbox: Arc<Mutex<Vec<(String, Option<egui::ColorImage>)>>>,
-    // Lecteur
+    // Player
+    /// Decoder/playback engine of the open video.
     player: Option<Player>,
+    /// Video open in the player.
     player_video: Option<VideoRow>,
+    /// Position being dragged on the timeline, in seconds.
     scrub: Option<f64>,
+    /// Last seek sent to the player, to throttle seeks while scrubbing.
     last_seek: Instant,
+    /// Trim range (start, end) in seconds while trim mode is on.
     trim: Option<(f64, f64)>,
+    /// Trim handle being dragged.
     trim_drag: Option<TrimHandle>,
+    /// New title being typed (`None` = not renaming).
     rename: Option<String>,
+    /// The player is in fullscreen.
     fullscreen: bool,
+    /// Last mouse movement, to auto-hide the controls in fullscreen.
     last_mouse_move: Instant,
+    /// The delete confirmation dialog is open.
     confirm_delete: bool,
-    // Réglages
+    // Settings
+    /// Audio output devices, for the settings combo box.
     outputs: Vec<String>,
+    /// Audio input devices, for the settings combo box.
     inputs: Vec<String>,
-    /// Applis qui font du son (réglage « Applis enregistrées »).
+    /// Apps currently producing sound (the "Recorded apps" setting).
     sound_apps: Vec<crate::appsound::SoundApp>,
+    /// Index of the hotkey waiting for a key press, if any.
     capturing_hotkey: Option<usize>,
+    /// When to restart the capture after a settings change (debounce).
     restart_at: Option<Instant>,
+    /// The FFmpeg status must be re-checked.
     ffmpeg_dirty: bool,
-    // Événements de jeu + YouTube
+    // Game events + YouTube
+    /// Game events (kills, deaths…) of the open video.
     events: Vec<GameEvent>,
+    /// YouTube URL of each uploaded video, by UUID.
     yt_urls: HashMap<String, String>,
+    /// Uploads in progress, by video UUID.
     uploads: HashMap<String, Arc<Mutex<Upload>>>,
+    /// "Publish to YouTube" dialog, when open.
     yt_dialog: Option<YtDialog>,
+    /// Result slot of a YouTube sign-in in progress, filled by its thread.
     yt_connect: Option<Arc<Mutex<Option<Result<(String, String), String>>>>>,
-    // Mises à jour
+    // Updates
+    /// Updater state, shared with its worker thread.
     update: updater::Handle,
-    /// Compte à rebours avant une mise à jour automatique (fenêtre à l'écran).
+    /// Countdown before an automatic update (while the window is on screen).
     update_countdown: Option<Instant>,
+    /// Notification-area icon; `None` until created.
     tray: Option<window::Tray>,
-    // Mode Coach
+    /// Coach mode UI state.
     coach: coach::CoachUi,
-    // Annotations du lecteur
+    /// Player annotations (drawing over the video).
     ann: draw::AnnUi,
-    /// Analyses terminées par les coachs (côté joueur).
+    /// Reviews completed by coaches (player side).
     reviews: Vec<crate::db::Review>,
-    /// Regarder ensemble : visionnage en cours et propositions reçues (id, nom, vidéo).
+    /// Watch together: session in progress.
     live: Option<live::Live>,
+    /// Watch together: invitations received (id, name, video).
     live_requests: Vec<(String, String, String)>,
-    /// Panneau latéral du lecteur (notes, coaching) ouvert.
+    /// The player's side panel (notes, coaching) is open.
     panel_open: bool,
-    /// Dernière page affichée et instant du changement (animation d'entrée).
+    /// Last page shown and the time it changed (entry animation).
     page: Option<((View, Coll, SettingsTab), f64)>,
-    /// Miniature de la carte cliquée à cette image (départ de l'animation d'ouverture).
+    /// Thumbnail of the tile clicked during this frame (start of the opening animation).
     hero_from: Option<(Rect, Option<TextureId>)>,
-    /// Miniature en vol entre la carte et le lecteur.
+    /// Thumbnail in flight between the tile and the player.
     hero: Option<Hero>,
-    /// Dernier rectangle de la vidéo dans le lecteur.
+    /// Last rectangle of the video in the player.
     player_rect: Rect,
-    /// Aperçu vidéo de la carte survolée.
+    /// Video preview of the hovered tile.
     preview: Option<crate::preview::Preview>,
-    /// Carte survolée et depuis quand (l'aperçu part après un court délai).
+    /// Hovered tile and since when (the preview starts after a short delay).
     hover_since: Option<(String, Instant)>,
-    /// La carte de l'aperçu a été survolée pendant cette image.
+    /// The preview's tile was hovered during this frame.
     hover_seen: bool,
-    // 1.6.0 : un état par module, chacun propriétaire de son fichier.
+    // 1.6.0: one state struct per module, each owned by its own file.
+    /// Export dialog state (`app/export.rs`).
     export: export::ExportUi,
+    /// Notes panel state (`app/notes_panel.rs`).
     notes: notes_panel::NotesUi,
+    /// Coaching panel state (`app/coaching.rs`).
     coaching: coaching::CoachingUi,
+    /// Review inbox state (`app/inbox.rs`).
     inbox: inbox::InboxUi,
 }
 
+/// Contents of the "Publish to YouTube" dialog.
 struct YtDialog {
+    /// Video to upload.
     uuid: String,
+    /// YouTube title.
     title: String,
+    /// YouTube description.
     description: String,
+    /// YouTube privacy status, as the API value.
     privacy: &'static str,
 }
 
+/// Width of the expanded sidebar.
 const SIDEBAR_W: f32 = 236.0;
-/// Barre latérale réduite : icônes seules.
+/// Width of the collapsed sidebar: icons only.
 const SIDEBAR_FOLDED_W: f32 = 64.0;
 
 mod coach;
@@ -264,6 +371,8 @@ mod notes_panel;
 mod snap;
 
 impl App {
+    /// Builds the app: fonts and theme, initial state, then (outside snapshot
+    /// mode) the background services.
     pub fn new(cc: &eframe::CreationContext, db: Db, shared: Shared, rx: Receiver<AppEvent>, settings: Settings) -> Self {
         theme::setup_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, Self::wants_dark(&settings));
@@ -331,22 +440,27 @@ impl App {
             settings_tab: SettingsTab::General,
         };
         window::init(cc);
+        // Snapshot mode: no tray, updater, hotkeys or network; just load the data.
         if app.snap.is_some() {
             app.reload();
             return app;
         }
         match window::create_tray(app.shared.clone()) {
             Ok(t) => app.tray = Some(t),
-            Err(e) => app.toast(format!("Icône de la zone de notification indisponible : {e}"), true),
+            Err(e) => app.toast(format!("Notification area icon unavailable: {e}"), true),
         }
         {
             let sh = app.shared.clone();
+            // The closure re-reads the setting each time, so toggling automatic
+            // updates takes effect without restarting the updater thread.
             updater::spawn_auto(&app.update, &app.ctx, move || sh.lock().unwrap().settings.auto_update);
             install_watch(app.shared.clone(), app.update.clone());
         }
+        // First launch of a new version: say so, except on a fresh install
+        // (empty `last_version`), then remember the version.
         if app.settings.last_version != updater::VERSION {
             if !app.settings.last_version.is_empty() {
-                app.toast(format!("{} a été mis à jour en version {}.", util::APP_NAME, updater::VERSION), false);
+                app.toast(format!("{} was updated to version {}.", util::APP_NAME, updater::VERSION), false);
             }
             app.settings.last_version = updater::VERSION.to_string();
             app.draft.last_version = app.settings.last_version.clone();
@@ -359,20 +473,22 @@ impl App {
                 }
                 app.hotkeys = Some(hk);
             }
-            Err(e) => app.toast(format!("Raccourcis globaux indisponibles : {e}"), true),
+            Err(e) => app.toast(format!("Global hotkeys unavailable: {e}"), true),
         }
         if app.shared.lock().unwrap().ffmpeg.is_none() {
-            app.toast("FFmpeg introuvable : indique son chemin dans Réglages › Avancé.".into(), true);
+            app.toast("FFmpeg not found: set its path in Settings › Accounts & advanced.".into(), true);
         }
         app.reload();
         app.coach_init();
         crate::remote::notice::start(app.notify(), !app.db.contacts().is_empty());
+        // Re-register on every launch so the autostart entry follows the
+        // executable if it was moved or reinstalled.
         if app.settings.launch_at_startup {
             util::set_autostart(true);
         }
         if std::env::args().any(|a| a == "--minimized") {
             if app.settings.close_to_tray && app.tray.is_some() {
-                window::hide(); // démarrage de Windows : directement en arrière-plan
+                window::hide(); // launched at Windows startup: straight to the background
             } else {
                 app.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
             }
@@ -380,7 +496,7 @@ impl App {
         app
     }
 
-    /// Événements de jeu tombant dans la vidéo, en secondes depuis son début.
+    /// Game events that fall inside the video, in seconds from its start.
     fn video_events(&self, v: &VideoRow) -> Vec<(f64, GameEvent)> {
         let Some(start) = v.start_ms else { return vec![] };
         let end = start + v.duration * 1000.0;
@@ -391,7 +507,7 @@ impl App {
             .collect()
     }
 
-    /// Nom affiché : celui choisi à la main, sinon le titre automatique.
+    /// Displayed name: the one chosen by hand, otherwise the automatic title.
     fn title_of(&self, v: &VideoRow) -> String {
         let has_custom_name = v.name.as_ref().is_some_and(|n| !n.trim().is_empty());
         if has_custom_name || !self.settings.auto_titles {
@@ -400,7 +516,8 @@ impl App {
         let (mut champion, mut result) = (None, None);
         if let (Some(start), Some("League of Legends")) = (v.start_ms, v.game.as_deref()) {
             let end = start + v.duration * 1000.0;
-            // Un clip peut commencer après l'annonce du champion : on remonte dans la partie.
+            // A clip can start after the champion was announced: look back into the
+            // game (up to two hours before the video).
             let earliest = start - 2.0 * 3_600_000.0;
             champion = self.events_for(v).iter().rev().find(|e| e.kind == titles::KIND_CHAMPION && e.ts <= end && e.ts >= earliest).map(|e| e.label.as_str());
             result = self.events_for(v).iter().find(|e| e.kind == titles::KIND_RESULT && e.ts >= start && e.ts <= end).map(|e| e.label.as_str());
@@ -409,6 +526,8 @@ impl App {
         titles::auto_title(util::kind_label(&v.kind), v.kind == "recording", v.game.as_deref(), champion, result, &events, &util::fmt_date_long(v.created_ms))
     }
 
+    /// Kills, deaths and assists counted from the video's game events; `None`
+    /// when the video has no events at all.
     fn kda(&self, v: &VideoRow) -> Option<(usize, usize, usize)> {
         let evs = self.video_events(v);
         if evs.is_empty() {
@@ -420,14 +539,18 @@ impl App {
 
     // ================================================================ YouTube
 
+    /// Opens the "Publish to YouTube" dialog for `v`, pre-filled with its title.
+    /// Requires a connected YouTube account.
     fn open_yt_dialog(&mut self, v: &VideoRow) {
         if self.settings.yt_refresh_token.is_empty() {
-            self.toast("Connecte d'abord ton compte YouTube dans Réglages".into(), true);
+            self.toast("Connect your YouTube account in Settings first".into(), true);
             return;
         }
         self.yt_dialog = Some(YtDialog { uuid: v.uuid.clone(), title: self.title_of(v), description: String::new(), privacy: "unlisted" });
     }
 
+    /// Starts the upload described by dialog `d` on a worker thread; progress
+    /// and the result are shared through `self.uploads`.
     fn start_upload(&mut self, d: YtDialog) {
         let Some(v) = self.videos.iter().find(|v| v.uuid == d.uuid).cloned() else { return };
         let state = Arc::new(Mutex::new(Upload::Running(0.0)));
@@ -446,6 +569,9 @@ impl App {
             let res = youtube::upload(&req, std::path::Path::new(&v.path), &state);
             *state.lock().unwrap() = match res {
                 Ok(url) => {
+                    // Persist the URL from the worker with its own connection, so
+                    // it is saved even if the window is closed before the UI
+                    // polls the result.
                     if let Ok(db) = Db::open(&paths::get().db) {
                         let _ = db.set_youtube(&uuid, &url);
                     }
@@ -457,8 +583,10 @@ impl App {
         });
     }
 
-    /// Suit les envois en cours (notifications à la fin).
+    /// Tracks the uploads in progress (toast when one ends) and the YouTube
+    /// sign-in, if one is pending.
     fn poll_uploads(&mut self) {
+        // Collect first: `self.uploads` cannot be modified while iterating it.
         let mut finished = Vec::new();
         for (uuid, st) in &self.uploads {
             match &*st.lock().unwrap() {
@@ -473,9 +601,9 @@ impl App {
                 Ok(url) => {
                     self.ctx.copy_text(url.clone());
                     self.yt_urls.insert(uuid, url.clone());
-                    self.toast(format!("En ligne sur YouTube · lien copié\n{url}"), false);
+                    self.toast(format!("Live on YouTube · link copied\n{url}"), false);
                 }
-                Err(e) => self.toast(format!("Échec de l'envoi YouTube : {e}"), true),
+                Err(e) => self.toast(format!("YouTube upload failed: {e}"), true),
             }
         }
         if let Some(c) = self.yt_connect.clone() {
@@ -487,22 +615,27 @@ impl App {
                         self.draft.yt_refresh_token = token;
                         self.draft.yt_channel = channel.clone();
                         self.apply_settings();
-                        self.toast(format!("Connecté à {channel}"), false);
+                        self.toast(format!("Connected to {channel}"), false);
                     }
-                    Err(e) => self.toast(format!("Connexion YouTube : {e}"), true),
+                    Err(e) => self.toast(format!("YouTube sign-in: {e}"), true),
                 }
             }
         }
+        // Worker threads only fill shared slots: poll them a few times a second
+        // while something is pending.
         if !self.uploads.is_empty() || self.yt_connect.is_some() {
             self.ctx.request_repaint_after(Duration::from_millis(300));
         }
     }
 
+    /// Draws the "Publish to YouTube" dialog, if open.
     fn yt_dialog_ui(&mut self, ctx: &egui::Context) {
+        // Taken out of `self` for the frame and put back at the end unless the
+        // dialog was closed or submitted.
         let Some(mut d) = self.yt_dialog.take() else { return };
         let mut keep = true;
         let mut send = false;
-        // voile
+        // Dimming veil behind the dialog; clicking it closes the dialog.
         egui::Area::new(egui::Id::new("yt-veil")).order(egui::Order::Foreground).fixed_pos(pos2(0.0, 0.0)).show(ctx, |ui| {
             let r = ctx.screen_rect();
             ui.painter().rect_filled(r, Rounding::ZERO, Color32::from_black_alpha((110.0 * theme::anim::appear(ctx, egui::Id::new("yt-dlg"))) as u8));
@@ -518,27 +651,29 @@ impl App {
                     ui.set_width(420.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(ic::YOUTUBE_LOGO).size(22.0).color(Color32::from_rgb(0xFF, 0x30, 0x30)));
-                        ui.label(theme::bold("Publier sur YouTube", 16.0));
+                        ui.label(theme::bold("Publish to YouTube", 16.0));
                     });
                     ui.add_space(14.0);
-                    ui.label(theme::secondary("Titre", 12.0));
+                    ui.label(theme::secondary("Title", 12.0));
+                    // YouTube rejects titles longer than 100 characters.
                     ui.add(egui::TextEdit::singleline(&mut d.title).desired_width(f32::INFINITY).char_limit(100).margin(vec2(8.0, 6.0)));
                     ui.add_space(8.0);
                     ui.label(theme::secondary("Description", 12.0));
                     ui.add(egui::TextEdit::multiline(&mut d.description).desired_width(f32::INFINITY).desired_rows(3).margin(vec2(8.0, 6.0)));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        ui.label(theme::secondary("Visibilité", 12.0));
+                        ui.label(theme::secondary("Visibility", 12.0));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            theme::segmented(ui, &mut d.privacy, &[("private", "Privée"), ("unlisted", "Non répertoriée"), ("public", "Publique")]);
+                            // The first element of each pair is the YouTube API value.
+                            theme::segmented(ui, &mut d.privacy, &[("private", "Private"), ("unlisted", "Unlisted"), ("public", "Public")]);
                         });
                     });
                     ui.add_space(16.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if theme::button(ui, Kind::Primary, Some(ic::UPLOAD_SIMPLE), "Publier").clicked() {
+                        if theme::button(ui, Kind::Primary, Some(ic::UPLOAD_SIMPLE), "Publish").clicked() {
                             send = true;
                         }
-                        if theme::button(ui, Kind::Secondary, None, "Annuler").clicked() {
+                        if theme::button(ui, Kind::Secondary, None, "Cancel").clicked() {
                             keep = false;
                         }
                     });
@@ -554,10 +689,12 @@ impl App {
         }
     }
 
-    // ================================================================ Lien de stats
+    // ================================================================ Stats link
 
-    /// Logo du site : cache disque, sinon téléchargement en arrière-plan (une seule fois).
+    /// Site logo: disk cache, otherwise a background download (only once).
     fn site_icon(&mut self, host: &str) -> Option<TextureId> {
+        // Textures can only be created on the UI thread: turn the images the
+        // download threads dropped in the inbox into textures first.
         let arrived = std::mem::take(&mut *self.icon_inbox.lock().unwrap());
         for (h, img) in arrived {
             let tex = img.map(|i| self.ctx.load_texture(format!("site-{h}"), i, egui::TextureOptions::LINEAR));
@@ -572,7 +709,7 @@ impl App {
             self.site_icons.insert(host.to_string(), Some(tex));
             return Some(id);
         }
-        self.site_icons.insert(host.to_string(), None); // téléchargement en cours
+        self.site_icons.insert(host.to_string(), None); // download in progress
         let (inbox, ctx, h) = (self.icon_inbox.clone(), self.ctx.clone(), host.to_string());
         std::thread::spawn(move || {
             let img = stats_link::fetch_icon(&h).map(|i| color_image(&i));
@@ -582,21 +719,23 @@ impl App {
         None
     }
 
+    /// Sets (or clears, with an empty string) the stats link and saves it
+    /// right away, without going through the settings draft.
     fn set_stats_link(&mut self, url: String) {
         self.settings.stats_link = url.clone();
         self.draft.stats_link = url.clone();
         self.shared.lock().unwrap().settings.stats_link = url;
         if let Err(e) = self.db.save_settings(&self.settings) {
-            self.toast(format!("Impossible d'enregistrer le lien : {e}"), true);
+            self.toast(format!("Could not save the link: {e}"), true);
         }
     }
 
-    /// Bouton de l'en-tête : logo + nom du site, ouvre le lien. Sans lien : « Lien de stats ».
+    /// Header button: logo + site name, opens the link. Without a link: "Stats link".
     fn stats_button(&mut self, ui: &mut Ui) {
         let url = self.settings.stats_link.clone();
         let Some(host) = stats_link::host(&url) else {
-            if theme::button(ui, Kind::Plain, Some(ic::LINK_SIMPLE), "Lien de stats")
-                .on_hover_text("Ajouter ton profil U.GG, OP.GG, DPM.LOL…")
+            if theme::button(ui, Kind::Plain, Some(ic::LINK_SIMPLE), "Stats link")
+                .on_hover_text("Add your U.GG, OP.GG, DPM.LOL… profile")
                 .clicked()
             {
                 self.stats_edit = Some(String::new());
@@ -607,6 +746,8 @@ impl App {
         let icon = self.site_icon(&host);
         let c = p();
         let name = ui.painter().layout_no_wrap(site.name.clone(), FontId::proportional(13.0), c.text);
+        // Custom-painted button; width = padding + logo + gap + name + gap +
+        // "open" arrow + padding.
         let w = 10.0 + 18.0 + 7.0 + name.size().x + 8.0 + 13.0 + 10.0;
         let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
         let bg = if resp.hovered() { c.control_hi } else { c.control };
@@ -616,25 +757,27 @@ impl App {
         let ns = name.size();
         ui.painter().galley(pos2(logo.right() + 7.0, rect.center().y - ns.y / 2.0), name, c.text);
         ui.painter().text(pos2(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, ic::ARROW_SQUARE_OUT, FontId::proportional(13.0), c.text2);
-        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Ouvrir {url}"));
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Open {url}"));
         if resp.clicked() {
             util::open_url(&url);
         }
         resp.context_menu(|ui| {
-            if ui.button("Modifier le lien").clicked() {
+            if ui.button("Edit link").clicked() {
                 self.stats_edit = Some(url.clone());
                 ui.close_menu();
             }
-            if ui.button("Retirer le lien").clicked() {
+            if ui.button("Remove link").clicked() {
                 self.set_stats_link(String::new());
                 ui.close_menu();
             }
         });
-        if theme::icon_button(ui, ic::PENCIL_SIMPLE, false, "Modifier le lien").clicked() {
+        if theme::icon_button(ui, ic::PENCIL_SIMPLE, false, "Edit link").clicked() {
             self.stats_edit = Some(url);
         }
     }
 
+    /// Draws the stats link dialog, if open: paste a profile URL, see which
+    /// site was recognized, save or remove.
     fn stats_dialog_ui(&mut self, ctx: &egui::Context) {
         let Some(mut text) = self.stats_edit.take() else { return };
         let c = p();
@@ -656,10 +799,10 @@ impl App {
                     ui.set_width(420.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(ic::LINK_SIMPLE).size(20.0).color(c.accent));
-                        ui.label(theme::bold("Lien de stats", 16.0));
+                        ui.label(theme::bold("Stats link", 16.0));
                     });
                     ui.add_space(6.0);
-                    ui.label(theme::secondary("Colle le lien de ton profil : U.GG, OP.GG, DPM.LOL, League of Graphs, Mobalytics…", 12.0));
+                    ui.label(theme::secondary("Paste the link to your profile: U.GG, OP.GG, DPM.LOL, League of Graphs, Mobalytics…", 12.0));
                     ui.add_space(12.0);
                     let edit = ui.add(
                         egui::TextEdit::singleline(&mut text)
@@ -667,6 +810,8 @@ impl App {
                             .desired_width(f32::INFINITY)
                             .margin(vec2(8.0, 6.0)),
                     );
+                    // Focus the field when the dialog opens empty, so the link
+                    // can be pasted straight away.
                     if !edit.has_focus() && text.is_empty() {
                         edit.request_focus();
                     }
@@ -680,29 +825,31 @@ impl App {
                             let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
                             site_logo(ui, r, &site, icon);
                             ui.label(theme::bold(site.name, 13.0));
-                            ui.label(theme::secondary("détecté", 12.0));
+                            ui.label(theme::secondary("detected", 12.0));
                         }
                         None if text.trim().is_empty() => {
-                            ui.label(theme::secondary("Le site est reconnu automatiquement.", 12.0));
+                            ui.label(theme::secondary("The site is recognized automatically.", 12.0));
                         }
                         None => {
-                            ui.label(RichText::new("Ce lien n'est pas valide").size(12.0).color(c.red));
+                            ui.label(RichText::new("This link is not valid").size(12.0).color(c.red));
                         }
                     });
+                    // egui removes focus from a single-line field on Enter: that
+                    // is how "Enter pressed in the field" is detected.
                     if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && link.is_some() {
                         save = true;
                     }
                     ui.add_space(16.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_enabled_ui(link.is_some(), |ui| {
-                            if theme::button(ui, Kind::Primary, None, "Enregistrer").clicked() {
+                            if theme::button(ui, Kind::Primary, None, "Save").clicked() {
                                 save = true;
                             }
                         });
-                        if theme::button(ui, Kind::Secondary, None, "Annuler").clicked() {
+                        if theme::button(ui, Kind::Secondary, None, "Cancel").clicked() {
                             keep = false;
                         }
-                        if had_link && theme::button(ui, Kind::Destructive, None, "Retirer").clicked() {
+                        if had_link && theme::button(ui, Kind::Destructive, None, "Remove").clicked() {
                             remove = true;
                         }
                     });
@@ -722,6 +869,8 @@ impl App {
         }
     }
 
+    /// Whether the dark theme should be used, resolving "System" against the
+    /// current Windows setting.
     fn wants_dark(s: &Settings) -> bool {
         match s.appearance {
             Appearance::Dark => true,
@@ -730,8 +879,10 @@ impl App {
         }
     }
 
+    /// Shows a transient message (`error` selects the error style). At most
+    /// four are kept; the oldest is dropped.
     fn toast(&mut self, text: String, error: bool) {
-        // Même message déjà affiché : on le prolonge au lieu d'en empiler un autre.
+        // Same message already on screen: extend it instead of stacking another one.
         if let Some(t) = self.toasts.iter_mut().find(|t| t.text == text) {
             t.at = Instant::now();
             return;
@@ -742,14 +893,17 @@ impl App {
         }
     }
 
+    /// Re-reads everything the UI caches from the database (videos, events,
+    /// reviews, YouTube links, annotations).
     fn reload(&mut self) {
-        // Les coachs connectés voient tout de suite le changement (corbeille…).
+        // Connected coaches see the change right away (trash…).
         host::library_changed();
         self.videos = self.db.list();
         self.events = self.db.all_events();
         self.reviews = self.db.reviews();
         self.yt_urls = self.db.youtube_urls();
         self.ann.annotated = self.db.annotated_videos();
+        // Keep the open video's row in sync (renamed, starred…).
         if let Some(pv) = &self.player_video {
             if let Some(v) = self.videos.iter().find(|v| v.uuid == pv.uuid) {
                 self.player_video = Some(v.clone());
@@ -757,6 +911,7 @@ impl App {
         }
     }
 
+    /// Reads the recorder status under a short lock.
     fn status(&self) -> Status {
         let r = self.shared.lock().unwrap();
         Status {
@@ -766,13 +921,15 @@ impl App {
         }
     }
 
+    /// Drains the events sent by the recorder and the other background workers.
     fn process_events(&mut self) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
                 AppEvent::VideoSaved { uuid, kind, open } => {
+                    // Forget any cached "no thumbnail" so it is loaded again.
                     self.thumbs.remove(&uuid);
                     self.reload();
-                    // Fin de partie : la vidéo s'ouvre, le message serait redondant.
+                    // End of a game: the video opens, so the message would be redundant.
                     let opened = open
                         && self.player.is_none()
                         && match self.videos.iter().find(|v| v.uuid == uuid).cloned() {
@@ -783,31 +940,39 @@ impl App {
                             None => false,
                         };
                     if !opened {
-                        self.toast(format!("{} enregistré dans la bibliothèque", util::kind_label(&kind)), false);
+                        self.toast(format!("{} saved to the library", util::kind_label(&kind)), false);
                     }
                 }
                 AppEvent::ThumbReady(uuid) => {
+                    // Drop both cache entries (local and `r:` remote key) so the
+                    // new file is read on the next frame.
                     self.thumbs.remove(&uuid);
                     self.thumbs.remove(&format!("r:{uuid}"));
                 }
                 AppEvent::LibraryChanged => self.reload(),
                 AppEvent::Error(e) => self.toast(e, true),
                 AppEvent::Info(i) => self.toast(i, false),
+                // Free the decoder (and the GPU/CPU it uses) while a game runs.
                 AppEvent::GameStarted => self.close_player(),
                 AppEvent::Coach(ev) => self.coach_event(ev),
             }
         }
     }
 
-    // ================================================================ Miniatures
+    // ================================================================ Thumbnails
 
+    /// Texture of the video's thumbnail, loaded from disk on first use and
+    /// cached. For a local video without a thumbnail file, one is generated in
+    /// the background (once) and `ThumbReady` invalidates the cache entry.
     fn thumb(&mut self, v: &VideoRow) -> Option<TextureId> {
         let remote = is_remote(v);
+        // Remote videos get an `r:` prefix so a followed player's UUIDs can
+        // never collide with local ones in the cache.
         let key = if remote { format!("r:{}", v.uuid) } else { v.uuid.clone() };
         if let Some(t) = self.thumbs.get(&key) {
             return t.as_ref().map(|t| t.id());
         }
-        // Vidéo d'un joueur : miniature reçue avec sa bibliothèque, jamais générée ici.
+        // A player's video: its thumbnail comes with their library, never generated here.
         let path = match (&self.coach.remote, remote) {
             (Some(s), true) => s.thumb_dir().join(format!("{}.jpg", v.uuid)),
             _ => paths::get().thumbs.join(format!("{}.jpg", v.uuid)),
@@ -821,6 +986,8 @@ impl App {
             if let Some(job) = self.shared.lock().unwrap().job_ctx() {
                 let (uuid, src, dur) = (v.uuid.clone(), PathBuf::from(&v.path), v.duration);
                 std::thread::spawn(move || {
+                    // Frame taken at 3 s, or mid-video for very short ones, to
+                    // avoid a black opening frame.
                     if ffmpeg::thumbnail(&job.ffmpeg, &src, &path, (dur / 2.0).min(3.0)).is_ok() {
                         job.send(AppEvent::ThumbReady(uuid));
                     }
@@ -828,10 +995,13 @@ impl App {
             }
         }
         let id = tex.as_ref().map(|t| t.id());
+        // `None` is cached too, so a missing file is not re-read every frame.
         self.thumbs.insert(key, tex);
         id
     }
 
+    /// Paints a thumbnail in `rect`, or a placeholder with a film icon when
+    /// there is no texture.
     fn paint_image(ui: &Ui, rect: Rect, tex: Option<TextureId>, rounding: Rounding) {
         match tex {
             Some(id) => {
@@ -844,11 +1014,16 @@ impl App {
         }
     }
 
-    // ================================================================ Barre latérale
+    // ================================================================ Sidebar
 
+    /// Draws the left sidebar: collections with their counts, games, the Coach
+    /// section, then at the bottom the capture status card, the update entry,
+    /// the collapse toggle and Settings.
     fn sidebar(&mut self, ctx: &egui::Context) {
         let c = p();
         let st = self.status();
+        // Counts are computed up front: the borrow of `self.videos` must end
+        // before the panel closure borrows `self` mutably.
         let live: Vec<&VideoRow> = self.videos.iter().filter(|v| !v.recycled()).collect();
         let count = |f: &dyn Fn(&VideoRow) -> bool| live.iter().filter(|v| f(v)).count();
         let counts = [
@@ -871,6 +1046,7 @@ impl App {
             .collect();
         drop(live);
 
+        // 0 = expanded, 1 = collapsed; animated so the width slides.
         let fold = theme::anim::flag(ctx, egui::Id::new("side_fold"), self.settings.sidebar_collapsed, theme::anim::SLOW);
         egui::SidePanel::left("sidebar")
             .exact_width(egui::lerp(SIDEBAR_W..=SIDEBAR_FOLDED_W, fold))
@@ -883,16 +1059,17 @@ impl App {
                 ui.add_space(18.0);
 
                 let items: [(Coll, &str, &str, usize); 4] = [
-                    (Coll::All, ic::SQUARES_FOUR, "Toutes les vidéos", counts[0]),
+                    (Coll::All, ic::SQUARES_FOUR, "All videos", counts[0]),
                     (Coll::Replays, ic::ARROW_COUNTER_CLOCKWISE, "Replays", counts[1]),
-                    (Coll::Recordings, ic::VIDEO_CAMERA, "Enregistrements", counts[2]),
+                    (Coll::Recordings, ic::VIDEO_CAMERA, "Recordings", counts[2]),
                     (Coll::Clips, ic::SCISSORS, "Clips", counts[3]),
                 ];
-                side_header(ui, "Bibliothèque");
+                side_header(ui, "Library");
                 for (coll, icon, label, n) in items {
                         if coll == Coll::Replays && n == 0 {
-                            continue; // anciens replays seulement
+                            continue; // only shown for replays from older versions
                         }
+                    // Stays highlighted in the player too: the video was opened from it.
                     let sel = matches!(self.view, View::Library | View::Player) && self.coll == coll;
                     let item = side_item(ui, icon, label, Some(n), sel);
                     if item.clicked() {
@@ -903,8 +1080,8 @@ impl App {
                 ui.add_space(12.0);
                 side_header(ui, "Collections");
                 for (coll, icon, label, n) in [
-                    (Coll::Favorites, ic::STAR, "Favoris", counts[4]),
-                    (Coll::Trash, ic::TRASH, "Supprimés récemment", counts[5]),
+                    (Coll::Favorites, ic::STAR, "Favorites", counts[4]),
+                    (Coll::Trash, ic::TRASH, "Recently deleted", counts[5]),
                 ] {
                     let sel = matches!(self.view, View::Library | View::Player) && self.coll == coll;
                     let item = side_item(ui, icon, label, Some(n), sel);
@@ -915,7 +1092,7 @@ impl App {
                 }
                 if !games.is_empty() {
                     ui.add_space(12.0);
-                    side_header(ui, "Jeux");
+                    side_header(ui, "Games");
                     for (g, n) in games {
                         let coll = Coll::Game(g.clone());
                         let sel = matches!(self.view, View::Library | View::Player) && self.coll == coll;
@@ -929,31 +1106,35 @@ impl App {
 
                 self.coach_sidebar(ui);
 
-                // ---- Bas : état de la capture + Réglages
+                // ---- Bottom: capture status + Settings
                 let update = self.update.lock().unwrap().clone();
                 let update_label = match &update {
-                    UpdateState::Available(r) => Some(format!("Mise à jour {}", r.version)),
-                    UpdateState::Downloading(_, p) => Some(format!("Téléchargement… {:.0} %", p * 100.0)),
-                    UpdateState::Ready(..) => Some("Mise à jour prête".to_string()),
+                    UpdateState::Available(r) => Some(format!("Update {}", r.version)),
+                    UpdateState::Downloading(_, p) => Some(format!("Downloading… {:.0}%", p * 100.0)),
+                    UpdateState::Ready(..) => Some("Update ready".to_string()),
                     _ => None,
                 };
+                // Based on the actual width, so the layout switches partway
+                // through the collapse animation.
                 let folded = ui.available_width() < 120.0;
                 let coach_line = if self.coach_watched() { 24.0 } else { 0.0 };
                 let card_h = if folded { 36.0 } else { 72.0 + coach_line };
+                // Height of everything below, to push it against the bottom
+                // edge with a spacer.
                 let bottom_h = card_h + 8.0 + if update_label.is_some() { 40.0 } else { 0.0 } + 80.0;
                 ui.add_space((ui.available_height() - bottom_h).max(8.0));
                 let (dot, title) = match &st.recording {
-                    Some(_) => (c.red, "Enregistrement"),
-                    None if st.buffer => (c.green, "Capture en cours"),
-                    None => (c.text3, "Prêt à enregistrer"),
+                    Some(_) => (c.red, "Recording"),
+                    None if st.buffer => (c.green, "Capturing"),
+                    None => (c.text3, "Ready to record"),
                 };
                 let line2 = match &st.recording {
-                    Some((t, g)) => format!("{} · {}", util::fmt_dur(*t), g.clone().unwrap_or_else(|| "manuel".into())),
-                    None if !st.ffmpeg => "FFmpeg introuvable".into(),
-                    None if self.settings.auto_record => "Enregistrement auto des parties".into(),
-                    None => format!("{} pour enregistrer", self.settings.hotkey_toggle_record),
+                    Some((t, g)) => format!("{} · {}", util::fmt_dur(*t), g.clone().unwrap_or_else(|| "manual".into())),
+                    None if !st.ffmpeg => "FFmpeg not found".into(),
+                    None if self.settings.auto_record => "Games are recorded automatically".into(),
+                    None => format!("{} to record", self.settings.hotkey_toggle_record),
                 };
-                // Point d'état : halo qui respire pendant l'enregistrement.
+                // Status dot: a halo that breathes while recording.
                 let rec = theme::anim::flag(ui.ctx(), egui::Id::new("rec_card"), st.recording.is_some(), theme::anim::SLOW);
                 let pulse = if st.recording.is_some() {
                     ui.ctx().request_repaint_after(Duration::from_millis(50));
@@ -967,8 +1148,10 @@ impl App {
                     }
                     ui.painter().circle_filled(at, 3.5, dot);
                 };
+                // The card takes a red tint while recording.
                 let card_fill = theme::lerp_color(c.group, theme::lerp_color(c.group, c.red, 0.16), rec);
                 if folded {
+                    // Collapsed: only the dot, with the text as a tooltip.
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
                     ui.painter().rect_filled(r, Rounding::same(10.0), card_fill);
                     status_dot(ui, r.center());
@@ -1002,16 +1185,18 @@ impl App {
                     }
                 }
                 let (fold_icon, fold_label) = if self.settings.sidebar_collapsed {
-                    (ic::CARET_DOUBLE_RIGHT, "Agrandir la barre")
+                    (ic::CARET_DOUBLE_RIGHT, "Expand sidebar")
                 } else {
-                    (ic::CARET_DOUBLE_LEFT, "Réduire la barre")
+                    (ic::CARET_DOUBLE_LEFT, "Collapse sidebar")
                 };
                 if side_item(ui, fold_icon, fold_label, None, false).clicked() {
+                    // Saved immediately, and mirrored in the draft so the
+                    // settings page does not see it as a pending change.
                     self.settings.sidebar_collapsed = !self.settings.sidebar_collapsed;
                     self.draft.sidebar_collapsed = self.settings.sidebar_collapsed;
                     let _ = self.db.save_settings(&self.settings);
                 }
-                let item = side_item(ui, ic::GEAR_SIX, "Réglages", None, self.view == View::Settings);
+                let item = side_item(ui, ic::GEAR_SIX, "Settings", None, self.view == View::Settings);
                 if item.clicked() {
                     theme::title_fly(ui.ctx(), item.rect);
                     self.open_settings();
@@ -1019,12 +1204,14 @@ impl App {
             });
     }
 
+    /// Switches the library to `coll`, leaving the player if it was open.
     fn go_collection(&mut self, coll: Coll) {
         self.close_player();
         self.coll = coll;
         self.view = View::Library;
     }
 
+    /// Opens the settings page with a fresh draft and up-to-date device lists.
     fn open_settings(&mut self) {
         self.close_player();
         self.draft = self.settings.clone();
@@ -1034,8 +1221,10 @@ impl App {
         self.view = View::Settings;
     }
 
-    // ================================================================ Bibliothèque
+    // ================================================================ Library
 
+    /// Videos of the current collection that match the search (on the
+    /// displayed title or the game name, case-insensitive).
     fn filtered(&self) -> Vec<VideoRow> {
         let q = self.search.trim().to_lowercase();
         let source = if self.coll == Coll::Remote { &self.coach.videos } else { &self.videos };
@@ -1051,13 +1240,17 @@ impl App {
             .collect()
     }
 
+    /// Frame (margins) shared by the page toolbars, so titles line up across pages.
     fn toolbar_frame() -> egui::Frame {
         egui::Frame::none().inner_margin(Margin { left: 30.0, right: 24.0, top: 14.0, bottom: 10.0 })
     }
 
+    /// Draws the library page: toolbar (title, stats link, search, tile size,
+    /// record button), then the grid or an empty state.
     fn library(&mut self, ui: &mut Ui) {
         let c = p();
         let rows = self.filtered();
+        // A followed player's library has its own page (see `app/coach.rs`).
         if self.coll == Coll::Remote {
             return self.remote_library(ui, rows);
         }
@@ -1068,22 +1261,24 @@ impl App {
                 theme::page_title(ui, self.coll.icon(), &self.coll_title());
                 ui.add_space(6.0);
                 self.stats_button(ui);
+                // Right-to-left layout: widgets are added from the right edge inwards.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some((t, _)) = st.recording {
                         if theme::button(ui, Kind::Destructive, Some(icf::STOP), &util::fmt_dur(t))
-                            .on_hover_text(format!("Arrêter l'enregistrement ({})", self.settings.hotkey_toggle_record))
+                            .on_hover_text(format!("Stop recording ({})", self.settings.hotkey_toggle_record))
                             .clicked()
                         {
+                            // Asynchronous: starting/stopping FFmpeg must not block the UI thread.
                             recorder::dispatch_async(&self.shared, Action::ToggleRecord);
                         }
-                    } else if theme::button(ui, Kind::Record, Some(icf::RECORD), "Enregistrer")
-                        .on_hover_text(format!("Démarrer un enregistrement ({})", self.settings.hotkey_toggle_record))
+                    } else if theme::button(ui, Kind::Record, Some(icf::RECORD), "Record")
+                        .on_hover_text(format!("Start recording ({})", self.settings.hotkey_toggle_record))
                         .clicked()
                     {
                         recorder::dispatch_async(&self.shared, Action::ToggleRecord);
                     }
                     if self.coll == Coll::Trash && !rows.is_empty() {
-                        if theme::button(ui, Kind::Destructive, None, "Tout supprimer").clicked() {
+                        if theme::button(ui, Kind::Destructive, None, "Delete all").clicked() {
                             for v in &rows {
                                 let _ = self.db.delete_forever(v, false);
                                 self.thumbs.remove(&v.uuid);
@@ -1092,14 +1287,14 @@ impl App {
                         }
                     }
                     ui.add_space(4.0);
-                    // Taille des cartes : petites, moyennes, grandes.
+                    // Tile size: small, medium, large.
                     let mut size = self.settings.tile_size.min(2);
                     if theme::segmented(ui, &mut size, &[(0u8, ic::DOTS_NINE), (1u8, ic::GRID_FOUR), (2u8, ic::SQUARE)]) {
                         self.settings.tile_size = size;
                         self.draft.tile_size = size;
                         let _ = self.db.save_settings(&self.settings);
                         if let Some(p) = self.page.as_mut() {
-                            p.1 = ui.input(|i| i.time); // rejoue l'apparition des cartes
+                            p.1 = ui.input(|i| i.time); // replay the tiles' entry animation
                         }
                     }
                     ui.add_space(4.0);
@@ -1112,10 +1307,10 @@ impl App {
 
         if rows.is_empty() {
             let (icon, t, s) = match self.coll {
-                Coll::Trash => (ic::TRASH, "Aucun élément supprimé", "Les vidéos supprimées restent ici 30 jours."),
-                Coll::Favorites => (ic::STAR, "Aucun favori", "Ajoute une vidéo aux favoris depuis le lecteur."),
-                _ if !self.search.is_empty() => (ic::MAGNIFYING_GLASS, "Aucun résultat", "Essaie un autre nom."),
-                _ => (ic::FILM_STRIP, "Aucune vidéo", "Lance une partie ou appuie sur F9 pour enregistrer."),
+                Coll::Trash => (ic::TRASH, "Nothing deleted", "Deleted videos stay here for 30 days."),
+                Coll::Favorites => (ic::STAR, "No favorites", "Add a video to your favorites from the player."),
+                _ if !self.search.is_empty() => (ic::MAGNIFYING_GLASS, "No results", "Try another name."),
+                _ => (ic::FILM_STRIP, "No videos", "Start a game or press F9 to record."),
             };
             empty_state(ui, icon, t, s);
             return;
@@ -1125,14 +1320,20 @@ impl App {
         let _ = c;
     }
 
+    /// Draws the scrolling grid of tiles, grouped by day, with a sticky day
+    /// header and the staggered entry animation. Opens the player on click.
     fn grid(&mut self, ui: &mut Ui, rows: &[VideoRow]) {
         let c = p();
         let now = ui.input(|i| i.time);
+        // Time the page was entered; without one, pretend it was long ago so
+        // nothing animates.
         let entered = self.page.as_ref().map_or(now - 10.0, |p| p.1);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::none().inner_margin(Margin { left: 28.0, right: 28.0, top: 18.0, bottom: 28.0 }).show(ui, |ui| {
                 let gap = 18.0;
                 let avail = ui.available_width();
+                // `base` is the minimum tile width for the chosen size; tiles then
+                // stretch so the columns fill the row exactly.
                 let base = [176.0, 232.0, 320.0][self.settings.tile_size.min(2) as usize];
                 let cols = ((avail + gap) / (base + gap)).floor().max(1.0) as usize;
                 let w = (avail - gap * (cols as f32 - 1.0)) / cols as f32;
@@ -1142,6 +1343,7 @@ impl App {
                 let mut sticky: Option<(String, usize)> = None;
                 let mut drawn = 0usize;
                 let mut i = 0;
+                // Rows are sorted by date: `i..j` is the run of videos of one day.
                 while i < rows.len() {
                     let key = util::day_key(rows[i].created_ms);
                     let mut j = i;
@@ -1160,7 +1362,8 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
                             for v in chunk {
-                                // Apparition en cascade à l'arrivée sur la page.
+                                // Staggered appearance when the page is entered
+                                // (capped at 14 tiles so the last ones do not lag).
                                 let delay = drawn.min(14) as f64 * 0.022;
                                 let e = theme::anim::ease_out(((now - entered - delay) / 0.26) as f32);
                                 drawn += 1;
@@ -1182,12 +1385,13 @@ impl App {
                         ui.add_space(gap);
                     }
                     ui.add_space(8.0);
-                    // Le jour en cours de lecture reste affiché en haut de la liste.
+                    // The day being read stays displayed at the top of the list.
                     if head.top() < clip.top() && ui.cursor().top() > clip.top() + 44.0 {
                         sticky = Some((util::day_label(rows[i].created_ms), j - i));
                     }
                     i = j;
                 }
+                // Sticky header, painted over the content after the loop.
                 if let Some((label, n)) = sticky {
                     let band = Rect::from_min_max(clip.left_top(), pos2(clip.right(), clip.top() + 38.0));
                     let painter = ui.painter().with_clip_rect(clip);
@@ -1199,6 +1403,7 @@ impl App {
                     painter.galley(pos2(x, band.center().y - g.size().y / 2.0), g, c.text);
                     painter.text(pos2(x + gw + 10.0, band.center().y), Align2::LEFT_CENTER, n.to_string(), FontId::new(11.5, theme::bold_family()), c.text2);
                 }
+                // No tile hovered this frame: stop the preview (and its FFmpeg).
                 if !self.hover_seen {
                     self.hover_since = None;
                     self.preview = None;
@@ -1211,8 +1416,9 @@ impl App {
         });
     }
 
-    /// Aperçu vidéo de la carte survolée : démarre après un court arrêt de la
-    /// souris, tourne en boucle, jamais pendant un enregistrement (le jeu d'abord).
+    /// Video preview of the hovered tile: starts after the mouse rests briefly,
+    /// loops, and never runs during a recording (the game comes first).
+    /// Returns the current frame's texture and the loop progress (0..1).
     fn hover_preview(&mut self, ctx: &egui::Context, v: &VideoRow) -> Option<(TextureId, f32)> {
         self.hover_seen = true;
         if self.hover_since.as_ref().map_or(true, |(u, _)| *u != v.uuid) {
@@ -1224,13 +1430,17 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(60));
             return None;
         }
+        // (Re)start when there is no preview yet or the loop reached its end.
         let restart = self.preview.as_ref().map_or(true, |pv| pv.done);
         if restart {
             if is_remote(v) || v.duration < 2.0 || self.status().recording.is_some() {
                 return None;
             }
             let ff = self.shared.lock().unwrap().ffmpeg.clone()?;
+            // Reuse the previous texture so the picture does not flash between loops.
             let keep = self.preview.as_mut().and_then(|pv| pv.take_texture());
+            // Start 30% into the video (usually past menus and loading), while
+            // leaving room for a full loop before the end.
             let at = (v.duration * 0.3).min(v.duration - crate::preview::LOOP_SECS as f64).max(0.0);
             self.preview = crate::preview::Preview::start(&ff, std::path::Path::new(&v.path), at, keep);
         }
@@ -1239,21 +1449,23 @@ impl App {
         Some((tex, pv.progress()))
     }
 
-    /// Carte d'une vidéo. `dy` : décalage vertical de l'animation d'entrée.
+    /// A video's tile. `dy`: vertical offset of the entry animation.
     fn tile(&mut self, ui: &mut Ui, v: &VideoRow, w: f32, dy: f32) -> egui::Response {
         let c = p();
+        // 16:9 thumbnail plus a 60 px text area.
         let th = w * 9.0 / 16.0;
         let (slot, resp) = ui.allocate_exact_size(vec2(w, th + 60.0), Sense::click());
+        // Off-screen tiles only reserve their space: no thumbnail load, no painting.
         if !ui.is_rect_visible(slot) {
             return resp;
         }
         let tex = self.thumb(v);
         let hovered = resp.hovered();
-        // Animations liées à la vidéo (pas à sa place dans la grille).
+        // Animations are keyed by the video (not by its position in the grid).
         let id = egui::Id::new(("tile", &v.uuid));
         let lift = theme::anim::flag(ui.ctx(), id.with("lift"), hovered, theme::anim::BASE);
         let down = theme::anim::flag(ui.ctx(), id.with("down"), resp.is_pointer_button_down_on(), 0.08);
-        // Carte : se soulève au survol, s'enfonce au clic.
+        // The tile lifts on hover and sinks on click.
         let rect = slot.translate(vec2(0.0, dy - 3.0 * lift + 1.5 * down)).shrink(1.5 * down);
         let card_r = Rounding::same(12.0);
         if lift > 0.0 {
@@ -1265,7 +1477,8 @@ impl App {
         let rr = Rounding { nw: 12.0, ne: 12.0, sw: 0.0, se: 0.0 };
         match tex {
             Some(tid) => {
-                // Zoom léger de la miniature dans son cadre.
+                // Slight zoom of the thumbnail inside its frame (done by
+                // narrowing the UVs).
                 let z = 0.5 / (1.0 + 0.06 * lift);
                 let uv = Rect::from_min_max(pos2(0.5 - z, 0.5 - z), pos2(0.5 + z, 0.5 + z));
                 let mut img = egui::epaint::RectShape::filled(trect, rr, Color32::WHITE);
@@ -1275,7 +1488,7 @@ impl App {
             }
             None => Self::paint_image(ui, trect, None, rr),
         }
-        // Aperçu vidéo : fondu par-dessus la miniature, fine barre d'avancement.
+        // Video preview: fades in over the thumbnail, with a thin progress bar.
         let live = if hovered { self.hover_preview(ui.ctx(), v) } else { None };
         let pv = theme::anim::flag(ui.ctx(), id.with("pv"), live.is_some(), theme::anim::SLOW);
         if let Some((tid, progress)) = live {
@@ -1289,9 +1502,10 @@ impl App {
         if lift > 0.0 {
             ui.painter().rect_stroke(rect, card_r, Stroke::new(1.0_f32, c.accent.gamma_multiply(0.7 * lift)));
         }
+        // The play button fades out once the preview is running.
         let lift_play = lift * (1.0 - pv);
         let painter = ui.painter();
-        // dégradé bas pour la lisibilité
+        // Bottom gradient so the white badges stay readable.
         let band = Rect::from_min_max(pos2(trect.left(), trect.bottom() - 34.0), trect.max);
         let mut mesh = egui::Mesh::default();
         let clear = Color32::from_black_alpha(0);
@@ -1332,7 +1546,7 @@ impl App {
             painter.text(trect.left_bottom() + vec2(badge_x, -8.0), Align2::LEFT_BOTTOM, ic::PENCIL_SIMPLE_LINE, FontId::proportional(14.0), Color32::WHITE);
             badge_x += 21.0;
         }
-        // Icônes des modules (demande de review, vidéo téléchargée…).
+        // Icons from the modules (review request, downloaded video…).
         for icon in self.coaching_badges(v).into_iter().chain(self.offline_badges(v)) {
             painter.text(trect.left_bottom() + vec2(badge_x, -8.0), Align2::LEFT_BOTTOM, icon, FontId::proportional(14.0), Color32::WHITE);
             badge_x += 21.0;
@@ -1347,16 +1561,18 @@ impl App {
         if v.favorite {
             painter.text(trect.right_top() + vec2(-8.0, 7.0), Align2::RIGHT_TOP, icf::STAR, FontId::new(15.0, theme::fill_family()), Color32::WHITE);
         }
-        // Analyse terminée par un coach : pastille verte, avec un point tant
-        // que le joueur n'a pas ouvert la vidéo.
+        // Review completed by a coach: green chip, with a dot until the player
+        // has opened the video.
         let review = if is_remote(v) {
-            self.coach.remote.as_ref().filter(|s| s.reviewed(&v.uuid)).map(|_| ("Analysée".to_string(), true))
+            self.coach.remote.as_ref().filter(|s| s.reviewed(&v.uuid)).map(|_| ("Reviewed".to_string(), true))
         } else {
-            self.reviews.iter().find(|r| r.video == v.uuid).map(|r| (format!("Analysée · {}", util::truncate(&r.coach_name, 14)), r.seen))
+            self.reviews.iter().find(|r| r.video == v.uuid).map(|r| (format!("Reviewed · {}", util::truncate(&r.coach_name, 14)), r.seen))
         };
         if let Some((label, seen)) = review {
             let font = FontId::new(11.5, theme::bold_family());
             let galley = painter.layout_no_wrap(format!("{} {label}", icf::CHECK_CIRCLE), font, Color32::WHITE);
+            // Extra width for the "unseen" dot; shifted left when the favorite
+            // star occupies the corner.
             let extra = if seen { 0.0 } else { 12.0 };
             let x = if v.favorite { 30.0 } else { 8.0 };
             let chip = Rect::from_min_size(
@@ -1369,7 +1585,7 @@ impl App {
                 painter.circle_filled(pos2(chip.right() - 10.0, chip.center().y), 3.5, Color32::WHITE);
             }
         }
-        // K/D/A de la partie
+        // K/D/A of the game
         if let Some((k, d, a)) = self.kda(v) {
             let txt = format!("{k} / {d} / {a}");
             let galley = painter.layout_no_wrap(txt, FontId::new(11.5, theme::bold_family()), Color32::WHITE);
@@ -1377,10 +1593,14 @@ impl App {
             painter.rect_filled(chip, Rounding::same(chip.height() / 2.0), Color32::from_black_alpha(150));
             painter.galley(chip.min + vec2(7.0, 3.0), galley, Color32::WHITE);
         }
+        // Already published: YouTube logo in the top-right corner, next to the
+        // favorite star if there is one.
         if self.yt_urls.contains_key(&v.uuid) {
             let x = if v.favorite { -28.0 } else { -8.0 };
             painter.text(trect.right_top() + vec2(x, 6.0), Align2::RIGHT_TOP, icf::YOUTUBE_LOGO, FontId::new(16.0, theme::fill_family()), Color32::WHITE);
         }
+        // Rough character budget from the tile width (about 6.9 px per glyph):
+        // cheaper than measuring the text every frame.
         let max_chars = ((w - 24.0) / 6.9) as usize;
         painter.text(
             rect.min + vec2(12.0, th + 11.0),
@@ -1396,12 +1616,14 @@ impl App {
             util::fmt_size(v.size)
         );
         painter.text(rect.min + vec2(12.0, th + 32.0), Align2::LEFT_TOP, util::truncate(&meta, max_chars + 4), FontId::proportional(12.0), c.text2);
-        // 1.6.0 offline : progression, « Non téléchargée », menu Télécharger.
+        // 1.6.0 offline: progress, "Not downloaded", Download menu.
         self.offline_tile(ui, &resp, trect, v);
+        // Remember where the click happened: `open_player` starts the hero
+        // animation from this rectangle.
         if resp.clicked() {
             self.hero_from = Some((trect, tex));
         }
-        // Retour du lecteur : la vidéo revient se poser sur sa carte.
+        // Back from the player: the video flies back onto its tile.
         if let Some(h) = self.hero.as_ref().filter(|h| h.closing && h.uuid == v.uuid) {
             let t = h.at.elapsed().as_secs_f32() / HERO_SECS;
             if let (Some(tid), true) = (tex, t < 1.0) {
@@ -1411,26 +1633,32 @@ impl App {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
-    // ================================================================ Lecteur
+    // ================================================================ Player
 
+    /// Opens video `v` in the player and switches to the player view. Shows a
+    /// toast and stays on the current page if it cannot be opened.
     fn open_player(&mut self, v: VideoRow) {
-        // 1.6.0 offline : joueur hors ligne et vidéo non téléchargée.
+        // 1.6.0 offline: the player is offline and the video is not downloaded.
         if self.offline_blocked(&v) {
             return;
         }
         if !is_remote(&v) && !std::path::Path::new(&v.path).exists() {
-            self.toast("Fichier introuvable sur le disque".into(), true);
+            self.toast("File not found on disk".into(), true);
             return;
         }
         let Some(ff) = self.shared.lock().unwrap().ffmpeg.clone() else {
-            self.toast("FFmpeg introuvable".into(), true);
+            self.toast("FFmpeg not found".into(), true);
             return;
         };
+        // A watch-together session is tied to one video: leave it when
+        // another one is opened.
         if self.live.as_ref().is_some_and(|l| l.uuid != v.uuid) {
             self.live_stop();
         }
         match Player::open(&ff, std::path::Path::new(&v.path), &v.uuid) {
             Ok(pl) => {
+                // Opening the video acknowledges its coach reviews (clears the
+                // "unseen" dot on the tile).
                 if !is_remote(&v) && self.reviews.iter().any(|r| r.video == v.uuid && !r.seen) {
                     let _ = self.db.mark_reviews_seen(&v.uuid);
                     self.reviews = self.db.reviews();
@@ -1451,6 +1679,8 @@ impl App {
         }
     }
 
+    /// Closes the player (if any) and returns to the library, starting the
+    /// closing hero animation when leaving the player view.
     fn close_player(&mut self) {
         if self.fullscreen {
             self.fullscreen = false;
@@ -1458,6 +1688,8 @@ impl App {
         }
         self.live_stop();
         self.hero = None;
+        // The texture is left out on purpose: the tile supplies its own
+        // thumbnail when it paints the returning hero (see `tile`).
         if let (View::Player, Some(v)) = (self.view, &self.player_video) {
             if self.player_rect.is_positive() {
                 self.hero = Some(Hero { uuid: v.uuid.clone(), tex: None, from: self.player_rect, at: Instant::now(), closing: true });
@@ -1474,16 +1706,22 @@ impl App {
         }
     }
 
+    /// Enters or leaves fullscreen (flag + viewport command).
     fn set_fullscreen(&mut self, on: bool) {
         self.fullscreen = on;
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
     }
 
+    /// Draws the player page: keyboard shortcuts, then either the fullscreen
+    /// layout or the regular one (toolbar, side panel, video, controls, info).
     fn player_view(&mut self, ui: &mut Ui) {
         let Some(v) = self.player_video.clone() else {
             self.view = View::Library;
             return;
         };
+        // The player is taken out of `self` for the whole frame so it can be
+        // passed alongside `&mut self`; every exit path must put it back
+        // (or deliberately drop it to close).
         let Some(mut pl) = self.player.take() else {
             self.view = View::Library;
             return;
@@ -1492,13 +1730,13 @@ impl App {
         let mut close = false;
         let evs = self.video_events(&v);
 
-        // Clavier
+        // Keyboard. Shortcuts are disabled while a text field has focus.
         let typing = ui.ctx().wants_keyboard_input() || self.yt_dialog.is_some();
         let mut esc_used = false;
         if !typing && !self.fullscreen {
             esc_used = self.drawing_keys(ui, &mut pl, &v);
         }
-        // 1.6.0 review : N (écrire une note), Échap (quitter la revue des morts).
+        // 1.6.0 review: N (write a note), Esc (leave the death review).
         if !typing && !self.fullscreen && !esc_used {
             esc_used = self.review_keys(ui, &v);
         }
@@ -1518,7 +1756,7 @@ impl App {
             if space {
                 pl.toggle_pause();
             }
-            // ← → : 5 s ; Maj + ← → : 1 s ; , . : image par image.
+            // ← →: 5 s; Shift + ← →: 1 s; , .: frame by frame.
             let jump = if shift { 1.0 } else { 5.0 };
             if left {
                 pl.seek(pl.position() - jump);
@@ -1535,6 +1773,7 @@ impl App {
             if f {
                 self.set_fullscreen(!self.fullscreen);
             }
+            // Esc peels one layer at a time: fullscreen, then trim mode, then the player.
             if esc && !esc_used {
                 if self.fullscreen {
                     self.set_fullscreen(false);
@@ -1549,6 +1788,8 @@ impl App {
             self.last_mouse_move = Instant::now();
         }
 
+        // Fullscreen: black background, letterboxed video and a floating
+        // control bar that hides with the cursor after 2.5 s without movement.
         if self.fullscreen {
             let full = ui.max_rect();
             ui.painter().rect_filled(full, Rounding::ZERO, Color32::BLACK);
@@ -1574,13 +1815,15 @@ impl App {
             } else {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::None);
             }
+            // Wake up regularly so the bar hides even when no input arrives.
             ui.ctx().request_repaint_after(Duration::from_millis(250));
             self.player = Some(pl);
             return;
         }
 
-        // En-tête de la page Lecteur (retour à gauche, actions groupées à droite)
+        // Player page header (back on the left, grouped actions on the right)
         let c = p();
+        // Keeps `event_chip` referenced so it does not trigger a dead-code warning.
         let _ = event_chip as fn(&mut Ui, &GameEvent, f64) -> egui::Response;
         let mut toggle_draw = false;
         Self::toolbar_frame().show(ui, |ui| {
@@ -1591,21 +1834,25 @@ impl App {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    if theme::icon_button(ui, ic::SIDEBAR_SIMPLE, self.panel_open, "Notes et coaching").clicked() {
+                    if theme::icon_button(ui, ic::SIDEBAR_SIMPLE, self.panel_open, "Notes and coaching").clicked() {
                         self.panel_open = !self.panel_open;
                     }
+                    // Three toolbars: a followed player's video (coach side),
+                    // a video in the trash, or a regular local video.
                     if is_remote(&v) {
                         theme::separator_v(ui, 32.0);
                         self.offline_toolbar(ui, &v);
                         self.coaching_toolbar(ui, &mut pl, &v);
-                        if theme::icon_button(ui, ic::PENCIL_SIMPLE_LINE, self.ann.drawing.is_some(), "Annoter : le joueur verra tes dessins (D)").clicked() {
+                        if theme::icon_button(ui, ic::PENCIL_SIMPLE_LINE, self.ann.drawing.is_some(), "Annotate: the player will see your drawings (D)").clicked() {
                             toggle_draw = true;
                         }
                         self.live_toolbar(ui, &v);
                     } else if v.recycled() {
                         theme::separator_v(ui, 32.0);
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let label = if self.confirm_delete { "Confirmer la suppression" } else { "Supprimer" };
+                        // Two-step delete: the first click arms the button, the
+                        // second deletes for good.
+                        let label = if self.confirm_delete { "Confirm deletion" } else { "Delete" };
                         if theme::button(ui, Kind::Destructive, None, label).clicked() {
                             if self.confirm_delete {
                                 let _ = self.db.delete_forever(&v, false);
@@ -1616,35 +1863,38 @@ impl App {
                                 self.confirm_delete = true;
                             }
                         }
-                        if theme::button(ui, Kind::Secondary, Some(ic::ARROW_COUNTER_CLOCKWISE), "Restaurer").clicked() {
+                        if theme::button(ui, Kind::Secondary, Some(ic::ARROW_COUNTER_CLOCKWISE), "Restore").clicked() {
                             let _ = self.db.set_recycled(&v.uuid, false);
                             self.reload();
                         }
                     } else {
-                        if theme::icon_button(ui, ic::PENCIL_SIMPLE_LINE, self.ann.drawing.is_some(), "Annoter (D)").clicked() {
+                        if theme::icon_button(ui, ic::PENCIL_SIMPLE_LINE, self.ann.drawing.is_some(), "Annotate (D)").clicked() {
                             toggle_draw = true;
                         }
 
                         theme::separator_v(ui, 32.0);
 
-                        // Groupe Édition : Découper, Renommer, Favori, Supprimer
-                        if theme::icon_button(ui, ic::TRASH, false, "Mettre à la corbeille").clicked() {
+                        // Edit group: Trim, Rename, Favorite, Delete (added
+                        // right to left, hence the reversed order below)
+                        if theme::icon_button(ui, ic::TRASH, false, "Move to trash").clicked() {
                             let _ = self.db.set_recycled(&v.uuid, true);
                             self.reload();
-                            self.toast("Déplacé dans « Supprimés récemment »".into(), false);
+                            self.toast("Moved to \"Recently deleted\"".into(), false);
                             close = true;
                         }
-                        if theme::icon_button(ui, if v.favorite { icf::STAR } else { ic::STAR }, v.favorite, "Favori").clicked() {
+                        if theme::icon_button(ui, if v.favorite { icf::STAR } else { ic::STAR }, v.favorite, "Favorite").clicked() {
                             let _ = self.db.set_favorite(&v.uuid, !v.favorite);
                             self.reload();
                         }
-                        if theme::icon_button(ui, ic::PENCIL_SIMPLE, self.rename.is_some(), "Renommer").clicked() {
+                        if theme::icon_button(ui, ic::PENCIL_SIMPLE, self.rename.is_some(), "Rename").clicked() {
                             self.rename = if self.rename.is_some() { None } else { Some(self.title_of(&v)) };
                         }
-                        if theme::icon_button(ui, ic::SCISSORS, self.trim.is_some(), "Couper un clip").clicked() {
+                        if theme::icon_button(ui, ic::SCISSORS, self.trim.is_some(), "Cut a clip").clicked() {
                             self.trim = if self.trim.is_some() {
                                 None
                             } else {
+                                // Default range: 15 s starting 5 s before the
+                                // playhead, clamped to the video.
                                 let pos = pl.position();
                                 let d = pl.duration();
                                 let start = (pos - 5.0).max(0.0);
@@ -1654,20 +1904,20 @@ impl App {
 
                         theme::separator_v(ui, 32.0);
 
-                        // Groupe Partage : YouTube, Discord, Dossier
-                        if theme::icon_button(ui, ic::FOLDER_OPEN, false, "Afficher dans l'Explorateur").clicked() {
+                        // Share group: YouTube, Discord, Folder
+                        if theme::icon_button(ui, ic::FOLDER_OPEN, false, "Show in File Explorer").clicked() {
                             util::reveal(&v.path);
                         }
                         self.export_toolbar(ui, &mut pl, &v);
                         let uploading = self.uploads.get(&v.uuid).map(|s| match &*s.lock().unwrap() { Upload::Running(f) => *f, _ => 1.0 });
                         if let Some(f) = uploading {
                             ui.add(egui::Spinner::new().size(14.0));
-                            ui.label(theme::secondary(format!("YouTube {:.0} %", f * 100.0), 12.0));
+                            ui.label(theme::secondary(format!("YouTube {:.0}%", f * 100.0), 12.0));
                         } else if let Some(url) = self.yt_urls.get(&v.uuid).cloned() {
-                            if theme::icon_button(ui, icf::YOUTUBE_LOGO, true, "Ouvrir sur YouTube (déjà publié)").clicked() {
+                            if theme::icon_button(ui, icf::YOUTUBE_LOGO, true, "Open on YouTube (already published)").clicked() {
                                 util::open_external(&url);
                             }
-                        } else if theme::icon_button(ui, ic::YOUTUBE_LOGO, false, "Publier sur YouTube").clicked() {
+                        } else if theme::icon_button(ui, ic::YOUTUBE_LOGO, false, "Publish to YouTube").clicked() {
                             self.open_yt_dialog(&v);
                         }
 
@@ -1680,6 +1930,8 @@ impl App {
                 });
             });
         });
+        // Deferred until after the toolbar closure, which already borrows `pl`
+        // and `self`.
         if toggle_draw {
             self.toggle_drawing(&mut pl, &v);
         }
@@ -1687,8 +1939,8 @@ impl App {
         theme::separator_h(ui, ui.cursor().top(), r.left()..=r.right());
         self.notes_tick(&mut pl, &v);
 
-        // Panneau latéral en cartes sur fond bg (coaching puis revue des morts).
-        // Le panneau glisse depuis la droite ; la vidéo se resserre en même temps.
+        // Side panel made of cards on the page background (coaching, then death review).
+        // The panel slides in from the right; the video narrows at the same time.
         let slide = theme::anim::flag(ui.ctx(), egui::Id::new("player_panel_slide"), self.panel_open, theme::anim::SLOW);
         if slide > 0.0 {
             egui::SidePanel::right("player_panel")
@@ -1698,6 +1950,8 @@ impl App {
                 .frame(egui::Frame::none().fill(c.bg))
                 .show_inside(ui, |ui| {
                     ui.multiply_opacity(slide);
+                    // Fixed 288 px content width: the cards do not reflow while
+                    // the panel slides, they are just revealed.
                     let full = Rect::from_min_size(ui.max_rect().min + vec2(8.0, 20.0), vec2(288.0, (ui.max_rect().height() - 40.0).max(0.0)));
                     let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(full));
                     egui::ScrollArea::vertical().id_salt("player_panel_scroll").auto_shrink([false, false]).show(&mut inner, |ui| {
@@ -1713,10 +1967,14 @@ impl App {
             let controls_h = 48.0;
             let info_h = 56.0;
             let events_h = if evs.is_empty() { 0.0 } else { 38.0 };
+            // Height of everything under the video; the video gets what is left
+            // (at least 160 px) and keeps its aspect ratio.
             let chrome_h = 12.0 + controls_h + 14.0 + info_h + events_h;
             let max_video_h = (avail.height() - chrome_h).max(160.0);
             let fitted = fit(Rect::from_min_size(avail.min, vec2(avail.width(), max_video_h)), pl.aspect());
             let v_size = fitted.size();
+            // Leftover vertical space: 35% above, so the block sits slightly
+            // above center.
             let top_pad = ((avail.height() - (v_size.y + chrome_h)) * 0.35).max(0.0);
             if top_pad > 0.0 {
                 ui.add_space(top_pad);
@@ -1730,9 +1988,11 @@ impl App {
                 egui::Image::new((t, vr.size())).rounding(Rounding::same(12.0)).paint_at(ui, vr);
             }
             self.player_rect = vr;
-            // Ouverture : la miniature de la carte s'agrandit jusqu'ici, puis laisse place à la vidéo.
+            // Opening: the tile's thumbnail grows up to here, then gives way to the video.
             if let Some(h) = self.hero.as_ref().filter(|h| !h.closing) {
                 let t = h.at.elapsed().as_secs_f32() / HERO_SECS;
+                // Keep the thumbnail in place until the first decoded frame
+                // arrives (bounded, in case decoding never starts).
                 let waiting = pl.texture().is_none() && t < 4.0;
                 match h.tex {
                     Some(tid) if t < 1.0 || waiting => {
@@ -1743,6 +2003,8 @@ impl App {
                 }
             }
             let drawing = self.ann.drawing.is_some();
+            // Large play glyph over a paused video (not while drawing: it
+            // would hide the picture being annotated).
             if pl.paused && !pl.ended && !drawing {
                 ui.painter().circle_filled(vr.center(), 30.0, Color32::from_black_alpha(150));
                 ui.painter().text(vr.center() + vec2(2.0, 0.0), Align2::CENTER_CENTER, icf::PLAY, FontId::new(23.0, theme::fill_family()), Color32::WHITE);
@@ -1751,17 +2013,19 @@ impl App {
             self.live_frame(ui, vr, &pl, &v);
             self.drawing_bar(ui, vr, &mut pl, &v);
             if drawing {
-                // Le clic sert à dessiner.
+                // The click is used for drawing.
             } else if resp.double_clicked() {
                 self.set_fullscreen(true);
             } else if resp.clicked() {
                 pl.toggle_pause();
             }
 
+            // Controls and info form a column aligned with the video (but at
+            // least 360 px wide).
             let col_w = vr.width().max(360.0).min(avail.width());
             let col_x = (vr.center().x - col_w / 2.0).max(avail.left());
 
-            // Barre de contrôle dans une carte aux coins 12 sans bordure
+            // Control bar in a borderless card with 12 px corners
             ui.add_space(12.0);
             let card_rect = Rect::from_min_size(pos2(col_x, ui.cursor().top()), vec2(col_w, controls_h));
             ui.painter().rect_filled(card_rect, Rounding::same(12.0), c.group);
@@ -1770,7 +2034,7 @@ impl App {
             ui.advance_cursor_after_rect(card_rect);
             ui.add_space(14.0);
 
-            // Infos : titre en gras 20, pastilles type/jeu et métadonnées en text2
+            // Info: title in bold 20, kind/game pills and metadata in text2
             let info = Rect::from_min_size(pos2(col_x, ui.cursor().top()), vec2(col_w, info_h));
             let mut iu = ui.new_child(egui::UiBuilder::new().max_rect(info).layout(Layout::top_down(Align::Min)));
             iu.horizontal(|ui| {
@@ -1781,11 +2045,13 @@ impl App {
                             .desired_width((col_w * 0.65).max(200.0))
                             .margin(vec2(8.0, 4.0)),
                     );
+                    // Focus is forced every frame; the edit ends when focus is
+                    // lost anyway (Enter, or a click elsewhere).
                     r.request_focus();
                     if r.lost_focus() {
                         let name = buf.clone();
                         self.rename = None;
-                        // Titre laissé tel quel : il reste automatique. Vide : il le redevient.
+                        // Title left unchanged: it stays automatic. Empty: it becomes automatic again.
                         if name.trim() != self.title_of(&v) {
                             let _ = self.db.rename(&v.uuid, &name);
                         }
@@ -1813,7 +2079,7 @@ impl App {
             });
             ui.advance_cursor_after_rect(info);
 
-            // Moments forts (kills, morts, objectifs) : clic = aller 3 s avant
+            // Highlights (kills, deaths, objectives): click = jump to 3 s before
             if !evs.is_empty() {
                 ui.add_space(8.0);
                 let row = Rect::from_min_size(pos2(col_x, ui.cursor().top()), vec2(col_w, 30.0));
@@ -1833,6 +2099,7 @@ impl App {
             }
         });
 
+        // Closing drops `pl` (and stops its decoder); otherwise hand it back.
         if close {
             self.close_player();
         } else {
@@ -1840,13 +2107,16 @@ impl App {
         }
     }
 
-    /// Barre de contrôle (lecture, temps, barre de progression ou de découpe).
+    /// Control bar (play, time, progress or trim bar, volume, speed…).
+    /// `overlay`: fullscreen variant, drawn in white over the video.
     fn controls(&mut self, ui: &mut Ui, pl: &mut Player, v: &VideoRow, overlay: bool) {
         let c = p();
         let fg = if overlay { Color32::WHITE } else { c.text };
         let sub_fg = if overlay { Color32::from_white_alpha(185) } else { c.text2 };
         let hover_bg = if overlay { Color32::from_white_alpha(28) } else { c.control };
         let dur = pl.duration();
+        // Displayed position: the scrub target while dragging; when paused,
+        // the frame actually shown (a seek may still be catching up).
         let pos = self.scrub.unwrap_or_else(|| if pl.paused { pl.shown.max(pl.position()) } else { pl.position() });
         ui.spacing_mut().item_spacing.x = 10.0;
 
@@ -1861,12 +2131,14 @@ impl App {
         }
         ui.label(RichText::new(util::fmt_dur(pos)).monospace().size(12.0).color(fg));
 
+        // Width reserved for the widgets to the right of the bar.
         let right_w = if self.trim.is_some() && !overlay { 268.0 } else { 206.0 };
         let bar_w = (ui.available_width() - right_w).max(80.0);
 
         if let (Some((mut a, mut b)), false) = (self.trim, overlay) {
-            // ---- Barre de découpe (jaune, façon QuickTime)
+            // ---- Trim bar (yellow, QuickTime style)
             let (rect, _) = ui.allocate_exact_size(vec2(bar_w, 30.0), Sense::hover());
+            // Time <-> x conversions on the bar.
             let x_of = |t: f64| rect.left() + (t / dur.max(0.001)) as f32 * rect.width();
             let t_of = |x: f32| ((x - rect.left()) / rect.width()).clamp(0.0, 1.0) as f64 * dur;
             let painter = ui.painter();
@@ -1885,10 +2157,13 @@ impl App {
                 if resp.dragged() {
                     if let Some(px) = resp.interact_pointer_pos() {
                         let t = t_of(px.x);
+                        // Handles cannot cross: the clip stays at least 1 s long.
                         match handle {
                             TrimHandle::Start => a = t.min(b - 1.0).max(0.0),
                             TrimHandle::End => b = t.max(a + 1.0).min(dur),
                         }
+                        // Throttled preview frames while dragging; the real
+                        // seek happens when the drag stops.
                         if self.last_seek.elapsed() > Duration::from_millis(40) {
                             pl.preview(if handle == TrimHandle::Start { a } else { b });
                             self.last_seek = Instant::now();
@@ -1904,17 +2179,17 @@ impl App {
             ui.painter().vline(x_of(pos), rect.top() - 2.0..=rect.bottom() + 2.0, Stroke::new(2.0_f32, c.text));
             self.trim = Some((a, b));
             ui.label(RichText::new(util::fmt_dur(b - a)).monospace().size(12.0).color(c.text2));
-            if theme::button(ui, Kind::Secondary, None, "Annuler").clicked() {
+            if theme::button(ui, Kind::Secondary, None, "Cancel").clicked() {
                 self.trim = None;
             }
-            if theme::button(ui, Kind::Primary, None, "Créer le clip").clicked() {
+            if theme::button(ui, Kind::Primary, None, "Create clip").clicked() {
                 self.start_trim(v, a, b);
                 self.trim = None;
             }
             return;
         }
 
-        // ---- Barre de progression (rail control_hi, partie lue turquoise)
+        // ---- Progress bar (control_hi track, played part in the accent color)
         let (rect, resp) = ui.allocate_exact_size(vec2(bar_w, 24.0), Sense::click_and_drag());
         let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 5.0));
         let frac = (pos / dur.max(0.001)).clamp(0.0, 1.0) as f32;
@@ -1924,12 +2199,13 @@ impl App {
         if frac > 0.0 {
             painter.rect_filled(Rect::from_min_size(track.min, vec2((track.width() * frac).max(4.0), 5.0)), Rounding::same(2.5), c.accent);
         }
-        // Marqueurs d'événements de jeu sur la timeline
+        // Game event markers on the timeline
         let mut evs = self.video_events(v);
         evs.sort_by(|a, b| a.0.total_cmp(&b.0));
         let event_x = |t: f64| track.left() + track.width() * (t / dur.max(0.001)).clamp(0.0, 1.0) as f32;
         let is_near = |t: f64| resp.hover_pos().is_some_and(|h| (event_x(t) - h.x).abs() <= 7.0);
         let ring_col = if overlay { Color32::from_black_alpha(170) } else { c.group };
+        // Two passes so the hovered (enlarged) markers are painted on top.
         for near in [false, true] {
             for (t, e) in evs.iter().filter(|(t, _)| is_near(*t) == near) {
                 let center = pos2(event_x(*t), track.center().y);
@@ -1938,7 +2214,7 @@ impl App {
                 painter.circle_stroke(center, radius, Stroke::new(1.5_f32, ring_col));
             }
         }
-        // Moments annotés : petits repères au-dessus de la barre.
+        // Annotated moments: small markers above the bar.
         let marks = self.annotation_marks();
         let mark_near = |t: f64| resp.hover_pos().is_some_and(|h| (event_x(t) - h.x).abs() <= 6.0);
         for (t, _) in &marks {
@@ -1949,18 +2225,19 @@ impl App {
             let col = if overlay { Color32::WHITE } else { c.accent };
             painter.add(egui::Shape::convex_polygon(vec![tip, pos2(x + h * 0.7, tip.y - h), pos2(x - h * 0.7, tip.y - h)], col, Stroke::NONE));
         }
-        // Pastille de position (toujours visible, agrandie au survol)
+        // Position knob (always visible, enlarged on hover)
         let knob = pos2(track.left() + track.width() * frac, track.center().y);
         let active = resp.hovered() || resp.dragged();
         let kr = if active { 7.5 } else { 6.0 };
         painter.circle_filled(knob + vec2(0.0, 0.8), kr, Color32::from_black_alpha(60));
         painter.circle_filled(knob, kr, Color32::WHITE);
+        // A white knob needs an outline on the light theme's pale background.
         if !theme::is_dark() && !overlay {
             painter.circle_stroke(knob, kr, Stroke::new(1.0_f32, c.control_hi));
         }
         painter.circle_filled(knob, 2.4, c.accent);
 
-        // 1.6.0 review : repères des notes sous la barre (clic = arrêt sur la note).
+        // 1.6.0 review: note markers under the bar (click = stop on the note).
         self.note_marks(ui, pl, v, track, dur, overlay);
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
         if let Some(px) = resp.interact_pointer_pos() {
@@ -1972,6 +2249,8 @@ impl App {
                     self.last_seek = Instant::now();
                 }
             }
+            // A click on an annotation marker snaps to it and pauses, so the
+            // drawing is visible; anywhere else is a plain seek.
             if resp.clicked() {
                 match marks.iter().find(|(mt, _)| (event_x(*mt) - px.x).abs() <= 6.0) {
                     Some((mt, _)) => {
@@ -1988,6 +2267,7 @@ impl App {
                 pl.seek(t);
             }
         }
+        // Tooltip: annotations and game events under the pointer, or just the time.
         if let Some(hp) = resp.hover_pos() {
             let t = ((hp.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64 * dur;
             let near: Vec<&(f64, GameEvent)> = evs.iter().filter(|(et, _)| (event_x(*et) - hp.x).abs() <= 7.0).collect();
@@ -2019,7 +2299,7 @@ impl App {
                     });
                 }
                 if near.len() > 6 {
-                    ui.label(RichText::new(format!("+ {} autres", near.len() - 6)).size(11.0).color(c.text2));
+                    ui.label(RichText::new(format!("+ {} more", near.len() - 6)).size(11.0).color(c.text2));
                 }
             });
         }
@@ -2053,35 +2333,43 @@ impl App {
             ui.painter().rect_filled(r, Rounding::same(8.0), hover_bg);
         }
         ui.painter().text(r.center(), Align2::CENTER_CENTER, fs_icon, FontId::proportional(16.0), fg);
-        if fresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Plein écran (F)").clicked() {
+        if fresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Fullscreen (F)").clicked() {
             let on = !self.fullscreen;
             self.set_fullscreen(on);
         }
     }
 
+    /// Cuts `start..end` (seconds) out of video `v` into a new clip, on a
+    /// worker thread. The clip then goes through the same path as a recording
+    /// (`recorder::finish_video`), which reports back with `VideoSaved`.
     fn start_trim(&mut self, v: &VideoRow, start: f64, end: f64) {
         let Some(job) = self.shared.lock().unwrap().job_ctx() else {
-            self.toast("FFmpeg introuvable".into(), true);
+            self.toast("FFmpeg not found".into(), true);
             return;
         };
         let src = PathBuf::from(&v.path);
+        // The clip is written next to its source video.
         let dir = src.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| self.settings.output_dir.clone());
         let (uuid, game) = (v.uuid.clone(), v.game.clone());
-        self.toast("Création du clip…".into(), false);
+        self.toast("Creating clip…".into(), false);
         std::thread::spawn(move || {
+            // "Clip" is the file name stem (data, not UI text).
             let out = util::unique_path(&dir, "Clip", "mp4");
             match ffmpeg::trim(&job.ffmpeg, &src, start, end, &out) {
                 Ok(()) => recorder::finish_video(&job, &out, "clip", util::now_ms(), game.as_deref(), Some((&uuid, start, end)), None, false),
-                Err(e) => job.send(AppEvent::Error(format!("Échec du clip : {e}"))),
+                Err(e) => job.send(AppEvent::Error(format!("Clip failed: {e}"))),
             }
         });
     }
 
-    // ================================================================ Réglages
+    // ================================================================ Settings
 
+    /// Draws the settings page. Widgets edit `self.draft`; actions that need
+    /// `&mut self` are recorded in local flags inside the closures and carried
+    /// out after them, and the draft is applied at the end if it changed.
     fn settings_view(&mut self, ui: &mut Ui) {
         let mut tab = self.settings_tab;
-        page_header(ui, ic::GEAR_SIX, "Réglages", |ui| {
+        page_header(ui, ic::GEAR_SIX, "Settings", |ui| {
             theme::tabs(ui, &mut tab, &SettingsTab::ALL);
         });
         if tab != self.settings_tab {
@@ -2095,38 +2383,41 @@ impl App {
         let yt_busy = self.yt_connect.is_some();
         let update_state = self.update.lock().unwrap().clone();
         let update_ok = update_allowed(&self.shared);
-        let mut update_action: Option<bool> = None; // Some(true) : installer, Some(false) : rechercher
+        let mut update_action: Option<bool> = None; // Some(true): install, Some(false): check
         let coach_info = self.coach_settings_info();
         let mut coach_actions = Vec::new();
 
+        // One scroll area per tab (salted id), so each tab keeps its own scroll position.
         egui::ScrollArea::vertical().id_salt(("settings", tab as u8)).auto_shrink([false, false]).show(ui, |ui| {
+            // Content column capped at 760 px and centered.
             let width = ui.available_width().min(760.0);
             let pad = ((ui.available_width() - width) / 2.0).max(28.0);
             egui::Frame::none().inner_margin(Margin { left: pad, right: pad, top: 26.0, bottom: 48.0 }).show(ui, |ui| {
                 ui.set_width(width);
+                // Split borrow: the rows below need several fields of `self` at once.
                 let Self { draft: d, outputs, inputs, sound_apps, capturing_hotkey, .. } = self;
 
                 if tab == SettingsTab::General {
                     theme::group(ui, "Application", None, width, |g| {
-                        g.row("Apparence", None, |ui| {
+                        g.row("Appearance", None, |ui| {
                             theme::segmented(
                                 ui,
                                 &mut d.appearance,
-                                &[(Appearance::System, "Auto"), (Appearance::Light, "Clair"), (Appearance::Dark, "Sombre")],
+                                &[(Appearance::System, "Auto"), (Appearance::Light, "Light"), (Appearance::Dark, "Dark")],
                             );
                         });
-                        g.row("Lancer au démarrage de Windows", None, |ui| {
+                        g.row("Launch when Windows starts", None, |ui| {
                             theme::toggle(ui, &mut d.launch_at_startup);
                         });
-                        g.row("Fermer réduit dans la zone de notification", Some("Quitter depuis le menu de l'icône"), |ui| {
+                        g.row("Close to the notification area", Some("Quit from the icon's menu"), |ui| {
                             theme::toggle(ui, &mut d.close_to_tray);
                         });
-                        g.row("Cacher pendant les parties", Some("Réaffichée sur la vidéo à la fin"), |ui| {
+                        g.row("Hide during games", Some("Shown again on the video when the game ends"), |ui| {
                             theme::toggle(ui, &mut d.hide_during_games);
                         });
                         let folder = util::truncate(&d.output_dir.to_string_lossy(), 34);
-                        g.row("Dossier des vidéos", Some(&folder), |ui| {
-                            if theme::button(ui, Kind::Secondary, None, "Choisir…").clicked() {
+                        g.row("Videos folder", Some(&folder), |ui| {
+                            if theme::button(ui, Kind::Secondary, None, "Choose…").clicked() {
                                 pick_folder = true;
                             }
                         });
@@ -2134,25 +2425,29 @@ impl App {
                 }
 
                 if tab == SettingsTab::Capture {
+                    // Footer: what the current settings actually resolve to
+                    // (the encoder and screen size come from caches, never
+                    // probed from the UI thread).
                     let enc = ffmpeg::resolved_encoder_cached(ffmpeg::RECORD_ENCODER).unwrap_or_default();
                     let v = recorder::video_params(d, &enc, ffmpeg::cached_screen_size(d.monitor));
+                    // The French UI swapped the decimal point for a comma here;
+                    // English keeps the point.
                     let mut foot = format!(
-                        "{}p · {} i/s · {:.1} Mb/s — environ {:.1} Go par heure",
+                        "{}p · {} fps · {:.1} Mb/s — about {:.1} GB per hour",
                         v.height,
                         v.fps,
                         v.kbps as f64 / 1000.0,
                         d.estimate_gb_per_hour_at(v.kbps)
-                    )
-                    .replace('.', ",") + ".";
+                    ) + ".";
                     if v.gpu {
-                        foot.push_str(" Capture 100 % GPU : résolution native de l'écran.");
+                        foot.push_str(" 100% GPU capture: native screen resolution.");
                     }
                     if !enc.is_empty() {
                         let label = ffmpeg::encoder_label(&ffmpeg::with_codec(&enc, ffmpeg::RECORD_CODEC));
-                        foot.push_str(&format!(" Encodé avec {label}."));
+                        foot.push_str(&format!(" Encoded with {label}."));
                     }
-                    theme::group(ui, "Vidéo", Some(&foot), width, |g| {
-                        g.row("Qualité", None, |ui| {
+                    theme::group(ui, "Video", Some(&foot), width, |g| {
+                        g.row("Quality", None, |ui| {
                             egui::ComboBox::from_id_salt("preset").selected_text(d.preset.label()).show_ui(ui, |ui| {
                                 for q in QualityPreset::ALL {
                                     ui.selectable_value(&mut d.preset, q, q.label());
@@ -2160,21 +2455,22 @@ impl App {
                             });
                         });
                         if d.preset == QualityPreset::Custom {
-                            g.row("Hauteur", None, |ui| {
+                            g.row("Height", None, |ui| {
                                 ui.add(egui::DragValue::new(&mut d.custom_height).range(360..=2160).suffix(" p"));
                             });
-                            g.row("Images par seconde", None, |ui| {
+                            g.row("Frames per second", None, |ui| {
                                 ui.add(egui::DragValue::new(&mut d.custom_fps).range(15..=240));
                             });
-                            g.row("Débit", None, |ui| {
+                            g.row("Bitrate", None, |ui| {
                                 ui.add(egui::DragValue::new(&mut d.custom_kbps).range(1000..=100000).speed(100).suffix(" kb/s"));
                             });
                         }
-                        g.row("Méthode de capture", None, |ui| {
+                        g.row("Capture method", None, |ui| {
                             theme::segmented(ui, &mut d.capture, &[(CaptureMethod::Dda, "Duplication"), (CaptureMethod::Gdi, "GDI")]);
                         });
+                        // Only Desktop Duplication captures one chosen monitor.
                         if d.capture == CaptureMethod::Dda {
-                            g.row("Écran", None, |ui| {
+                            g.row("Screen", None, |ui| {
                                 ui.add(egui::DragValue::new(&mut d.monitor).range(0..=7));
                             });
                         }
@@ -2188,31 +2484,32 @@ impl App {
                         None,
                         width,
                         |g| {
-                            g.row("Son du système", None, |ui| {
+                            g.row("System sound", None, |ui| {
                                 theme::toggle(ui, &mut d.system_audio);
                             });
                             if d.system_audio {
-                                g.row("Sortie", None, |ui| {
+                                g.row("Output", None, |ui| {
                                     device_combo(ui, "out", &mut d.system_device, outputs);
                                 });
-                                g.row("Volume du système", None, |ui| {
-                                    ui.label(theme::secondary(format!("{:.0} %", d.system_volume * 100.0), 12.0));
+                                // Volumes go up to 200%: recordings can be boosted.
+                                g.row("System volume", None, |ui| {
+                                    ui.label(theme::secondary(format!("{:.0}%", d.system_volume * 100.0), 12.0));
                                     theme::slider(ui, &mut d.system_volume, 0.0..=2.0, false);
                                 });
                             }
-                            g.row("Micro", None, |ui| {
+                            g.row("Microphone", None, |ui| {
                                 theme::toggle(ui, &mut d.mic);
                             });
                             if d.mic {
-                                g.row("Entrée", None, |ui| {
+                                g.row("Input", None, |ui| {
                                     device_combo(ui, "in", &mut d.mic_device, inputs);
                                 });
-                                g.row("Volume du micro", None, |ui| {
-                                    ui.label(theme::secondary(format!("{:.0} %", d.mic_volume * 100.0), 12.0));
+                                g.row("Microphone volume", None, |ui| {
+                                    ui.label(theme::secondary(format!("{:.0}%", d.mic_volume * 100.0), 12.0));
                                     theme::slider(ui, &mut d.mic_volume, 0.0..=2.0, false);
                                 });
-                                g.row("Réduction de bruit", Some("Moyenne et Forte enlèvent aussi les clics du clavier (IA intégrée, rien n'est envoyé en ligne)"), |ui| {
-                                    theme::segmented(ui, &mut d.mic_denoise, &[(0, "Non"), (1, "Légère"), (2, "Moyenne"), (3, "Forte")]);
+                                g.row("Noise reduction", Some("Medium and Strong also remove keyboard clicks (built-in AI, nothing is sent online)"), |ui| {
+                                    theme::segmented(ui, &mut d.mic_denoise, &[(0, "Off"), (1, "Light"), (2, "Medium"), (3, "Strong")]);
                                 });
                             }
                         },
@@ -2222,7 +2519,7 @@ impl App {
                 if tab == SettingsTab::Capture {
                     if d.system_audio {
                         let mut refresh = false;
-                        // Applis qui font du son, plus celles déjà coupées mais fermées.
+                        // Apps producing sound, plus those already muted but currently closed.
                         let mut apps = sound_apps.clone();
                         for exe in &d.muted_apps {
                             if !apps.iter().any(|a| &a.exe == exe) {
@@ -2231,8 +2528,8 @@ impl App {
                         }
                         theme::group(
                             ui,
-                            "Applis enregistrées",
-                            Some("Le son des applis désactivées n'est pas enregistré, tu les entends toujours. Une appli apparaît ici après avoir joué du son."),
+                            "Recorded apps",
+                            Some("Sound from apps that are turned off is not recorded; you still hear them. An app shows up here once it has played sound."),
                             width,
                             |g| {
                                 for app in &apps {
@@ -2247,8 +2544,8 @@ impl App {
                                         }
                                     });
                                 }
-                                g.row(if apps.is_empty() { "Aucune appli ne fait de son" } else { "" }, None, |ui| {
-                                    if theme::button(ui, Kind::Secondary, Some(ic::ARROW_CLOCKWISE), "Actualiser").clicked() {
+                                g.row(if apps.is_empty() { "No app is playing sound" } else { "" }, None, |ui| {
+                                    if theme::button(ui, Kind::Secondary, Some(ic::ARROW_CLOCKWISE), "Refresh").clicked() {
                                         refresh = true;
                                     }
                                 });
@@ -2263,11 +2560,11 @@ impl App {
                 if tab == SettingsTab::Capture {
                     theme::group(
                         ui,
-                        "Enregistrement automatique",
+                        "Automatic recording",
                         None,
                         width,
                         |g| {
-                            g.row("Enregistrer mes parties", None, |ui| {
+                            g.row("Record my games", None, |ui| {
                                 theme::toggle(ui, &mut d.auto_record);
                             });
                             if d.auto_record {
@@ -2293,8 +2590,8 @@ impl App {
                 }
 
                 if tab == SettingsTab::General {
-                    theme::group(ui, "Bibliothèque", None, width, |g| {
-                        g.row("Nommer les vidéos automatiquement", None, |ui| {
+                    theme::group(ui, "Library", None, width, |g| {
+                        g.row("Name videos automatically", None, |ui| {
                             theme::toggle(ui, &mut d.auto_titles);
                         });
                     });
@@ -2303,82 +2600,85 @@ impl App {
                 if tab == SettingsTab::Lol {
                     theme::group(
                         ui,
-                        "Assistant LoL",
-                        Some("L'overlay ne s'affiche qu'avec le jeu en mode « fenêtré sans bordure ». Maintiens Tab pour voir les sorts d'invocateur ennemis. Clic sur l'icône d'un sort quand l'ennemi l'utilise (ou quand un allié le signale dans le chat) : l'heure de son retour en temps de jeu s'affiche, prête à noter dans le chat (bottes ioniennes comprises, Perspicacité cosmique supposée si l'ennemi joue Inspiration). Re-clic : annuler. Clic droit sur la ligne : Perspicacité cosmique oui / non. En jeu, glisse le titre du panneau pour le déplacer ; S/M/L change la taille."),
+                        "LoL assistant",
+                        Some("The overlay only shows when the game runs in \"Borderless\" window mode. Hold Tab to see the enemy summoner spells. Click a spell's icon when the enemy uses it (or when an ally pings it in chat): the game time at which it comes back is shown, ready to type in chat (Ionian Boots included, Cosmic Insight assumed if the enemy runs Inspiration). Click again: cancel. Right-click the row: Cosmic Insight yes / no. In game, drag the panel's title to move it; S/M/L changes the size."),
                         width,
                         |g| {
-                            g.row("Bip minimap", Some("Rappel régulier de regarder la carte"), |ui| {
+                            g.row("Minimap beep", Some("Regular reminder to look at the map"), |ui| {
                                 theme::toggle(ui, &mut d.map_beep_enabled);
                             });
                             if d.map_beep_enabled {
-                                g.row("Intervalle", None, |ui| {
+                                g.row("Interval", None, |ui| {
                                     ui.label(theme::secondary(format!("{} s", d.map_beep_interval_s), 12.5));
                                     theme::slider(ui, &mut d.map_beep_interval_s, 3..=60, false);
                                 });
                                 g.row("Volume", None, |ui| {
-                                    if theme::button(ui, Kind::Secondary, None, "Tester").clicked() {
+                                    if theme::button(ui, Kind::Secondary, None, "Test").clicked() {
                                         crate::beep::play_test(d.map_beep_volume);
                                     }
                                     theme::slider(ui, &mut d.map_beep_volume, 0.0..=1.0, false);
                                 });
                             }
-                            g.row("Overlay en partie", None, |ui| {
+                            g.row("In-game overlay", None, |ui| {
                                 theme::toggle(ui, &mut d.overlay_enabled);
                             });
                             if d.overlay_enabled {
-                                g.row("Timers inhibiteurs et tourelles du Nexus", Some("Affichés sur la minimap, calée tout seule d'après les options du jeu"), |ui| {
+                                g.row("Inhibitor and Nexus turret timers", Some("Shown on the minimap, positioned automatically from the game's options"), |ui| {
                                     theme::toggle(ui, &mut d.overlay_objectives);
                                 });
-                                g.row("Panneau des sorts ennemis", None, |ui| {
+                                g.row("Enemy spells panel", None, |ui| {
                                     theme::toggle(ui, &mut d.overlay_flash);
                                 });
                                 if d.overlay_flash {
-                                    g.row("Seulement en maintenant Tab", Some("Le panneau apparaît avec le tableau des scores"), |ui| {
+                                    g.row("Only while holding Tab", Some("The panel appears with the scoreboard"), |ui| {
                                         theme::toggle(ui, &mut d.overlay_flash_tab_only);
                                     });
                                 }
                                 if d.overlay_flash {
-                                    // Langue de lecture du chat : celle du client LoL.
+                                    // Chat reading (OCR) language: the LoL client's.
+                                    // Windows may not have that OCR language
+                                    // installed; offer to install it in that case.
                                     #[cfg(windows)]
                                     let missing = crate::overlay::chat::lang().filter(|l| l.usable.is_none());
                                     #[cfg(not(windows))]
                                     let missing: Option<()> = None;
                                     let hint = match &missing {
                                         #[cfg(windows)]
-                                        Some(l) => format!("Pour lire le chat, Windows doit installer le pack de lecture « {} ». Clique Installer : Windows demandera une confirmation.", l.wanted),
+                                        Some(l) => format!("To read the chat, Windows must install the \"{}\" text recognition pack. Click Install: Windows will ask for confirmation.", l.wanted),
                                         #[allow(unreachable_patterns)]
-                                        _ => "Quand un allié signale un sort ennemi dans le chat (clic sur le sort au tableau des scores), le délai démarre tout seul (le 1er message compte)".to_string(),
+                                        _ => "When an ally pings an enemy spell in chat (click on the spell in the scoreboard), the timer starts by itself (the first message counts)".to_string(),
                                     };
-                                    g.row("Sorts signalés dans le chat", Some(&hint), |ui| {
+                                    g.row("Spells pinged in chat", Some(&hint), |ui| {
                                         #[cfg(windows)]
                                         if let Some(l) = &missing {
-                                            if theme::button(ui, Kind::Secondary, None, "Installer").clicked() {
+                                            if theme::button(ui, Kind::Secondary, None, "Install").clicked() {
                                                 crate::chat_ocr::install_language(&l.capability);
                                             }
                                         }
                                         theme::toggle(ui, &mut d.overlay_chat);
                                     });
                                 }
-                                // Réglages du jeu : seulement signalés. Lookout ne les
-                                // change que sur un clic, jeu fermé.
+                                // Game settings: only reported. Lookout changes them
+                                // only on a click, with the game closed.
                                 #[cfg(windows)]
                                 {
                                     use crate::overlay::chat;
+                                    // Process name of the game client (data, matched as is).
                                     let game_open = crate::games::pid_of("league of legends.exe").is_some();
-                                    let hint = |base: &str| if game_open { format!("{base} Ferme la partie pour que Lookout corrige ce réglage.") } else { base.to_string() };
-                                    let fix_button = |ui: &mut Ui| ui.add_enabled_ui(!game_open, |ui| theme::button(ui, Kind::Secondary, None, "Corriger")).inner.clicked();
+                                    let hint = |base: &str| if game_open { format!("{base} Close the game so Lookout can fix this setting.") } else { base.to_string() };
+                                    let fix_button = |ui: &mut Ui| ui.add_enabled_ui(!game_open, |ui| theme::button(ui, Kind::Secondary, None, "Fix")).inner.clicked();
                                     if let Some(s) = chat::cfg_status() {
                                         if !s.borderless {
-                                            let h = hint("L'overlay ne s'affiche que dans ce mode. Dans LoL : Options › Vidéo › Mode d'affichage › Fenêtré sans bordure.");
-                                            g.row("LoL n'est pas en fenêtré sans bordure", Some(&h), |ui| {
+                                            let h = hint("The overlay only shows in this mode. In LoL: Options › Video › Window mode › Borderless.");
+                                            g.row("LoL is not in Borderless mode", Some(&h), |ui| {
                                                 if fix_button(ui) {
                                                     chat::fix(crate::lol_config::ensure_borderless);
                                                 }
                                             });
                                         }
                                         if d.overlay_flash && d.overlay_chat && !s.timestamps {
-                                            let h = hint("Sans elle, l'heure des sorts signalés est moins précise.");
-                                            g.row("L'heure n'est pas affichée dans le chat de LoL", Some(&h), |ui| {
+                                            let h = hint("Without them, the time of pinged spells is less accurate.");
+                                            g.row("Timestamps are not shown in LoL's chat", Some(&h), |ui| {
                                                 if fix_button(ui) {
                                                     chat::fix(crate::lol_config::ensure_timestamps);
                                                 }
@@ -2386,11 +2686,11 @@ impl App {
                                         }
                                     }
                                     if let Some(msg) = chat::fix_result() {
-                                        g.row("Réglages de LoL", Some(&msg), |_| {});
+                                        g.row("LoL settings", Some(&msg), |_| {});
                                     }
                                 }
-                                g.row("Voir l'overlay", Some("Aperçu de 15 s par-dessus le jeu ou l'écran"), |ui| {
-                                    if theme::button(ui, Kind::Secondary, None, "Aperçu").clicked() {
+                                g.row("See the overlay", Some("15 s preview over the game or the screen"), |ui| {
+                                    if theme::button(ui, Kind::Secondary, None, "Preview").clicked() {
                                         crate::overlay::preview();
                                     }
                                 });
@@ -2400,9 +2700,11 @@ impl App {
                 }
 
                 if tab == SettingsTab::General {
-                    theme::group(ui, "Raccourcis", None, width, |g| {
-                        // 1.6.0 capture : raccourci du clip instantané (F8), même saisie que F9.
-                        let rows: [(&str, usize); 2] = [("Démarrer / arrêter l'enregistrement", 1), ("Clip instantané", 0)];
+                    theme::group(ui, "Hotkeys", None, width, |g| {
+                        // 1.6.0 capture: instant clip hotkey (F8), captured the same way as F9.
+                        // The index identifies the hotkey: 0 = save replay / instant
+                        // clip, 1 = toggle recording, anything else = toggle buffer.
+                        let rows: [(&str, usize); 2] = [("Start / stop recording", 1), ("Instant clip", 0)];
                         for (label, i) in rows {
                             let value = match i {
                                 0 => d.hotkey_save_replay.clone(),
@@ -2411,12 +2713,12 @@ impl App {
                             };
                             g.row(label, None, |ui| {
                                 let active = *capturing_hotkey == Some(i);
-                                let shown = if active { "Appuie sur une touche…".to_string() } else if value.is_empty() { "Aucun".into() } else { value.clone() };
+                                let shown = if active { "Press a key…".to_string() } else if value.is_empty() { "None".into() } else { value.clone() };
                                 if theme::keycap(ui, &shown, active).clicked() {
                                     *capturing_hotkey = if active { None } else { Some(i) };
                                 }
                                 if !value.is_empty() && hotkeys::parse(&value).is_err() {
-                                    ui.label(RichText::new("invalide").size(11.0).color(p().red));
+                                    ui.label(RichText::new("invalid").size(11.0).color(p().red));
                                 }
                             });
                         }
@@ -2425,12 +2727,13 @@ impl App {
 
                 if tab == SettingsTab::General {
                     let limit = d.max_storage_gb as f64 * 1e9;
-                    theme::group(ui, "Stockage", None, width, |g| {
+                    theme::group(ui, "Storage", None, width, |g| {
+                        // Usage gauge: turns yellow above 75% and red above 90% of the limit.
                         g.custom(|ui| {
                             ui.horizontal(|ui| {
-                                ui.label(theme::text("Espace utilisé", 13.0));
+                                ui.label(theme::text("Space used", 13.0));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(theme::secondary(format!("{} sur {:.0} Go", util::fmt_size(used), d.max_storage_gb), 12.0));
+                                    ui.label(theme::secondary(format!("{} of {:.0} GB", util::fmt_size(used), d.max_storage_gb), 12.0));
                                 });
                             });
                             ui.add_space(6.0);
@@ -2440,19 +2743,19 @@ impl App {
                             let col = if frac > 0.9 { p().red } else if frac > 0.75 { p().yellow } else { p().accent };
                             ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2((rect.width() * frac).max(4.0), 8.0)), Rounding::same(4.0), col);
                         });
-                        g.row("Suppression automatique", None, |ui| {
+                        g.row("Automatic deletion", None, |ui| {
                             theme::toggle(ui, &mut d.auto_delete);
                         });
                         if d.auto_delete {
-                            g.row("Espace maximum", None, |ui| {
-                                ui.label(theme::secondary(format!("{:.0} Go", d.max_storage_gb), 12.0));
+                            g.row("Maximum space", None, |ui| {
+                                ui.label(theme::secondary(format!("{:.0} GB", d.max_storage_gb), 12.0));
                                 theme::slider(ui, &mut d.max_storage_gb, 5.0..=1000.0, true);
                             });
-                            g.row("Supprimer les vidéos de plus de", None, |ui| {
+                            g.row("Delete videos older than", None, |ui| {
                                 days_combo(ui, "age", &mut d.max_age_days, &[0, 7, 14, 30, 90, 180]);
                             });
                         }
-                        g.row("Vider « Supprimés récemment » après", None, |ui| {
+                        g.row("Empty \"Recently deleted\" after", None, |ui| {
                             days_combo(ui, "trash", &mut d.purge_trash_days, &[0, 1, 7, 30]);
                         });
                     });
@@ -2460,25 +2763,27 @@ impl App {
 
                 if tab == SettingsTab::Advanced {
                     theme::group(ui, "YouTube", None, width, |g| {
+                        // Not connected: the user supplies their own Google OAuth
+                        // client, then signs in through the browser.
                         if d.yt_refresh_token.is_empty() {
-                            g.row("ID client OAuth", None, |ui| {
+                            g.row("OAuth client ID", None, |ui| {
                                 ui.add(egui::TextEdit::singleline(&mut d.yt_client_id).hint_text("xxxx.apps.googleusercontent.com").desired_width(260.0));
                             });
-                            g.row("Code secret du client", None, |ui| {
+                            g.row("Client secret", None, |ui| {
                                 ui.add(egui::TextEdit::singleline(&mut d.yt_client_secret).password(true).desired_width(260.0));
                             });
-                            g.row("Compte", None, |ui| {
+                            g.row("Account", None, |ui| {
                                 if yt_busy {
                                     ui.add(egui::Spinner::new().size(14.0));
-                                    ui.label(theme::secondary("Termine la connexion dans le navigateur…", 12.0));
-                                } else if theme::button(ui, Kind::Primary, Some(ic::YOUTUBE_LOGO), "Se connecter").clicked() {
+                                    ui.label(theme::secondary("Finish signing in in your browser…", 12.0));
+                                } else if theme::button(ui, Kind::Primary, Some(ic::YOUTUBE_LOGO), "Sign in").clicked() {
                                     yt_start = true;
                                 }
                             });
                         } else {
                             let ch = d.yt_channel.clone();
-                            g.row(&ch, Some("Connecté"), |ui| {
-                                if theme::button(ui, Kind::Secondary, None, "Déconnecter").clicked() {
+                            g.row(&ch, Some("Connected"), |ui| {
+                                if theme::button(ui, Kind::Secondary, None, "Disconnect").clicked() {
                                     d.yt_refresh_token.clear();
                                     d.yt_channel.clear();
                                 }
@@ -2488,38 +2793,39 @@ impl App {
                 }
 
                 if tab == SettingsTab::General {
-                    let up_foot = format!("Version installée : {}. Les mises à jour viennent de github.com/{}.", updater::VERSION, updater::REPO);
-                    theme::group(ui, "Mises à jour", Some(&up_foot), width, |g| {
-                        g.row("Mises à jour automatiques", Some("Installées hors partie"), |ui| {
+                    let up_foot = format!("Installed version: {}. Updates come from github.com/{}.", updater::VERSION, updater::REPO);
+                    theme::group(ui, "Updates", Some(&up_foot), width, |g| {
+                        g.row("Automatic updates", Some("Installed outside of games"), |ui| {
                             theme::toggle(ui, &mut d.auto_update);
                         });
+                        // Row label and sub-label for each updater state.
                         let (label, sub): (String, Option<String>) = match &update_state {
-                            UpdateState::Idle => ("Aucune recherche effectuée".into(), None),
-                            UpdateState::Checking => ("Recherche en cours…".into(), None),
-                            UpdateState::UpToDate => (format!("{} est à jour", util::APP_NAME), None),
-                            UpdateState::Available(r) => (format!("Version {} disponible", r.version), notes_line(&r.notes)),
-                            UpdateState::Downloading(r, p) => (format!("Téléchargement de la version {}", r.version), Some(format!("{:.0} %", p * 100.0))),
+                            UpdateState::Idle => ("No check done yet".into(), None),
+                            UpdateState::Checking => ("Checking…".into(), None),
+                            UpdateState::UpToDate => (format!("{} is up to date", util::APP_NAME), None),
+                            UpdateState::Available(r) => (format!("Version {} available", r.version), notes_line(&r.notes)),
+                            UpdateState::Downloading(r, p) => (format!("Downloading version {}", r.version), Some(format!("{:.0}%", p * 100.0))),
                             UpdateState::Ready(r, _) if !update_ok => (
-                                format!("Version {} prête", r.version),
-                                Some("S'installera à la fin de la partie".into()),
+                                format!("Version {} ready", r.version),
+                                Some("Will install when the game ends".into()),
                             ),
                             UpdateState::Ready(r, _) => (
-                                format!("Version {} prête", r.version),
-                                Some(format!("{} se ferme quelques secondes puis se rouvre", util::APP_NAME)),
+                                format!("Version {} ready", r.version),
+                                Some(format!("{} closes for a few seconds, then reopens", util::APP_NAME)),
                             ),
-                            UpdateState::Failed(e) => ("Échec de la mise à jour".into(), Some(util::truncate(e, 70))),
+                            UpdateState::Failed(e) => ("Update failed".into(), Some(util::truncate(e, 70))),
                         };
                         g.row(&label, sub.as_deref(), |ui| match &update_state {
                             UpdateState::Checking | UpdateState::Downloading(..) => {
                                 ui.add(egui::Spinner::new().size(14.0));
                             }
                             UpdateState::Ready(..) => {
-                                if update_ok && theme::button(ui, Kind::Primary, Some(ic::DOWNLOAD_SIMPLE), "Installer maintenant").clicked() {
+                                if update_ok && theme::button(ui, Kind::Primary, Some(ic::DOWNLOAD_SIMPLE), "Install now").clicked() {
                                     updater::set_manual();
                                 }
                             }
                             UpdateState::Available(r) => {
-                                if theme::button(ui, Kind::Primary, Some(ic::DOWNLOAD_SIMPLE), "Installer").clicked() {
+                                if theme::button(ui, Kind::Primary, Some(ic::DOWNLOAD_SIMPLE), "Install").clicked() {
                                     update_action = Some(true);
                                 }
                                 if !r.page.is_empty() && theme::button(ui, Kind::Plain, None, "Notes").clicked() {
@@ -2527,7 +2833,7 @@ impl App {
                                 }
                             }
                             _ => {
-                                if theme::button(ui, Kind::Secondary, None, "Rechercher").clicked() {
+                                if theme::button(ui, Kind::Secondary, None, "Check for updates").clicked() {
                                     update_action = Some(false);
                                 }
                             }
@@ -2536,8 +2842,8 @@ impl App {
                 }
 
                 let found = match &ffmpeg_found {
-                    Some(p) => format!("Utilisé : {}", p.to_string_lossy()),
-                    None => "FFmpeg introuvable".to_string(),
+                    Some(p) => format!("In use: {}", p.to_string_lossy()),
+                    None => "FFmpeg not found".to_string(),
                 };
                 if tab == SettingsTab::Coach {
                     coach_actions = coach::settings_group(ui, d, &coach_info, width);
@@ -2547,15 +2853,16 @@ impl App {
                 }
 
                 if tab == SettingsTab::Advanced {
-                    theme::group(ui, "Avancé", Some(&found), width, |g| {
-                        g.row("Chemin de FFmpeg", None, |ui| {
-                            ui.add(egui::TextEdit::singleline(&mut d.ffmpeg_path).hint_text("automatique").desired_width(260.0));
+                    theme::group(ui, "Advanced", Some(&found), width, |g| {
+                        g.row("FFmpeg path", None, |ui| {
+                            ui.add(egui::TextEdit::singleline(&mut d.ffmpeg_path).hint_text("automatic").desired_width(260.0));
                         });
                     });
                 }
             });
         });
 
+        // Deferred actions, now that the closures' borrows of `self` are over.
         self.coach_apply(coach_actions);
         match update_action {
             Some(true) => {
@@ -2565,6 +2872,8 @@ impl App {
             Some(false) => updater::check_async(&self.update, &self.ctx, true),
             None => {}
         }
+        // YouTube sign-in blocks until the browser flow finishes: run it on a
+        // thread and let `poll_uploads` pick the result up from the slot.
         if yt_start {
             let slot = Arc::new(Mutex::new(None));
             self.yt_connect = Some(slot.clone());
@@ -2576,6 +2885,8 @@ impl App {
                 ctx.request_repaint();
             });
         }
+        // The native folder dialog is modal and blocks this frame, which is
+        // fine for a one-off click.
         if pick_folder {
             if let Some(dir) = rfd::FileDialog::new().set_directory(&self.draft.output_dir).pick_folder() {
                 self.draft.output_dir = dir;
@@ -2583,8 +2894,11 @@ impl App {
         }
     }
 
+    /// While a hotkey row waits for input, turns the next key press into a
+    /// hotkey string ("Ctrl+Alt+F9"). Esc cancels.
     fn handle_hotkey_capture(&mut self, ctx: &egui::Context) {
         let Some(i) = self.capturing_hotkey else { return };
+        // Outer `Some`: a key was pressed; inner `None`: it was Esc (cancel).
         let mut result: Option<Option<String>> = None;
         ctx.input(|inp| {
             for ev in &inp.events {
@@ -2593,6 +2907,8 @@ impl App {
                         result = Some(None);
                         break;
                     }
+                    // Modifier and key names are the hotkey syntax parsed by
+                    // `hotkeys::parse` (data, not UI text).
                     let mut s = String::new();
                     if modifiers.ctrl {
                         s.push_str("Ctrl+");
@@ -2618,24 +2934,27 @@ impl App {
                         _ => self.draft.hotkey_toggle_buffer = s,
                     }
                 } else {
-                    self.toast(format!("« {s} » ne peut pas être utilisé comme raccourci"), true);
+                    self.toast(format!("\"{s}\" cannot be used as a hotkey"), true);
                 }
             }
             self.capturing_hotkey = None;
         }
     }
 
+    /// Makes the draft the settings in effect: saves it, hands it to the
+    /// recorder, and applies the side effects of whatever changed (hotkeys,
+    /// autostart, theme, Coach, capture restart).
     fn apply_settings(&mut self) {
         let new = self.draft.clone();
         let old = std::mem::replace(&mut self.settings, new.clone());
         if let Err(e) = self.db.save_settings(&new) {
-            self.toast(format!("Impossible d'enregistrer les réglages : {e}"), true);
+            self.toast(format!("Could not save the settings: {e}"), true);
         }
         self.shared.lock().unwrap().settings = new.clone();
         if old.hotkey_save_replay != new.hotkey_save_replay
             || old.hotkey_toggle_record != new.hotkey_toggle_record
             || old.hotkey_toggle_buffer != new.hotkey_toggle_buffer
-            || old.instant_clip != new.instant_clip // 1.6.0 capture : F8 libéré si désactivé
+            || old.instant_clip != new.instant_clip // 1.6.0 capture: F8 is released when disabled
         {
             if let Some(hk) = self.hotkeys.as_mut() {
                 for e in hk.apply(&new) {
@@ -2652,6 +2971,9 @@ impl App {
         if old.coach_enabled != new.coach_enabled || old.display_name != new.display_name || old.coach_pause_in_game != new.coach_pause_in_game {
             self.coach_configure();
         }
+        // Capture settings changed: restart the capture, but only after 1.2 s
+        // without further changes, so dragging a slider does not restart FFmpeg
+        // on every frame.
         if new.capture_changed(&old) {
             if old.ffmpeg_path != new.ffmpeg_path {
                 self.ffmpeg_dirty = true;
@@ -2660,8 +2982,11 @@ impl App {
         }
     }
 
+    /// Carries out the capture restart scheduled by `apply_settings`, once the
+    /// delay has passed and nothing prevents it.
     fn maybe_restart(&mut self) {
         let Some(at) = self.restart_at else { return };
+        // Also wait while a mouse button is held: a slider may still be dragged.
         if Instant::now() < at || self.ctx.input(|i| i.pointer.any_down()) {
             return;
         }
@@ -2670,9 +2995,10 @@ impl App {
             (r.is_running(), r.recording.is_some())
         };
         if recording {
-            return; // appliqué après l'enregistrement
+            return; // applied after the recording
         }
         self.restart_at = None;
+        // The FFmpeg path changed: locate the executable again.
         if self.ffmpeg_dirty {
             self.ffmpeg_dirty = false;
             let ff = ffmpeg::find_ffmpeg(&self.settings.ffmpeg_path);
@@ -2683,9 +3009,9 @@ impl App {
         }
     }
 
-    /// Installeur prêt et fenêtre à l'écran : demandé → tout de suite ;
-    /// automatique → compte à rebours avec « Plus tard ». Jamais pendant une
-    /// partie ou un enregistrement. Fenêtre cachée ou réduite : `install_watch`.
+    /// Installer ready and window on screen: requested by the user → right
+    /// away; automatic → countdown with "Later". Never during a game or a
+    /// recording. Window hidden or minimized: see `install_watch`.
     fn maybe_install_update(&mut self, ctx: &egui::Context) {
         let Some((rel, path)) = updater::ready(&self.update) else {
             self.update_countdown = None;
@@ -2696,6 +3022,8 @@ impl App {
             self.update_countdown = None;
             return;
         }
+        // Automatic update: show the banner until the countdown runs out or
+        // the user picks an option.
         if !manual {
             let start = *self.update_countdown.get_or_insert_with(Instant::now);
             let left = UPDATE_COUNTDOWN.saturating_sub(start.elapsed());
@@ -2708,19 +3036,22 @@ impl App {
                         return;
                     }
                     None => {
+                        // Keep the displayed seconds ticking.
                         ctx.request_repaint_after(Duration::from_millis(250));
                         return;
                     }
                 }
             }
         }
+        // Close the player before handing over to the installer.
         self.player = None;
         if let Err(e) = install_update(&self.shared, &self.update, &rel, &path) {
             self.toast(e, true);
         }
     }
 
-    /// Bandeau du compte à rebours. Some(true) : installer, Some(false) : plus tard.
+    /// Countdown banner. `Some(true)`: install now, `Some(false)`: later,
+    /// `None`: no button clicked this frame.
     fn update_banner(&mut self, ctx: &egui::Context, version: &str, left: Duration) -> Option<bool> {
         let c = p();
         let mut act = None;
@@ -2738,17 +3069,19 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(ic::ARROW_CIRCLE_UP).size(22.0).color(c.accent));
                             ui.vertical(|ui| {
-                                ui.label(theme::bold(format!("Mise à jour de {} ({version})", util::APP_NAME), 14.0));
+                                ui.label(theme::bold(format!("{} update ({version})", util::APP_NAME), 14.0));
+                                // `+ 1` so the countdown ends on 1 rather than
+                                // showing 0 for a whole second.
                                 ui.label(theme::secondary(
-                                    format!("{} va se fermer quelques secondes pour s'installer, puis se rouvrir tout seul. Dans {} s.", util::APP_NAME, left.as_secs() + 1),
+                                    format!("{} will close for a few seconds to install it, then reopen by itself. In {} s.", util::APP_NAME, left.as_secs() + 1),
                                     12.5,
                                 ));
                                 ui.add_space(6.0);
                                 ui.horizontal(|ui| {
-                                    if theme::button(ui, Kind::Primary, None, "Installer maintenant").clicked() {
+                                    if theme::button(ui, Kind::Primary, None, "Install now").clicked() {
                                         act = Some(true);
                                     }
-                                    if theme::button(ui, Kind::Secondary, None, "Plus tard").clicked() {
+                                    if theme::button(ui, Kind::Secondary, None, "Later").clicked() {
                                         act = Some(false);
                                     }
                                 });
@@ -2759,9 +3092,11 @@ impl App {
         act
     }
 
-    // ================================================================ Notifications
+    // ================================================================ Toasts
 
+    /// Draws the toasts in the bottom-right corner and drops the expired ones.
     fn toasts_ui(&mut self, ctx: &egui::Context) {
+        // Errors stay longer (7 s) than regular messages (4 s).
         let life = |t: &Toast| if t.error { 7.0_f32 } else { 4.0 };
         self.toasts.retain(|t| t.at.elapsed().as_secs_f32() < life(t));
         if self.toasts.is_empty() {
@@ -2775,7 +3110,7 @@ impl App {
             .interactable(false)
             .show(ctx, |ui| {
                 for t in &self.toasts {
-                    // Entrée : glisse depuis la droite. Sortie : fondu.
+                    // Entry: slides in from the right. Exit: fades out.
                     let enter = theme::anim::ease_out(t.born.elapsed().as_secs_f32() / 0.24);
                     let left = life(t) - t.at.elapsed().as_secs_f32();
                     let exit = (left / 0.3).clamp(0.0, 1.0);
@@ -2803,6 +3138,8 @@ impl App {
                     ui.add_space(8.0);
                 }
             });
+        // Full frame rate while something animates; otherwise wake up often
+        // enough to notice expiry.
         if moving {
             ctx.request_repaint();
         } else {
@@ -2813,12 +3150,14 @@ impl App {
 
 // ==================================================================== Helpers
 
-/// Première ligne utile des notes de version (sans titres Markdown).
-/// Vidéo d'un joueur suivi en mode Coach (servie par le proxy local).
+/// Whether `v` is a followed player's video in Coach mode (served by the local
+/// proxy, hence an `http://` path instead of a file path).
 fn is_remote(v: &VideoRow) -> bool {
     v.path.starts_with("http://")
 }
 
+/// First useful line of the release notes (Markdown heading and list markers
+/// stripped), truncated to fit a settings row.
 fn notes_line(notes: &str) -> Option<String> {
     notes
         .lines()
@@ -2827,6 +3166,8 @@ fn notes_line(notes: &str) -> Option<String> {
         .map(|l| util::truncate(l, 70))
 }
 
+/// Largest rectangle with the given aspect ratio (width / height) that fits in
+/// `area`, centered (letterboxing).
 fn fit(area: Rect, aspect: f32) -> Rect {
     let (mut w, mut h) = (area.width(), area.width() / aspect);
     if h > area.height() {
@@ -2836,9 +3177,11 @@ fn fit(area: Rect, aspect: f32) -> Rect {
     Rect::from_center_size(area.center(), vec2(w, h))
 }
 
-/// Logo et nom de l'app en haut de la barre latérale.
+/// App logo and name at the top of the sidebar.
 fn brand(ui: &mut Ui) {
     let id = egui::Id::new("brand_icon");
+    // The texture is built once and kept in egui's temporary data store, so
+    // this free function needs no state of its own.
     let tex = ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
         let n = 64;
         let img = egui::ColorImage::from_rgba_unmultiplied([n, n], &crate::icon_px::icon_rgba(n));
@@ -2857,11 +3200,14 @@ fn brand(ui: &mut Ui) {
     });
 }
 
-/// 1 quand la barre latérale est large, 0 quand elle est réduite aux icônes.
+/// 1 when the sidebar is wide, 0 when it is collapsed to icons; in between
+/// during the animation (used to fade the labels).
 fn side_wide(width: f32) -> f32 {
     ((width - 70.0) / 110.0).clamp(0.0, 1.0)
 }
 
+/// Section header of the sidebar: small uppercase label, cross-fading to a
+/// thin line when the sidebar is collapsed.
 fn side_header(ui: &mut Ui, label: &str) {
     let wide = side_wide(ui.available_width());
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
@@ -2881,13 +3227,14 @@ fn side_header(ui: &mut Ui, label: &str) {
     ui.add_space(4.0);
 }
 
-/// Élément de la barre latérale : pastille claire + trait d'accent à gauche
-/// quand il est sélectionné. Barre réduite : icône seule, nom en info-bulle.
+/// Sidebar item: light pill + accent bar on the left when selected.
+/// Collapsed sidebar: icon only, with the name as a tooltip.
 fn side_item(ui: &mut Ui, icon: &str, label: &str, count: Option<usize>, selected: bool) -> egui::Response {
     let c = p();
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
     let wide = side_wide(rect.width());
     let ctx = ui.ctx().clone();
+    // Animated 0..1 factors for hover, selection and press.
     let hov = theme::anim::flag(&ctx, resp.id.with("hov"), resp.hovered(), theme::anim::FAST);
     let on = theme::anim::flag(&ctx, resp.id.with("on"), selected, theme::anim::BASE);
     let down = theme::anim::flag(&ctx, resp.id.with("down"), resp.is_pointer_button_down_on(), 0.07);
@@ -2906,6 +3253,7 @@ fn side_item(ui: &mut Ui, icon: &str, label: &str, count: Option<usize>, selecte
     painter.text(rect.left_center() + vec2(ix, 0.0), Align2::LEFT_CENTER, icon, FontId::proportional(18.0), icon_col);
     if wide > 0.0 {
         let font = if selected { FontId::new(13.5, theme::bold_family()) } else { FontId::proportional(13.5) };
+        // Leave room for the count on the right, if any.
         let max_w = rect.width() - 46.0 - if count.is_some() { 34.0 } else { 8.0 };
         let shown = fit_text(ui, label, &font, max_w.max(0.0));
         painter.text(rect.left_center() + vec2(44.0, 0.0), Align2::LEFT_CENTER, shown, font, fg.gamma_multiply(wide));
@@ -2921,8 +3269,9 @@ fn side_item(ui: &mut Ui, icon: &str, label: &str, count: Option<usize>, selecte
     }
 }
 
-/// Coupe `s` avec « … » pour tenir dans `max_w`.
+/// Truncates `s` with "…" so it fits in `max_w`.
 fn fit_text(ui: &Ui, s: &str, font: &FontId, max_w: f32) -> String {
+    // Measured with the real font (labels are short, so the linear search is cheap).
     let width = |t: &str| ui.painter().layout_no_wrap(t.to_string(), font.clone(), Color32::WHITE).size().x;
     if width(s) <= max_w {
         return s.to_string();
@@ -2939,8 +3288,8 @@ fn fit_text(ui: &Ui, s: &str, font: &FontId, max_w: f32) -> String {
     "…".into()
 }
 
-/// En-tête de page : titre à gauche, onglets ou actions à droite du titre,
-/// trait de séparation dessous.
+/// Page header: title on the left, tabs or actions to the right of the title,
+/// separator line below.
 fn page_header(ui: &mut Ui, icon: &str, title: &str, add: impl FnOnce(&mut Ui)) {
     egui::Frame::none().inner_margin(Margin { left: 30.0, right: 24.0, top: 14.0, bottom: 6.0 }).show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -2954,21 +3303,23 @@ fn page_header(ui: &mut Ui, icon: &str, title: &str, add: impl FnOnce(&mut Ui)) 
     theme::separator_h(ui, ui.cursor().top(), r.left()..=r.right());
 }
 
+/// Combo box to pick an audio device. An empty `value` means the system default.
 fn device_combo(ui: &mut Ui, id: &str, value: &mut String, devices: &[String]) {
-    let shown = if value.is_empty() { "Par défaut".to_string() } else { util::truncate(value, 30) };
+    let shown = if value.is_empty() { "Default".to_string() } else { util::truncate(value, 30) };
     egui::ComboBox::from_id_salt(id).selected_text(shown).width(240.0).show_ui(ui, |ui| {
-        ui.selectable_value(value, String::new(), "Par défaut");
+        ui.selectable_value(value, String::new(), "Default");
         for d in devices {
             ui.selectable_value(value, d.clone(), d);
         }
     });
 }
 
+/// Combo box to pick a number of days among `options`; 0 means never.
 fn days_combo(ui: &mut Ui, id: &str, value: &mut u32, options: &[u32]) {
     let label = |d: u32| match d {
-        0 => "Jamais".to_string(),
-        1 => "1 jour".to_string(),
-        d => format!("{d} jours"),
+        0 => "Never".to_string(),
+        1 => "1 day".to_string(),
+        d => format!("{d} days"),
     };
     egui::ComboBox::from_id_salt(id).selected_text(label(*value)).width(120.0).show_ui(ui, |ui| {
         for &d in options {
@@ -2977,18 +3328,21 @@ fn days_combo(ui: &mut Ui, id: &str, value: &mut u32, options: &[u32]) {
     });
 }
 
-/// Délai affiché avant une mise à jour automatique quand la fenêtre est ouverte.
+/// Countdown shown before an automatic update when the window is open.
 const UPDATE_COUNTDOWN: Duration = Duration::from_secs(20);
 
-/// Pas de mise à jour pendant une partie ou un enregistrement.
+/// No update during a game or a recording.
 fn update_allowed(sh: &recorder::Shared) -> bool {
     let r = sh.lock().unwrap();
     r.recording.is_none() && r.current_game.is_none()
 }
 
-/// Finalise la capture, lance l'installeur (`--update`) et quitte. L'installeur
-/// affiche sa fenêtre de mise à jour puis relance Lookout.
+/// Finalizes the capture, launches the installer (`--update`) and exits. The
+/// installer shows its own update window, then relaunches Lookout.
+/// On failure the app keeps running and the error is returned.
 fn install_update(sh: &recorder::Shared, update: &updater::Handle, rel: &updater::Release, path: &std::path::Path) -> Result<(), String> {
+    // The UI thread and `install_watch` can both get here: only the first
+    // one to claim the launch goes ahead.
     if !updater::claim_launch() {
         return Ok(());
     }
@@ -3003,8 +3357,8 @@ fn install_update(sh: &recorder::Shared, update: &updater::Handle, rel: &updater
     }
 }
 
-/// Fenêtre cachée (zone de notification) ou réduite : egui ne tourne plus, ce
-/// thread installe la mise à jour prête dès que le joueur n'est pas en partie.
+/// Window hidden (notification area) or minimized: egui no longer runs, so this
+/// thread installs the ready update as soon as the player is not in a game.
 fn install_watch(sh: recorder::Shared, update: updater::Handle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(5));
@@ -3017,6 +3371,7 @@ fn install_watch(sh: recorder::Shared, update: updater::Handle) {
     });
 }
 
+/// Centered placeholder for an empty page: large icon, title and a hint.
 fn empty_state(ui: &mut Ui, icon: &str, title: &str, sub: &str) {
     let c = p();
     ui.add_space((ui.available_height() / 2.0 - 90.0).max(30.0));
@@ -3032,8 +3387,11 @@ fn empty_state(ui: &mut Ui, icon: &str, title: &str, sub: &str) {
 }
 
 impl eframe::App for App {
+    /// One frame: housekeeping (events, uploads, settings, updates), then the
+    /// sidebar, the current page with its entry animation, and the overlays
+    /// (dialogs, toasts).
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Fermer = passer en arrière-plan ; « Quitter » (menu de l'icône) ferme vraiment.
+        // Closing = going to the background; "Quit" (the icon's menu) really closes.
         if ctx.input(|i| i.viewport().close_requested())
             && self.settings.close_to_tray
             && self.tray.is_some()
@@ -3044,20 +3402,21 @@ impl eframe::App for App {
             window::hide();
         }
         self.process_events();
-        // Réduite : rien à dessiner. Le lecteur se met en pause et l'interface
-        // ne se réveille que pour les événements (ressources laissées au jeu).
+        // Minimized: nothing to draw. The player pauses and the UI only wakes
+        // up for events (resources are left to the game).
         if ctx.input(|i| i.viewport().minimized == Some(true)) {
             if let Some(pl) = self.player.as_mut() {
                 pl.set_paused(true);
             }
             self.poll_uploads();
             self.maybe_restart();
-            self.inbox_tick(); // 1.6.0 offline : relève des joueurs suivis, même réduite
+            self.inbox_tick(); // 1.6.0 offline: followed players are still polled while minimized
             ctx.request_repaint_after(Duration::from_secs(2));
             return;
         }
         self.poll_uploads();
         self.handle_hotkey_capture(ctx);
+        // Settings have no "Save" button: any change to the draft applies immediately.
         if self.draft != self.settings && self.view == View::Settings {
             self.apply_settings();
         }
@@ -3076,25 +3435,28 @@ impl eframe::App for App {
                 let r = ui.max_rect();
                 ui.painter().vline(r.left(), r.top()..=r.bottom(), Stroke::new(0.5_f32, c.separator));
             }
-            // Entrée de page : fondu et léger glissement vers le haut (220 ms).
+            // Page entry: fade and a slight upward slide (220 ms).
             let key = (self.view, self.coll.clone(), self.settings_tab);
             let now = ui.input(|i| i.time);
             if self.page.as_ref().map_or(true, |(k, _)| *k != key) {
+                // The very first page is not animated (its start time is put in the past).
                 let first = self.page.is_none();
-                // Titre en vol depuis la barre latérale : la page se déploie juste après son départ.
+                // Title flying from the sidebar: the page unfolds just after it takes off.
                 let wait = if theme::title_flying(ctx) { 0.12 } else { 0.0 };
                 self.page = Some((key, if first { now - 1.0 } else { now + wait }));
             }
             let t = ((now - self.page.as_ref().map_or(now, |p| p.1)) / 0.22).clamp(0.0, 1.0) as f32;
+            // Ease-out cubic.
             let e = 1.0 - (1.0 - t).powi(3);
             if t < 1.0 {
                 ctx.request_repaint();
             }
+            // Hover previews only exist in the library: stop any that is running.
             if self.view != View::Library {
                 self.preview = None;
                 self.hover_since = None;
             }
-            // Bibliothèque : ce sont les cartes qui entrent une à une, la page ne glisse pas.
+            // Library: the tiles come in one by one, the page itself does not slide.
             let slide = if self.view == View::Library { 0.0 } else { (1.0 - e) * 14.0 };
             let shift = egui::emath::TSTransform::from_translation(vec2(0.0, slide));
             ui.with_visual_transform(shift, |ui| {
@@ -3111,23 +3473,28 @@ impl eframe::App for App {
         self.coach_dialogs_ui(ctx);
         self.toasts_ui(ctx);
         self.snapshot_tick(ctx);
+        // Heartbeat: status (recording timer, updater, background events) stays
+        // fresh even without input.
         ctx.request_repaint_after(Duration::from_millis(500));
     }
 
+    /// Window closed for good: stop the player and finalize any capture.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.player = None;
         recorder::shutdown(&self.shared);
     }
 }
 
+/// Keeps the `FontFamily` import used.
 #[allow(dead_code)]
 fn _unused(_: FontFamily) {}
 
+/// Converts a decoded RGBA image into an egui image (for textures).
 fn color_image(img: &image::RgbaImage) -> egui::ColorImage {
     egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw())
 }
 
-/// Logo du site, ou badge à ses couleurs s'il n'a pas pu être récupéré.
+/// Site logo, or a badge in the site's colors if the logo could not be fetched.
 fn site_logo(ui: &Ui, rect: Rect, site: &Site, icon: Option<TextureId>) {
     let radius = rect.width() * 0.24;
     match icon {
@@ -3143,6 +3510,8 @@ fn site_logo(ui: &Ui, rect: Rect, site: &Site, icon: Option<TextureId>) {
     }
 }
 
+/// Color of a game event, by kind (`kind` is a database value); objectives
+/// and anything unknown fall back to purple.
 fn event_color(kind: &str) -> Color32 {
     let c = p();
     match kind {
@@ -3154,6 +3523,7 @@ fn event_color(kind: &str) -> Color32 {
     }
 }
 
+/// Icon of a game event, by kind; same fallback as `event_color`.
 fn event_icon(kind: &str) -> &'static str {
     match kind {
         "kill" => icf::SWORD,
@@ -3164,7 +3534,7 @@ fn event_icon(kind: &str) -> &'static str {
     }
 }
 
-/// Pastille cliquable « ⚔ Kill · Ahri  12:04 ».
+/// Clickable chip, e.g. "⚔ Kill · Ahri  12:04".
 fn event_chip(ui: &mut Ui, e: &GameEvent, t: f64) -> egui::Response {
     let c = p();
     let col = event_color(&e.kind);

@@ -1,23 +1,26 @@
-//! Lien vers une page de stats (U.GG, OP.GG, DPM.LOL…) : vérification du lien,
-//! reconnaissance du site et récupération de son logo.
+//! Link to a stats page (U.GG, OP.GG, DPM.LOL…): link validation, site
+//! recognition and retrieval of its logo.
 //!
-//! Le logo est téléchargé une seule fois depuis le site lui-même (aucun service
-//! tiers), puis gardé dans %APPDATA%\Lookout\icons. Sans logo, un badge aux
-//! couleurs du site le remplace.
+//! The logo is downloaded only once from the site itself (no third-party
+//! service), then kept in %APPDATA%\Lookout\icons. Without a logo, a badge in
+//! the site's colors replaces it.
 
 use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// How a stats site is presented in the UI.
 pub struct Site {
+    /// Display name ("OP.GG"), or the bare domain for an unknown site.
     pub name: String,
-    /// Texte du badge de secours.
+    /// Text of the fallback badge.
     pub short: String,
+    /// Badge color (RGB).
     pub color: [u8; 3],
 }
 
-/// (domaine, nom affiché, badge, couleur)
+/// (domain, display name, badge, color)
 const KNOWN: [(&str, &str, &str, [u8; 3]); 10] = [
     ("u.gg", "U.GG", "U", [0x5A, 0x6B, 0xF6]),
     ("op.gg", "OP.GG", "OP", [0x53, 0x83, 0xE8]),
@@ -31,30 +34,36 @@ const KNOWN: [(&str, &str, &str, [u8; 3]); 10] = [
     ("tracker.gg", "Tracker.gg", "TR", [0xF2, 0x5C, 0x2E]),
 ];
 
-/// Logos connus des sites qui bloquent la lecture de leur page par l'app.
+/// Known logos of sites that block the app from reading their page.
 const KNOWN_ICONS: [(&str, &str); 1] = [("u.gg", "https://static.bigbrain.gg/assets/ugg/favicon/apple-touch-icon.png")];
 
-/// Complète et vérifie un lien collé. Seuls http et https sont acceptés.
+/// Completes and validates a pasted link. Only http and https are accepted.
 pub fn normalize(input: &str) -> Option<String> {
     let s = input.trim();
     if s.is_empty() || s.chars().any(char::is_whitespace) {
         return None;
     }
+    // The link is later handed to the Windows shell: any other scheme
+    // (file:, javascript:, custom protocols) must be refused here.
     let url = match s.split_once("://") {
         Some((scheme, _)) if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") => s.to_string(),
         Some(_) => return None,
+        // No scheme typed ("op.gg/…"): assume https.
         None => format!("https://{s}"),
     };
     host(&url).map(|_| url)
 }
 
-/// Domaine d'un lien déjà complet, en minuscules, sans « www. » ni port.
+/// Domain of an already complete link, lower-case, without "www." or port.
 pub fn host(url: &str) -> Option<String> {
     let rest = url.split_once("://")?.1;
     let authority = rest.split(['/', '?', '#']).next()?;
-    let authority = authority.rsplit('@').next()?; // ignore d'éventuels identifiants
+    let authority = authority.rsplit('@').next()?; // skips any credentials
     let h = authority.split(':').next()?.trim_end_matches('.').to_lowercase();
     let h = h.strip_prefix("www.").unwrap_or(&h).to_string();
+    // Must look like a real public domain: at least one dot, plain ASCII
+    // labels. This also rejects "localhost" and bare machine names, and makes
+    // the host safe to use as a cache file name.
     let valid = h.contains('.')
         && !h.starts_with('.')
         && h.split('.').all(|label| !label.is_empty())
@@ -62,32 +71,40 @@ pub fn host(url: &str) -> Option<String> {
     valid.then_some(h)
 }
 
-/// Site reconnu à partir du domaine (sous-domaines compris : euw.op.gg…).
+/// Site recognized from the domain (subdomains included: euw.op.gg…).
 pub fn site(host: &str) -> Site {
     for (domain, name, short, color) in KNOWN {
+        // The leading dot matters: "notu.gg" must not match "u.gg".
         if host == domain || host.ends_with(&format!(".{domain}")) {
             return Site { name: name.into(), short: short.into(), color };
         }
     }
+    // Unknown site: gray badge with the first two letters of the label just
+    // before the TLD ("stats.example.com" → "EX").
     let label = host.split('.').rev().nth(1).unwrap_or(host);
     Site { name: host.to_string(), short: label.chars().take(2).collect::<String>().to_uppercase(), color: [0x6E, 0x6E, 0x73] }
 }
 
+/// Folder where downloaded logos are cached.
 fn icons_dir() -> PathBuf {
     crate::paths::migrate_dir(&dirs::data_dir().unwrap_or_else(|| PathBuf::from("."))).join("icons")
 }
 
+/// Cache file of a host's logo.
 fn cache_path(host: &str) -> PathBuf {
     icons_dir().join(format!("{host}.png"))
 }
 
+/// Logo already in the cache, if any (no network access).
 pub fn cached_icon(host: &str) -> Option<image::RgbaImage> {
     image::open(cache_path(host)).ok().map(|i| i.to_rgba8())
 }
 
-// Certains sites refusent les requêtes sans navigateur reconnu.
+// Some sites refuse requests that do not come from a recognized browser.
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0 Safari/537.36";
 
+/// Downloads at most `limit` bytes of `url`. The cap protects against a
+/// site answering with an endless or huge body.
 fn get_bytes(agent: &ureq::Agent, url: &str, limit: u64) -> Option<Vec<u8>> {
     let resp = agent.get(url).set("User-Agent", USER_AGENT).call().ok()?;
     let mut bytes = Vec::new();
@@ -95,28 +112,35 @@ fn get_bytes(agent: &ureq::Agent, url: &str, limit: u64) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-/// Valeur d'un attribut dans une balise (`tag_lower` est la même balise en minuscules).
+/// Value of an attribute in a tag (`tag_lower` is the same tag in lower case).
 fn attr(tag: &str, tag_lower: &str, name: &str) -> Option<String> {
     let needle = format!("{name}=");
     let mut from = 0;
+    // The name is searched in the lower-cased copy; the value is read from
+    // the original so that URLs keep their case.
     while let Some(i) = tag_lower[from..].find(&needle) {
         let at = from + i;
         from = at + needle.len();
+        // Must be a whole attribute name: "href=" should not match inside
+        // "data-href=".
         if !tag_lower[..at].ends_with(|c: char| c.is_ascii_whitespace()) {
             continue;
         }
         let rest = &tag[from..];
         return Some(match rest.chars().next()? {
             q @ ('"' | '\'') => rest[1..].split(q).next()?.to_string(),
+            // Unquoted value: runs to the next space or the end of the tag.
             _ => rest.split(|c: char| c.is_ascii_whitespace() || c == '>').next()?.to_string(),
         });
     }
     None
 }
 
-/// Icônes déclarées dans la page (`<link rel="icon" …>`), la meilleure d'abord.
+/// Icons declared in the page (`<link rel="icon" …>`), best first.
+/// A small hand-written scan rather than an HTML parser: only `<link>` tags
+/// matter and no extra dependency is needed.
 fn icon_links(html: &str, host: &str) -> Vec<String> {
-    let lower = html.to_ascii_lowercase(); // mêmes positions que `html`
+    let lower = html.to_ascii_lowercase(); // same positions as `html`
     let mut found: Vec<(u32, String)> = Vec::new();
     let mut pos = 0;
     while let Some(i) = lower[pos..].find("<link") {
@@ -126,11 +150,15 @@ fn icon_links(html: &str, host: &str) -> Vec<String> {
         let (tag, tag_lower) = (&html[start..end], &lower[start..end]);
         let Some(rel) = attr(tag, tag_lower, "rel").map(|r| r.to_ascii_lowercase()) else { continue };
         let Some(href) = attr(tag, tag_lower, "href") else { continue };
+        // Skipped: Safari mask icons (monochrome) and SVGs, which the
+        // `image` crate cannot decode.
         if !rel.contains("icon") || rel.contains("mask") || href.to_ascii_lowercase().split('?').next().unwrap_or("").ends_with(".svg") {
             continue;
         }
         let size = attr(tag, tag_lower, "sizes").and_then(|s| s.split(['x', 'X']).next()?.parse::<u32>().ok()).unwrap_or(16);
+        // Apple touch icons are large, square and opaque: preferred over favicons.
         let score = if rel.contains("apple-touch") { 1000 + size } else { size };
+        // Resolve absolute, protocol-relative and site-relative links.
         let url = if href.starts_with("https://") || href.starts_with("http://") {
             href
         } else if let Some(rest) = href.strip_prefix("//") {
@@ -144,12 +172,13 @@ fn icon_links(html: &str, host: &str) -> Vec<String> {
     found.into_iter().map(|(_, u)| u).collect()
 }
 
-/// Télécharge le logo depuis le site et le met en cache : icônes déclarées dans
-/// la page d'accueil, puis emplacements standards (icône Apple, favicon).
+/// Downloads the logo from the site and caches it: icons declared in the
+/// home page, then standard locations (Apple icon, favicon).
+/// Blocking (network): call it from a background thread.
 pub fn fetch_icon(host: &str) -> Option<image::RgbaImage> {
     let tls = native_tls::TlsConnector::new().ok()?;
     let agent = ureq::AgentBuilder::new().tls_connector(Arc::new(tls)).timeout(Duration::from_secs(6)).build();
-    // Domaine principal en plus du sous-domaine : euw.op.gg → op.gg
+    // Main domain in addition to the subdomain: euw.op.gg → op.gg
     let labels: Vec<&str> = host.split('.').collect();
     let mut hosts = vec![host.to_string()];
     if labels.len() > 2 {
@@ -159,18 +188,23 @@ pub fn fetch_icon(host: &str) -> Option<image::RgbaImage> {
         let mut candidates = get_bytes(&agent, &format!("https://{h}/"), 1_500_000)
             .map(|html| icon_links(&String::from_utf8_lossy(&html), h))
             .unwrap_or_default();
+        // Keep only the best few: each candidate costs a request.
         candidates.truncate(4);
+        // Hard-coded logos go first, for sites whose page cannot be read.
         let known = KNOWN_ICONS.iter().filter(|(d, _)| h == d || h.ends_with(&format!(".{d}"))).map(|(_, u)| u.to_string());
         candidates.splice(0..0, known);
         candidates.extend(["apple-touch-icon.png", "favicon.ico", "favicon.png"].map(|f| format!("https://{h}/{f}")));
         for url in candidates {
             let Some(bytes) = get_bytes(&agent, &url, 2_000_000) else { continue };
             let Ok(img) = image::load_from_memory(&bytes) else { continue };
+            // Tracking pixels and placeholders are not logos.
             if img.width() < 16 || img.height() < 16 {
                 continue;
             }
             let icon = image::imageops::resize(&img.to_rgba8(), 64, 64, image::imageops::FilterType::Lanczos3);
             let _ = std::fs::create_dir_all(icons_dir());
+            // Cached under the host that was asked for, even when the logo
+            // came from the main domain.
             let _ = icon.save(cache_path(host));
             return Some(icon);
         }
@@ -184,11 +218,11 @@ mod tests {
 
     #[test]
     fn completes_and_validates_links() {
-        assert_eq!(normalize("op.gg/summoners/euw/Moi-EUW").as_deref(), Some("https://op.gg/summoners/euw/Moi-EUW"));
-        assert_eq!(normalize("  https://u.gg/lol/profile/euw1/moi-euw/overview ").as_deref(), Some("https://u.gg/lol/profile/euw1/moi-euw/overview"));
+        assert_eq!(normalize("op.gg/summoners/euw/Me-EUW").as_deref(), Some("https://op.gg/summoners/euw/Me-EUW"));
+        assert_eq!(normalize("  https://u.gg/lol/profile/euw1/me-euw/overview ").as_deref(), Some("https://u.gg/lol/profile/euw1/me-euw/overview"));
         assert!(normalize("file:///C:/Windows").is_none());
         assert!(normalize("javascript:alert(1)").is_none());
-        assert!(normalize("pas un lien").is_none());
+        assert!(normalize("not a link").is_none());
         assert!(normalize("localhost").is_none());
     }
 
@@ -196,7 +230,7 @@ mod tests {
     fn extracts_host() {
         assert_eq!(host("https://www.op.gg/summoners/euw/x").as_deref(), Some("op.gg"));
         assert_eq!(host("https://EUW.OP.GG:443/x?y#z").as_deref(), Some("euw.op.gg"));
-        assert_eq!(host("https://user@dpm.lol/Moi-EUW").as_deref(), Some("dpm.lol"));
+        assert_eq!(host("https://user@dpm.lol/Me-EUW").as_deref(), Some("dpm.lol"));
     }
 
     #[test]
@@ -218,16 +252,16 @@ mod tests {
         assert_eq!(site("euw.op.gg").name, "OP.GG");
         assert_eq!(site("dpm.lol").name, "DPM.LOL");
         assert_eq!(site("leagueofgraphs.com").name, "League of Graphs");
-        let other = site("stats.exemple.com");
-        assert_eq!((other.name.as_str(), other.short.as_str()), ("stats.exemple.com", "EX"));
-        // un domaine qui se termine pareil n'est pas confondu
+        let other = site("stats.example.com");
+        assert_eq!((other.name.as_str(), other.short.as_str()), ("stats.example.com", "EX"));
+        // a domain that merely ends the same way is not mistaken for it
         assert_eq!(site("notu.gg").name, "notu.gg");
     }
 }
 
 #[cfg(test)]
 mod network_tests {
-    /// Accès réseau : `cargo test -- --ignored`
+    /// Network access: `cargo test -- --ignored`
     #[test]
     #[ignore]
     fn fetches_real_logos() {

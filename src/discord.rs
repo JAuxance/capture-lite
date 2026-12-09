@@ -1,36 +1,46 @@
-//! Export « Discord » : réencode une vidéo (ou un extrait) en H.264 + AAC
-//! pour tenir sous la limite d'envoi de Discord, puis la copie dans le
-//! presse-papiers pour la coller directement dans une conversation.
+//! "Discord" export: re-encodes a video (or an excerpt) to H.264 + AAC so it
+//! fits under Discord's upload limit, then copies it to the clipboard so it
+//! can be pasted straight into a conversation.
+//!
+//! [`plan`] turns a size target into encoding settings, [`args`] builds the
+//! FFmpeg command line and [`start`] runs it on a background thread.
 
 use crate::ffmpeg;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Débit audio (AAC stéréo).
+/// Audio bitrate (stereo AAC).
 pub const AUDIO_KBPS: u32 = 96;
-/// En dessous, l'image n'est plus regardable : on refuse.
+/// Below this the picture is no longer watchable: the export is refused.
 pub const MIN_VIDEO_KBPS: u32 = 250;
-/// Marge pour l'en-tête MP4 et les écarts de débit de l'encodeur.
+/// Margin for the MP4 header and the encoder's bitrate deviations.
 const MARGIN: f64 = 0.93;
-/// Au-delà, plus de débit n'apporte rien de visible pour un clip.
+/// Beyond this, more bitrate brings nothing visible for a clip.
 const MAX_VIDEO_KBPS: u32 = 12_000;
 
+/// Encoding settings chosen for an export.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Plan {
+    /// Output height in pixels (always even).
     pub height: u32,
+    /// Output frame rate.
     pub fps: u32,
+    /// Video bitrate in kbps.
     pub video_kbps: u32,
+    /// Whether an audio track is kept.
     pub audio: bool,
 }
 
-/// Réglages de l'export pour tenir sous `target_mb` Mo (10⁶ octets) :
-/// débit = taille × 0,93 × 8 / durée − audio, puis résolution et fréquence
-/// selon le débit, sans jamais dépasser celles de la source.
-/// `Err(n)` : trop long, il faut un extrait de moins de `n` secondes.
+/// Export settings to fit under `target_mb` MB (10⁶ bytes):
+/// bitrate = size × 0.93 × 8 / duration − audio, then resolution and frame
+/// rate according to the bitrate, never exceeding those of the source.
+/// `Err(n)`: too long, an excerpt shorter than `n` seconds is needed.
 pub fn plan(target_mb: u32, duration: f64, src_height: u32, src_fps: f64, audio: bool) -> Result<Plan, u32> {
     let audio_kbps = if audio { AUDIO_KBPS } else { 0 };
+    // Total kilobits available for the whole file.
     let budget_kbps = target_mb as f64 * 1e6 * MARGIN * 8.0 / 1000.0;
+    // Longest duration that still leaves the minimum video bitrate.
     let max_secs = (budget_kbps / (MIN_VIDEO_KBPS + audio_kbps) as f64).floor() as u32;
     if !duration.is_finite() || duration <= 0.0 {
         return Err(max_secs);
@@ -41,19 +51,24 @@ pub fn plan(target_mb: u32, duration: f64, src_height: u32, src_fps: f64, audio:
         return Err(max_secs);
     }
     let video = (video as u32).min(MAX_VIDEO_KBPS);
+    // A sharp small picture looks better than a blocky large one: the
+    // resolution and frame rate step down with the available bitrate.
     let (height, fps) = match video {
         v if v >= 4500 => (1080, 60),
         v if v >= 2500 => (720, 60),
         v if v >= 1200 => (720, 30),
         _ => (480, 30),
     };
+    // Unknown source values (0, NaN) are treated as "no constraint".
     let height = if src_height > 0 { height.min(src_height) } else { height };
     let src_fps = if src_fps.is_finite() && src_fps >= 1.0 { src_fps.round() as u32 } else { 60 };
+    // H.264 with 4:2:0 chroma needs even dimensions: clear the lowest bit.
     Ok(Plan { height: height & !1, fps: fps.min(src_fps), video_kbps: video, audio })
 }
 
-/// Options d'encodage pour un fichier à partager (qualité avant vitesse).
+/// Encoding options for a file meant to be shared (quality before speed).
 fn export_opts(enc: &str) -> Vec<&'static str> {
+    // Each hardware encoder has its own option names (FFmpeg arguments: data).
     match enc {
         "h264_nvenc" => vec!["-preset", "p5", "-tune", "hq", "-rc", "vbr", "-multipass", "qres"],
         "h264_amf" => vec!["-quality", "quality", "-rc", "vbr_peak"],
@@ -62,9 +77,12 @@ fn export_opts(enc: &str) -> Vec<&'static str> {
     }
 }
 
-/// Arguments FFmpeg de l'export (sans le chemin de FFmpeg).
+/// FFmpeg arguments for the export (without the path to FFmpeg).
 pub fn args(src: &Path, range: Option<(f64, f64)>, p: &Plan, enc: &str, out: &Path) -> Vec<String> {
+    // "-progress pipe:1" makes FFmpeg print machine-readable progress on
+    // stdout, which `ffmpeg::run_progress` parses.
     let mut a: Vec<String> = ["-y", "-hide_banner", "-loglevel", "error", "-nostats", "-progress", "pipe:1"].map(String::from).to_vec();
+    // "-ss" before "-i" seeks in the input (fast) instead of decoding from the start.
     if let Some((start, _)) = range {
         a.extend(["-ss".into(), format!("{start:.3}")]);
     }
@@ -74,17 +92,22 @@ pub fn args(src: &Path, range: Option<(f64, f64)>, p: &Plan, enc: &str, out: &Pa
     }
     a.extend(["-map", "0:v:0"].map(String::from));
     if p.audio {
+        // The '?' makes the audio stream optional: no error if the source has none.
         a.extend(["-map", "0:a:0?"].map(String::from));
     }
     a.extend([
         "-vf".into(),
+        // scale=-2 keeps the aspect ratio with an even width.
         format!("scale=-2:{}:flags=bicubic,fps={},format={}", p.height, p.fps, ffmpeg::pix_fmt(enc)),
         "-c:v".into(),
         enc.into(),
     ]);
     a.extend(export_opts(enc).into_iter().map(String::from));
     let k = format!("{}k", p.video_kbps);
+    // maxrate = bitrate with a one-second buffer: the file size stays
+    // predictable. A keyframe every 2 seconds keeps seeking responsive.
     a.extend(["-b:v".into(), k.clone(), "-maxrate".into(), k.clone(), "-bufsize".into(), k, "-g".into(), (p.fps * 2).to_string()]);
+    // Not passed to QSV, which is left to pick its own profile.
     if enc != "h264_qsv" {
         a.extend(["-profile:v", "high"].map(String::from));
     }
@@ -93,35 +116,47 @@ pub fn args(src: &Path, range: Option<(f64, f64)>, p: &Plan, enc: &str, out: &Pa
     } else {
         a.push("-an".into());
     }
+    // No subtitles or data streams; "+faststart" moves the index to the
+    // front so Discord can play the file while it downloads.
     a.extend(["-sn", "-dn", "-movflags", "+faststart"].map(String::from));
     a.push(out.to_string_lossy().into_owned());
     a
 }
 
-/// Export en cours, partagé avec l'interface.
+/// Export in progress, shared with the UI.
 pub struct Job {
-    /// Millièmes.
+    /// Progress in thousandths (0..=1000).
     pub progress: AtomicU32,
+    /// Set by the UI to ask the export to stop.
     pub cancel: AtomicBool,
-    /// Fichier créé et s'il a pu être copié dans le presse-papiers.
+    /// File created and whether it could be copied to the clipboard.
+    /// `None` while the export is still running.
     pub result: Mutex<Option<Result<(PathBuf, bool), String>>>,
 }
 
-/// Lance l'export en arrière-plan.
+/// Parameters of an export to run in the background.
 pub struct Request {
+    /// Path to ffmpeg.exe.
     pub ff: PathBuf,
+    /// Source video.
     pub src: PathBuf,
-    /// Extrait (début, fin) en secondes, sinon la vidéo entière.
+    /// Excerpt (start, end) in seconds, otherwise the whole video.
     pub range: Option<(f64, f64)>,
+    /// Encoding settings computed by [`plan`].
     pub plan: Plan,
+    /// Size limit in MB (10⁶ bytes).
     pub target_mb: u32,
-    /// Réglage « Encodeur » : sa variante H.264 est choisie dans le thread
-    /// (la détection peut prendre une seconde).
+    /// "Encoder" setting: its H.264 variant is chosen in the thread
+    /// (detection can take a second).
     pub encoder: String,
+    /// Folder where the exported file is written.
     pub out_dir: PathBuf,
+    /// File name without extension.
     pub name: String,
 }
 
+/// Starts the export in the background and returns the handle the UI polls.
+/// `ctx` is repainted when the export ends.
 pub fn start(req: Request, ctx: eframe::egui::Context) -> Arc<Job> {
     let job = Arc::new(Job { progress: AtomicU32::new(0), cancel: AtomicBool::new(false), result: Mutex::new(None) });
     let j = job.clone();
@@ -133,60 +168,70 @@ pub fn start(req: Request, ctx: eframe::egui::Context) -> Arc<Job> {
     job
 }
 
+/// Runs the export on the current thread. Returns the file and whether it
+/// was copied to the clipboard.
 fn run(req: &Request, job: &Job) -> Result<(PathBuf, bool), String> {
     let Request { ff, src, range, out_dir, name, .. } = req;
     let range = *range;
     let enc = &ffmpeg::h264_encoder(ff, &req.encoder);
-    std::fs::create_dir_all(out_dir).map_err(|e| format!("Dossier Discord : {e}"))?;
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("Discord folder: {e}"))?;
     let out = crate::util::unique_path(out_dir, name, "mp4");
+    // The duration only scales the progress bar; 0 if the probe fails.
     let duration = match range {
         Some((a, b)) => b - a,
         None => ffmpeg::probe(ff, src).map(|i| i.duration).unwrap_or(0.0),
     };
     let limit = req.target_mb as f64 * 1e6;
     let mut plan = req.plan;
-    // Deux essais : si l'encodeur a dépassé la cible, on réessaie 15 % plus bas.
+    // Two attempts: if the encoder overshot the target, retry 15 % lower.
     for attempt in 0..2 {
         let mut cmd = ffmpeg::command(ff);
         cmd.args(args(src, range, &plan, enc, &out));
         let stop = || job.cancel.load(Ordering::Relaxed);
         if let Err(e) = ffmpeg::run_progress(cmd, duration, &job.progress, &stop) {
+            // Never leave a partial file behind (failure or cancellation).
             let _ = std::fs::remove_file(&out);
             return Err(e);
         }
         let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
         if size == 0 {
             let _ = std::fs::remove_file(&out);
-            return Err("Fichier vide".into());
+            return Err("Empty file".into());
         }
         if attempt == 0 && size as f64 > limit {
             plan.video_kbps = (plan.video_kbps as f64 * 0.85) as u32;
+            // If lowering would make it unwatchable, keep the first result.
             if plan.video_kbps >= MIN_VIDEO_KBPS {
                 continue;
             }
         }
         break;
     }
+    // A clipboard failure is not an export failure: the file exists and the
+    // UI just tells the user where it is.
     let copied = crate::clipboard::copy_file(&out).is_ok();
     Ok((out, copied))
 }
 
-/// Nom de fichier sûr à partir du nom affiché d'une vidéo.
+/// Safe file name built from the display name of a video.
 pub fn file_name(display: &str) -> String {
+    // Characters Windows forbids in file names become dashes; the length is
+    // capped so the full path stays short.
     let clean: String = display
         .chars()
         .map(|c| if c.is_control() || r#"<>:"/\|?*"#.contains(c) { '-' } else { c })
         .take(60)
         .collect();
+    // Windows also refuses names ending with a dot or a space.
     let clean = clean.trim().trim_end_matches('.').trim();
-    if clean.is_empty() { "Vidéo · Discord".into() } else { format!("{clean} · Discord") }
+    if clean.is_empty() { "Video · Discord".into() } else { format!("{clean} · Discord") }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Essai réel : CL_FFMPEG=chemin de ffmpeg.exe, CL_SRC=vidéo de test.
+    /// Real-world check: CL_FFMPEG=path to ffmpeg.exe, CL_SRC=test video.
     #[test]
     #[ignore]
     fn real_export() {
@@ -203,12 +248,12 @@ mod tests {
             let (out, copied) = run(&req, &job).unwrap();
             let size = std::fs::metadata(&out).unwrap().len();
             let n = ffmpeg::probe(&ff, &out).unwrap();
-            println!("{mb} Mo {range:?}: {plan:?} -> {size} octets, {:.2} s, {}p {} {:.0} i/s, presse-papiers {copied}, {:.1} s", n.duration, n.height, n.codec, n.fps, t.elapsed().as_secs_f64());
+            println!("{mb} MB {range:?}: {plan:?} -> {size} bytes, {:.2} s, {}p {} {:.0} fps, clipboard {copied}, {:.1} s", n.duration, n.height, n.codec, n.fps, t.elapsed().as_secs_f64());
             assert!(size as f64 <= mb as f64 * 1e6);
             assert_eq!(n.codec, "h264");
             let _ = std::fs::remove_file(&out);
         }
-        // Annulation.
+        // Cancellation.
         let plan = plan(10, info.duration, info.height, info.fps, info.has_audio).unwrap();
         let req = Request { ff, src, range: None, plan, target_mb: 10, encoder: "auto".into(), out_dir, name: "cancel".into() };
         let job = Job { progress: AtomicU32::new(0), cancel: AtomicBool::new(true), result: Mutex::new(None) };
@@ -218,24 +263,24 @@ mod tests {
     #[test]
     fn names() {
         assert_eq!(file_name("Ranked: 12/3"), "Ranked- 12-3 · Discord");
-        assert_eq!(file_name(" .. "), "Vidéo · Discord");
+        assert_eq!(file_name(" .. "), "Video · Discord");
     }
 
     #[test]
     fn short_clip_full_quality() {
-        // 10 s sous 10 Mo : 7 440 − 96 = 7 344 kb/s, 1080p60.
+        // 10 s under 10 MB: 7,440 − 96 = 7,344 kb/s, 1080p60.
         let p = plan(10, 10.0, 1440, 60.0, true).unwrap();
         assert_eq!(p, Plan { height: 1080, fps: 60, video_kbps: 7344, audio: true });
     }
 
     #[test]
     fn resolution_follows_bitrate() {
-        assert_eq!(plan(10, 25.0, 1080, 60.0, true).unwrap().height, 720); // 2 880 kb/s
-        let p = plan(10, 45.0, 1080, 60.0, true).unwrap(); // 1 557 kb/s
+        assert_eq!(plan(10, 25.0, 1080, 60.0, true).unwrap().height, 720); // 2,880 kb/s
+        let p = plan(10, 45.0, 1080, 60.0, true).unwrap(); // 1,557 kb/s
         assert_eq!((p.height, p.fps), (720, 30));
         let p = plan(10, 120.0, 1080, 60.0, true).unwrap(); // 524 kb/s
         assert_eq!((p.height, p.fps), (480, 30));
-        // 20 Mo : deux fois plus de marge.
+        // 20 MB: twice the headroom.
         assert_eq!(plan(20, 45.0, 1080, 60.0, true).unwrap().height, 720);
         assert_eq!(plan(20, 45.0, 1080, 60.0, true).unwrap().fps, 60);
     }
@@ -249,7 +294,7 @@ mod tests {
 
     #[test]
     fn too_long() {
-        // 10 Mo : 74 400 kb ÷ 346 kb/s = 215 s au plus.
+        // 10 MB: 74,400 kb ÷ 346 kb/s = 215 s at most.
         assert_eq!(plan(10, 300.0, 1080, 60.0, true), Err(215));
         assert!(plan(10, 214.0, 1080, 60.0, true).is_ok());
         assert_eq!(plan(20, 1000.0, 1080, 60.0, false), Err(595));

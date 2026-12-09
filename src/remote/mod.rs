@@ -1,19 +1,28 @@
-//! Mode Coach : un coach regarde, depuis son Lookout, les vidéos stockées
-//! sur le PC d'un joueur, sans téléchargement ni serveur de stockage.
+//! Coach mode: a coach watches, from their own Lookout, the videos stored on
+//! a player's PC, with no download and no storage server.
 //!
-//! Connexion pair à pair avec iroh (QUIC chiffré, identités ed25519, traversée
-//! des NAT, relais publics de n0 en dernier recours). Le joueur est joignable
-//! par son code (sa clé publique) ; il doit accepter chaque nouveau coach.
+//! Peer-to-peer connection with iroh (encrypted QUIC, ed25519 identities, NAT
+//! traversal, n0's public relays as a last resort). The player is reachable
+//! through their code (their public key); they must accept each new coach.
 //!
-//! Protocole (ALPN `capture-lite/coach/1`) : un flux bidirectionnel par requête.
-//! Le client écrit une `Request` en JSON puis ferme son côté ; le serveur répond
-//! par un octet d'état (0 = succès, 1 = erreur + message) suivi de la charge
-//! utile (JSON ou octets bruts).
+//! Protocol (ALPN `capture-lite/coach/1`): one bidirectional stream per
+//! request. The client writes a `Request` as JSON then closes its side; the
+//! server answers with a status byte (0 = success, 1 = error + message)
+//! followed by the payload (JSON or raw bytes).
 //!
-//! - `host`   : côté joueur, sert la bibliothèque en lecture seule.
-//! - `client` : côté coach, se connecte, liste, met les miniatures en cache.
-//! - `proxy`  : côté coach, serveur HTTP local qui traduit les requêtes `Range`
-//!   du lecteur (FFmpeg) en lectures distantes, avec un cache de blocs.
+//! - `host`    : player side, serves the library read-only.
+//! - `client`  : coach side, connects, lists, caches the thumbnails.
+//! - `proxy`   : coach side, local HTTP server that turns the player's
+//!   (FFmpeg) `Range` requests into remote reads, with a block cache.
+//! - `offline` : coach side, on-disk copy of a player's library and queue of
+//!   writes waiting for the next connection.
+//! - `notice`  : small notices between contacts (review requests), on their
+//!   own ALPN.
+//!
+//! This file holds what both sides share: the wire types, the network runtime
+//! and endpoint, the PC's identity and its code, and the frame helpers.
+//! Everything serialized here is read by other versions of the app: variant
+//! and field names are part of the protocol and must not change.
 
 pub mod client;
 pub mod host;
@@ -30,130 +39,154 @@ use std::sync::mpsc::Sender;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+/// ALPN of the Coach protocol. Compatibility identifier (it predates the
+/// rename to Lookout): never change it.
 pub const ALPN: &[u8] = b"capture-lite/coach/1";
-/// Taille maximale d'une lecture (et des blocs du cache côté coach).
+/// Maximum size of one read (and of the blocks in the coach-side cache).
 pub const BLOCK: u64 = 1 << 20;
+/// Largest request (in bytes) the player agrees to read from a stream.
 const MAX_REQUEST: usize = 64 * 1024;
+/// Largest library listing (in bytes) the coach agrees to receive.
 const MAX_LIST: usize = 64 * 1024 * 1024;
-/// Délai laissé au joueur pour accepter une demande.
+/// Time the player is given to accept a request.
 pub const DECISION_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// What a coach asks a player, one per stream. JSON with a `t` tag; the
+/// variant and field names are the wire format.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "t")]
 pub enum Request {
+    /// First request of a connection: the coach introduces itself (display name
+    /// and app version) and waits for the player's decision (`HelloReply`).
     Hello { name: String, version: String },
+    /// Asks for the whole library (`Library`).
     List,
+    /// Asks for the JPEG thumbnail of a video.
     Thumb { uuid: String },
+    /// Reads `len` bytes (at most `BLOCK`) of a video file from `offset`.
     Read { uuid: String, offset: u64, len: u32 },
-    /// Le coach dessine sur une vidéo du joueur (seule écriture autorisée).
+    /// The coach draws on one of the player's videos (originally the only write allowed).
     Annotate { a: crate::annotate::Annotation },
-    /// Le coach retire une de ses annotations.
+    /// The coach removes one of its annotations.
     Unannotate { id: String },
-    /// Visionnage ensemble (1.5.0) : message du coach au joueur.
+    /// Watching together (1.5.0): message from the coach to the player.
     Live { m: LiveMsg },
-    /// Le coach marque son analyse de la vidéo comme terminée, ou l'inverse (1.5.2).
-    /// `homework` : devoir pour la prochaine partie (1.6.0, vide = aucun).
+    /// The coach marks its review of the video as done, or undoes that (1.5.2).
+    /// `homework`: assignment for the next game (1.6.0, empty = none).
     Review {
         uuid: String,
         done: bool,
         #[serde(default)]
         homework: String,
     },
-    /// Le coach ajoute ou modifie une de ses notes (1.6.0).
+    /// The coach adds or edits one of its notes (1.6.0).
     Note { n: crate::notes::Note },
-    /// Le coach retire une de ses notes (1.6.0).
+    /// The coach removes one of its notes (1.6.0).
     Unnote { id: String },
-    /// Le coach juge le devoir d'une analyse précédente : tenu ou non (1.6.0).
+    /// The coach judges the homework of an earlier review: kept or not (1.6.0).
     HomeworkKept { uuid: String, kept: Option<bool> },
 }
 
-/// Messages du visionnage ensemble. Coach → joueur : une requête `Live` par
-/// message. Joueur → coach : un flux unidirectionnel par message. Les flux
-/// pouvant arriver dans le désordre, l'état et le pointeur portent un numéro.
+/// Messages of a watch-together session. Coach → player: one `Live` request
+/// per message. Player → coach: one unidirectional stream per message. Since
+/// streams can arrive out of order, the state and the pointer carry a number.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "t")]
 pub enum LiveMsg {
-    /// Coach → joueur : propose de regarder `uuid` ensemble.
+    /// Coach → player: offers to watch `uuid` together.
     Start { uuid: String },
-    /// Réponses du joueur à `Start`.
+    /// Player's answers to `Start`.
     Accepted,
+    /// The player declined; `why` is an optional reason shown to the coach.
     Refused {
         #[serde(default)]
         why: String,
     },
-    /// Lecture : position, pause. `hb` : simple rappel périodique (pas une action).
+    /// Playback: position, pause. `hb`: plain periodic reminder (not an action).
     State { seq: u64, uuid: String, at: f64, paused: bool, hb: bool },
-    /// Pointeur sur l'image (coordonnées relatives), `None` quand il en sort.
+    /// Pointer over the picture (relative coordinates), `None` when it leaves.
     Pointer { seq: u64, p: Option<[f32; 2]>, laser: bool },
-    /// Joueur → coach : annotation ajoutée ou retirée chez le joueur.
+    /// Player → coach: annotation added on the player's side.
     Annot { a: crate::annotate::Annotation },
+    /// Player → coach: annotation removed on the player's side.
     Unannot { id: String },
-    /// Fin du visionnage ensemble.
+    /// End of the watch-together session.
     Stop,
-    /// Joueur → coach (1.6.0) : note ajoutée, modifiée ou retirée chez le joueur.
+    /// Player → coach (1.6.0): note added or edited on the player's side.
     Note { n: crate::notes::Note },
+    /// Player → coach (1.6.0): note removed on the player's side.
     Unnote { id: String },
-    /// Joueur → coach (1.5.1) : la bibliothèque a changé (vidéo supprimée,
-    /// restaurée, ajoutée, renommée), à recharger.
+    /// Player → coach (1.5.1): the library changed (video deleted, restored,
+    /// added, renamed) and must be reloaded.
     LibraryChanged,
-    /// Joueur → coach (1.6.0) : toutes les notes du joueur sur `video`, après
-    /// une modification chez lui (remplacent celles connues du coach).
+    /// Player → coach (1.6.0): all the player's notes on `video`, after a
+    /// change on their side (they replace the ones the coach knows).
     PlayerNotes { video: String, notes: Vec<crate::notes::Note> },
 }
 
+/// The player's answer to `Request::Hello`.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(tag = "t")]
 pub enum HelloReply {
+    /// Access granted; `name` is the player's display name.
     Accepted { name: String },
+    /// The player refused this coach.
     Refused,
+    /// Nobody answered within `DECISION_TIMEOUT`.
     NoAnswer,
 }
 
-/// Bibliothèque envoyée au coach : vidéos (sans chemin local) et événements de
-/// jeu utiles à leurs titres et moments forts.
+/// Library sent to the coach: videos (without local paths) and the game
+/// events needed for their titles and highlights.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct Library {
+    /// The shared videos. `path` is blanked on receipt (see `sanitize`).
     pub videos: Vec<VideoRow>,
+    /// Game events (kills, deaths…) of those videos.
     pub events: Vec<GameEvent>,
-    /// Absent chez un joueur en 1.3.0 ; formes inconnues ignorées.
+    /// Missing from a 1.3.0 player; unknown shapes are skipped.
     #[serde(default, deserialize_with = "crate::annotate::lenient_list")]
     pub annotations: Vec<crate::annotate::Annotation>,
-    /// Analyses terminées par ce coach (absent avant la 1.5.2).
+    /// Reviews this coach has finished (missing before 1.5.2).
     #[serde(default)]
     pub reviews: Vec<crate::db::Review>,
-    /// Notes du joueur et de ce coach sur les vidéos partagées (1.6.0).
+    /// Notes by the player and by this coach on the shared videos (1.6.0).
     #[serde(default)]
     pub notes: Vec<crate::notes::Note>,
-    /// Demandes de review en attente (1.6.0).
+    /// Pending review requests (1.6.0).
     #[serde(default)]
     pub requests: Vec<crate::notes::ReviewRequest>,
 }
 
-/// Notes du joueur envoyées au plus par vidéo (`LiveMsg::PlayerNotes`).
+/// Maximum number of the player's notes sent per video (`LiveMsg::PlayerNotes`).
 pub const MAX_PLAYER_NOTES: usize = 300;
-/// Plafonds d'une bibliothèque reçue (données hostiles).
+/// Caps on a received library (the data may be hostile).
 const MAX_LIB_NOTES: usize = 50_000;
+/// Cap on the videos (and reviews) of a received library.
 const MAX_LIB_VIDEOS: usize = 50_000;
+/// Cap on the game events of a received library.
 const MAX_LIB_EVENTS: usize = 200_000;
+/// Cap on the annotations of a received library.
 pub(crate) const MAX_LIB_ANNOTATIONS: usize = 50_000;
+/// Cap on the review requests of a received library.
 const MAX_LIB_REQUESTS: usize = 5_000;
 
-/// Note reçue d'un autre PC, acceptable ? (le nom d'auteur est nettoyé).
+/// Is this note, received from another PC, acceptable? (the author name is cleaned).
 pub(crate) fn accept_note(n: &mut crate::notes::Note) -> bool {
     n.author = crate::notes::clean(&n.author, 40);
     crate::notes::validate(n).is_ok() && crate::notes::valid_uuid(&n.video) && n.created_ms.is_finite() && n.author_id.len() <= 64
 }
 
 impl Library {
-    /// Côté coach : retire ce qui est invalide et plafonne les listes.
+    /// Coach side: drops what is invalid and caps the lists.
     pub(crate) fn sanitize(&mut self) {
         use crate::notes::{clean, valid_uuid};
-        // L'uuid sert de nom de fichier dans le cache du coach (miniatures,
-        // vidéos téléchargées) : jamais de « ..\ » ni de chemin (H1).
+        // The uuid is used as a file name in the coach's cache (thumbnails,
+        // downloaded videos): never a "..\" nor a path (H1).
         self.videos.retain(|v| valid_uuid(&v.uuid) && v.created_ms.is_finite() && v.duration.is_finite());
         self.videos.truncate(MAX_LIB_VIDEOS);
         for v in &mut self.videos {
-            v.path = String::new(); // remplacé par l'adresse du lecteur local
+            v.path = String::new(); // replaced by the local player's address
             v.kind = clean(&v.kind, 16);
             v.name = v.name.as_deref().map(|n| clean(n, 120));
             v.game = v.game.as_deref().map(|g| clean(g, 60));
@@ -161,6 +194,7 @@ impl Library {
             v.recycled_ms = v.recycled_ms.filter(|x| x.is_finite());
             v.start_ms = v.start_ms.filter(|x| x.is_finite());
         }
+        // Non-finite numbers would break sorting and timeline maths in the UI.
         self.events.retain(|e| e.ts.is_finite());
         self.events.truncate(MAX_LIB_EVENTS);
         for e in &mut self.events {
@@ -180,6 +214,7 @@ impl Library {
         for a in &mut self.annotations {
             a.author = clean_name(&a.author, "");
         }
+        // A question that cleaning would alter is dropped rather than repaired.
         self.requests.retain(|r| {
             crate::notes::valid_uuid(&r.video) && r.question == crate::notes::clean(&r.question, crate::notes::MAX_QUESTION) && r.created_ms.is_finite()
         });
@@ -190,92 +225,100 @@ impl Library {
     }
 }
 
-/// Événements envoyés à l'interface.
+/// Events sent to the UI.
 #[derive(Debug, Clone)]
 pub enum CoachEvent {
-    /// Côté joueur : un coach inconnu demande l'accès.
+    /// Player side: an unknown coach asks for access.
     Request { id: String, name: String },
-    /// Côté joueur : la demande n'attend plus de réponse (expirée, coach parti).
+    /// Player side: the request no longer waits for an answer (expired, coach gone).
     RequestClosed { id: String },
-    /// Côté joueur : un coach s'est connecté ou déconnecté.
+    /// Player side: a coach connected or disconnected.
     SessionsChanged,
-    /// Côté coach : l'état de la connexion au joueur a changé.
+    /// Coach side: the state of the connection to the player changed.
     RemoteChanged,
-    /// Côté joueur : un coach a ajouté (`by`) ou retiré une annotation.
+    /// Player side: a coach added (`by`) or removed an annotation.
     AnnotationsChanged { video: String, by: Option<String> },
-    /// Côté joueur : un coach a marqué (ou démarqué) son analyse comme terminée.
+    /// Player side: a coach marked (or unmarked) its review as done.
     ReviewChanged { video: String, by: String, done: bool },
-    /// Côté joueur : un coach propose de regarder une vidéo ensemble.
+    /// Player side: a coach offers to watch a video together.
     LiveRequest { id: String, name: String, uuid: String },
-    /// Visionnage ensemble : message de l'autre (`from` = son identité).
+    /// Watching together: message from the other side (`from` = their identity).
     Live { from: String, m: LiveMsg },
-    /// Notes d'une vidéo modifiées par l'autre (1.6.0). Côté joueur : `by` =
-    /// nom du coach qui a ajouté une note ; côté coach : notes du joueur.
+    /// Notes of a video changed by the other side (1.6.0). Player side: `by` =
+    /// name of the coach who added a note; coach side: the player's notes.
     NotesChanged { video: String, by: Option<String> },
-    /// Côté joueur : un coach a jugé le devoir d'une analyse (1.6.0).
+    /// Player side: a coach judged the homework of a review (1.6.0).
     HomeworkJudged { video: String },
-    /// Côté coach : un joueur suivi demande une review (avis reçu).
+    /// Coach side: a followed player asks for a review (notice received).
     ReviewAsked { from: String, video: String, title: String, question: String },
 }
 
-/// Nom annoncé par l'autre PC : une ligne, sans caractères de contrôle ni
-/// d'inversion du sens d'écriture, 40 caractères au plus.
+/// Name announced by the other PC: one line, no control characters nor
+/// text-direction overrides, 40 characters at most.
 pub(crate) fn clean_name(s: &str, fallback: &str) -> String {
     let n = crate::notes::clean(&s.replace(['\n', '\r'], " "), 40);
     if n.is_empty() { fallback.into() } else { n }
 }
 
-/// Envoie un événement à l'interface et la redessine.
+/// Sends an event to the UI and asks it to repaint.
 #[derive(Clone)]
 pub struct Notify(pub Sender<AppEvent>);
 
 impl Notify {
+    /// Sends a Coach event to the UI thread.
     pub fn send(&self, ev: CoachEvent) {
         let _ = self.0.send(AppEvent::Coach(ev));
+        // The UI only repaints on input, so it has to be woken to see the event.
         crate::window::repaint();
     }
+    /// Sends any app event (errors, toasts…) to the UI thread.
     pub fn app(&self, ev: AppEvent) {
         let _ = self.0.send(ev);
         crate::window::repaint();
     }
 }
 
-// ---------------------------------------------------------------- Runtime + identité
+// ---------------------------------------------------------------- Runtime + identity
 
+/// The tokio runtime shared by all Coach networking (created on first use).
 pub fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
+        // Two workers are plenty: the traffic is a handful of streams.
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("coach-net")
             .enable_all()
             .build()
-            .expect("runtime réseau")
+            .expect("network runtime")
     })
 }
 
-/// Identité du PC, gardée en mémoire : un seul thread la crée au premier usage
-/// (sinon le code affiché et l'endpoint pourraient avoir deux clés différentes).
+/// Identity of this PC, kept in memory: a single thread creates it on first
+/// use (otherwise the displayed code and the endpoint could end up with two
+/// different keys).
 static KEY: Mutex<Option<SecretKey>> = Mutex::new(None);
 
+/// Returns the PC's secret key, reading it from disk or creating it.
 fn load_or_create_key() -> SecretKey {
     let mut slot = KEY.lock().unwrap();
     if let Some(k) = slot.as_ref() {
         return k.clone();
     }
     let path = &crate::paths::get().identity;
+    // The file is exactly the 32 raw bytes of the ed25519 secret key.
     let key = std::fs::read(path)
         .ok()
         .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
         .map(|arr| SecretKey::from_bytes(&arr))
         .unwrap_or_else(|| {
-            // Fichier illisible : mis de côté plutôt qu'écrasé.
+            // Unreadable file: set aside rather than overwritten.
             if path.exists() {
                 let _ = std::fs::rename(path, path.with_extension("key.bad"));
             }
             let k = SecretKey::generate();
-            // Écriture atomique (L9) : une coupure ne laisse jamais une clé
-            // tronquée, qui changerait l'identité aux yeux des joueurs.
+            // Atomic write (L9): a power cut never leaves a truncated key,
+            // which would change the identity in the players' eyes.
             let tmp = path.with_extension("key.tmp");
             if std::fs::write(&tmp, k.to_bytes()).is_ok() {
                 let _ = std::fs::rename(&tmp, path);
@@ -286,9 +329,11 @@ fn load_or_create_key() -> SecretKey {
     key
 }
 
+/// The app's single iroh endpoint, shared by the Coach and notice protocols.
 static ENDPOINT: Mutex<Option<Endpoint>> = Mutex::new(None);
 
-/// Endpoint réseau de l'app (créé au premier besoin). À appeler hors du runtime.
+/// Network endpoint of the app (created when first needed). Must be called
+/// from outside the runtime, because it blocks on it.
 pub fn endpoint() -> Result<Endpoint, String> {
     let mut slot = ENDPOINT.lock().unwrap();
     if let Some(ep) = slot.as_ref() {
@@ -297,19 +342,21 @@ pub fn endpoint() -> Result<Endpoint, String> {
     let key = load_or_create_key();
     let ep = runtime()
         .block_on(Endpoint::builder(presets::N0).secret_key(key).alpns(vec![ALPN.to_vec(), notice::ALPN.to_vec()]).bind())
-        .map_err(|e| format!("Réseau indisponible : {e}"))?;
+        .map_err(|e| format!("Network unavailable: {e}"))?;
+    // The same endpoint also receives: the accept loop dispatches by ALPN.
     runtime().spawn(host::accept_loop(ep.clone()));
     *slot = Some(ep.clone());
     Ok(ep)
 }
 
-/// Code à donner au coach (identité publique, en base32).
+/// Code to give to the coach (public identity, in base32).
 pub fn my_code() -> String {
     encode_code(&load_or_create_key().public())
 }
 
-/// Nouvelle identité : l'ancien code et les autorisations ne valent plus.
+/// New identity: the old code and the granted accesses are no longer valid.
 pub fn reset_identity() {
+    // Close the endpoint first: it is bound to the old key.
     let old = ENDPOINT.lock().unwrap().take();
     if let Some(ep) = old {
         runtime().block_on(ep.close());
@@ -319,11 +366,13 @@ pub fn reset_identity() {
     let _ = load_or_create_key();
 }
 
+/// Base32 alphabet of the codes (RFC 4648, lowercase).
 const B32: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
 
-/// Clé publique → 52 caractères base32 (RFC 4648, minuscules, sans remplissage).
+/// Public key → 52 base32 characters (RFC 4648, lowercase, no padding).
 pub fn encode_code(id: &EndpointId) -> String {
     let mut out = String::with_capacity(52);
+    // Bit accumulator: bytes go in 8 bits at a time, characters come out 5 at a time.
     let (mut buf, mut bits) = (0u32, 0u32);
     for &b in id.as_bytes() {
         buf = (buf << 8) | b as u32;
@@ -333,33 +382,42 @@ pub fn encode_code(id: &EndpointId) -> String {
             out.push(B32[((buf >> bits) & 31) as usize] as char);
         }
     }
+    // Leftover bits are padded with zeros on the right.
     if bits > 0 {
         out.push(B32[((buf << (5 - bits)) & 31) as usize] as char);
     }
     out
 }
 
-/// Code collé par l'utilisateur → identité (espaces, tirets et casse tolérés).
+/// Code pasted by the user → identity (spaces, dashes and case are tolerated).
 pub fn parse_code(code: &str) -> Option<EndpointId> {
     let clean: String = code.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
     clean.parse::<EndpointId>().ok()
 }
 
+/// Identity as text: the same string as the code, used as key everywhere.
 pub fn id_string(id: &EndpointId) -> String {
     encode_code(id)
 }
 
-// ---------------------------------------------------------------- Encodage
+// ---------------------------------------------------------------- Encoding
 
+/// Serializes a wire message as JSON.
 pub(crate) fn encode<T: Serialize>(v: &T) -> Vec<u8> {
     serde_json::to_vec(v).unwrap_or_default()
 }
 
+/// Parses a wire message.
+///
+/// The error text is French on purpose: it is sent back to the peer as an
+/// error frame, and clients of every version recognise an outdated peer by
+/// the prefix "Message illisible" ("unreadable message"). It is protocol
+/// data, not UI text.
 pub(crate) fn decode<T: for<'a> Deserialize<'a>>(b: &[u8]) -> Result<T, String> {
     serde_json::from_slice(b).map_err(|e| format!("Message illisible : {e}"))
 }
 
-/// Réponse : octet d'état puis charge utile.
+/// Reply: status byte then payload.
 pub(crate) fn ok_frame(payload: &[u8]) -> Vec<u8> {
     let mut v = Vec::with_capacity(payload.len() + 1);
     v.push(0);
@@ -367,12 +425,14 @@ pub(crate) fn ok_frame(payload: &[u8]) -> Vec<u8> {
     v
 }
 
+/// Error reply: status byte 1 then the message as UTF-8.
 pub(crate) fn err_frame(msg: &str) -> Vec<u8> {
     let mut v = vec![1];
     v.extend_from_slice(msg.as_bytes());
     v
 }
 
+/// Splits a reply into its payload, or the error message the peer sent.
 pub(crate) fn split_frame(mut v: Vec<u8>) -> Result<Vec<u8>, String> {
     match v.first() {
         Some(0) => {
@@ -380,7 +440,7 @@ pub(crate) fn split_frame(mut v: Vec<u8>) -> Result<Vec<u8>, String> {
             Ok(v)
         }
         Some(1) => Err(String::from_utf8_lossy(&v[1..]).into_owned()),
-        _ => Err("Réponse vide".into()),
+        _ => Err("Empty reply".into()),
     }
 }
 
@@ -388,6 +448,7 @@ pub(crate) fn split_frame(mut v: Vec<u8>) -> Result<Vec<u8>, String> {
 mod tests {
     use super::*;
 
+    /// A code parses back to the identity it encodes, whatever its case or spacing.
     #[test]
     fn codes_round_trip() {
         let id = SecretKey::generate().public();
@@ -395,9 +456,10 @@ mod tests {
         assert_eq!(code.len(), 52);
         assert_eq!(parse_code(&code), Some(id));
         assert_eq!(parse_code(&format!("  {}  ", code.to_uppercase())), Some(id));
-        assert_eq!(parse_code("pas un code"), None);
+        assert_eq!(parse_code("not a code"), None);
     }
 
+    /// Every request shape survives the encode/decode round trip.
     #[test]
     fn requests_round_trip() {
         for r in [
@@ -409,7 +471,7 @@ mod tests {
             Request::Live { m: LiveMsg::State { seq: 3, uuid: "u".into(), at: 12.5, paused: true, hb: false } },
             Request::Live { m: LiveMsg::Pointer { seq: 4, p: Some([0.5, 0.25]), laser: true } },
             Request::Live { m: LiveMsg::Refused { why: String::new() } },
-            Request::Review { uuid: "u".into(), done: true, homework: "Ward avant 3:00".into() },
+            Request::Review { uuid: "u".into(), done: true, homework: "Ward before 3:00".into() },
             Request::Unnote { id: "n".into() },
             Request::HomeworkKept { uuid: "u".into(), kept: Some(false) },
             Request::Live { m: LiveMsg::PlayerNotes { video: "u".into(), notes: vec![] } },
@@ -418,6 +480,7 @@ mod tests {
         }
     }
 
+    /// A valid note whose author name needs cleaning.
     fn note(id: &str, text: &str) -> crate::notes::Note {
         crate::notes::Note {
             id: id.into(),
@@ -432,15 +495,17 @@ mod tests {
         }
     }
 
+    /// Messages from older versions still parse, and newer ones fail cleanly.
     #[test]
     fn old_versions_stay_compatible() {
-        // Coach 1.5.x : `Review` sans devoir.
+        // Coach 1.5.x: `Review` without homework.
         let r: Request = decode(br#"{"t":"Review","uuid":"u","done":true}"#).unwrap();
         assert_eq!(r, Request::Review { uuid: "u".into(), done: true, homework: String::new() });
-        // Joueur 1.5.x : bibliothèque sans notes ni demandes.
+        // Player 1.5.x: library without notes nor requests.
         let l: Library = decode(br#"{"videos":[],"events":[]}"#).unwrap();
         assert!(l.notes.is_empty() && l.requests.is_empty());
-        // Un 1.5.x ne comprend pas les nouvelles requêtes : « Message illisible ».
+        // A 1.5.x does not understand the new requests: "Message illisible"
+        // (French kept on purpose: this prefix is matched by clients, see `decode`).
         #[derive(Deserialize)]
         #[serde(tag = "t")]
         #[allow(dead_code)]
@@ -451,12 +516,13 @@ mod tests {
         assert!(e.starts_with("Message illisible"));
     }
 
+    /// Invalid notes and requests are dropped, and the lists are capped.
     #[test]
     fn libraries_are_sanitized() {
         let mut l = Library {
-            notes: vec![note("ok", "bien"), note("../x", "chemin"), note("vide", ""), crate::notes::Note { t: f64::INFINITY, ..note("inf", "x") }],
+            notes: vec![note("ok", "good"), note("../x", "path"), note("empty", ""), crate::notes::Note { t: f64::INFINITY, ..note("inf", "x") }],
             requests: vec![
-                crate::notes::ReviewRequest { video: "v".into(), question: "Pourquoi ?".into(), created_ms: 0.0, to: vec![] },
+                crate::notes::ReviewRequest { video: "v".into(), question: "Why?".into(), created_ms: 0.0, to: vec![] },
                 crate::notes::ReviewRequest { video: "..".into(), question: "x".into(), created_ms: 0.0, to: vec![] },
                 crate::notes::ReviewRequest { video: "v".into(), question: "a\u{202e}b".into(), created_ms: 0.0, to: vec![] },
             ],
@@ -467,17 +533,19 @@ mod tests {
         assert_eq!(l.notes[0].id, "ok");
         assert_eq!(l.notes[0].author, "Coach");
         assert_eq!(l.notes.len(), MAX_LIB_NOTES);
-        assert!(!l.notes.iter().any(|n| n.id == "../x" || n.id == "vide" || n.id == "inf"));
+        assert!(!l.notes.iter().any(|n| n.id == "../x" || n.id == "empty" || n.id == "inf"));
         assert_eq!(l.requests.len(), 1);
     }
 
+    /// Status byte framing: success, error and empty replies.
     #[test]
     fn frames() {
         assert_eq!(split_frame(ok_frame(b"abc")).unwrap(), b"abc");
-        assert_eq!(split_frame(err_frame("non")).unwrap_err(), "non");
+        assert_eq!(split_frame(err_frame("no")).unwrap_err(), "no");
         assert!(split_frame(vec![]).is_err());
     }
 
+    /// Ids that could escape the cache folder are dropped; paths are blanked.
     #[test]
     fn sanitize_drops_unsafe_video_ids() {
         let v = |u: &str| crate::db::VideoRow {

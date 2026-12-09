@@ -1,7 +1,12 @@
-//! Direction artistique « Lookout » : bleu nuit et turquoise de l'icône,
-//! dans l'esprit des outils LoL modernes (League Akari) : barre latérale
-//! sombre avec repère d'accent, cartes sans bordure, onglets soulignés,
-//! réglages en lignes « titre en gras + explication ». Icônes Phosphor.
+//! "Lookout" visual identity: the midnight blue and turquoise of the icon,
+//! in the spirit of modern LoL tools (League Akari): dark sidebar with an
+//! accent marker, borderless cards, underlined tabs, settings laid out as
+//! rows of "bold title + explanation". Phosphor icons.
+//!
+//! This module holds the two colour palettes, the font and egui style setup,
+//! the shared animation helpers and every custom-painted widget (buttons,
+//! toggle, slider, segmented control, tabs, settings cards…). The rest of
+//! the UI only draws through these so the whole app looks consistent.
 
 use eframe::egui::{
     self, pos2, vec2, Align2, Color32, FontData, FontDefinitions, FontFamily, FontId, Margin, Rect, Response,
@@ -9,35 +14,61 @@ use eframe::egui::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Filled Phosphor icons (selected / active state). Draw with `fill_family()`.
 pub use egui_phosphor::fill as icf;
+/// Regular (outline) Phosphor icons.
 pub use egui_phosphor::regular as ic;
 
+/// Every colour used by the UI. One instance per theme (`DARK`, `LIGHT`);
+/// get the active one with `p()`.
 #[allow(dead_code)]
 pub struct Palette {
+    /// Window background.
     pub bg: Color32,
+    /// Sidebar background.
     pub sidebar: Color32,
+    /// Cards and settings groups (slightly raised from `bg`).
     pub group: Color32,
+    /// Resting fill of controls (buttons, fields).
     pub control: Color32,
+    /// Hovered / pressed fill of controls.
     pub control_hi: Color32,
+    /// Hover highlight for rows and plain buttons.
     pub hover: Color32,
+    /// Selected row.
     pub selected: Color32,
+    /// Thin divider lines and popup outlines.
     pub separator: Color32,
+    /// Thumbnail placeholder.
     pub thumb: Color32,
+    /// Primary text.
     pub text: Color32,
+    /// Secondary text (descriptions, idle icons).
     pub text2: Color32,
+    /// Tertiary text (hints, footnotes).
     pub text3: Color32,
+    /// Accent colour (turquoise): selection, primary buttons, focus.
     pub accent: Color32,
-    /// Texte posé sur l'accent (boutons principaux).
+    /// Text placed on the accent colour (primary buttons).
     pub on_accent: Color32,
+    /// Destructive actions, recording indicator, errors.
     pub red: Color32,
+    /// Success.
     pub green: Color32,
+    /// Warnings.
     pub yellow: Color32,
+    /// Extra category colour (event markers, tags).
     pub purple: Color32,
+    /// Extra category colour. Despite the name it is a sky blue, distinct
+    /// from the turquoise accent.
     pub teal: Color32,
+    /// Selected segment of a segmented control.
     pub segment_on: Color32,
+    /// Drop shadows.
     pub shadow: Color32,
 }
 
+/// Dark theme (the default).
 pub const DARK: Palette = Palette {
     bg: Color32::from_rgb(0x0E, 0x13, 0x1C),
     sidebar: Color32::from_rgb(0x0A, 0x0E, 0x15),
@@ -62,6 +93,7 @@ pub const DARK: Palette = Palette {
     shadow: Color32::from_black_alpha(150),
 };
 
+/// Light theme.
 pub const LIGHT: Palette = Palette {
     bg: Color32::from_rgb(0xF3, 0xF5, 0xF8),
     sidebar: Color32::from_rgb(0xE8, 0xEC, 0xF1),
@@ -86,36 +118,47 @@ pub const LIGHT: Palette = Palette {
     shadow: Color32::from_black_alpha(35),
 };
 
+/// Which palette is active. Global because widgets are free functions
+/// called from everywhere; only written by `apply`.
 static IS_DARK: AtomicBool = AtomicBool::new(true);
 
+/// The active palette.
 pub fn p() -> &'static Palette {
     if IS_DARK.load(Ordering::Relaxed) { &DARK } else { &LIGHT }
 }
 
+/// True when the dark theme is active.
 pub fn is_dark() -> bool {
     IS_DARK.load(Ordering::Relaxed)
 }
 
+/// Semibold UI font family (registered in `setup_fonts`).
 pub fn bold_family() -> FontFamily {
     FontFamily::Name("semibold".into())
 }
 
+/// Font family whose first font is the filled Phosphor icons.
 pub fn fill_family() -> FontFamily {
     FontFamily::Name("icons-fill".into())
 }
 
+/// Semibold text in the primary colour.
 pub fn bold(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text).family(bold_family()).size(size).color(p().text)
 }
 
+/// Regular text in the primary colour.
 pub fn text(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text).size(size).color(p().text)
 }
 
+/// Regular text in the secondary colour.
 pub fn secondary(text: impl Into<String>, size: f32) -> RichText {
     RichText::new(text).size(size).color(p().text2)
 }
 
+/// Reads the first font file found among `names`, looking in the system
+/// fonts folder then in the per-user one (fonts installed "for me only").
 fn read_font(names: &[&str]) -> Option<Vec<u8>> {
     let mut dirs = vec![std::path::PathBuf::from(r"C:\Windows\Fonts")];
     if let Some(l) = dirs::data_local_dir() {
@@ -124,13 +167,16 @@ fn read_font(names: &[&str]) -> Option<Vec<u8>> {
     names.iter().find_map(|n| dirs.iter().find_map(|d| std::fs::read(d.join(n)).ok()))
 }
 
-/// Windows est-il en mode sombre ? (AppsUseLightTheme)
+/// Is Windows in dark mode? (AppsUseLightTheme registry value.)
+/// Defaults to dark when the value cannot be read or on other systems.
 pub fn system_dark() -> bool {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
         let key: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\0".encode_utf16().collect();
         let val: Vec<u16> = "AppsUseLightTheme\0".encode_utf16().collect();
+        // `data` only counts when the call succeeds (r == 0): 0 there means
+        // apps use the dark theme.
         let mut data: u32 = 1;
         let mut size = 4u32;
         let r = RegGetValueW(
@@ -149,16 +195,22 @@ pub fn system_dark() -> bool {
     true
 }
 
+/// Registers the fonts: UI text, semibold, monospace, icons and CJK fallbacks.
+/// Call once at start-up.
 pub fn setup_fonts(ctx: &egui::Context) {
-    // SF Pro si installée, sinon Segoe UI ; SF Mono pour les chiffres.
+    // SF Pro if installed, otherwise Segoe UI; SF Mono for digits.
+    // Fonts are read from the system at run time rather than embedded.
     let mut fonts = FontDefinitions::default();
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    // The regular Phosphor variant is appended to the default families by
+    // the crate; the filled variant is registered by hand for `fill_family`.
     fonts.font_data.insert("phosphor-fill".into(), egui_phosphor::Variant::Fill.font_data());
 
     let regular = read_font(&["SF-Pro-Text-Regular.otf", "SF-Pro-Display-Regular.otf", "segoeui.ttf"]);
     let semibold = read_font(&["SF-Pro-Text-Semibold.otf", "SF-Pro-Display-Semibold.otf", "seguisb.ttf"]);
     let mono = read_font(&["SF-Mono-Medium.otf", "SF-Mono-Regular.otf"]);
 
+    // A found font is put first; egui's built-in fonts stay as fallbacks.
     let mut prop = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     if let Some(b) = regular {
         fonts.font_data.insert("ui".into(), FontData::from_owned(b));
@@ -174,7 +226,8 @@ pub fn setup_fonts(ctx: &egui::Context) {
         fonts.font_data.insert("mono".into(), FontData::from_owned(b));
         monof.insert(0, "mono".into());
     }
-    // Secours pour le chinois, le japonais et le coréen (sinon : carrés vides).
+    // Fallback for Chinese, Japanese and Korean (otherwise: empty squares),
+    // e.g. for player names. Appended last so Latin text is unaffected.
     for (name, files) in [("cjk-zh", &["msyh.ttc", "simsun.ttc"][..]), ("cjk-ko", &["malgun.ttf"][..])] {
         if let Some(b) = read_font(files) {
             fonts.font_data.insert(name.into(), FontData::from_owned(b));
@@ -182,6 +235,7 @@ pub fn setup_fonts(ctx: &egui::Context) {
             semi.push(name.into());
         }
     }
+    // Filled icons first, then the normal chain so mixed icon + text still renders.
     let mut fill = vec!["phosphor-fill".to_string()];
     fill.extend(prop.iter().cloned());
     fonts.families.insert(FontFamily::Proportional, prop);
@@ -191,8 +245,11 @@ pub fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+/// Switches to the dark or light theme: palette, native title bar, egui
+/// visuals and spacing. Call at start-up and whenever the theme changes.
 pub fn apply(ctx: &egui::Context, dark: bool) {
     IS_DARK.store(dark, Ordering::Relaxed);
+    // Keep the native Windows title bar in the same tone as the app.
     crate::window::title_bar(dark);
     let c = p();
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
@@ -215,6 +272,8 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     v.handle_shape = egui::style::HandleShape::Circle;
     v.striped = false;
     v.text_cursor.stroke = Stroke::new(2.0_f32, c.accent);
+    // Same rounding for every widget state, no outline, and no "expansion"
+    // (egui otherwise grows hovered widgets by a pixel, which makes layouts jitter).
     let r = Rounding::same(8.0);
     let w = &mut v.widgets;
     for s in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
@@ -238,7 +297,7 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     w.open.bg_fill = c.control;
     w.open.weak_bg_fill = c.control_hi;
     w.open.fg_stroke = Stroke::new(1.0_f32, c.text);
-    // Champs de saisie : même fond que les contrôles, liseré d'accent au focus.
+    // Text fields: same fill as controls, accent outline when focused.
     w.inactive.bg_stroke = Stroke::NONE;
     w.hovered.bg_stroke = Stroke::new(1.0_f32, c.control_hi);
     w.active.bg_stroke = Stroke::new(1.0_f32, c.accent);
@@ -252,6 +311,7 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     style.spacing.slider_rail_height = 4.0;
     style.spacing.combo_width = 220.0;
     style.spacing.menu_margin = Margin::same(6.0);
+    // Thin scroll bars floating over the content instead of taking layout space.
     style.spacing.scroll = egui::style::ScrollStyle::floating();
     style.spacing.scroll.bar_width = 8.0;
     style.text_styles.insert(TextStyle::Body, FontId::proportional(13.5));
@@ -259,44 +319,57 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     style.text_styles.insert(TextStyle::Small, FontId::proportional(11.5));
     style.text_styles.insert(TextStyle::Monospace, FontId::monospace(12.0));
     style.text_styles.insert(TextStyle::Heading, FontId::new(22.0, bold_family()));
+    // Labels are not selectable: a drag on the UI must not start a text selection.
     style.interaction.selectable_labels = false;
     ctx.set_style(style);
 }
 
-// ---------------------------------------------------------------- Boutons
+// ---------------------------------------------------------------- Buttons
 
+/// Visual style of a `button`.
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
+    /// Main action of a view: accent fill.
     Primary,
+    /// Ordinary action: neutral fill.
     Secondary,
+    /// Low-emphasis action: no fill until hovered.
     Plain,
+    /// Dangerous action (delete): red text on a red tint.
     Destructive,
+    /// Record button: neutral fill with a red, filled icon.
     Record,
 }
 
-/// Animations : durées et courbes communes à toute l'interface.
+/// Animations: durations and curves shared by the whole interface.
 pub mod anim {
     use eframe::egui;
 
+    /// Duration of hover feedback, in seconds.
     pub const FAST: f32 = 0.12;
+    /// Default duration (toggles, selections, appearing elements).
     pub const BASE: f32 = 0.18;
+    /// Duration of larger movements.
     pub const SLOW: f32 = 0.28;
 
-    /// Départ vif, arrivée douce.
+    /// Fast start, gentle landing (cubic ease-out). `t` is clamped to 0..=1.
     pub fn ease_out(t: f32) -> f32 {
         1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
     }
 
-    /// 0 → 1 quand `on` passe à vrai (et retour), adouci.
+    /// 0 → 1 when `on` becomes true (and back), smoothed (smoothstep).
     pub fn flag(ctx: &egui::Context, id: egui::Id, on: bool, secs: f32) -> f32 {
         let t = ctx.animate_bool_with_time(id, on, secs);
         t * t * (3.0 - 2.0 * t)
     }
 
-    /// 0 → 1 à partir du moment où un élément apparaît (dialogue, panneau).
-    /// À appeler à chaque image tant que l'élément est affiché.
+    /// 0 → 1 from the moment an element appears (dialog, panel).
+    /// Call on every frame while the element is shown.
     pub fn appear(ctx: &egui::Context, id: impl std::hash::Hash) -> f32 {
         let id = egui::Id::new(("appear", id));
+        // No explicit "it disappeared" signal exists: the element is known to
+        // have been hidden when a frame went by without this call, in which
+        // case the animation starts over.
         let now = ctx.input(|i| i.time);
         let pass = ctx.cumulative_pass_nr();
         let (start, _) = ctx.data_mut(|d| {
@@ -314,13 +387,14 @@ pub mod anim {
         ease_out(t)
     }
 
-    /// Valeur qui rejoint sa cible en douceur (positions, largeurs).
+    /// Value that eases toward its target (positions, widths).
     pub fn value(ctx: &egui::Context, id: egui::Id, target: f32, secs: f32) -> f32 {
         ctx.animate_value_with_time(id, target, secs)
     }
 }
 
-/// Bouton (hauteur 32, coins 8, icône + texte). Principal : fond turquoise.
+/// Button (height 32, corner radius 8, icon + text). Primary: turquoise fill.
+/// Pass an empty `label` for an icon-only button.
 pub fn button(ui: &mut Ui, kind: Kind, icon: Option<&str>, label: &str) -> Response {
     let c = p();
     let font = FontId::new(13.5, if kind == Kind::Primary { bold_family() } else { FontFamily::Proportional });
@@ -330,6 +404,8 @@ pub fn button(ui: &mut Ui, kind: Kind, icon: Option<&str>, label: &str) -> Respo
         Kind::Record => (c.text, c.red),
         _ => (c.text, c.text2),
     };
+    // Laid out by hand (not egui's Button) to control the icon font, the
+    // exact padding and the animated background.
     let tg = ui.painter().layout_no_wrap(label.to_string(), font.clone(), fg);
     let ig = icon.map(|i| {
         let fam = if kind == Kind::Record { fill_family() } else { FontFamily::Proportional };
@@ -349,10 +425,11 @@ pub fn button(ui: &mut Ui, kind: Kind, icon: Option<&str>, label: &str) -> Respo
         _ => (c.control, c.control_hi, lerp_color(c.control_hi, c.text, 0.08)),
     };
     let bg = lerp_color(lerp_color(idle, over, hov), pressed, down);
-    // Léger enfoncement au clic.
+    // Slight sink on click.
     let rect = rect.shrink(down * 1.2);
     let painter = ui.painter();
     painter.rect_filled(rect, Rounding::same(8.0), bg);
+    // Centre the icon + text block in the (possibly wider) rectangle.
     let mut x = rect.center().x - (w - pad * 2.0) / 2.0;
     if let Some(g) = ig {
         let sz = g.size();
@@ -368,7 +445,8 @@ pub fn button(ui: &mut Ui, kind: Kind, icon: Option<&str>, label: &str) -> Respo
     }
 }
 
-/// Bouton icône seule (barre d'outils), carré 32.
+/// Icon-only button (toolbar), 32 px square. `active`: toggled-on state
+/// (accent tint, filled icon).
 pub fn icon_button(ui: &mut Ui, icon: &str, active: bool, tooltip: &str) -> Response {
     let c = p();
     let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
@@ -385,7 +463,7 @@ pub fn icon_button(ui: &mut Ui, icon: &str, active: bool, tooltip: &str) -> Resp
     if tooltip.is_empty() { resp } else { resp.on_hover_text(tooltip) }
 }
 
-/// Interrupteur : rail turquoise quand activé, pastille blanche.
+/// Switch: turquoise rail when on, white knob. Flips `on` when clicked.
 pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let c = p();
     let (rect, mut resp) = ui.allocate_exact_size(vec2(40.0, 22.0), Sense::click());
@@ -400,22 +478,24 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let bg = lerp_color(lerp_color(off_bg, c.accent, t), Color32::WHITE, 0.08 * hov);
     let painter = ui.painter();
     painter.rect_filled(rect, Rounding::same(11.0), bg);
-    // La pastille s'étire un peu pendant l'appui, comme un vrai bouton.
+    // The knob stretches a little while pressed, like a physical switch.
     let stretch = if down { 3.0 } else { 0.0 };
     let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
     let knob = Rect::from_center_size(pos2(x + stretch * (0.5 - t), rect.center().y), vec2(17.0 + stretch, 17.0));
+    // Soft shadow under the knob.
     painter.rect_filled(knob.translate(vec2(0.0, 0.8)), Rounding::same(8.5), Color32::from_black_alpha(50));
     painter.rect_filled(knob, Rounding::same(8.5), Color32::WHITE);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Curseur : rail fin, partie remplie turquoise, pastille blanche.
-/// `log` : échelle logarithmique (tailles en Go).
+/// Slider: thin rail, turquoise filled part, white knob.
+/// `log`: logarithmic scale (sizes in GB).
 pub fn slider<N: egui::emath::Numeric>(ui: &mut Ui, value: &mut N, range: std::ops::RangeInclusive<N>, log: bool) -> Response {
     let c = p();
     let width = ui.spacing().slider_width;
     let (rect, mut resp) = ui.allocate_exact_size(vec2(width, 24.0), Sense::click_and_drag());
     let (lo, hi) = (range.start().to_f64(), range.end().to_f64());
+    // Value ↔ 0..1 position along the rail, linear or logarithmic.
     let to_t = |v: f64| -> f32 {
         let t = if log && lo > 0.0 { (v.max(lo).ln() - lo.ln()) / (hi.ln() - lo.ln()) } else { (v - lo) / (hi - lo) };
         t.clamp(0.0, 1.0) as f32
@@ -424,9 +504,11 @@ pub fn slider<N: egui::emath::Numeric>(ui: &mut Ui, value: &mut N, range: std::o
         let t = t.clamp(0.0, 1.0) as f64;
         if log && lo > 0.0 { (lo.ln() + t * (hi.ln() - lo.ln())).exp() } else { lo + t * (hi - lo) }
     };
+    // Knob radius; the rail is inset so the knob never overflows the widget.
     let r = 7.5;
     let x0 = rect.left() + r + 2.0;
     let x1 = rect.right() - r - 2.0;
+    // Click or drag anywhere: the value jumps to the pointer.
     if let Some(pos) = resp.interact_pointer_pos() {
         let t = (pos.x - x0) / (x1 - x0);
         let nv = N::from_f64(from_t(t));
@@ -446,6 +528,7 @@ pub fn slider<N: egui::emath::Numeric>(ui: &mut Ui, value: &mut N, range: std::o
     let kx = egui::lerp(x0..=x1, t);
     painter.rect_filled(Rect::from_min_max(rail.min, pos2(kx, rail.max.y)), Rounding::same(half), c.accent);
     let kr = r + 1.5 * hov;
+    // Halo while dragging.
     if grab > 0.0 {
         painter.circle_filled(pos2(kx, cy), kr + 5.0 * grab, c.accent.gamma_multiply(0.18 * grab));
     }
@@ -455,14 +538,15 @@ pub fn slider<N: egui::emath::Numeric>(ui: &mut Ui, value: &mut N, range: std::o
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Mélange de deux couleurs (transparence comprise).
+/// Blend of two colours (alpha included). `t` is clamped to 0..=1.
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
     Color32::from_rgba_premultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
 }
 
-/// Choix exclusif en pastilles ; la pastille glisse vers le choix. Retourne true si la valeur a changé.
+/// Exclusive choice as pills; the pill slides to the chosen option. Returns true if the value changed.
+/// `options`: (value, label) pairs.
 pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
     let c = p();
     let font = FontId::proportional(13.0);
@@ -471,8 +555,10 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
     let total: f32 = widths.iter().sum::<f32>() + 6.0;
     let (rect, _) = ui.allocate_exact_size(vec2(total, 32.0), Sense::hover());
     ui.painter().rect_filled(rect, Rounding::same(8.0), c.control);
+    // Id derived from the first label so two controls in the same Ui do not
+    // share their animation state.
     let base = ui.id().with(("seg", options.first().map(|o| o.1).unwrap_or("")));
-    // Pastille de sélection : position et largeur animées.
+    // Selection pill: animated position and width.
     let mut off = 3.0;
     for ((v, _), w) in options.iter().zip(&widths) {
         if *value == *v {
@@ -484,6 +570,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
         }
         off += w;
     }
+    // Second pass: labels and clicks, drawn over the pill.
     let mut x = rect.left() + 3.0;
     let mut changed = false;
     for ((v, label), w) in options.iter().zip(widths) {
@@ -511,7 +598,8 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
     changed
 }
 
-/// Barre d'onglets (icône + texte) ; le soulignement glisse vers l'onglet choisi.
+/// Tab bar (icon + text); the underline slides to the chosen tab.
+/// `options`: (value, icon, label). Returns true if the value changed.
 pub fn tabs<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str, &str)]) -> bool {
     let c = p();
     let mut changed = false;
@@ -548,6 +636,7 @@ pub fn tabs<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str
                 changed = true;
             }
         }
+        // Drawn after the loop: the selected tab's rectangle is only known then.
         if let Some(b) = bar {
             let l = anim::value(ui.ctx(), base.with("l"), b.left(), anim::BASE);
             let r = anim::value(ui.ctx(), base.with("r"), b.right(), anim::BASE);
@@ -557,14 +646,14 @@ pub fn tabs<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str
     changed
 }
 
-/// Touche de raccourci (keycap).
+/// Shortcut key (keycap). `active`: highlighted with an accent outline and text.
 pub fn keycap(ui: &mut Ui, label: &str, active: bool) -> Response {
     let c = p();
     let g = ui.painter().layout_no_wrap(label.to_string(), FontId::new(12.5, bold_family()), if active { c.accent } else { c.text });
     let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 22.0, 30.0), Sense::click());
     let hov = anim::flag(ui.ctx(), resp.id.with("hov"), resp.hovered(), anim::FAST);
     let down = anim::flag(ui.ctx(), resp.id.with("down"), resp.is_pointer_button_down_on(), 0.07);
-    // La touche s'enfonce vers son ombre.
+    // The key sinks toward its shadow.
     let face = rect.translate(vec2(0.0, 1.6 * down));
     ui.painter().rect_filled(rect.translate(vec2(0.0, 2.0)), Rounding::same(7.0), c.shadow.gamma_multiply(0.7));
     ui.painter().rect_filled(face, Rounding::same(7.0), lerp_color(c.control, c.control_hi, hov));
@@ -576,7 +665,8 @@ pub fn keycap(ui: &mut Ui, label: &str, active: bool) -> Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Champ de recherche arrondi avec loupe ; liseré turquoise quand on écrit dedans.
+/// Rounded search field with a magnifying glass; turquoise outline while typing in it.
+/// Returns the response of the text field itself.
 pub fn search_field(ui: &mut Ui, value: &mut String, width: f32) -> Response {
     let c = p();
     let out = egui::Frame::none()
@@ -590,7 +680,7 @@ pub fn search_field(ui: &mut Ui, value: &mut String, width: f32) -> Response {
                 ui.add(
                     egui::TextEdit::singleline(value)
                         .frame(false)
-                        .hint_text(RichText::new("Rechercher").color(c.text3))
+                        .hint_text(RichText::new("Search").color(c.text3))
                         .desired_width(width - 44.0)
                         .vertical_align(egui::Align::Center),
                 )
@@ -604,27 +694,29 @@ pub fn search_field(ui: &mut Ui, value: &mut String, width: f32) -> Response {
     out.inner
 }
 
+/// Duration of the page-title flight, in seconds.
 const TITLE_FLY_SECS: f64 = 0.36;
 
+/// Key of the flight state in egui's temporary data, also used as layer id.
 fn title_fly_id() -> egui::Id {
     egui::Id::new("title_fly")
 }
 
-/// À appeler au clic sur un élément de la barre latérale : le titre de la
-/// page suivante partira de `from` pour voler jusqu'à sa place.
+/// Call when a sidebar item is clicked: the title of the next page will
+/// start from `from` and fly to its place.
 pub fn title_fly(ctx: &egui::Context, from: Rect) {
     let now = ctx.input(|i| i.time);
     ctx.data_mut(|d| d.insert_temp(title_fly_id(), (from, now)));
 }
 
-/// Un titre est en vol : la page attend un instant avant de se déployer.
+/// A title is in flight: the page waits a moment before unfolding.
 pub fn title_flying(ctx: &egui::Context) -> bool {
     let now = ctx.input(|i| i.time);
     ctx.data(|d| d.get_temp::<(Rect, f64)>(title_fly_id())).is_some_and(|(_, s)| now - s < TITLE_FLY_SECS)
 }
 
-/// Titre de page (grand, gras) avec icône d'accent. Après un clic dans la
-/// barre latérale, il arrive en volant depuis l'élément cliqué, en grossissant.
+/// Page title (large, bold) with an accent icon. After a click in the
+/// sidebar, it flies in from the clicked item, growing on the way.
 pub fn page_title(ui: &mut Ui, icon: &str, title: &str) {
     let c = p();
     let now = ui.input(|i| i.time);
@@ -636,7 +728,7 @@ pub fn page_title(ui: &mut Ui, icon: &str, title: &str) {
     let rect = ui
         .scope(|ui| {
             if fly.is_some() {
-                ui.set_opacity(0.0); // la place est réservée, le titre arrive
+                ui.set_opacity(0.0); // the space is reserved, the title is on its way
             }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
@@ -647,12 +739,14 @@ pub fn page_title(ui: &mut Ui, icon: &str, title: &str) {
         .response
         .rect;
     if let Some((from, t)) = fly {
-        // Départ lent, vol rapide, arrivée douce.
+        // Slow start, fast flight, gentle landing.
         let e = t * t * (3.0 - 2.0 * t);
         let e = anim::ease_out(e);
         let a = pos2(from.left() + 16.0, from.center().y);
         let b = rect.left_center();
         let pos = a + (b - a) * e;
+        // Painted on a foreground layer so it passes over the sidebar and
+        // the page while travelling.
         let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, title_fly_id()));
         painter.text(pos, Align2::LEFT_CENTER, icon, FontId::new(egui::lerp(18.0..=22.0, e), fill_family()), c.accent);
         painter.text(
@@ -666,13 +760,13 @@ pub fn page_title(ui: &mut Ui, icon: &str, title: &str) {
     }
 }
 
-/// Carte : fond légèrement relevé, coins 12, sans bordure.
+/// Card: slightly raised background, corner radius 12, no border.
 #[allow(dead_code)]
 pub fn card() -> egui::Frame {
     egui::Frame::none().fill(p().group).rounding(Rounding::same(12.0)).inner_margin(Margin::same(18.0))
 }
 
-/// Petite étiquette colorée (« Nouveau », « 3 », « LoL »…).
+/// Small coloured label ("New", "3", "LoL"…).
 pub fn pill(ui: &mut Ui, text: &str, color: Color32) -> Response {
     let g = ui.painter().layout_no_wrap(text.to_string(), FontId::new(11.5, bold_family()), color);
     let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 14.0, 20.0), Sense::hover());
@@ -682,19 +776,24 @@ pub fn pill(ui: &mut Ui, text: &str, color: Color32) -> Response {
     resp
 }
 
-// ---------------------------------------------------------------- Réglages en cartes
+// ---------------------------------------------------------------- Settings as cards
 
+/// A settings card being filled in: handed to the closure of `group`.
 pub struct Group<'a> {
+    /// The card's Ui, for anything that is not a standard row.
     pub ui: &'a mut Ui,
+    /// Rows added so far (a divider is drawn before every row but the first).
     rows: usize,
+    /// Inner width of the card.
     width: f32,
 }
 
+/// Horizontal padding inside a settings card.
 const ROW_PAD_X: f32 = 18.0;
 
 impl Group<'_> {
-    /// Ligne : titre en gras et explication (sur plusieurs lignes si besoin)
-    /// à gauche, contrôle à droite.
+    /// Row: bold title and explanation (on several lines if needed) on the
+    /// left, control on the right. `add` builds the control, right-aligned.
     pub fn row(&mut self, label: &str, sub: Option<&str>, add: impl FnOnce(&mut Ui)) {
         let c = p();
         if self.rows > 0 {
@@ -703,7 +802,7 @@ impl Group<'_> {
             self.ui.painter().hline(x0..=x0 + self.width - ROW_PAD_X * 2.0, y, Stroke::new(1.0_f32, c.separator));
         }
         self.rows += 1;
-        // Texte à gauche sur ~60 % de la largeur ; contrôle à droite.
+        // Text on the left over ~60 % of the width; control on the right.
         let text_w = (self.width * 0.6 - ROW_PAD_X).max(160.0);
         let title = (!label.is_empty()).then(|| {
             self.ui.painter().layout(label.to_string(), FontId::new(14.0, bold_family()), c.text, text_w)
@@ -711,6 +810,8 @@ impl Group<'_> {
         let desc = sub.filter(|s| !s.is_empty()).map(|s| {
             self.ui.painter().layout(s.to_string(), FontId::proportional(12.5), c.text2, text_w)
         });
+        // The row height depends on the wrapped text, so the text is laid
+        // out first and painted by hand, vertically centred.
         let text_h = title.as_ref().map_or(0.0, |g| g.size().y)
             + desc.as_ref().map_or(0.0, |g| g.size().y + 3.0);
         let h = (text_h + 26.0).max(56.0);
@@ -731,7 +832,7 @@ impl Group<'_> {
         add(&mut child);
     }
 
-    /// Ligne libre pleine largeur.
+    /// Free-form full-width row.
     pub fn custom(&mut self, add: impl FnOnce(&mut Ui)) {
         let c = p();
         if self.rows > 0 {
@@ -747,7 +848,7 @@ impl Group<'_> {
     }
 }
 
-/// Carte de réglages : titre de section au-dessus, note éventuelle dessous.
+/// Settings card: section title above, optional note below.
 pub fn group(ui: &mut Ui, title: &str, footer: Option<&str>, width: f32, add: impl FnOnce(&mut Group)) {
     let c = p();
     if !title.is_empty() {
@@ -779,15 +880,15 @@ pub fn group(ui: &mut Ui, title: &str, footer: Option<&str>, width: f32, add: im
     ui.add_space(24.0);
 }
 
-// ---------------------------------------------------------------- Divers
+// ---------------------------------------------------------------- Misc
 
 
-/// Fond des fenêtres flottantes (dialogues, notifications, bandeaux).
+/// Background of floating windows (dialogs, notifications, banners).
 pub fn popup_fill() -> Color32 {
     if is_dark() { Color32::from_rgb(0x18, 0x20, 0x2C) } else { Color32::WHITE }
 }
 
-/// Cadre des fenêtres flottantes : coins 14, liseré discret, ombre portée.
+/// Frame of floating windows: corner radius 14, subtle outline, drop shadow.
 pub fn popup_frame() -> egui::Frame {
     let c = p();
     egui::Frame::none()
@@ -797,17 +898,18 @@ pub fn popup_frame() -> egui::Frame {
         .shadow(Shadow { offset: vec2(0.0, 14.0), blur: 44.0, spread: 0.0, color: c.shadow })
         .inner_margin(Margin::same(22.0))
 }
+/// Horizontal divider at height `y` across the range `x`.
 pub fn separator_h(ui: &Ui, y: f32, x: std::ops::RangeInclusive<f32>) {
     ui.painter().hline(x, y, Stroke::new(1.0_f32, p().separator));
 }
 
-/// Icône d'app : longue-vue turquoise sur carré bleu nuit.
+/// App icon: turquoise spyglass on a midnight-blue square.
 pub fn app_icon() -> egui::IconData {
     let n = 64;
     egui::IconData { rgba: crate::icon_px::icon_rgba(n), width: n as u32, height: n as u32 }
 }
 
-/// Séparateur vertical discret entre groupes d'actions d'une barre d'outils.
+/// Subtle vertical divider between groups of actions in a toolbar.
 pub fn separator_v(ui: &mut Ui, height: f32) {
     let (rect, _) = ui.allocate_exact_size(vec2(10.0, height), Sense::hover());
     let x = rect.center().x;
@@ -815,7 +917,7 @@ pub fn separator_v(ui: &mut Ui, height: f32) {
     ui.painter().vline(x, (rect.top() + pad)..=(rect.bottom() - pad), Stroke::new(1.0_f32, p().separator));
 }
 
-/// Pastille cliquable d'événement de partie (icône colorée + libellé + instant).
+/// Clickable pill for a game event (coloured icon + label + time).
 pub fn event_pill(ui: &mut Ui, icon: &str, label: &str, time: &str, color: Color32) -> Response {
     let c = p();
     let ig = ui.painter().layout_no_wrap(icon.to_string(), FontId::new(13.0, fill_family()), color);
@@ -845,7 +947,7 @@ pub fn event_pill(ui: &mut Ui, icon: &str, label: &str, time: &str, color: Color
 
 #[cfg(test)]
 mod icon_tests {
-    /// Aperçu de l'icône en PNG (`LOOKOUT_PNG_DIR`), pour vérifier le dessin.
+    /// Dumps the icon as PNGs (into `LOOKOUT_PNG_DIR`), to check the drawing.
     #[test]
     #[ignore]
     fn icon_png() {

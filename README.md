@@ -2,211 +2,211 @@
 
 # Lookout
 
-**Enregistreur de parties léger pour Windows, écrit en Rust.**
+**Lightweight game recorder for Windows, written in Rust.**
 
-Enregistrement automatique des parties, capture 100 % GPU, bibliothèque de vidéos, clips et moments forts League of Legends.
+Automatic game recording, 100% GPU capture, video library, clips and League of Legends highlights.
 
-[![Dernière version](https://img.shields.io/github/v/release/JAuxance/capture-lite?label=version)](https://github.com/JAuxance/capture-lite/releases/latest)
-[![Licence MIT](https://img.shields.io/badge/licence-MIT-blue)](LICENSE)
+[![Latest version](https://img.shields.io/github/v/release/JAuxance/capture-lite?label=version)](https://github.com/JAuxance/capture-lite/releases/latest)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 ![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6)
 ![Rust](https://img.shields.io/badge/Rust-2021-DEA584)
 
-[Télécharger](https://github.com/JAuxance/capture-lite/releases/latest) · [Fonctionnalités](#fonctionnalités) · [Compiler](#compiler-depuis-les-sources) · [Architecture](#architecture)
+[Download](https://github.com/JAuxance/capture-lite/releases/latest) · [Features](#features) · [Build](#building-from-source) · [Architecture](#architecture)
 
 </div>
 
 ---
 
-## Fonctionnalités
+## Features
 
 | | |
 | --- | --- |
-| **Enregistrement automatique** | Démarre au lancement d'une partie et s'arrête à la fin : League of Legends, VALORANT, Counter-Strike 2, Fortnite, Rocket League, Apex Legends (au choix dans les réglages). |
-| **En arrière-plan** | Fermer la fenêtre la range dans la zone de notification : l'app continue d'enregistrer les parties. Pendant une partie, la fenêtre se cache, puis revient à la fin sur la vidéo enregistrée. Une seule instance tourne à la fois : relancer l'app depuis un raccourci réaffiche la fenêtre existante. |
-| **Enregistrement manuel** | **F9** (raccourci global, fonctionne en jeu) pour démarrer ou arrêter. |
-| **Clip instantané** | **F8** pendant un enregistrement : les 30 dernières secondes partent en Replay, l'enregistrement continue. |
-| **Capture 100 % GPU** | Avec une carte NVIDIA, les images de l'écran vont directement de la Desktop Duplication à NVENC, sans passer par le processeur. |
-| **Résistant à l'alt-tab** | Quand Windows retire l'accès à l'écran (jeu en plein écran exclusif, écran de chargement, UAC), la capture repart en une seconde dans la même vidéo. |
-| **Son** | Son du système (loopback WASAPI) et micro, avec choix des périphériques, volumes et réduction de bruit par IA intégrée (enlève aussi les clics du clavier), mixés dans la vidéo. Le son de certaines applis (Spotify, Discord…) peut être exclu de l'enregistrement, sans les couper chez toi (Windows 10 2004+). |
-| **Moments forts LoL** | Kills, morts, assists, multikills, dragons, barons… lus en direct via l'API locale du jeu, affichés sur la timeline et en K/D/A sur les miniatures. |
-| **Assistant LoL** (désactivé par défaut) | Bip de rappel de la minimap, timers des inhibiteurs et tourelles du Nexus sur la minimap, panneau des sorts d'invocateur ennemis (clic, ou lecture des signalements dans le chat par l'OCR de Windows). Rien n'est lu dans la mémoire du jeu ni tapé à sa place. Si LoL n'est pas en fenêtré sans bordure, les réglages le signalent ; Lookout ne change la config du jeu (ou n'installe un pack de langue Windows) que sur un clic. |
-| **Titres automatiques** | Champion, K/D/A, meilleur multikill et résultat de la partie. |
-| **Bibliothèque** | Filtres par type et par jeu, recherche, favoris, renommage, corbeille. |
-| **Lecteur intégré** | Lecture avec son, plein écran, saut vers chaque moment fort. Sauts en ~0,2 s, aperçu instantané en glissant sur la timeline, image par image (`,` `.`), ← → 5 s, Maj + ← → 1 s. |
-| **Clips** | Découpe début/fin sans ré-encodage. |
-| **Export Discord** | Réencode la vidéo (ou la sélection) pour tenir dans 10 ou 20 Mo et la copie dans le presse-papiers : Ctrl+V dans Discord. |
-| **Revue des morts** | « Revoir mes morts » enchaîne chaque mort (20 s avant, pause 3 s après) ; la cause se choisit en un clic. |
-| **Annotations** | Flèches, lignes, rectangles, triangles, cercles, traits libres, texte et pointeur laser dessinés sur la vidéo, rattachés à l'instant et repérés sur la timeline. |
-| **Publication YouTube** | Envoi en arrière-plan depuis le lecteur, avec titre, description et visibilité. |
-| **HEVC et allègement** | Enregistrement en HEVC (≈ 35 % plus léger, si la carte le permet). Les vidéos non favorites peuvent être réencodées en HEVC après N jours, hors partie, en vérifiant la vidéo obtenue avant de remplacer l'originale. |
-| **Ménage automatique** | Limite d'espace, âge maximum, vidage de la corbeille. Les favoris ne sont jamais supprimés. |
-| **Mode Coach** | Un coach regarde les vidéos d'un joueur depuis son propre Lookout, à distance, sans serveur de stockage. Le joueur donne un code et accepte chaque nouveau coach. **Regarder ensemble** synchronise lecture, curseurs et dessins en direct. Synthèse et devoir en fin d'analyse, demandes de review (le coach est prévenu tout de suite), fiche du joueur, et vidéos téléchargées à l'avance pour analyser hors ligne. |
-| **Mises à jour** | Automatiques et signées : téléchargées dès leur sortie, installées hors partie, avec une fenêtre qui explique la fermeture de l'app. |
+| **Automatic recording** | Starts when a game launches and stops when it ends: League of Legends, VALORANT, Counter-Strike 2, Fortnite, Rocket League, Apex Legends (pick which ones in the settings). |
+| **In the background** | Closing the window tucks it into the notification area: the app keeps recording games. During a game, the window hides, then comes back at the end on the recorded video. Only one instance runs at a time: launching the app again from a shortcut brings back the existing window. |
+| **Manual recording** | **F9** (global shortcut, works in game) to start or stop. |
+| **Instant clip** | **F8** during a recording: the last 30 seconds are saved as a Replay, and the recording continues. |
+| **100% GPU capture** | With an NVIDIA card, screen frames go straight from Desktop Duplication to NVENC, without going through the CPU. |
+| **Alt-tab resistant** | When Windows takes away access to the screen (exclusive fullscreen game, loading screen, UAC), capture resumes within a second in the same video. |
+| **Sound** | System sound (WASAPI loopback) and microphone, with a choice of devices, volumes and built-in AI noise reduction (also removes keyboard clicks), mixed into the video. The sound of some apps (Spotify, Discord…) can be excluded from the recording without muting them for you (Windows 10 2004+). |
+| **LoL highlights** | Kills, deaths, assists, multikills, dragons, barons… read live through the game's local API, shown on the timeline and as K/D/A on the thumbnails. |
+| **LoL assistant** (off by default) | Minimap reminder beep, inhibitor and Nexus turret timers on the minimap, enemy summoner spell panel (click, or reading of the callouts in the chat with the Windows OCR). Nothing is read from the game's memory or typed on your behalf. If LoL is not in borderless windowed mode, the settings point it out; Lookout only changes the game's config (or installs a Windows language pack) on a click. |
+| **Automatic titles** | Champion, K/D/A, best multikill and result of the game. |
+| **Library** | Filters by type and by game, search, favorites, renaming, trash. |
+| **Built-in player** | Playback with sound, fullscreen, jump to each highlight. Seeks in ~0.2 s, instant preview while dragging on the timeline, frame by frame (`,` `.`), ← → 5 s, Shift + ← → 1 s. |
+| **Clips** | Trim start/end without re-encoding. |
+| **Discord export** | Re-encodes the video (or the selection) to fit in 10 or 20 MB and copies it to the clipboard: Ctrl+V in Discord. |
+| **Death review** | "Review my deaths" plays each death in turn (20 s before, 3 s pause after); the cause is picked in one click. |
+| **Annotations** | Arrows, lines, rectangles, triangles, circles, freehand strokes, text and laser pointer drawn on the video, attached to the moment and marked on the timeline. |
+| **Publish to YouTube** | Upload in the background from the player, with title, description and visibility. |
+| **HEVC and slimming** | Recording in HEVC (≈ 35% smaller, if the card allows it). Non-favorite videos can be re-encoded to HEVC after N days, outside games, checking the resulting video before replacing the original. |
+| **Automatic cleanup** | Space limit, maximum age, emptying of the trash. Favorites are never deleted. |
+| **Coach mode** | A coach watches a player's videos from their own Lookout, remotely, with no storage server. The player gives a code and accepts each new coach. **Watch together** syncs playback, cursors and drawings live. Summary and homework at the end of a review, review requests (the coach is notified right away), player sheet, and videos downloaded ahead of time to review offline. |
+| **Updates** | Automatic and signed: downloaded as soon as they are out, installed outside games, with a window that explains why the app closed. |
 
 ## Installation
 
-1. Télécharge `Lookout-Setup.exe` depuis la [dernière release](https://github.com/JAuxance/capture-lite/releases/latest).
-2. Lance-le : l'installation se fait pour l'utilisateur courant, sans droits administrateur, dans `%LOCALAPPDATA%\Programs\Lookout`.
+1. Download `Lookout-Setup.exe` from the [latest release](https://github.com/JAuxance/capture-lite/releases/latest).
+2. Run it: the installation is for the current user, without administrator rights, in `%LOCALAPPDATA%\Programs\Lookout`.
 
-FFmpeg est fourni avec l'installeur. Le binaire n'est pas signé : Windows SmartScreen peut demander une confirmation au premier lancement (« Informations complémentaires » puis « Exécuter quand même »).
+FFmpeg is included with the installer. The binary is not signed: Windows SmartScreen may ask for confirmation on the first launch ("More info" then "Run anyway").
 
-**Configuration requise :** Windows 10 ou 11 64 bits. Un GPU NVIDIA (NVENC), AMD (AMF) ou Intel (Quick Sync) est recommandé. Sans GPU compatible, l'encodage se fait au processeur (x264).
+**Requirements:** 64-bit Windows 10 or 11. An NVIDIA (NVENC), AMD (AMF) or Intel (Quick Sync) GPU is recommended. Without a compatible GPU, encoding is done on the CPU (x264).
 
-## Utilisation
+## Usage
 
-| Action | Comment |
+| Action | How |
 | --- | --- |
-| Démarrer / arrêter un enregistrement | **F9** (modifiable dans Réglages › Raccourcis) |
-| Enregistrer une partie | Automatique dès que le jeu est détecté |
-| Rouvrir la fenêtre | Clic sur l'icône Lookout dans la zone de notification |
-| Quitter vraiment | Clic droit sur l'icône › Quitter |
-| Lecture / pause | Espace |
-| Avancer / reculer de 5 s | → / ← |
-| Plein écran | F ou double-clic |
-| Créer un clip | Bouton ciseaux dans le lecteur, puis bornes jaunes sur la timeline |
-| Sauvegarder les 30 dernières secondes | **F8** pendant un enregistrement (Réglages › Raccourcis) |
+| Start / stop a recording | **F9** (can be changed in Settings › Shortcuts) |
+| Record a game | Automatic as soon as the game is detected |
+| Reopen the window | Click the Lookout icon in the notification area |
+| Really quit | Right-click the icon › Quit |
+| Play / pause | Space |
+| Forward / back 5 s | → / ← |
+| Fullscreen | F or double-click |
+| Create a clip | Scissors button in the player, then the yellow handles on the timeline |
+| Save the last 30 seconds | **F8** during a recording (Settings › Shortcuts) |
 
-Les vidéos sont enregistrées par défaut dans `Vidéos\Lookout`. Ces deux comportements se désactivent dans Réglages › Général : « Fermer réduit dans la zone de notification » et « Cacher pendant les parties ».
+Videos are saved by default in `Videos\Lookout`. These two behaviors can be turned off in Settings › General: "Close to the notification area" and "Hide during games".
 
-### Qualité
+### Quality
 
-| Préréglage | Capture via le processeur | Capture 100 % GPU (NVIDIA) |
+| Preset | Capture through the CPU | 100% GPU capture (NVIDIA) |
 | --- | --- | --- |
-| Basse | 720p · 30 i/s · 5,3 Mb/s | Résolution de l'écran, débit ajusté |
-| Standard | 720p · 60 i/s · 8 Mb/s | Résolution de l'écran, débit ajusté |
-| Haute | 1080p · 60 i/s · 15 Mb/s | Résolution de l'écran, débit ajusté |
-| Personnalisée | Hauteur, i/s et débit au choix | Débit ajusté à partir du réglage |
+| Low | 720p · 30 fps · 5.3 Mb/s | Screen resolution, adjusted bitrate |
+| Standard | 720p · 60 fps · 8 Mb/s | Screen resolution, adjusted bitrate |
+| High | 1080p · 60 fps · 15 Mb/s | Screen resolution, adjusted bitrate |
+| Custom | Height, fps and bitrate of your choice | Bitrate adjusted from the setting |
 
-En capture GPU, la vidéo garde la résolution native de l'écran (le redimensionnement sur GPU n'est pas disponible avec FFmpeg). Le débit est augmenté en proportion pour une qualité comparable (environ 19 Mb/s en 1440p pour le préréglage Standard). Le réglage exact est affiché sous la section Vidéo.
+With GPU capture, the video keeps the native resolution of the screen (GPU scaling is not available with FFmpeg). The bitrate is raised proportionally for comparable quality (about 19 Mb/s at 1440p for the Standard preset). The exact setting is shown under the Video section.
 
-### Publication YouTube (facultatif)
+### Publishing to YouTube (optional)
 
-L'envoi utilise ton propre projet Google, aucune clé n'est fournie avec l'app.
+Uploading uses your own Google project; no key is shipped with the app.
 
-1. Sur [console.cloud.google.com](https://console.cloud.google.com), crée un projet et active **YouTube Data API v3**.
-2. Dans « Écran de consentement OAuth », choisis le type Externe et ajoute ton adresse dans **Utilisateurs test**.
-3. Dans « Identifiants », crée un **ID client OAuth** de type **Application de bureau**.
-4. Colle l'ID client et le code secret dans Réglages › YouTube, puis « Se connecter ».
+1. On [console.cloud.google.com](https://console.cloud.google.com), create a project and enable **YouTube Data API v3**.
+2. In "OAuth consent screen", choose the External type and add your address under **Test users**.
+3. In "Credentials", create an **OAuth client ID** of type **Desktop app**.
+4. Paste the client ID and the client secret in Settings › YouTube, then "Sign in".
 
-Tant que le projet Google n'est pas vérifié, YouTube peut forcer les vidéos envoyées en privé, et le quota gratuit permet environ six envois par jour.
+As long as the Google project is not verified, YouTube may force uploaded videos to private, and the free quota allows about six uploads per day.
 
-## Mode Coach
+## Coach mode
 
-Le coach regarde les vidéos stockées sur le PC du joueur, en lecture seule et sans serveur de stockage : en direct, ou après les avoir téléchargées à l'avance pour analyser hors ligne.
+The coach watches the videos stored on the player's PC, read-only and with no storage server: live, or after downloading them ahead of time to review offline.
 
-**Côté joueur.** Les coachs qui te suivent apparaissent dans la barre latérale, section **Mes coachs** (point vert : il regarde tes vidéos en ce moment).
+**Player side.** The coaches who follow you appear in the sidebar, under **My coaches** (green dot: they are watching your videos right now).
 
-1. Dans Réglages › Coaching, activer **Autoriser un coach à voir mes vidéos**.
-2. Cliquer sur **Copier** et envoyer le code au coach.
-3. Quand le coach se connecte, une fenêtre propose **Refuser**, **Cette fois** ou **Toujours accepter**. Pendant une partie, la demande attend que la fenêtre soit de nouveau affichée.
-4. Les coachs connectés et ceux toujours acceptés apparaissent dans Réglages › Coaching : **Déconnecter** ou **Retirer**. **Changer** crée un nouveau code : l'ancien et toutes les autorisations ne valent plus.
+1. In Settings › Coaching, turn on **Let a coach see my videos**.
+2. Click **Copy** and send the code to the coach.
+3. When the coach connects, a window offers **Refuse**, **This time** or **Always accept**. During a game, the request waits until the window is shown again.
+4. Connected coaches and those always accepted appear in Settings › Coaching: **Disconnect** or **Remove**. **Change** creates a new code: the old one and all authorizations stop being valid.
 
-**Côté coach.**
+**Coach side.**
 
-1. Dans la barre latérale, cliquer sur **Suivre un joueur**, puis coller le code.
-2. Une fois le joueur d'accord, sa bibliothèque s'affiche (miniatures, titres, K/D/A, moments forts) et les vidéos se lisent comme en local, avec déplacement dans la timeline.
-3. Le joueur reste dans la barre latérale pour se reconnecter en un clic. Clic droit, puis **Oublier**, pour le retirer.
+1. In the sidebar, click **Follow a player**, then paste the code.
+2. Once the player agrees, their library is displayed (thumbnails, titles, K/D/A, highlights) and the videos play as if they were local, with seeking in the timeline.
+3. The player stays in the sidebar to reconnect in one click. Right-click, then **Forget this player**, to remove them.
 
-**Annotations.** Dans le lecteur, **D** (ou le crayon) met la vidéo en pause et ouvre la barre de dessin :
+**Annotations.** In the player, **D** (or the pencil) pauses the video and opens the drawing bar:
 
-- **outils** : flèche (1), ligne (2), rectangle (3), triangle (4), cercle (5), trait libre (6), texte (7 : clique où écrire, Entrée pour valider) et pointeur laser (8), qui ne laisse pas de trace ;
-- **couleurs** : rouge, vert, jaune, blanc ;
-- **Ctrl+Z** annule, **Suppr** efface le moment affiché, **Échap** ou **D** quitte.
+- **tools**: arrow (1), line (2), rectangle (3), triangle (4), circle (5), freehand stroke (6), text (7: click where to write, Enter to confirm) and laser pointer (8), which leaves no trace;
+- **colors**: red, green, yellow, white;
+- **Ctrl+Z** undoes, **Del** erases the moment on screen, **Esc** or **D** leaves.
 
-Les dessins restent attachés à leur instant : ils réapparaissent pendant ~2,5 s quand la lecture passe dessus, et un repère sur la timeline permet d'y revenir pile. Les dessins d'un coach sont enregistrés sur le PC du joueur, qui les voit dans son propre lecteur. Le joueur peut effacer n'importe quelle annotation ; le coach n'efface que les siennes.
+Drawings stay attached to their moment: they reappear for ~2.5 s when playback passes over them, and a marker on the timeline lets you go right back to it. A coach's drawings are saved on the player's PC, who sees them in their own player. The player can erase any annotation; the coach only erases their own.
 
-**Analyse terminée.** Le coach clique **Analyse terminée** : jusqu'à 3 points clés (instants de la vidéo) et un devoir. Le joueur voit une pastille verte « Analysée · *coach* » sur la miniature, une carte « Analyse de *coach* » dans le panneau (points clés cliquables, devoir, case **Lu**) et une notification. À l'analyse suivante, le coach indique si le devoir précédent a été tenu.
+**Review done.** The coach clicks **Review done**: up to 3 key points (moments of the video) and a homework assignment. The player sees a green "Reviewed · *coach*" badge on the thumbnail, a "Review by *coach*" card in the panel (clickable key points, homework, **Read** checkbox) and a notification. At the next review, the coach says whether the previous homework was done.
 
-**Demande de review.** Le joueur clique **Demander une review** sur une vidéo : une question et jusqu'à 5 moments. Le coach voit une main sur la miniature et le filtre **À analyser**. Les coachs choisis sont prévenus tout de suite (ou dès que leur Lookout s'ouvre) : un message, et une pastille sur le joueur dans leur barre latérale. La demande se ferme quand un coach termine l'analyse.
+**Review request.** The player clicks **Request a review** on a video: one question and up to 5 moments. The coach sees a hand on the thumbnail and the **To review** filter. The chosen coaches are notified right away (or as soon as their Lookout opens): a message, and a badge on the player in their sidebar. The request closes when a coach finishes the review.
 
-**Fiche du joueur.** Côté coach : dernier devoir (tenu ou non), historique des analyses et causes de ses morts.
+**Player sheet.** Coach side: latest homework (done or not), review history and causes of their deaths.
 
-**Hors ligne.** Le coach télécharge à l'avance, dans l'ordre : les demandes de review, les vidéos choisies (**Télécharger**), puis, si l'option est active, les parties récentes pas encore analysées. Les téléchargements se mettent en pause pendant les parties du joueur et respectent une place maximale (Réglages › Coach : vidéos hors ligne). Joueur hors ligne : la dernière bibliothèque reste affichée, les vidéos téléchargées se lisent, et annotations et analyses partent à la reconnexion. Dans la barre latérale, une pastille sur chaque joueur suivi compte ses demandes de review en attente.
+**Offline.** The coach downloads ahead of time, in this order: review requests, the chosen videos (**Download**), then, if the option is on, recent games not reviewed yet. Downloads pause during the player's games and respect a maximum size (Settings › Coach: offline videos). Player offline: the last library stays displayed, downloaded videos play, and annotations and reviews are sent on reconnection. In the sidebar, a badge on each followed player counts their pending review requests.
 
-**Pendant une partie.** Le coach peut continuer à regarder : le joueur lit seulement des fichiers sur le disque et les envoie, ce qui coûte très peu au jeu. Seul le débit montant est utilisé (environ 19 Mb/s en 1440p). Avec une petite connexion, **Mettre en pause pendant mes parties** (Réglages › Coaching) suspend la lecture le temps de la partie.
+**During a game.** The coach can keep watching: the player only reads files from disk and sends them, which costs the game very little. Only the upload bandwidth is used (about 19 Mb/s at 1440p). On a small connection, **Pause during my games** (Settings › Coaching) suspends playback for the duration of the game.
 
-**Regarder ensemble.** Pendant un appel (Discord…), le coach ouvre une vidéo du joueur et clique sur **Regarder ensemble**. Le joueur reçoit la proposition ; s'il accepte, la vidéo s'ouvre chez lui et les deux voient la même image en même temps :
+**Watch together.** During a call (Discord…), the coach opens one of the player's videos and clicks **Watch together**. The player receives the proposal; if they accept, the video opens on their side and both see the same frame at the same time:
 
-- chacun peut mettre en pause, se déplacer ou avancer image par image, l'autre suit en moins d'une seconde ;
-- le curseur de l'autre s'affiche avec son nom, son pointeur laser aussi ;
-- les dessins de chacun apparaissent tout de suite chez l'autre ;
-- si les deux agissent au même moment, le coach garde la main ;
-- **Quitter**, dans la barre du lecteur, arrête pour les deux. Les deux doivent être en 1.5.0 ou plus.
+- either one can pause, seek or step frame by frame, and the other follows in less than a second;
+- the other person's cursor is shown with their name, and so is their laser pointer;
+- each one's drawings appear right away on the other side;
+- if both act at the same moment, the coach keeps control;
+- **Leave**, in the player bar, stops it for both. Both must be on 1.5.0 or later.
 
-**Conditions.**
+**Requirements.**
 
-- Le PC du joueur doit être allumé, avec Lookout ouvert (la zone de notification suffit).
-- La lecture demande au joueur un débit montant au moins égal à celui de la vidéo, environ 19 Mb/s en 1440p avec les réglages par défaut. En dessous, la lecture fait des pauses de chargement.
-- Le Pare-feu Windows peut demander d'autoriser Lookout au premier usage.
+- The player's PC must be on, with Lookout open (the notification area is enough).
+- Playback requires the player to have an upload speed at least equal to the video's bitrate, about 19 Mb/s at 1440p with the default settings. Below that, playback pauses to buffer.
+- Windows Firewall may ask you to allow Lookout on first use.
 
-**Fonctionnement.**
+**How it works.**
 
-- **Connexion** : pair à pair avec [iroh](https://iroh.computer) (QUIC chiffré, identités ed25519, traversée des box). Si la connexion directe échoue, elle passe par les relais publics de n0. Le code du joueur est sa clé publique, et la clé privée reste dans `%APPDATA%\Lookout\identity.key`.
-- **Ce que le coach peut demander** : la liste des vidéos hors corbeille (sans chemins locaux), leurs miniatures et des plages d'octets de ces vidéos, désignées par leur identifiant. Jamais un chemin de fichier. Écritures possibles : ses propres annotations (500 par vidéo), son analyse avec ses points clés et son devoir, et son avis sur ses propres devoirs. Tout est vérifié, et l'auteur est fixé par le joueur d'après l'identité de la connexion. Couper le mode Coach coupe aussitôt tous les accès.
-- **Ce que le coach vérifie** : tout ce qui vient du joueur (identifiants, noms, textes, tailles) est contrôlé avant d'être affiché ou écrit sur son disque, et FFmpeg n'ouvre ces vidéos qu'en MP4 sur HTTP.
-- **Lecture côté coach** : un petit serveur HTTP local (`127.0.0.1`, jeton aléatoire) traduit les requêtes `Range` du lecteur FFmpeg en lectures chez le joueur, par blocs de 1 Mio gardés en mémoire avec préchargement.
-- **Cache** : miniatures, dernière bibliothèque et vidéos téléchargées sont dans `%LOCALAPPDATA%\Lookout\remote`, un dossier par joueur. **Oublier** un joueur efface son dossier ; **Vider le cache** efface tout.
+- **Connection**: peer to peer with [iroh](https://iroh.computer) (encrypted QUIC, ed25519 identities, NAT traversal). If the direct connection fails, it goes through n0's public relays. The player's code is their public key, and the private key stays in `%APPDATA%\Lookout\identity.key`.
+- **What the coach can ask for**: the list of videos outside the trash (without local paths), their thumbnails and byte ranges of those videos, designated by their identifier. Never a file path. Possible writes: their own annotations (500 per video), their review with its key points and homework, and their verdict on their own homework assignments. Everything is validated, and the author is set by the player from the identity of the connection. Turning Coach mode off cuts all access immediately.
+- **What the coach checks**: everything coming from the player (identifiers, names, texts, sizes) is checked before being displayed or written to their disk, and FFmpeg only opens these videos as MP4 over HTTP.
+- **Playback on the coach side**: a small local HTTP server (`127.0.0.1`, random token) translates the `Range` requests of the FFmpeg player into reads on the player's PC, in 1 MiB blocks kept in memory with read-ahead.
+- **Cache**: thumbnails, the last library and downloaded videos are in `%LOCALAPPDATA%\Lookout\remote`, one folder per player. **Forget this player** deletes their folder; **Clear cache** deletes everything.
 
 ## Architecture
 
 ```
 src/
-├── main.rs        démarrage, tâches de fond (surveillance, détection des jeux, ménage)
-├── app.rs         interface egui : bibliothèque, lecteur, réglages
-├── app/coach.rs   interface du mode Coach
-├── app/draw.rs    outils d'annotation du lecteur
+├── main.rs        startup, background tasks (monitoring, game detection, cleanup)
+├── app.rs         egui interface: library, player, settings
+├── app/coach.rs   Coach mode interface
+├── app/draw.rs    annotation tools of the player
 ├── app/notes_panel.rs, coaching.rs, inbox.rs, export.rs
-│                  revue des morts, analyses et demandes de review, relève hors ligne, export Discord
-├── notes.rs       morts passées en revue, points clés, questions de review, validation
-├── slim.rs        allègement des vieilles vidéos (HEVC)
-├── discord.rs, clipboard.rs   export Discord, copie de fichier dans le presse-papiers
-├── annotate.rs    formes, validation et dessin des annotations
-├── recorder.rs    moteur de capture : processus FFmpeg, segments, enregistrements, relances
-├── ffmpeg.rs      détection de FFmpeg et des encodeurs, assemblage, découpe, miniatures
-├── audio.rs       capture WASAPI (cpal) vers des tubes nommés lus par FFmpeg
-├── appsound.rs    son par appli (process loopback WASAPI) pour exclure des applis
-├── games.rs       détection des jeux par nom de processus
-├── lol.rs         événements de partie (Live Client Data API, 127.0.0.1:2999)
-├── titles.rs      titres automatiques
-├── player.rs      lecteur vidéo intégré
-├── db.rs          base SQLite (vidéos, favoris, corbeille, clips, réglages)
-├── updater.rs     mises à jour via les GitHub Releases
-├── signing.rs     signature Ed25519 des mises à jour
-├── remote/        mode Coach : identité, protocole (mod), joueur (host), coach (client), proxy de lecture (proxy), hors ligne (offline)
-├── window.rs      icône de la zone de notification, fenêtre cachée / réaffichée
-├── single.rs      une seule instance (mutex nommé, la 2e réaffiche la 1re)
-└── youtube.rs     OAuth et envoi YouTube
-installer/         installeur / désinstalleur autonome (app + FFmpeg compressés dedans)
-scripts/           script de publication d'une version
+│                  death review, reviews and review requests, offline pickup, Discord export
+├── notes.rs       reviewed deaths, key points, review questions, validation
+├── slim.rs        slimming of old videos (HEVC)
+├── discord.rs, clipboard.rs   Discord export, copying a file to the clipboard
+├── annotate.rs    shapes, validation and drawing of annotations
+├── recorder.rs    capture engine: FFmpeg processes, segments, recordings, restarts
+├── ffmpeg.rs      detection of FFmpeg and encoders, concatenation, trimming, thumbnails
+├── audio.rs       WASAPI capture (cpal) to named pipes read by FFmpeg
+├── appsound.rs    per-app sound (WASAPI process loopback) to exclude apps
+├── games.rs       game detection by process name
+├── lol.rs         game events (Live Client Data API, 127.0.0.1:2999)
+├── titles.rs      automatic titles
+├── player.rs      built-in video player
+├── db.rs          SQLite database (videos, favorites, trash, clips, settings)
+├── updater.rs     updates through GitHub Releases
+├── signing.rs     Ed25519 signing of updates
+├── remote/        Coach mode: identity, protocol (mod), player (host), coach (client), playback proxy (proxy), offline (offline)
+├── window.rs      notification area icon, hidden / reshown window
+├── single.rs      single instance (named mutex, the 2nd brings back the 1st)
+└── youtube.rs     OAuth and YouTube upload
+installer/         standalone installer / uninstaller (app + FFmpeg compressed inside)
+scripts/           release publishing script
 ```
 
-**Capture.** Un seul processus FFmpeg capture l'écran (Desktop Duplication `ddagrab`, ou GDI) et le son, et écrit des segments MPEG-TS de 2 s avec une image clé par seconde. Un enregistrement assemble ensuite ses segments bout à bout avec `-c copy`, sans ré-encodage : la sauvegarde est quasi instantanée.
+**Capture.** A single FFmpeg process captures the screen (Desktop Duplication `ddagrab`, or GDI) and the sound, and writes 2 s MPEG-TS segments with one keyframe per second. A recording then joins its segments end to end with `-c copy`, without re-encoding: saving is almost instant.
 
-**Perte de l'écran.** `ddagrab` s'arrête quand Windows retire l'accès à l'écran (`DXGI_ERROR_ACCESS_LOST`). Le journal de FFmpeg est surveillé : la capture est relancée aussitôt en continuant la numérotation des segments, et l'enregistrement en cours couvre les deux processus.
+**Losing the screen.** `ddagrab` stops when Windows takes away access to the screen (`DXGI_ERROR_ACCESS_LOST`). FFmpeg's log is monitored: capture is restarted at once, continuing the segment numbering, and the recording in progress spans both processes.
 
-**Encodeur.** Choix automatique dans l'ordre NVENC, AMF, Quick Sync, puis x264. Chaque encodeur est réellement testé avant d'être retenu.
+**Encoder.** Automatic choice in the order NVENC, AMF, Quick Sync, then x264. Each encoder is actually tested before being selected.
 
-**Robustesse.** FFmpeg est rattaché à un Job Object Windows : il s'arrête avec l'app, même en cas de plantage. Un enregistrement en cours est finalisé à la fermeture.
+**Robustness.** FFmpeg is attached to a Windows Job Object: it stops with the app, even after a crash. A recording in progress is finalized on exit.
 
-**Données.** Réglages et bibliothèque dans `%APPDATA%\Lookout\db.sqlite3`. Segments temporaires et journal de capture (`capture.log`) dans `%LOCALAPPDATA%\Lookout`.
+**Data.** Settings and library in `%APPDATA%\Lookout\db.sqlite3`. Temporary segments and capture log (`capture.log`) in `%LOCALAPPDATA%\Lookout`.
 
-## Mises à jour
+## Updates
 
-Au démarrage puis toutes les 6 heures (désactivable dans Réglages › Mises à jour), l'app consulte la dernière release de ce dépôt. Quand une version plus récente sort :
+At startup and then every 6 hours (can be turned off in Settings › Updates), the app checks the latest release of this repository. When a newer version is out:
 
-1. l'app vérifie la signature Ed25519 (`Lookout-Setup.exe.sig`) de la version et de l'empreinte SHA-256, faite avec une clé privée qui ne quitte pas le PC de publication ; une version non signée est ignorée. L'installeur est ensuite téléchargé et son empreinte comparée, puis vérifiée de nouveau juste avant le lancement ;
-2. l'installation attend que le joueur ne soit ni en partie ni en enregistrement ;
-3. si la fenêtre est ouverte, un bandeau prévient 20 secondes avant (« Installer maintenant » ou « Plus tard », qui repousse de 2 heures) ; si l'app est dans la zone de notification ou réduite, elle s'installe directement ;
-4. l'app finalise la capture, lance l'installeur en mode `--update` et se ferme ;
-5. l'installeur affiche une petite fenêtre « Mise à jour de Lookout » pendant la copie, relance Lookout et se ferme. Au redémarrage, un message confirme la nouvelle version.
+1. the app verifies the Ed25519 signature (`Lookout-Setup.exe.sig`) of the version and of the SHA-256 hash, made with a private key that never leaves the publishing PC; an unsigned version is ignored. The installer is then downloaded and its hash compared, then verified again just before launch;
+2. the installation waits until the player is neither in a game nor recording;
+3. if the window is open, a banner warns 20 seconds beforehand ("Install now" or "Later", which postpones by 2 hours); if the app is in the notification area or minimized, it installs directly;
+4. the app finalizes the capture, launches the installer in `--update` mode and closes;
+5. the installer shows a small "Updating Lookout" window while copying, relaunches Lookout and closes. On restart, a message confirms the new version.
 
-Avec les mises à jour automatiques désactivées, « Installer » dans les réglages fait la même chose sans compte à rebours.
+With automatic updates turned off, "Install" in the settings does the same thing without a countdown.
 
-Seuls les fichiers servis par les releases de ce dépôt sont acceptés.
+Only files served by this repository's releases are accepted.
 
-## Compiler depuis les sources
+## Building from source
 
-Prérequis : [Rust](https://rustup.rs) (toolchain MSVC) et les Build Tools de Visual Studio.
+Prerequisites: [Rust](https://rustup.rs) (MSVC toolchain) and the Visual Studio Build Tools.
 
 ```powershell
 git clone https://github.com/JAuxance/capture-lite.git
@@ -215,48 +215,48 @@ cargo build --release
 cargo test --release
 ```
 
-L'app cherche FFmpeg dans cet ordre : chemin indiqué dans les réglages, à côté de l'exécutable, puis dans le `PATH`. La build [essentials de gyan.dev](https://www.gyan.dev/ffmpeg/builds/) convient.
+The app looks for FFmpeg in this order: path given in the settings, next to the executable, then in the `PATH`. The [essentials build from gyan.dev](https://www.gyan.dev/ffmpeg/builds/) works.
 
-Si l'édition de liens échoue avec `LNK1104` parce que le chemin est trop long, définis un dossier cible plus court : `$env:CARGO_TARGET_DIR = "C:\t"`.
+If linking fails with `LNK1104` because the path is too long, set a shorter target folder: `$env:CARGO_TARGET_DIR = "C:\t"`.
 
-### Installeur
+### Installer
 
-L'installeur embarque `Lookout.exe`, `ffmpeg.exe` et `LICENCES.txt` depuis `installer/payload/` (les `.exe` ne sont pas versionnés) :
+The installer embeds `Lookout.exe`, `ffmpeg.exe` and `LICENCES.txt` from `installer/payload/` (the `.exe` files are not versioned):
 
 ```powershell
 copy C:\t\release\lookout.exe installer\payload\Lookout.exe
-copy <chemin>\ffmpeg.exe installer\payload\ffmpeg.exe
+copy <path>\ffmpeg.exe installer\payload\ffmpeg.exe
 cd installer
 cargo build --release
 ```
 
-Options : `--silent` (installation sans fenêtre), `--update` (mise à jour lancée par l'app), `--uninstall`.
+Options: `--silent` (installation without a window), `--update` (update started by the app), `--uninstall`.
 
-### Publier une version
+### Publishing a version
 
 ```powershell
 .\scripts\release.ps1 -Version 1.2.0
 ```
 
-Le script met à jour les numéros de version, lance les tests, compile l'app et l'installeur, calcule l'empreinte SHA-256, la signe, commite, crée le tag et publie la release GitHub avec [`gh`](https://cli.github.com). Les installations existantes la proposent ensuite d'elles-mêmes.
+The script updates the version numbers, runs the tests, builds the app and the installer, computes the SHA-256 hash, signs it, commits, creates the tag and publishes the GitHub release with [`gh`](https://cli.github.com). Existing installations then offer it by themselves.
 
-La clé de signature est lue dans `%USERPROFILE%\capture-lite-security\update-signing.key` (ou `CL_UPDATE_KEY`). Elle n'est jamais versionnée ; sans elle, les installations en 1.6.0 et plus n'acceptent plus de mise à jour.
+The signing key is read from `%USERPROFILE%\capture-lite-security\update-signing.key` (or `CL_UPDATE_KEY`). It is never versioned; without it, installations on 1.6.0 and later no longer accept updates.
 
-## Confidentialité
+## Privacy
 
-Lookout ne collecte rien. Les seules connexions réseau sont :
+Lookout collects nothing. The only network connections are:
 
-- l'API locale de League of Legends (`127.0.0.1`), pendant une partie ;
-- l'API GitHub, pour les mises à jour (désactivable) ;
-- Google / YouTube, uniquement si tu connectes un compte ;
-- Data Dragon (images publiques de Riot), pour les portraits et icônes de l'assistant LoL ;
-- le site de stats choisi, pour afficher son logo ;
-- en mode Coach seulement : les relais et l'annuaire de n0 (iroh) et la connexion chiffrée avec le coach ou le joueur.
+- the local League of Legends API (`127.0.0.1`), during a game;
+- the GitHub API, for updates (can be turned off);
+- Google / YouTube, only if you connect an account;
+- Data Dragon (Riot's public images), for the portraits and icons of the LoL assistant;
+- the chosen stats site, to display its logo;
+- in Coach mode only: n0's relays and directory (iroh) and the encrypted connection with the coach or the player.
 
-## Licence
+## License
 
-Code source sous licence [MIT](LICENSE).
+Source code under the [MIT](LICENSE) license.
 
-L'installeur distribue [FFmpeg](https://ffmpeg.org) (build essentials de gyan.dev) sous licence GNU GPL v3, comme programme séparé et non modifié. Voir [`installer/payload/LICENCES.txt`](installer/payload/LICENCES.txt). Le modèle de réduction de bruit RNNoise intégré (`sh.rnnn`, [rnnoise-models](https://github.com/GregorR/rnnoise-models)) n'est pas soumis au droit d'auteur (domaine public).
+The installer distributes [FFmpeg](https://ffmpeg.org) (essentials build from gyan.dev) under the GNU GPL v3 license, as a separate and unmodified program. See [`installer/payload/LICENCES.txt`](installer/payload/LICENCES.txt). The built-in RNNoise noise-reduction model (`sh.rnnn`, [rnnoise-models](https://github.com/GregorR/rnnoise-models)) is not subject to copyright (public domain).
 
-League of Legends est une marque de Riot Games, Inc. Ce projet n'est affilié ni à Riot Games ni aux éditeurs des autres jeux cités.
+League of Legends is a trademark of Riot Games, Inc. This project is not affiliated with Riot Games or with the publishers of the other games mentioned.

@@ -1,101 +1,123 @@
-//! Notes horodatées sur une vidéo : notes du joueur (morts, repères), notes et
-//! points clés du coach, questions d'une demande de review.
+//! Timestamped notes on a video: the player's notes (deaths, markers), the
+//! coach's notes and key points, questions of a review request.
 //!
-//! Une note est rattachée à un instant de la vidéo et peut porter un thème
-//! (`tag`) : c'est ce qui alimente le journal de progression du joueur et la
-//! fiche par thème du coach.
+//! A note is attached to a moment of the video and can carry a theme
+//! (`tag`): this is what feeds the player's progress journal and the coach's
+//! per-theme sheet.
+//!
+//! These types are stored in the database and exchanged with coaches over
+//! the network, so their serde names are a wire format.
 
 use serde::{Deserialize, Serialize};
 
-/// Thèmes proposés (le joueur et le coach peuvent aussi en saisir d'autres).
-pub const TAGS: [&str; 8] = ["Vision", "Placement", "Vague", "Tempo", "Combat", "Objectifs", "Mécanique", "Mental"];
-/// Longueur maximale du texte d'une note (caractères).
+/// Suggested themes (the player and the coach can also type their own).
+/// These are UI suggestions, but the chosen text is stored on the note:
+/// notes saved by earlier versions keep the theme name they were given.
+pub const TAGS: [&str; 8] = ["Vision", "Positioning", "Wave", "Tempo", "Fighting", "Objectives", "Mechanics", "Mental"];
+/// Maximum length of a note's text (characters).
 pub const MAX_NOTE: usize = 500;
-/// Longueur maximale d'un thème.
+/// Maximum length of a theme.
 pub const MAX_TAG: usize = 24;
-/// Longueur maximale d'une question de demande de review ou d'un devoir.
+/// Maximum length of a review-request question or of a homework item.
 pub const MAX_QUESTION: usize = 300;
 
+/// What a note is for. Serialized in lower case ("note", "key", "ask",
+/// "death"): these values are data.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum NoteKind {
-    /// Note libre.
+    /// Free-form note.
     Note,
-    /// Point clé d'une analyse terminée (coach).
+    /// Key point of a finished review (coach).
     Key,
-    /// Question du joueur dans une demande de review.
+    /// Question from the player in a review request.
     Ask,
-    /// Mort passée en revue par le joueur (thème = cause).
+    /// Death reviewed by the player (theme = cause).
     Death,
 }
 
+/// One timestamped note on a video.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Note {
+    /// Unique identifier (uuid).
     pub id: String,
-    /// uuid de la vidéo.
+    /// uuid of the video.
     pub video: String,
-    /// Instant, en secondes depuis le début de la vidéo.
+    /// Moment, in seconds from the start of the video.
     pub t: f64,
+    /// Display name of the author.
     pub author: String,
-    /// Identité du coach ; vide = le propriétaire de la vidéo (le joueur).
+    /// Identity of the coach; empty = the owner of the video (the player).
     pub author_id: String,
+    /// What the note is for.
     pub kind: NoteKind,
-    /// Thème, vide si aucun.
+    /// Theme, empty if none.
     #[serde(default)]
     pub tag: String,
+    /// Text of the note; may be empty when a theme alone says enough.
     #[serde(default)]
     pub text: String,
+    /// Creation time, Unix milliseconds.
     pub created_ms: f64,
 }
 
-/// Demande de review d'une vidéo par le joueur (les questions horodatées sont
-/// des notes `Ask`).
+/// Review request for a video, made by the player (the timestamped questions
+/// are `Ask` notes).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct ReviewRequest {
+    /// uuid of the video to review.
     pub video: String,
+    /// Overall question for the coach.
     pub question: String,
+    /// Creation time, Unix milliseconds.
     pub created_ms: f64,
-    /// Coachs à qui la demande est adressée (identités) ; vide = tous. Jamais
-    /// envoyé aux coachs : chacun ne voit que les demandes qui le visent.
+    /// Coaches the request is addressed to (identities); empty = all. Never
+    /// sent to coaches: each one only sees the requests aimed at them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub to: Vec<String>,
 }
 
-/// Retire les caractères de contrôle et d'inversion du sens d'écriture, et
-/// limite la longueur.
+/// Removes control characters and writing-direction overrides, and limits
+/// the length. Line breaks are kept: notes can span several lines.
 pub fn clean(s: &str, max: usize) -> String {
     let bidi = |c: &char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}');
     s.chars().filter(|c| (!c.is_control() || *c == '\n') && !bidi(c)).take(max).collect::<String>().trim().to_string()
 }
 
+/// New random identifier for a note.
 pub fn new_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
 
-/// Vérifie une note reçue d'un autre PC.
+/// Checks a note received from another PC. Everything coming from the
+/// network is untrusted; the error is a short message for the user or the log.
 pub fn validate(n: &Note) -> Result<(), &'static str> {
     if n.id.is_empty() || n.id.len() > 64 || !n.id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-        return Err("Identifiant de note invalide");
+        return Err("Invalid note identifier");
     }
     if !n.t.is_finite() || n.t < 0.0 {
-        return Err("Instant invalide");
+        return Err("Invalid timestamp");
     }
+    // The text must already be clean: the sender is not allowed to rely on
+    // the receiver to strip or shorten it.
     if n.tag != clean(&n.tag, MAX_TAG) || n.text != clean(&n.text, MAX_NOTE) {
-        return Err("Texte invalide");
+        return Err("Invalid text");
     }
     if n.text.is_empty() && n.tag.is_empty() {
-        return Err("Note vide");
+        return Err("Empty note");
     }
     Ok(())
 }
 
-/// Identifiant de vidéo acceptable (uuid) : sert aussi de nom de fichier en cache.
+/// Acceptable video identifier (uuid): it is also used as a cache file name.
 pub fn valid_uuid(s: &str) -> bool {
+    // Letters, digits and dashes only: no path separator, dot or drive colon
+    // can sneak into a file path built from it.
     !s.is_empty() && s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') && !windows_device(s)
 }
 
-/// Nom de périphérique Windows (CON, NUL, COM1…), même suivi d'une extension :
-/// jamais un nom de fichier utilisable.
+/// Windows device name (CON, NUL, COM1…), even followed by an extension:
+/// never a usable file name.
 fn windows_device(s: &str) -> bool {
     let stem = s.split('.').next().unwrap_or(s).to_ascii_uppercase();
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
@@ -106,6 +128,7 @@ fn windows_device(s: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// A valid note, used as the base for the cases below.
     fn note() -> Note {
         Note {
             id: new_id(),
@@ -115,7 +138,7 @@ mod tests {
             author_id: String::new(),
             kind: NoteKind::Death,
             tag: "Vision".into(),
-            text: "pas de ward".into(),
+            text: "no ward".into(),
             created_ms: 0.0,
         }
     }

@@ -1,16 +1,19 @@
-//! Avis entre un joueur et ses coachs, sans serveur : chaque avis va
-//! directement d'un Lookout à l'autre (même connexion chiffrée que le mode
-//! Coach, protocole à part). Aujourd'hui : « demande de review », pour que le
-//! coach soit prévenu sans avoir à ouvrir la bibliothèque du joueur.
+//! Notices between a player and their coaches, with no server: each notice
+//! goes straight from one Lookout to the other (same encrypted connection as
+//! Coach mode, separate protocol). Today there is one kind, the "review
+//! request", so the coach is told without having to open the player's library.
 //!
-//! Seuls les contacts déjà liés par le mode Coach (coachs acceptés, joueurs
-//! suivis) peuvent s'en envoyer. Un avis pour quelqu'un dont Lookout est fermé
-//! attend ici et part dès qu'il devient joignable (nouvel essai chaque minute
-//! tant que Lookout est ouvert).
+//! Only contacts already linked through Coach mode (accepted coaches, followed
+//! players) can send each other notices. A notice for someone whose Lookout is
+//! closed waits here, in the local database, and leaves as soon as they become
+//! reachable (retried every minute while Lookout is open).
 //!
-//! Protocole (ALPN `lookout/notice/1`) : l'expéditeur ouvre un flux
-//! bidirectionnel, écrit un `Batch` en JSON et ferme son côté ; le
-//! destinataire répond par une trame (0 = reçu, 1 = refusé + raison).
+//! Protocol (ALPN `lookout/notice/1`): the sender opens a bidirectional
+//! stream, writes a `Batch` as JSON and closes its side; the recipient answers
+//! with one frame (0 = received, 1 = refused + reason).
+//!
+//! Incoming connections are routed here by the shared endpoint in
+//! `remote::mod`; received notices reach the UI as `CoachEvent`s.
 
 use super::{decode, encode, err_frame, id_string, ok_frame, parse_code, runtime, split_frame, CoachEvent, Notify};
 use crate::db::{Db, OutNotice};
@@ -22,47 +25,63 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
+/// ALPN of the notice protocol. Wire identifier: never change it.
 pub const ALPN: &[u8] = b"lookout/notice/1";
-/// Longueur maximale d'un titre de vidéo dans un avis.
+/// Maximum length of a video title inside a notice.
 const MAX_TITLE: usize = 200;
-/// Avis au plus par envoi.
+/// Maximum number of notices per send.
 const MAX_BATCH: usize = 100;
+/// Largest batch (in bytes) a recipient agrees to read from one stream.
 const MAX_FRAME: usize = 1 << 20;
-/// Nouvel essai des avis en attente.
+/// Delay between two attempts at delivering the pending notices.
 const RETRY: Duration = Duration::from_secs(60);
+/// How long to wait for a peer before deciding it is offline for now.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Contenu d'un avis.
+/// Content of a notice. Serialized as JSON with a `t` tag: wire format.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "t", rename_all = "lowercase")]
 pub enum Notice {
-    /// Joueur → coach : nouvelle demande de review.
+    /// Player → coach: new review request.
+    // `video` is the video id (a UUID, never a path), `title` its display
+    // title and `question` what the player asks about it.
     Review { video: String, title: String, question: String },
 }
 
+/// One queued notice as it travels on the wire.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 struct WireMsg {
+    /// Unique id of the notice (UUID), used by the sender to mark it delivered.
     id: String,
-    /// `Notice` en JSON.
+    /// The `Notice`, as JSON. Kept as an opaque string so an older Lookout can
+    /// still acknowledge a notice kind it does not know.
     body: String,
+    /// When the notice was created, in milliseconds since the Unix epoch.
     created_ms: f64,
 }
 
+/// What a sender writes on a stream: up to `MAX_BATCH` notices for one peer.
 #[derive(Serialize, Deserialize, Debug, PartialEq)]
 struct Batch {
+    /// The notices, oldest first.
     msgs: Vec<WireMsg>,
 }
 
+/// Channel to the UI, set once by `start`. `None` until then: notices that
+/// arrive earlier are acknowledged but not shown.
 static NOTIFY: Mutex<Option<Notify>> = Mutex::new(None);
+/// True once the endpoint and the outbox loop have been launched.
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
+/// Signal that wakes the outbox loop before its next scheduled retry.
 fn kick_signal() -> &'static tokio::sync::Notify {
     static K: OnceLock<tokio::sync::Notify> = OnceLock::new();
     K.get_or_init(tokio::sync::Notify::new)
 }
 
-/// À l'ouverture de l'app : réception et envoi en attente, seulement s'il y a
-/// au moins un contact (sinon rien n'est ouvert sur le réseau).
+/// Called when the app opens: starts receiving and sending pending notices,
+/// but only if there is at least one contact (otherwise nothing is opened on
+/// the network).
 pub fn start(n: Notify, has_contacts: bool) {
     *NOTIFY.lock().unwrap() = Some(n);
     if has_contacts {
@@ -70,30 +89,36 @@ pub fn start(n: Notify, has_contacts: bool) {
     }
 }
 
-/// Lance l'endpoint (réception) et la boucle d'envoi, une seule fois.
+/// Starts the endpoint (receiving) and the sending loop, only once.
 pub fn ensure_running() {
+    // Already running: a second call just asks for an immediate retry.
     if RUNNING.swap(true, Ordering::SeqCst) {
         kick();
         return;
     }
+    // Opening the endpoint blocks (network binding), so it gets its own thread
+    // instead of stalling the caller, which is usually the UI.
     std::thread::spawn(|| match super::endpoint() {
         Ok(ep) => {
             runtime().spawn(outbox(ep));
         }
+        // Clear the flag so a later call can try again.
         Err(_) => RUNNING.store(false, Ordering::SeqCst),
     });
 }
 
-/// Réessaie tout de suite les avis en attente.
+/// Retries the pending notices right away.
 pub fn kick() {
     kick_signal().notify_one();
 }
 
-/// Envoie un avis à `peer` : gardé ici, remis dès que possible.
+/// Sends a notice to `peer`: stored here, delivered as soon as possible.
+/// Fails if `peer` is not a known contact.
 pub fn send(db: &Db, peer: &str, notice: &Notice) -> Result<(), String> {
     if !db.contacts().iter().any(|(id, _)| id == peer) {
-        return Err("Contact inconnu".into());
+        return Err("Unknown contact".into());
     }
+    // Queue first, deliver later: the peer may well be offline right now.
     let body = serde_json::to_string(notice).map_err(|e| e.to_string())?;
     let n = OutNotice { id: crate::notes::new_id(), peer: peer.to_string(), body, created_ms: crate::db::now_ms() };
     db.queue_notice(&n).map_err(|e| e.to_string())?;
@@ -102,6 +127,8 @@ pub fn send(db: &Db, peer: &str, notice: &Notice) -> Result<(), String> {
     Ok(())
 }
 
+/// Sending loop: delivers everything pending, then sleeps until someone
+/// calls `kick` or the retry delay elapses.
 async fn outbox(ep: iroh::Endpoint) {
     loop {
         deliver_all(&ep).await;
@@ -112,8 +139,9 @@ async fn outbox(ep: iroh::Endpoint) {
     }
 }
 
-/// Envoie les avis en attente, un envoi par contact, en parallèle.
+/// Sends the pending notices, one delivery per contact, in parallel.
 async fn deliver_all(ep: &iroh::Endpoint) {
+    // SQLite access is blocking, so it is kept off the async worker threads.
     let pending = tokio::task::spawn_blocking(|| Db::open(&paths::get().db).map(|db| db.pending_notices()).unwrap_or_default())
         .await
         .unwrap_or_default();
@@ -125,11 +153,14 @@ async fn deliver_all(ep: &iroh::Endpoint) {
     for (peer, msgs) in by_peer {
         let ep = ep.clone();
         tasks.push(tokio::spawn(async move {
+            // Within one peer the batches go in order; stop at the first failure
+            // so nothing is delivered out of order.
             for chunk in msgs.chunks(MAX_BATCH) {
                 let batch = Batch { msgs: chunk.iter().map(|m| WireMsg { id: m.id.clone(), body: m.body.clone(), created_ms: m.created_ms }).collect() };
                 if deliver(&ep, &peer, &batch).await.is_err() {
-                    return; // joignable plus tard
+                    return; // reachable later
                 }
+                // Only notices the peer acknowledged are marked as delivered.
                 let ids: Vec<String> = chunk.iter().map(|m| m.id.clone()).collect();
                 let _ = tokio::task::spawn_blocking(move || Db::open(&paths::get().db).and_then(|db| db.mark_delivered(&ids))).await;
             }
@@ -140,32 +171,36 @@ async fn deliver_all(ep: &iroh::Endpoint) {
     }
 }
 
+/// Delivers one batch to `peer`. `Ok` means the peer acknowledged it.
 async fn deliver(ep: &iroh::Endpoint, peer: &str, batch: &Batch) -> Result<(), String> {
-    let id = parse_code(peer).ok_or("Identité invalide")?;
+    let id = parse_code(peer).ok_or("Invalid identity")?;
     let conn = tokio::time::timeout(CONNECT_TIMEOUT, ep.connect(id, ALPN))
         .await
-        .map_err(|_| "injoignable".to_string())?
+        .map_err(|_| "unreachable".to_string())?
         .map_err(|e| e.to_string())?;
     let exchange = async {
         let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
         send.write_all(&encode(batch)).await.map_err(|e| e.to_string())?;
         send.finish().map_err(|e| e.to_string())?;
+        // The reply is a single small frame: status byte plus an optional reason.
         let reply = recv.read_to_end(4096).await.map_err(|e| e.to_string())?;
         split_frame(reply).map(|_| ())
     };
-    let r = tokio::time::timeout(Duration::from_secs(20), exchange).await.map_err(|_| "délai dépassé".to_string()).and_then(|r| r);
+    let r = tokio::time::timeout(Duration::from_secs(20), exchange).await.map_err(|_| "timed out".to_string()).and_then(|r| r);
     conn.close(0u32.into(), b"bye");
     r
 }
 
-/// Avis reçu acceptable ? Renvoie l'événement à transmettre à l'interface.
-/// Tout ce qui vient de l'autre PC est vérifié et nettoyé.
+/// Is this received notice acceptable? Returns the event to forward to the UI.
+/// Everything that comes from the other PC is checked and cleaned.
 fn accept(from: &str, w: &WireMsg) -> Option<CoachEvent> {
     if !crate::notes::valid_uuid(&w.id) {
         return None;
     }
     match serde_json::from_str::<Notice>(&w.body).ok()? {
         Notice::Review { video, title, question } => {
+            // The video must be named by id: a path here could be used to make
+            // the UI point at arbitrary files.
             if !crate::notes::valid_uuid(&video) {
                 return None;
             }
@@ -176,10 +211,12 @@ fn accept(from: &str, w: &WireMsg) -> Option<CoachEvent> {
     }
 }
 
-/// Côté destinataire : une connexion entrante.
+/// Recipient side: one incoming connection.
 pub(super) async fn serve(conn: Connection) {
     let from = id_string(&conn.remote_id());
     let f = from.clone();
+    // Notices are only accepted from known contacts; strangers are dropped
+    // before anything is read from them.
     let known = tokio::task::spawn_blocking(move || Db::open(&paths::get().db).map(|db| db.contacts().iter().any(|(id, _)| *id == f)).unwrap_or(false))
         .await
         .unwrap_or(false);
@@ -187,14 +224,14 @@ pub(super) async fn serve(conn: Connection) {
         conn.close(3u32.into(), b"unknown");
         return;
     }
-    // Quelques envois par connexion au plus.
+    // A few sends per connection at most.
     for _ in 0..4 {
         let Ok(Ok((mut send, mut recv))) = tokio::time::timeout(Duration::from_secs(30), conn.accept_bi()).await else { break };
         let reply = match recv.read_to_end(MAX_FRAME).await {
             Ok(bytes) => match decode::<Batch>(&bytes) {
                 Ok(batch) => {
-                    // Un avis illisible (version plus récente) est ignoré mais
-                    // accusé : l'expéditeur ne le renverra pas sans fin.
+                    // An unreadable notice (newer version) is ignored but still
+                    // acknowledged: the sender will not resend it forever.
                     if let Some(n) = NOTIFY.lock().unwrap().as_ref() {
                         for ev in batch.msgs.iter().take(MAX_BATCH).filter_map(|w| accept(&from, w)) {
                             n.send(ev);
@@ -204,6 +241,7 @@ pub(super) async fn serve(conn: Connection) {
                 }
                 Err(e) => err_frame(&e),
             },
+            // Stream cut short or oversized: give up on this connection.
             Err(_) => break,
         };
         let _ = send.write_all(&reply).await;
@@ -215,27 +253,30 @@ pub(super) async fn serve(conn: Connection) {
 mod tests {
     use super::*;
 
+    /// Builds a wire message with a valid-looking id around `body`.
     fn wire(body: &str) -> WireMsg {
         WireMsg { id: "abc-1".into(), body: body.into(), created_ms: 1.0 }
     }
 
+    /// Notices from the network are validated and their text cleaned.
     #[test]
     fn incoming_notices_are_checked() {
-        let n = Notice::Review { video: "v-1".into(), title: " Ma partie \u{202e}".into(), question: "Pourquoi ?\u{7}".into() };
-        let ev = accept("joueur", &wire(&serde_json::to_string(&n).unwrap())).unwrap();
+        let n = Notice::Review { video: "v-1".into(), title: " My game \u{202e}".into(), question: "Why?\u{7}".into() };
+        let ev = accept("player", &wire(&serde_json::to_string(&n).unwrap())).unwrap();
         match ev {
             CoachEvent::ReviewAsked { from, video, title, question } => {
-                assert_eq!((from.as_str(), video.as_str(), title.as_str(), question.as_str()), ("joueur", "v-1", "Ma partie", "Pourquoi ?"));
+                assert_eq!((from.as_str(), video.as_str(), title.as_str(), question.as_str()), ("player", "v-1", "My game", "Why?"));
             }
-            _ => panic!("événement inattendu"),
+            _ => panic!("unexpected event"),
         }
-        // Vidéo désignée par un chemin, identifiant invalide, texte libre de l'ancienne messagerie : refusés.
-        assert!(accept("joueur", &wire(r#"{"t":"review","video":"../x","title":"","question":""}"#)).is_none());
-        assert!(accept("joueur", &WireMsg { id: "../x".into(), ..wire(r#"{"t":"review","video":"v","title":"","question":""}"#) }).is_none());
-        assert!(accept("joueur", &wire("Salut")).is_none());
-        assert!(accept("joueur", &wire(r#"{"t":"inconnu"}"#)).is_none());
+        // Video named by a path, invalid id, free text from the old messaging, unknown kind: all refused.
+        assert!(accept("player", &wire(r#"{"t":"review","video":"../x","title":"","question":""}"#)).is_none());
+        assert!(accept("player", &WireMsg { id: "../x".into(), ..wire(r#"{"t":"review","video":"v","title":"","question":""}"#) }).is_none());
+        assert!(accept("player", &wire("Hello")).is_none());
+        assert!(accept("player", &wire(r#"{"t":"unknown"}"#)).is_none());
     }
 
+    /// A batch survives the encode/decode round trip unchanged.
     #[test]
     fn batch_round_trip() {
         let b = Batch { msgs: vec![wire(r#"{"t":"review"}"#)] };

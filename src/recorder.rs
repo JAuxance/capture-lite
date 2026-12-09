@@ -1,9 +1,15 @@
-//! Moteur de capture.
+//! Capture engine.
 //!
-//! Un seul processus FFmpeg capture l'écran (et l'audio) en continu et écrit
-//! des segments MPEG-TS de 2 s. Le replay buffer ne garde que les derniers
-//! segments ; « sauvegarder le replay » concatène les N derniers, et un
-//! enregistrement concatène tous les segments depuis son démarrage.
+//! A single FFmpeg process captures the screen (and the audio) continuously
+//! and writes 2 s MPEG-TS segments. The replay buffer only keeps the latest
+//! segments; "save the replay" concatenates the last N, and a recording
+//! concatenates every segment since it started.
+//!
+//! How it fits in: the UI (`app.rs`), the global hotkeys and the game
+//! detector all drive the engine through the shared `Recorder` (`Shared`) and
+//! the free functions below (`dispatch`, `game_tick`, `housekeeping`…). The
+//! engine answers with `AppEvent`s on a channel the UI drains every frame.
+//! Finished videos are registered in the library through `finish_video`.
 
 use crate::audio::{self, AudioSource};
 use crate::db::{Db, NewVideo};
@@ -19,106 +25,148 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+/// Length of one MPEG-TS segment, in seconds. Must match `-segment_time` in
+/// `build_args`.
 pub const SEG_SECS: u64 = 2;
 
-/// Sans nouveau segment pendant ce délai, l'image est figée : un segment ne se
-/// coupe que sur une image clé (une par seconde), donc si la vidéo s'arrête
-/// sans message reconnu, seul le son continue et le segment grossit sans fin.
-/// Filet de sécurité : la perte d'accès à l'écran est d'habitude repérée tout
-/// de suite dans le journal de FFmpeg (voir `VIDEO_LOST_MARKERS`).
+/// With no new segment for this long, the picture is frozen: a segment is
+/// only cut on a keyframe (one per second), so if the video stops without a
+/// recognised message, only the sound goes on and the segment grows forever.
+/// Safety net: losing access to the screen is usually spotted right away in
+/// FFmpeg's log (see `VIDEO_LOST_MARKERS`).
 const STALL_AFTER: Duration = Duration::from_secs(8);
-/// Messages de FFmpeg qui signalent que la vidéo s'est arrêtée. `887a0026`
-/// est DXGI_ERROR_ACCESS_LOST : Windows retire l'accès à l'écran quand un jeu
-/// en plein écran exclusif change de mode (alt-tab, écran de chargement, UAC…).
-/// `ddagrab` ne sait pas reprendre seul : il faut relancer FFmpeg.
+/// FFmpeg messages that mean the video has stopped (FFmpeg output, matched
+/// as is: do not translate). `887a0026` is DXGI_ERROR_ACCESS_LOST: Windows
+/// withdraws access to the screen when an exclusive-fullscreen game changes
+/// mode (alt-tab, loading screen, UAC…). `ddagrab` cannot resume by itself:
+/// FFmpeg has to be restarted.
 const VIDEO_LOST_MARKERS: [&str; 2] = ["AcquireNextFrame failed", "Error during demuxing"];
-/// Relances rapprochées au-delà desquelles on prévient l'utilisateur.
+/// Number of restarts within a minute beyond which the user is warned.
 const RESTART_STORM: usize = 6;
 
+/// The recorder as shared between the UI thread, the hotkey thread and the
+/// background workers.
 pub type Shared = Arc<Mutex<Recorder>>;
 
+/// A user command, from a button or a global hotkey.
 #[derive(Clone, Copy, Debug)]
 pub enum Action {
+    /// Start a manual recording, or stop the one in progress.
     ToggleRecord,
-    /// Clip instantané : sauvegarde les dernières secondes d'un enregistrement en cours.
+    /// Instant clip: saves the last seconds of a recording in progress.
     SaveReplay,
 }
 
+/// What the engine (and other background modules) report to the UI.
 #[derive(Debug)]
 pub enum AppEvent {
-    /// `open` : ouvrir la vidéo dans le lecteur (fin d'une partie).
+    /// A video was added to the library. `kind` is the database value
+    /// ("recording", "replay", "clip"). `open`: open the video in the player
+    /// (end of a game).
     VideoSaved { uuid: String, kind: String, open: bool },
+    /// The thumbnail of this video (uuid) is ready.
     ThumbReady(String),
+    /// The library changed on disk or in the database: reload it.
     LibraryChanged,
+    /// Error to show to the user.
     Error(String),
+    /// Status message to show to the user (dropped while the window is hidden).
     Info(String),
-    /// Une partie commence et la fenêtre va être cachée : arrêter la lecture.
+    /// A game is starting and the window is about to be hidden: stop playback.
     GameStarted,
-    /// Mode Coach : changement d'état (demande, session, bibliothèque distante).
+    /// Coach mode: state change (request, session, remote library).
     Coach(crate::remote::CoachEvent),
 }
 
+/// A recording in progress: nothing more than a range of segments.
 pub struct RecordingSession {
+    /// Index of the first segment that belongs to the recording.
     start_idx: u64,
+    /// When the recording started (for the elapsed-time display).
     pub started: Instant,
+    /// Wall-clock start, in ms since the Unix epoch (stored in the library).
     created_ms: f64,
+    /// Game being played, if one was detected.
     pub game: Option<String>,
+    /// Started by game detection (and therefore stopped by it too).
     pub auto: bool,
 }
 
-/// Ce dont un travail en arrière-plan a besoin, sans tenir le verrou.
+/// What a background job needs, without holding the lock.
 #[derive(Clone)]
 pub struct JobCtx {
+    /// Path of the FFmpeg binary.
     pub ffmpeg: PathBuf,
+    /// Channel to the UI.
     pub tx: Sender<AppEvent>,
+    /// egui context, to wake the UI when an event is sent.
     pub ctx: Option<egui::Context>,
+    /// Snapshot of the settings at the time the job was created.
     pub settings: Settings,
 }
 
-/// Les messages d'état (« détecté », « finalisation… ») n'ont de sens que sur
-/// le moment : fenêtre cachée ou réduite (en partie), ils ne sont pas gardés,
-/// sinon ils s'affichent tous d'un coup au retour.
+/// Status messages ("detected", "finalising…") only make sense in the
+/// moment: with the window hidden or minimised (in game), they are not kept,
+/// otherwise they would all pop up at once on return.
 fn worth_sending(ev: &AppEvent) -> bool {
     !matches!(ev, AppEvent::Info(_)) || window::on_screen()
 }
 
 impl JobCtx {
+    /// Sends an event to the UI and wakes it up.
     pub fn send(&self, ev: AppEvent) {
         if !worth_sending(&ev) {
             return;
         }
         let _ = self.tx.send(ev);
+        // egui only repaints on input: without this the event would wait for
+        // the next mouse move.
         if let Some(c) = &self.ctx {
             c.request_repaint();
         }
     }
 }
 
+/// State of the capture engine. Always used behind `Shared`.
 pub struct Recorder {
+    /// Current settings (the UI replaces them when they change).
     pub settings: Settings,
+    /// FFmpeg binary, None if it could not be found.
     pub ffmpeg: Option<PathBuf>,
+    /// egui context, set once the UI exists.
     pub ctx: Option<egui::Context>,
+    /// When the running capture started; None when stopped.
     pub buffer_started: Option<Instant>,
+    /// Recording in progress, if any.
     pub recording: Option<RecordingSession>,
+    /// Encoder of the running capture (for display).
     pub encoder_in_use: Option<String>,
+    /// Names of the audio sources actually captured (for display).
     pub audio_labels: Vec<&'static str>,
+    /// Game currently detected, if any.
     pub current_game: Option<String>,
+    /// Running audio captures, in FFmpeg input order (inputs 1..=n).
     audio: Vec<AudioSource>,
+    /// The capture FFmpeg process.
     child: Option<Child>,
+    /// Its stdin, used to ask it to quit cleanly.
     stdin: Option<ChildStdin>,
+    /// Last lines of FFmpeg's stderr (shown when the capture dies).
     log: Arc<Mutex<VecDeque<String>>>,
+    /// Channel to the UI.
     tx: Sender<AppEvent>,
-    /// Dernier segment vu et moment où il est apparu (détection d'image figée).
+    /// Last segment seen and when it appeared (frozen-picture detection).
     seg_progress: Option<(Option<u64>, Instant)>,
-    /// Relances récentes après une image figée.
+    /// Recent restarts after a frozen picture.
     stall_restarts: VecDeque<Instant>,
-    /// Levé par le lecteur du journal de FFmpeg quand la vidéo s'arrête.
+    /// Raised by the FFmpeg log reader when the video stops.
     video_lost: Arc<AtomicBool>,
-    /// Dernier avertissement « relances en boucle » (une fois par 5 min).
+    /// Last "restarting in a loop" warning (once per 5 min).
     storm_warned: Option<Instant>,
 }
 
 impl Recorder {
+    /// Creates the engine, stopped. FFmpeg is located right away.
     pub fn new(settings: Settings, tx: Sender<AppEvent>) -> Shared {
         let ffmpeg = ffmpeg::find_ffmpeg(&settings.ffmpeg_path);
         Arc::new(Mutex::new(Self {
@@ -142,15 +190,17 @@ impl Recorder {
         }))
     }
 
+    /// The capture FFmpeg process is running.
     pub fn is_running(&self) -> bool {
         self.child.is_some()
     }
 
-    /// Canal des événements de l'app (pour les modules en arrière-plan).
+    /// The app's event channel (for background modules).
     pub fn events_tx(&self) -> Sender<AppEvent> {
         self.tx.clone()
     }
 
+    /// Context for a background job; None when FFmpeg is missing.
     pub fn job_ctx(&self) -> Option<JobCtx> {
         Some(JobCtx {
             ffmpeg: self.ffmpeg.clone()?,
@@ -160,6 +210,7 @@ impl Recorder {
         })
     }
 
+    /// Same as `JobCtx::send`, for code that already holds the lock.
     fn send(&self, ev: AppEvent) {
         if !worth_sending(&ev) {
             return;
@@ -170,11 +221,13 @@ impl Recorder {
         }
     }
 
+    /// Last three lines of FFmpeg's log.
     fn log_tail(&self) -> String {
         let log = self.log.lock().unwrap();
         log.iter().rev().take(3).rev().cloned().collect::<Vec<_>>().join("\n")
     }
 
+    /// Resets everything tied to the capture process and stops the audio sources.
     fn clear_capture(&mut self) {
         self.child = None;
         self.stdin = None;
@@ -187,8 +240,10 @@ impl Recorder {
         }
     }
 
-    /// Lie les segments dans un dossier de travail (ils peuvent alors être purgés
-    /// du buffer sans risque), puis concatène en arrière-plan.
+    /// Links the segments into a working folder (they can then be purged from
+    /// the buffer safely), then concatenates in the background.
+    /// `kind` is the database value ("recording" or "replay"). `reveal`: bring
+    /// the window back once the video is saved (end of an auto-recorded game).
     fn start_job(
         &self,
         segs: Vec<PathBuf>,
@@ -197,10 +252,13 @@ impl Recorder {
         game: Option<String>,
         reveal: bool,
     ) -> Result<JoinHandle<()>, String> {
-        let job = self.job_ctx().ok_or("FFmpeg introuvable")?;
+        let job = self.job_ctx().ok_or("FFmpeg not found")?;
         let job_dir = paths::get().jobs.join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir_all(&job_dir).map_err(|e| e.to_string())?;
         let mut linked = Vec::with_capacity(segs.len());
+            // Hard link: instant and free. Copy as a fallback (segments folder
+            // and jobs folder on different volumes). A segment that vanished
+            // meanwhile is simply skipped.
         for (i, src) in segs.iter().enumerate() {
             let dst = job_dir.join(format!("{i:06}.ts"));
             if std::fs::hard_link(src, &dst).is_err() && std::fs::copy(src, &dst).is_err() {
@@ -210,15 +268,18 @@ impl Recorder {
         }
         if linked.is_empty() {
             let _ = std::fs::remove_dir_all(&job_dir);
-            return Err("Aucun segment à sauvegarder".into());
+            return Err("No segment to save".into());
         }
+        // Prefix of the file name, which is also the video's default title.
+        // "replay" is the database kind, not UI text.
         let prefix = match (&game, kind) {
             (Some(g), "replay") => format!("{g} · Replay"),
             (Some(g), _) => g.clone(),
             (None, "replay") => "Replay".into(),
-            (None, _) => "Enregistrement".into(),
+            (None, _) => "Recording".into(),
         };
         let has_audio = !self.audio.is_empty();
+        // Taken now, not when the concat ends: used to compute the real start time.
         let end_ms = util::now_ms();
         Ok(thread::spawn(move || {
             let out_dir = job.settings.output_dir.clone();
@@ -226,12 +287,12 @@ impl Recorder {
             let out = util::unique_path(&out_dir, &prefix, "mp4");
             let res = ffmpeg::concat(&job.ffmpeg, &linked, &out, has_audio);
             let _ = std::fs::remove_dir_all(&job_dir);
-            // Fin de partie : la fenêtre cachée pendant le jeu revient réduite dans
-            // la barre des tâches, sans ouvrir la vidéo ni passer au premier plan.
+            // End of a game: the window hidden during the game comes back
+            // minimised in the taskbar, without opening the video or taking focus.
             let reveal = reveal && window::take_hidden_for_game() && !window::quitting();
             match res {
                 Ok(()) => finish_video(&job, &out, kind, created_ms, game.as_deref(), None, Some(end_ms), false),
-                Err(e) => job.send(AppEvent::Error(format!("Échec de la sauvegarde : {e}"))),
+                Err(e) => job.send(AppEvent::Error(format!("Could not save the video: {e}"))),
             }
             if reveal {
                 window::show_in_taskbar();
@@ -242,14 +303,17 @@ impl Recorder {
 
 impl Drop for Recorder {
     fn drop(&mut self) {
+        // No clean stop here: the process must not outlive us.
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
         }
     }
 }
 
-/// Enregistre une vidéo terminée : durée, miniature, ligne en base, puis
-/// suppression automatique éventuelle.
+/// Registers a finished video: duration, thumbnail, database row, then
+/// automatic deletion of old videos if enabled.
+/// `clip_of`: (source video uuid, start, end in seconds) when the video is a
+/// clip cut from another one. `end_ms`: wall-clock time of its last frame.
 pub fn finish_video(
     job: &JobCtx,
     out: &Path,
@@ -267,7 +331,7 @@ pub fn finish_video(
     let _ = ffmpeg::thumbnail(&job.ffmpeg, out, &thumb, (duration / 2.0).min(3.0));
     let path = out.to_string_lossy().into_owned();
     let res = Db::open(&paths::get().db).and_then(|db| {
-        // Heure réelle du début de la vidéo, pour y placer les événements de jeu.
+        // Real start time of the video, to place game events on it.
         let start_ms = match clip_of {
             Some((src, start, _)) => db.start_of(src).map(|s| s + start * 1000.0),
             None => end_ms.map(|e| e - duration * 1000.0),
@@ -279,13 +343,14 @@ pub fn finish_video(
         Ok(deleted) => {
             job.send(AppEvent::VideoSaved { uuid, kind: kind.to_string(), open });
             if deleted > 0 {
-                job.send(AppEvent::Info(format!("{deleted} ancienne(s) vidéo(s) supprimée(s) automatiquement")));
+                job.send(AppEvent::Info(format!("{deleted} old video(s) deleted automatically")));
             }
         }
-        Err(e) => job.send(AppEvent::Error(format!("Base de données : {e}"))),
+        Err(e) => job.send(AppEvent::Error(format!("Database: {e}"))),
     }
 }
 
+/// Segments present in `dir` (`seg_000123.ts`), sorted by index.
 fn list_segments(dir: &Path) -> Vec<(u64, PathBuf)> {
     let mut v: Vec<(u64, PathBuf)> = std::fs::read_dir(dir)
         .into_iter()
@@ -302,26 +367,31 @@ fn list_segments(dir: &Path) -> Vec<(u64, PathBuf)> {
     v
 }
 
+/// Paths of the segments from index `start` onwards.
 fn segments_since(start: u64) -> Vec<PathBuf> {
     list_segments(&paths::get().segments).into_iter().filter(|(i, _)| *i >= start).map(|(_, p)| p).collect()
 }
 
-/// Réglages vidéo réellement appliqués.
+/// Video settings actually applied.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VideoParams {
+    /// Output height in pixels.
     pub height: u32,
+    /// Frames per second.
     pub fps: u32,
+    /// Video bitrate in kb/s.
     pub kbps: u32,
-    /// Chemin 100 % GPU (résolution native), voir `ffmpeg::gpu_direct`.
+    /// 100 % GPU path (native resolution), see `ffmpeg::gpu_direct`.
     pub gpu: bool,
 }
 
-/// Débit HEVC à qualité comparable au H.264 du préréglage.
+/// HEVC bitrate for a quality comparable to the preset's H.264.
 pub const HEVC_RATIO: f64 = 0.65;
 
-/// En capture GPU la vidéo garde la hauteur de l'écran : le débit du preset
-/// est augmenté pour une qualité comparable (∝ hauteur^1,25, plafonné).
-/// En HEVC, le débit est réduit de `HEVC_RATIO`.
+/// With GPU capture the video keeps the screen's height: the preset bitrate
+/// is raised for comparable quality (∝ height^1.25, capped).
+/// In HEVC, the bitrate is reduced by `HEVC_RATIO`.
+/// `screen`: native (width, height) of the captured monitor, if known.
 pub fn video_params(s: &Settings, enc: &str, screen: Option<(u32, u32)>) -> VideoParams {
     let enc = &ffmpeg::with_codec(enc, ffmpeg::RECORD_CODEC);
     let (h, fps, kbps) = s.preset.params(s);
@@ -336,23 +406,28 @@ pub fn video_params(s: &Settings, enc: &str, screen: Option<(u32, u32)>) -> Vide
     }
 }
 
+/// Full FFmpeg command line of the capture.
+/// `first_seg`: index of the first segment to write (non-zero after a restart).
 fn build_args(s: &Settings, enc: &str, v: VideoParams, seg_dir: &Path, audio: &[AudioSource], first_seg: u64) -> Vec<String> {
     let VideoParams { height: h, fps, kbps, gpu } = v;
     let pix = ffmpeg::pix_fmt(enc);
     let mut a: Vec<String> = ["-hide_banner", "-loglevel", "warning", "-y"].map(String::from).to_vec();
     let vf = match s.capture {
+            // Desktop Duplication: frames arrive as D3D11 textures.
         CaptureMethod::Dda => {
             a.extend(["-f".into(), "lavfi".into(), "-i".into()]);
             a.push(format!("ddagrab=output_idx={}:framerate={fps}:draw_mouse=1", s.monitor));
             if gpu {
-                // NVENC convertit lui-même le RGB en YUV (plage limitée) : sans ces
-                // étiquettes, le fichier se dit « plage complète » et l'image sort
-                // délavée dans les lecteurs.
+                // NVENC converts RGB to YUV itself (limited range): without
+                // these tags the file claims "full range" and the picture
+                // comes out washed out in players.
                 "setparams=range=tv:colorspace=bt709:color_primaries=bt709:color_trc=iec61966-2-1".into()
             } else {
+                // Other encoders: bring the frame back to system memory, scale there.
                 format!("hwdownload,format=bgra,scale=-2:{h}:flags=bicubic,format={pix}")
             }
         }
+            // GDI: slower, but works where Desktop Duplication does not.
         CaptureMethod::Gdi => {
             a.extend(["-f", "gdigrab", "-framerate"].map(String::from));
             a.push(fps.to_string());
@@ -360,6 +435,7 @@ fn build_args(s: &Settings, enc: &str, v: VideoParams, seg_dir: &Path, audio: &[
             format!("scale=-2:{h}:flags=bicubic,format={pix}")
         }
     };
+    // Audio pipes are inputs 1..=n, in the order `mix_filter` expects.
     for src in audio {
         a.extend(src.ffmpeg_input_args());
     }
@@ -372,6 +448,8 @@ fn build_args(s: &Settings, enc: &str, v: VideoParams, seg_dir: &Path, audio: &[
     }
     a.extend(["-vf".to_string(), vf, "-c:v".to_string(), enc.to_string()]);
     a.extend(ffmpeg::encoder_opts(enc).into_iter().map(String::from));
+    // CBR-like: maxrate = bitrate with a 2 s buffer, so segment sizes are
+    // predictable.
     a.extend([
         "-b:v".into(),
         format!("{kbps}k"),
@@ -380,14 +458,14 @@ fn build_args(s: &Settings, enc: &str, v: VideoParams, seg_dir: &Path, audio: &[
         "-bufsize".into(),
         format!("{}k", kbps * 2),
         "-g".into(),
-        fps.to_string(), // une image clé par seconde
+        fps.to_string(), // one keyframe per second
     ]);
     if !audio.is_empty() {
         a.extend(["-c:a", "aac", "-b:a", "192k"].map(String::from));
     }
-    // Timestamps continus d'un segment à l'autre : ils sont assemblés bout à bout
-    // (voir `ffmpeg::concat`). Le drapeau évite une fausse alerte de corruption
-    // à chaque jonction, car chaque segment redémarre ses compteurs MPEG-TS.
+    // Timestamps continuous from one segment to the next: they are joined end
+    // to end (see `ffmpeg::concat`). The flag avoids a false corruption alarm
+    // at every junction, since each segment restarts its MPEG-TS counters.
     a.extend(
         [
             "-f",
@@ -401,16 +479,17 @@ fn build_args(s: &Settings, enc: &str, v: VideoParams, seg_dir: &Path, audio: &[
         ]
         .map(String::from),
     );
-    // Après une relance, la numérotation continue : les segments d'avant restent
-    // utilisables et l'enregistrement en cours ne voit pas de coupure. Les
-    // timestamps repartent de zéro, ce que `ffmpeg::concat` recolle (le démuxeur
-    // MPEG-TS corrige lui-même les discontinuités).
+    // After a restart the numbering goes on: the earlier segments stay usable
+    // and the recording in progress sees no cut. Timestamps start again from
+    // zero, which `ffmpeg::concat` stitches back together (the MPEG-TS
+    // demuxer fixes discontinuities by itself).
     a.extend(["-segment_start_number".to_string(), first_seg.to_string()]);
     a.push(seg_dir.join("seg_%06d.ts").to_string_lossy().into_owned());
     a
 }
 
-/// Journal FFmpeg sur disque, remis à zéro quand il dépasse 1 Mo.
+/// FFmpeg log on disk, reset when it exceeds 1 MB. Writes a header line
+/// describing the capture and returns the file for the stderr reader.
 fn open_capture_log(enc: &str, s: &Settings, v: VideoParams) -> Option<std::fs::File> {
     let path = &paths::get().capture_log;
     let big = std::fs::metadata(path).map(|m| m.len() > 1_000_000).unwrap_or(false);
@@ -421,7 +500,7 @@ fn open_capture_log(enc: &str, s: &Settings, v: VideoParams) -> Option<std::fs::
     let VideoParams { height: h, fps, kbps, gpu } = v;
     let _ = writeln!(
         f,
-        "--- {} capture {:?}{} {h}p {fps} i/s {kbps} kbps, encodeur {enc}",
+        "--- {} capture {:?}{} {h}p {fps} fps {kbps} kbps, encoder {enc}",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
         s.capture,
         if gpu { " GPU" } else { "" }
@@ -429,6 +508,7 @@ fn open_capture_log(enc: &str, s: &Settings, v: VideoParams) -> Option<std::fs::
     Some(f)
 }
 
+/// Adds a line of our own to the in-memory log and to the capture log file.
 fn log_line(sh: &Shared, msg: &str) {
     let log = sh.lock().unwrap().log.clone();
     log.lock().unwrap().push_back(msg.to_string());
@@ -437,13 +517,14 @@ fn log_line(sh: &Shared, msg: &str) {
     }
 }
 
+/// Starts the capture (no-op if it is already running).
 pub fn start_buffer(sh: &Shared) -> Result<(), String> {
     start_capture(sh, false)
 }
 
-/// `resume` : relance après une perte de l'image. Les segments existants sont
-/// gardés et la numérotation continue, pour qu'un enregistrement ou un replay
-/// en cours couvre la relance sans être coupé.
+/// `resume`: restart after losing the picture. Existing segments are kept
+/// and the numbering continues, so a recording or replay in progress spans
+/// the restart without being cut.
 fn start_capture(sh: &Shared, resume: bool) -> Result<(), String> {
     let (settings, ff) = {
         let r = sh.lock().unwrap();
@@ -452,11 +533,11 @@ fn start_capture(sh: &Shared, resume: bool) -> Result<(), String> {
         }
         (r.settings.clone(), r.ffmpeg.clone())
     };
-    let ff = ff.ok_or("FFmpeg introuvable. Indique son chemin dans Réglages › Avancé.")?;
-    // Détection potentiellement lente : hors verrou.
+    let ff = ff.ok_or("FFmpeg not found. Set its path in Settings › Accounts & advanced.")?;
+    // Possibly slow detection: done outside the lock.
     let (enc, fell_back) = ffmpeg::resolve_encoder_for(&ff, ffmpeg::RECORD_ENCODER, ffmpeg::RECORD_CODEC);
     if fell_back && !resume {
-        log_line(sh, &format!("aucun encodeur HEVC utilisable : enregistrement en H.264 ({enc})"));
+        log_line(sh, &format!("no usable HEVC encoder: recording in H.264 ({enc})"));
     }
     let screen = if ffmpeg::gpu_direct(settings.capture == CaptureMethod::Dda, &enc) {
         ffmpeg::screen_size(&ff, settings.monitor)
@@ -465,18 +546,20 @@ fn start_capture(sh: &Shared, resume: bool) -> Result<(), String> {
     };
     let video = video_params(&settings, &enc, screen);
 
-    // Sources audio (créent les tubes que FFmpeg va ouvrir).
+    // Audio sources (they create the pipes FFmpeg is about to open).
     let mut sources = Vec::new();
     let mut labels = Vec::new();
     let mut warnings = Vec::new();
     if settings.system_audio {
+        // Muting some apps needs the per-app capture; if Windows cannot do
+        // it, warn and fall back to the plain system sound.
         let per_app = if settings.muted_apps.is_empty() {
             None
         } else {
             match AudioSource::start_apps(&settings.muted_apps, settings.system_volume) {
                 Ok(s) => Some(s),
                 Err(e) => {
-                    warnings.push(format!("Impossible de couper le son de certaines applis (Windows 10 2004 ou plus récent requis) : {e}"));
+                    warnings.push(format!("Could not mute some apps (requires Windows 10 2004 or later): {e}"));
                     None
                 }
             }
@@ -488,22 +571,26 @@ fn start_capture(sh: &Shared, resume: bool) -> Result<(), String> {
         match system {
             Ok(s) => {
                 sources.push(s);
-                labels.push("Son du système");
+                labels.push("System sound");
             }
-            Err(e) => warnings.push(format!("Son du système indisponible : {e}")),
+            Err(e) => warnings.push(format!("System sound unavailable: {e}")),
         }
     }
     if settings.mic {
         match AudioSource::start(false, &settings.mic_device, settings.mic_volume) {
             Ok(mut s) => {
+                // The RNNoise model is only extracted to disk when denoising is on.
                 s.filter = audio::denoise_filter(settings.mic_denoise, (settings.mic_denoise > 0).then(audio::rnnoise_model).flatten().as_deref());
                 sources.push(s);
-                labels.push("Micro");
+                labels.push("Microphone");
             }
-            Err(e) => warnings.push(format!("Micro indisponible : {e}")),
+            Err(e) => warnings.push(format!("Microphone unavailable: {e}")),
         }
     }
 
+    // Lock taken again: another thread may have started the capture meanwhile
+    // (checked just below). A missing audio source is not fatal: the capture
+    // starts without it.
     let mut r = sh.lock().unwrap();
     for w in warnings {
         r.send(AppEvent::Error(w));
@@ -513,6 +600,7 @@ fn start_capture(sh: &Shared, resume: bool) -> Result<(), String> {
     }
     let seg_dir = paths::get().segments.clone();
     let existing = list_segments(&seg_dir);
+    // Fresh start: old segments are stale, wipe them and count from zero.
     let first_seg = match existing.last() {
         Some(&(last, _)) if resume => last + 1,
         _ => {
@@ -527,16 +615,18 @@ fn start_capture(sh: &Shared, resume: bool) -> Result<(), String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("Impossible de lancer FFmpeg : {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| format!("Could not start FFmpeg: {e}"))?;
     ffmpeg::bind_to_app_lifetime(&child);
     r.log.lock().unwrap().clear();
-    // Drapeau propre à ce processus : le lecteur d'un FFmpeg arrêté ne doit pas
-    // déclencher la relance du suivant.
+    // Flag specific to this process: the reader of a stopped FFmpeg must not
+    // trigger a restart of the next one.
     let lost = Arc::new(AtomicBool::new(false));
     r.video_lost = lost.clone();
     if let Some(stderr) = child.stderr.take() {
         let log = r.log.clone();
         let mut file = open_capture_log(&enc, &settings, video);
+        // stderr reader: copies to the log file, watches for the "video lost"
+        // markers and keeps the last 50 lines in memory.
         thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 if let Some(f) = file.as_mut() {
@@ -562,7 +652,8 @@ fn start_capture(sh: &Shared, resume: bool) -> Result<(), String> {
     Ok(())
 }
 
-/// Demande à FFmpeg de finir proprement (« q »), puis le tue au bout de 5 s.
+/// Asks FFmpeg to finish cleanly ("q"), then kills it after 5 s.
+/// A clean exit lets it close the last segment properly.
 fn quit_ffmpeg(child: Option<Child>, stdin: Option<ChildStdin>) {
     let Some(mut child) = child else { return };
     if let Some(mut s) = stdin {
@@ -583,17 +674,18 @@ fn quit_ffmpeg(child: Option<Child>, stdin: Option<ChildStdin>) {
     }
 }
 
-/// Arrête la capture. Un enregistrement en cours est finalisé (le handle
-/// retourné permet d'attendre sa fin, utile à la fermeture).
+/// Stops the capture. A recording in progress is finalised (the returned
+/// handle lets the caller wait for it, useful on exit).
 pub fn stop_buffer(sh: &Shared) -> Option<JoinHandle<()>> {
     let (child, stdin, session) = {
         let mut r = sh.lock().unwrap();
         (r.child.take(), r.stdin.take(), r.recording.take())
     };
+    // Outside the lock: this can take up to 5 s.
     quit_ffmpeg(child, stdin);
     let mut r = sh.lock().unwrap();
-    // Le job doit connaître la présence d'audio avant qu'on libère les sources.
-    // Réaffichage seulement si la partie est finie (pas sur un F9 en plein jeu).
+    // The job must know whether there is audio before the sources are released.
+    // The window is only brought back if the game is over (not on an F9 mid-game).
     let game_over = r.current_game.is_none();
     let handle = session.and_then(|sess| match r.start_job(segments_since(sess.start_idx), "recording", sess.created_ms, sess.game, sess.auto && game_over) {
         Ok(h) => Some(h),
@@ -606,35 +698,40 @@ pub fn stop_buffer(sh: &Shared) -> Option<JoinHandle<()>> {
     handle
 }
 
+/// Starts a recording (starting the capture if needed). `auto`: triggered by
+/// game detection.
 fn begin_recording(sh: &Shared, game: Option<String>, auto: bool) -> Result<(), String> {
     start_buffer(sh)?;
     let mut r = sh.lock().unwrap();
     if r.recording.is_some() {
         return Ok(());
     }
+    // The recording starts at the segment being written right now.
     let idx = list_segments(&paths::get().segments).last().map(|s| s.0).unwrap_or(0);
     let msg = match &game {
-        Some(g) if auto => format!("{g} détecté · enregistrement automatique"),
-        _ => "Enregistrement démarré".into(),
+        Some(g) if auto => format!("{g} detected · automatic recording"),
+        _ => "Recording started".into(),
     };
     r.recording = Some(RecordingSession { start_idx: idx, started: Instant::now(), created_ms: util::now_ms(), game, auto });
     r.send(AppEvent::Info(msg));
     Ok(())
 }
 
-/// Termine l'enregistrement et coupe la capture (pas de buffer permanent).
+/// Ends the recording and stops the capture (no permanent buffer).
 fn end_recording(sh: &Shared) -> Result<(), String> {
     {
         let r = sh.lock().unwrap();
         if r.recording.is_none() {
             return Ok(());
         }
-        r.send(AppEvent::Info("Enregistrement terminé, finalisation…".into()));
+        r.send(AppEvent::Info("Recording finished, finalising…".into()));
     }
     stop_buffer(sh);
     Ok(())
 }
 
+/// Runs a user action; errors are reported to the UI. Blocking (may wait for
+/// FFmpeg): use `dispatch_async` from the UI thread.
 pub fn dispatch(sh: &Shared, a: Action) {
     let res = match a {
         Action::ToggleRecord => {
@@ -651,40 +748,42 @@ pub fn dispatch(sh: &Shared, a: Action) {
     }
 }
 
-/// Nombre de segments pour couvrir `secs` secondes : le dernier, en cours
-/// d'écriture, n'est que partiel, d'où un segment de plus.
+/// Number of segments needed to cover `secs` seconds: the last one, still
+/// being written, is only partial, hence one more segment.
 pub fn clip_segment_count(secs: u32) -> usize {
     (secs.max(1) as u64).div_ceil(SEG_SECS) as usize + 1
 }
 
-/// Clip instantané : les `replay_secs` dernières secondes de l'enregistrement en
-/// cours deviennent un « replay » (même rubrique que les anciens replays, et ce
-/// n'est pas un extrait d'une vidéo existante : l'enregistrement n'est pas fini).
-/// L'enregistrement continue.
+/// Instant clip: the last `replay_secs` seconds of the recording in progress
+/// become a "replay" (same section as the old replays, and it is not an
+/// excerpt of an existing video: the recording is not finished).
+/// The recording goes on.
 fn save_instant_clip(sh: &Shared) -> Result<(), String> {
     let r = sh.lock().unwrap();
     if !r.settings.instant_clip {
         return Ok(());
     }
     let Some(sess) = &r.recording else {
-        r.send(AppEvent::Info("Rien à sauvegarder : aucun enregistrement en cours".into()));
+        r.send(AppEvent::Info("Nothing to save: no recording in progress".into()));
         return Ok(());
     };
     let secs = r.settings.replay_secs.clamp(5, 600);
     let all = segments_since(sess.start_idx);
     let segs = all[all.len().saturating_sub(clip_segment_count(secs))..].to_vec();
     let game = sess.game.clone();
-    // Le segment en cours d'écriture est lié tel quel : la fin du clip est au plus près de l'appui.
+    // The segment being written is linked as is: the clip ends as close as possible to the key press.
     r.start_job(segs, "replay", util::now_ms(), game, false)?;
-    r.send(AppEvent::Info(format!("Clip des {secs} dernières secondes en cours d'enregistrement")));
+    r.send(AppEvent::Info(format!("Saving a clip of the last {secs} seconds")));
     Ok(())
 }
 
+/// `dispatch` on its own thread, so the caller never blocks.
 pub fn dispatch_async(sh: &Shared, a: Action) {
     let sh = sh.clone();
     thread::spawn(move || dispatch(&sh, a));
 }
 
+/// Restarts the capture in the background (after a settings change).
 pub fn restart_async(sh: &Shared) {
     let sh = sh.clone();
     thread::spawn(move || {
@@ -695,7 +794,7 @@ pub fn restart_async(sh: &Shared) {
     });
 }
 
-/// Détection des jeux : démarre/arrête l'enregistrement automatique.
+/// Game detection: starts/stops the automatic recording. Called periodically.
 pub fn game_tick(sh: &Shared) {
     let settings = sh.lock().unwrap().settings.clone();
     let detected = games::detect(&settings).map(String::from);
@@ -707,13 +806,13 @@ pub fn game_tick(sh: &Shared) {
         return;
     }
     sh.lock().unwrap().current_game = detected.clone();
-    // En partie, le coach ne lit plus de vidéo : upload et disque restent au jeu.
+    // In game, the coach no longer streams video: upload and disk are left to the game.
     crate::remote::host::set_in_game(detected.is_some());
     match detected {
         Some(game) => {
             if settings.hide_during_games && window::is_visible() {
                 sh.lock().unwrap().send(AppEvent::GameStarted);
-                thread::sleep(Duration::from_millis(300)); // le temps de couper le lecteur
+                thread::sleep(Duration::from_millis(300)); // time for the player to stop
             }
             if settings.hide_during_games {
                 window::hide_for_game();
@@ -725,7 +824,7 @@ pub fn game_tick(sh: &Shared) {
         None if auto_rec => {
             let _ = end_recording(sh);
         }
-        // Enregistrement arrêté pendant la partie : on réaffiche quand même.
+        // Recording stopped by hand during the game: bring the window back anyway.
         None => {
             if window::take_hidden_for_game() {
                 window::show_in_taskbar();
@@ -734,20 +833,23 @@ pub fn game_tick(sh: &Shared) {
     }
 }
 
-/// Appelé chaque seconde : détecte un FFmpeg mort et purge les vieux segments.
+/// Called every second: detects a dead FFmpeg, a frozen picture, and purges old segments.
 pub fn housekeeping(sh: &Shared) {
     let mut guard = sh.lock().unwrap();
     let r = &mut *guard;
     let Some(child) = r.child.as_mut() else { return };
+        // FFmpeg exited by itself. Dying within seconds of starting usually
+        // means the capture method does not work on this machine.
     if let Ok(Some(status)) = child.try_wait() {
         let early = r.buffer_started.map(|t| t.elapsed() < Duration::from_secs(6)).unwrap_or(false);
         let tail = r.log_tail();
         let hint = if early && r.settings.capture == CaptureMethod::Dda {
-            "\nAstuce : essaie la méthode de capture « GDI » dans les réglages."
+            "\nTip: try the \"GDI\" capture method in the settings."
         } else {
             ""
         };
-        r.send(AppEvent::Error(format!("La capture s'est arrêtée ({status}).\n{tail}{hint}")));
+        r.send(AppEvent::Error(format!("The capture stopped ({status}).\n{tail}{hint}")));
+        // Save what was recorded up to the crash.
         if let Some(sess) = r.recording.take() {
             let _ = r.start_job(segments_since(sess.start_idx), "recording", sess.created_ms, sess.game, false);
         }
@@ -756,6 +858,7 @@ pub fn housekeeping(sh: &Shared) {
     }
     let segs = list_segments(&paths::get().segments);
     let newest = segs.last().map(|s| s.0);
+    // Stalled = the newest segment index has not changed for STALL_AFTER.
     let stalled = match r.seg_progress {
         Some((seen, since)) if seen == newest => since.elapsed() > STALL_AFTER,
         _ => {
@@ -763,16 +866,18 @@ pub fn housekeeping(sh: &Shared) {
             false
         }
     };
-    // `swap` : une seule relance par perte signalée.
+    // `swap`: a single restart per reported loss.
     let lost = r.video_lost.swap(false, Ordering::Relaxed);
     if lost || stalled {
-        r.seg_progress = Some((newest, Instant::now())); // une seule relance à la fois
+        r.seg_progress = Some((newest, Instant::now())); // only one restart at a time
         drop(guard);
         let sh = sh.clone();
-        let why = if lost { "accès à l'écran perdu" } else { "image figée" };
+        let why = if lost { "screen access lost" } else { "frozen picture" };
         thread::spawn(move || recover_capture(&sh, why));
         return;
     }
+    // Purge: keep enough segments for an instant clip (plus a margin of 3),
+    // and never anything belonging to the recording in progress.
     if let Some(newest) = newest {
         let keep = (r.settings.replay_secs as u64).div_ceil(SEG_SECS) + 3;
         let mut min_keep = newest.saturating_sub(keep);
@@ -787,14 +892,15 @@ pub fn housekeeping(sh: &Shared) {
     }
 }
 
-/// La vidéo s'est arrêtée alors que FFmpeg tourne (accès à l'écran perdu,
-/// typiquement un alt-tab hors d'un jeu en plein écran) : on relance FFmpeg en
-/// continuant la numérotation des segments. L'enregistrement en cours n'est ni
-/// finalisé ni coupé : il couvre les deux processus, avec un trou d'une seconde
-/// environ pendant la relance.
+/// The video stopped while FFmpeg is still running (screen access lost,
+/// typically an alt-tab out of a fullscreen game): FFmpeg is restarted,
+/// continuing the segment numbering. The recording in progress is neither
+/// finalised nor cut: it spans both processes, with a gap of about one second
+/// during the restart. `why` goes to the log.
 fn recover_capture(sh: &Shared, why: &str) {
     let (child, stdin, had_recording, storm) = {
         let mut r = sh.lock().unwrap();
+        // Count the restarts of the last minute to detect a restart storm.
         let now = Instant::now();
         r.stall_restarts.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
         r.stall_restarts.push_back(now);
@@ -806,21 +912,21 @@ fn recover_capture(sh: &Shared, why: &str) {
         (r.child.take(), r.stdin.take(), r.recording.is_some(), storm)
     };
     if child.is_none() {
-        return; // capture arrêtée entre-temps
+        return; // capture stopped in the meantime
     }
-    log_line(sh, &format!("{why} : capture relancée"));
+    log_line(sh, &format!("{why}: capture restarted"));
     quit_ffmpeg(child, stdin);
-    // Laisse le changement de mode d'affichage se terminer (alt-tab).
+    // Let the display mode change finish (alt-tab).
     thread::sleep(Duration::from_millis(500));
     {
         let mut r = sh.lock().unwrap();
         if r.child.is_some() {
-            return; // relancée ailleurs entre-temps
+            return; // restarted elsewhere in the meantime
         }
         let ended = had_recording && r.recording.is_none();
         r.clear_capture();
         if ended {
-            return; // l'enregistrement a été arrêté pendant la relance
+            return; // the recording was stopped during the restart
         }
     }
     let res = start_capture(sh, true);
@@ -828,28 +934,28 @@ fn recover_capture(sh: &Shared, why: &str) {
     match res {
         Err(e) => r.send(AppEvent::Error(e)),
         Ok(()) if storm => r.send(AppEvent::Error(
-            "La capture perd l'accès à l'écran en boucle. Passe le jeu en « plein écran fenêtré » (borderless) si possible."
+            "The capture keeps losing access to the screen. Switch the game to borderless windowed mode if possible."
                 .into(),
         )),
         Ok(()) => {}
     }
 }
 
-/// Suppression automatique périodique (hors sauvegardes).
+/// Periodic automatic deletion (in addition to the one done after each save).
 pub fn periodic_cleanup(sh: &Shared) {
-    // 1.6.0 capture : allègement des vieilles parties (thread à part, une à la fois).
+    // Since 1.6.0: slimming of old games (separate thread, one at a time).
     crate::slim::spawn(sh);
     let Some(job) = sh.lock().unwrap().job_ctx() else { return };
     if let Ok(db) = Db::open(&paths::get().db) {
         let n = db.auto_delete(&job.settings);
         if n > 0 {
             job.send(AppEvent::LibraryChanged);
-            job.send(AppEvent::Info(format!("{n} ancienne(s) vidéo(s) supprimée(s) automatiquement")));
+            job.send(AppEvent::Info(format!("{n} old video(s) deleted automatically")));
         }
     }
 }
 
-/// Fermeture propre : finalise un éventuel enregistrement avant de quitter.
+/// Clean exit: finalises a recording in progress, if any, before quitting.
 pub fn shutdown(sh: &Shared) {
     if let Some(h) = stop_buffer(sh) {
         let _ = h.join();
@@ -871,7 +977,7 @@ mod tests {
     fn hevc_bitrate() {
         let s = Settings::default();
         let v = video_params(&s, "hevc_amf", None);
-        assert_eq!(v.kbps, 5200); // Standard : 8000 × 0,65
+        assert_eq!(v.kbps, 5200); // Standard: 8000 × 0.65
         let h = video_params(&s, "h264_amf", None);
         assert_eq!(h.kbps, 8000);
     }

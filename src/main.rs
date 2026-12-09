@@ -1,3 +1,11 @@
+//! Entry point of Lookout: a game recorder with a video library and player,
+//! remote coaching, and a League of Legends in-game assistant.
+//!
+//! `main` wires everything together: command-line tools, the single-instance
+//! lock, the database and settings, the recorder and its background threads,
+//! then the egui window (`app::App`).
+
+// Release builds are GUI apps: no console window pops up behind the app.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
@@ -30,7 +38,7 @@ mod updater;
 mod util;
 mod window;
 mod youtube;
-// 1.6.0 capture : export Discord, presse-papiers de fichiers, allègement.
+// 1.6.0 capture: Discord export, file clipboard, slimming.
 mod clipboard;
 mod discord;
 mod slim;
@@ -39,22 +47,24 @@ mod snapshot;
 use eframe::egui;
 use std::time::Duration;
 
+/// Starts the app. Returns only when the window is closed for good.
 fn main() -> eframe::Result<()> {
+    // Release-signing commands (--keygen, --sign) run and exit without any UI.
     if let Some(code) = signing::cli() {
         std::process::exit(code);
     }
-    // Une seule instance : une 2e réaffiche la 1re puis quitte.
+    // Single instance: a 2nd one brings the 1st back to the front, then quits.
     let instance = single::acquire(!std::env::args().any(|a| a == "--minimized"));
     let p = paths::get();
-    let db = db::Db::open(&p.db).expect("Impossible d'ouvrir la base de données");
+    let db = db::Db::open(&p.db).expect("Could not open the database");
     let settings = db.load_settings();
     let (tx, rx) = std::sync::mpsc::channel();
     let shared = recorder::Recorder::new(settings.clone(), tx);
-    // Mode photos : interface seule, sans capture ni tâches de fond.
+    // Screenshot mode: interface only, no capture and no background tasks.
     let snap = snapshot::active();
 
     if !snap {
-        // Surveillance de FFmpeg + purge des vieux segments.
+        // Watches FFmpeg and purges old replay segments.
         {
             let sh = shared.clone();
             std::thread::spawn(move || loop {
@@ -62,7 +72,7 @@ fn main() -> eframe::Result<()> {
                 std::thread::sleep(Duration::from_secs(1));
             });
         }
-        // Détection des parties (auto-enregistrement).
+        // Game detection (automatic recording).
         {
             let sh = shared.clone();
             std::thread::spawn(move || loop {
@@ -70,7 +80,7 @@ fn main() -> eframe::Result<()> {
                 recorder::game_tick(&sh);
             });
         }
-        // Suppression automatique périodique.
+        // Periodic automatic deletion.
         {
             let sh = shared.clone();
             std::thread::spawn(move || loop {
@@ -81,7 +91,7 @@ fn main() -> eframe::Result<()> {
         lol::spawn();
         beep::spawn(shared.clone());
         overlay::spawn(shared.clone());
-        // Détection des encodeurs en tâche de fond pour que le démarrage soit instantané.
+        // Encoder detection runs in the background so startup is instant.
         if let Some(ff) = shared.lock().unwrap().ffmpeg.clone() {
             std::thread::spawn(move || {
                 ffmpeg::detect_encoders(&ff);
@@ -103,5 +113,5 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(app::App::new(cc, db, shared, rx, settings)))),
     )
-    // `instance` reste en vie jusqu'ici : le verrou dure toute la session.
+    // `instance` stays alive until here: the lock lasts the whole session.
 }

@@ -1,27 +1,47 @@
-//! Titres automatiques des vidéos, calculés à l'affichage depuis les données de
-//! partie. Ils ne modifient ni la base ni le fichier : un nom choisi à la main
-//! reste prioritaire, et l'effacer fait revenir le titre automatique.
+//! Automatic video titles, computed at display time from the game data.
+//! They change neither the database nor the file: a name chosen by hand
+//! keeps priority, and clearing it brings the automatic title back.
+//!
+//! The library and the player call [`auto_title`] with the events recorded
+//! for the video (kills, deaths, multikills, plus the hidden "meta" events
+//! declared here).
 
 use crate::db::GameEvent;
 
-/// Champion joué, enregistré une fois par partie (jamais affiché sur la timeline).
+/// Champion played, recorded once per game (never shown on the timeline).
+/// The value is an event kind stored in the database: do not change it.
 pub const KIND_CHAMPION: &str = "meta_champion";
-/// Résultat de la partie (« Victoire » ou « Défaite »).
+/// Result of the game (the win/loss label written by the LoL module).
+/// The value is an event kind stored in the database: do not change it.
 pub const KIND_RESULT: &str = "meta_result";
 
+/// True for the hidden metadata events (champion, result), which carry
+/// information about the whole game rather than a moment on the timeline.
 pub fn is_meta(kind: &str) -> bool {
     kind.starts_with("meta_")
 }
 
-/// Meilleure série de kills de la vidéo.
+/// Best kill streak of the video.
 fn best_multikill(events: &[GameEvent]) -> Option<&'static str> {
+    // Ordered from best to worst so `find` returns the most impressive one.
+    // These labels are the ones stored with "multikill" events (data).
     ["Penta kill", "Quadra kill", "Triple kill", "Double kill"]
         .into_iter()
         .find(|name| events.iter().any(|e| e.kind == "multikill" && e.label == *name))
 }
 
-/// Exemple : « Clip · Ahri · 12/3/5 · Penta kill · Victoire ».
-/// Sans statistiques, le titre se termine par la date pour rester distinctif.
+/// Builds the automatic title of a video.
+///
+/// Example: "Clip · Ahri · 12/3/5 · Penta kill · Victory".
+/// Without statistics, the title ends with the date so it stays distinctive
+/// ("Clip · Ezreal · December 8, 2026 at 18:17").
+///
+/// * `kind_label` – display name of the video kind ("Clip", "Replay"…).
+/// * `is_recording` – full recordings omit the kind: it is the default case.
+/// * `game` / `champion` – the champion wins over the game name when known.
+/// * `result` – win/loss label, if the game ended while recording.
+/// * `events` – game events of the video, used for the K/D/A and multikills.
+/// * `date` – already formatted date, used as the fallback distinguishing part.
 pub fn auto_title(
     kind_label: &str,
     is_recording: bool,
@@ -31,6 +51,7 @@ pub fn auto_title(
     events: &[GameEvent],
     date: &str,
 ) -> String {
+    // No game detected at all: only the kind and the date are known.
     let Some(head) = champion.or(game) else {
         return format!("{kind_label} · {date}");
     };
@@ -51,6 +72,7 @@ pub fn auto_title(
     if let Some(r) = result {
         parts.push(r.to_string());
     }
+    // Two videos of the same game with no stats would otherwise share a title.
     if !has_stats && result.is_none() {
         parts.push(date.to_string());
     }
@@ -61,15 +83,16 @@ pub fn auto_title(
 mod tests {
     use super::*;
 
+    /// Builds a test event; only `kind` and `label` matter for titles.
     fn ev(kind: &str, label: &str) -> GameEvent {
         GameEvent { ts: 0.0, kind: kind.into(), label: label.into() }
     }
 
     #[test]
     fn full_game() {
-        let e = [ev("kill", "Kill · Lux"), ev("kill", "Kill · Zed"), ev("death", "Mort · Zed"), ev("assist", "Assist · Lux"), ev("multikill", "Double kill")];
-        let t = auto_title("Enregistrement", true, Some("League of Legends"), Some("Ahri"), Some("Victoire"), &e, "22 novembre");
-        assert_eq!(t, "Ahri · 2/1/1 · Double kill · Victoire");
+        let e = [ev("kill", "Kill · Lux"), ev("kill", "Kill · Zed"), ev("death", "Death · Zed"), ev("assist", "Assist · Lux"), ev("multikill", "Double kill")];
+        let t = auto_title("Recording", true, Some("League of Legends"), Some("Ahri"), Some("Victory"), &e, "November 22");
+        assert_eq!(t, "Ahri · 2/1/1 · Double kill · Victory");
     }
 
     #[test]
@@ -82,19 +105,19 @@ mod tests {
     #[test]
     fn old_video_without_champion() {
         let e = [ev("kill", "Kill · Lux")];
-        let t = auto_title("Enregistrement", true, Some("League of Legends"), None, None, &e, "d");
+        let t = auto_title("Recording", true, Some("League of Legends"), None, None, &e, "d");
         assert_eq!(t, "League of Legends · 1/0/0");
     }
 
     #[test]
     fn game_without_stats_uses_date() {
-        let t = auto_title("Enregistrement", true, Some("VALORANT"), None, None, &[], "22 novembre 2026 à 18:44");
-        assert_eq!(t, "VALORANT · 22 novembre 2026 à 18:44");
+        let t = auto_title("Recording", true, Some("VALORANT"), None, None, &[], "November 22, 2026 at 18:44");
+        assert_eq!(t, "VALORANT · November 22, 2026 at 18:44");
     }
 
     #[test]
     fn no_game() {
-        let t = auto_title("Replay", false, None, None, None, &[], "22 novembre 2026 à 18:44");
-        assert_eq!(t, "Replay · 22 novembre 2026 à 18:44");
+        let t = auto_title("Replay", false, None, None, None, &[], "November 22, 2026 at 18:44");
+        assert_eq!(t, "Replay · November 22, 2026 at 18:44");
     }
 }
