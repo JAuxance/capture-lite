@@ -47,6 +47,8 @@ impl App {
         self.search.clear();
         self.coach.add = None;
         self.stats_edit = None;
+        self.settings.sidebar_collapsed = name == "barre-repliee";
+        self.settings.tile_size = match name { "cartes-petites" => 0, "cartes-grandes" => 2, _ => 1 };
         self.coll = Coll::All;
         self.view = View::Library;
         match name {

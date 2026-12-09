@@ -154,6 +154,11 @@ pub struct Settings {
     pub overlay_chat: bool,
     /// Panneau des sorts visible seulement en maintenant Tab.
     pub overlay_flash_tab_only: bool,
+    // Interface
+    /// Barre latérale réduite aux icônes.
+    pub sidebar_collapsed: bool,
+    /// Taille des cartes de la bibliothèque : 0 petites, 1 moyennes, 2 grandes.
+    pub tile_size: u8,
 }
 
 impl Default for Settings {
@@ -219,6 +224,8 @@ impl Default for Settings {
             overlay_flash: true,
             overlay_chat: true,
             overlay_flash_tab_only: true,
+            sidebar_collapsed: false,
+            tile_size: 1,
         }
     }
 }

@@ -274,6 +274,52 @@ pub enum Kind {
     Record,
 }
 
+/// Animations : durées et courbes communes à toute l'interface.
+pub mod anim {
+    use eframe::egui;
+
+    pub const FAST: f32 = 0.12;
+    pub const BASE: f32 = 0.18;
+    pub const SLOW: f32 = 0.28;
+
+    /// Départ vif, arrivée douce.
+    pub fn ease_out(t: f32) -> f32 {
+        1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+    }
+
+    /// 0 → 1 quand `on` passe à vrai (et retour), adouci.
+    pub fn flag(ctx: &egui::Context, id: egui::Id, on: bool, secs: f32) -> f32 {
+        let t = ctx.animate_bool_with_time(id, on, secs);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    /// 0 → 1 à partir du moment où un élément apparaît (dialogue, panneau).
+    /// À appeler à chaque image tant que l'élément est affiché.
+    pub fn appear(ctx: &egui::Context, id: impl std::hash::Hash) -> f32 {
+        let id = egui::Id::new(("appear", id));
+        let now = ctx.input(|i| i.time);
+        let pass = ctx.cumulative_pass_nr();
+        let (start, _) = ctx.data_mut(|d| {
+            let e = d.get_temp_mut_or_insert_with::<(f64, u64)>(id, || (now, pass));
+            if pass > e.1 + 1 {
+                e.0 = now;
+            }
+            e.1 = pass;
+            *e
+        });
+        let t = ((now - start) / BASE as f64) as f32;
+        if t < 1.0 {
+            ctx.request_repaint();
+        }
+        ease_out(t)
+    }
+
+    /// Valeur qui rejoint sa cible en douceur (positions, largeurs).
+    pub fn value(ctx: &egui::Context, id: egui::Id, target: f32, secs: f32) -> f32 {
+        ctx.animate_value_with_time(id, target, secs)
+    }
+}
+
 /// Bouton (hauteur 32, coins 8, icône + texte). Principal : fond turquoise.
 pub fn button(ui: &mut Ui, kind: Kind, icon: Option<&str>, label: &str) -> Response {
     let c = p();
@@ -294,22 +340,17 @@ pub fn button(ui: &mut Ui, kind: Kind, icon: Option<&str>, label: &str) -> Respo
     let w = pad * 2.0 + tg.size().x + gap + ig.as_ref().map(|g| g.size().x).unwrap_or(0.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w.max(32.0), 32.0), Sense::click());
     let enabled = ui.is_enabled();
-    let hov = resp.hovered() && enabled;
-    let down = resp.is_pointer_button_down_on() && enabled;
-    let bg = match kind {
-        Kind::Primary => {
-            if down { c.accent.gamma_multiply(0.8) } else if hov { lerp_color(c.accent, Color32::WHITE, 0.12) } else { c.accent }
-        }
-        Kind::Plain => {
-            if down { c.control_hi } else if hov { c.hover } else { Color32::TRANSPARENT }
-        }
-        Kind::Destructive => {
-            if down { c.red.gamma_multiply(0.3) } else if hov { c.red.gamma_multiply(0.22) } else { c.red.gamma_multiply(0.14) }
-        }
-        _ => {
-            if down { c.control_hi } else if hov { c.control_hi } else { c.control }
-        }
+    let hov = anim::flag(ui.ctx(), resp.id.with("hov"), resp.hovered() && enabled, anim::FAST);
+    let down = anim::flag(ui.ctx(), resp.id.with("down"), resp.is_pointer_button_down_on() && enabled, 0.07);
+    let (idle, over, pressed) = match kind {
+        Kind::Primary => (c.accent, lerp_color(c.accent, Color32::WHITE, 0.14), c.accent.gamma_multiply(0.8)),
+        Kind::Plain => (Color32::TRANSPARENT, c.hover, c.control_hi),
+        Kind::Destructive => (c.red.gamma_multiply(0.14), c.red.gamma_multiply(0.22), c.red.gamma_multiply(0.3)),
+        _ => (c.control, c.control_hi, lerp_color(c.control_hi, c.text, 0.08)),
     };
+    let bg = lerp_color(lerp_color(idle, over, hov), pressed, down);
+    // Léger enfoncement au clic.
+    let rect = rect.shrink(down * 1.2);
     let painter = ui.painter();
     painter.rect_filled(rect, Rounding::same(8.0), bg);
     let mut x = rect.center().x - (w - pad * 2.0) / 2.0;
@@ -331,19 +372,15 @@ pub fn button(ui: &mut Ui, kind: Kind, icon: Option<&str>, label: &str) -> Respo
 pub fn icon_button(ui: &mut Ui, icon: &str, active: bool, tooltip: &str) -> Response {
     let c = p();
     let (rect, resp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
-    let bg = if resp.is_pointer_button_down_on() {
-        c.control_hi
-    } else if resp.hovered() {
-        c.control
-    } else if active {
-        c.accent.gamma_multiply(0.14)
-    } else {
-        Color32::TRANSPARENT
-    };
-    ui.painter().rect_filled(rect, Rounding::same(8.0), bg);
-    let (fam, col) = if active { (fill_family(), c.accent) } else { (FontFamily::Proportional, c.text2) };
-    let col = if resp.hovered() && !active { c.text } else { col };
-    ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, FontId::new(17.0, fam), col);
+    let hov = anim::flag(ui.ctx(), resp.id.with("hov"), resp.hovered(), anim::FAST);
+    let down = anim::flag(ui.ctx(), resp.id.with("down"), resp.is_pointer_button_down_on(), 0.07);
+    let on = anim::flag(ui.ctx(), resp.id.with("on"), active, anim::BASE);
+    let idle = lerp_color(Color32::TRANSPARENT, c.accent.gamma_multiply(0.14), on);
+    let bg = lerp_color(lerp_color(idle, c.control, hov), c.control_hi, down);
+    ui.painter().rect_filled(rect.shrink(down * 1.5), Rounding::same(8.0), bg);
+    let fam = if active { fill_family() } else { FontFamily::Proportional };
+    let col = lerp_color(lerp_color(c.text2, c.text, hov), c.accent, on);
+    ui.painter().text(rect.center(), Align2::CENTER_CENTER, icon, FontId::new(17.0 - down, fam), col);
     let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     if tooltip.is_empty() { resp } else { resp.on_hover_text(tooltip) }
 }
@@ -356,21 +393,21 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
         *on = !*on;
         resp.mark_changed();
     }
-    let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.15);
+    let t = anim::flag(ui.ctx(), resp.id, *on, anim::BASE);
+    let hov = anim::flag(ui.ctx(), resp.id.with("hov"), resp.hovered(), anim::FAST);
+    let down = resp.is_pointer_button_down_on();
     let off_bg = if is_dark() { Color32::from_rgb(0x2C, 0x36, 0x48) } else { Color32::from_rgb(0xCF, 0xD6, 0xE0) };
-    let mut bg = lerp_color(off_bg, c.accent, t);
-    if resp.hovered() {
-        bg = lerp_color(bg, Color32::WHITE, 0.08);
-    }
+    let bg = lerp_color(lerp_color(off_bg, c.accent, t), Color32::WHITE, 0.08 * hov);
     let painter = ui.painter();
     painter.rect_filled(rect, Rounding::same(11.0), bg);
+    // La pastille s'étire un peu pendant l'appui, comme un vrai bouton.
+    let stretch = if down { 3.0 } else { 0.0 };
     let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
-    let center = pos2(x, rect.center().y);
-    painter.circle_filled(center + vec2(0.0, 0.8), 8.8, Color32::from_black_alpha(50));
-    painter.circle_filled(center, 8.5, Color32::WHITE);
+    let knob = Rect::from_center_size(pos2(x + stretch * (0.5 - t), rect.center().y), vec2(17.0 + stretch, 17.0));
+    painter.rect_filled(knob.translate(vec2(0.0, 0.8)), Rounding::same(8.5), Color32::from_black_alpha(50));
+    painter.rect_filled(knob, Rounding::same(8.5), Color32::WHITE);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
-
 
 /// Curseur : rail fin, partie remplie turquoise, pastille blanche.
 /// `log` : échelle logarithmique (tailles en Go).
@@ -387,9 +424,9 @@ pub fn slider<N: egui::emath::Numeric>(ui: &mut Ui, value: &mut N, range: std::o
         let t = t.clamp(0.0, 1.0) as f64;
         if log && lo > 0.0 { (lo.ln() + t * (hi.ln() - lo.ln())).exp() } else { lo + t * (hi - lo) }
     };
-    let r = 8.0;
-    let x0 = rect.left() + r;
-    let x1 = rect.right() - r;
+    let r = 7.5;
+    let x0 = rect.left() + r + 2.0;
+    let x1 = rect.right() - r - 2.0;
     if let Some(pos) = resp.interact_pointer_pos() {
         let t = (pos.x - x0) / (x1 - x0);
         let nv = N::from_f64(from_t(t));
@@ -400,24 +437,32 @@ pub fn slider<N: egui::emath::Numeric>(ui: &mut Ui, value: &mut N, range: std::o
     }
     let t = to_t(value.to_f64());
     let cy = rect.center().y;
-    let rail = Rect::from_min_max(pos2(x0, cy - 2.0), pos2(x1, cy + 2.0));
+    let hov = anim::flag(ui.ctx(), resp.id.with("hov"), resp.hovered() || resp.dragged(), anim::FAST);
+    let grab = anim::flag(ui.ctx(), resp.id.with("grab"), resp.dragged(), anim::FAST);
+    let half = 2.0 + 0.5 * hov;
+    let rail = Rect::from_min_max(pos2(x0, cy - half), pos2(x1, cy + half));
     let painter = ui.painter();
-    painter.rect_filled(rail, Rounding::same(2.0), c.control_hi);
+    painter.rect_filled(rail, Rounding::same(half), c.control_hi);
     let kx = egui::lerp(x0..=x1, t);
-    painter.rect_filled(Rect::from_min_max(rail.min, pos2(kx, rail.max.y)), Rounding::same(2.0), c.accent);
-    let active = resp.hovered() || resp.dragged();
-    let kr = if active { r + 1.0 } else { r };
+    painter.rect_filled(Rect::from_min_max(rail.min, pos2(kx, rail.max.y)), Rounding::same(half), c.accent);
+    let kr = r + 1.5 * hov;
+    if grab > 0.0 {
+        painter.circle_filled(pos2(kx, cy), kr + 5.0 * grab, c.accent.gamma_multiply(0.18 * grab));
+    }
     painter.circle_filled(pos2(kx, cy + 1.0), kr, Color32::from_black_alpha(60));
     painter.circle_filled(pos2(kx, cy), kr, Color32::WHITE);
-    painter.circle_filled(pos2(kx, cy), 3.0, c.accent);
+    painter.circle_filled(pos2(kx, cy), 3.0 + grab, c.accent);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
+
+/// Mélange de deux couleurs (transparence comprise).
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
     let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
-    Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
+    Color32::from_rgba_premultiplied(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()), l(a.a(), b.a()))
 }
 
-/// Choix exclusif en pastilles. Retourne true si la valeur a changé.
+/// Choix exclusif en pastilles ; la pastille glisse vers le choix. Retourne true si la valeur a changé.
 pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str)]) -> bool {
     let c = p();
     let font = FontId::proportional(13.0);
@@ -426,24 +471,36 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
     let total: f32 = widths.iter().sum::<f32>() + 6.0;
     let (rect, _) = ui.allocate_exact_size(vec2(total, 32.0), Sense::hover());
     ui.painter().rect_filled(rect, Rounding::same(8.0), c.control);
+    let base = ui.id().with(("seg", options.first().map(|o| o.1).unwrap_or("")));
+    // Pastille de sélection : position et largeur animées.
+    let mut off = 3.0;
+    for ((v, _), w) in options.iter().zip(&widths) {
+        if *value == *v {
+            let x = anim::value(ui.ctx(), base.with("x"), off, anim::BASE);
+            let pw = anim::value(ui.ctx(), base.with("w"), *w, anim::BASE);
+            let r = Rect::from_min_size(pos2(rect.left() + x, rect.top() + 3.0), vec2(pw, 26.0));
+            ui.painter().rect_filled(r, Rounding::same(6.0), c.segment_on);
+            ui.painter().rect_stroke(r, Rounding::same(6.0), Stroke::new(1.0_f32, c.accent.gamma_multiply(0.55)));
+        }
+        off += w;
+    }
     let mut x = rect.left() + 3.0;
     let mut changed = false;
     for ((v, label), w) in options.iter().zip(widths) {
         let r = Rect::from_min_size(pos2(x, rect.top() + 3.0), vec2(w, 26.0));
-        let resp = ui.interact(r, ui.id().with(("seg", label)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let resp = ui.interact(r, base.with(label), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         let selected = *value == *v;
-        if selected {
-            ui.painter().rect_filled(r, Rounding::same(6.0), c.segment_on);
-            ui.painter().rect_stroke(r, Rounding::same(6.0), Stroke::new(1.0_f32, c.accent.gamma_multiply(0.55)));
-        } else if resp.hovered() {
-            ui.painter().rect_filled(r, Rounding::same(6.0), c.hover);
+        let hov = anim::flag(ui.ctx(), resp.id.with("hov"), resp.hovered() && !selected, anim::FAST);
+        if hov > 0.0 {
+            ui.painter().rect_filled(r, Rounding::same(6.0), lerp_color(Color32::TRANSPARENT, c.hover, hov));
         }
+        let on = anim::flag(ui.ctx(), resp.id.with("on"), selected, anim::BASE);
         ui.painter().text(
             r.center(),
             Align2::CENTER_CENTER,
             *label,
             if selected { FontId::new(13.0, bold_family()) } else { font.clone() },
-            if selected { c.accent } else { c.text2 },
+            lerp_color(lerp_color(c.text2, c.text, hov), c.accent, on),
         );
         if resp.clicked() && !selected {
             *value = *v;
@@ -454,40 +511,47 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
     changed
 }
 
-/// Barre d'onglets soulignés (icône + texte), façon en-tête de page.
+/// Barre d'onglets (icône + texte) ; le soulignement glisse vers l'onglet choisi.
 pub fn tabs<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str, &str)]) -> bool {
     let c = p();
     let mut changed = false;
+    let base = ui.id().with("tabs");
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
+        let mut bar: Option<Rect> = None;
         for (v, icon, label) in options {
             let selected = *value == *v;
             let font = FontId::new(14.0, bold_family());
-            let col = if selected { c.accent } else { c.text2 };
-            let ig = ui.painter().layout_no_wrap(icon.to_string(), FontId::new(16.0, if selected { fill_family() } else { FontFamily::Proportional }), col);
-            let tg = ui.painter().layout_no_wrap(label.to_string(), font, col);
+            let ig = ui.painter().layout_no_wrap(icon.to_string(), FontId::new(16.0, if selected { fill_family() } else { FontFamily::Proportional }), c.text2);
+            let tg = ui.painter().layout_no_wrap(label.to_string(), font, c.text2);
             let w = 12.0 + ig.size().x + 7.0 + tg.size().x + 12.0;
             let (rect, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-            let hov = resp.hovered() && !selected;
-            if hov {
-                ui.painter().rect_filled(rect.shrink2(vec2(0.0, 4.0)), Rounding::same(8.0), c.hover);
+            let hov = anim::flag(ui.ctx(), resp.id.with("hov"), resp.hovered() && !selected, anim::FAST);
+            let on = anim::flag(ui.ctx(), resp.id.with("on"), selected, anim::BASE);
+            if hov > 0.0 {
+                ui.painter().rect_filled(rect.shrink2(vec2(0.0, 4.0)), Rounding::same(8.0), lerp_color(Color32::TRANSPARENT, c.hover, hov));
             }
+            let col = lerp_color(lerp_color(c.text2, c.text, hov), c.accent, on);
             let cy = rect.center().y - 1.0;
             let mut x = rect.left() + 12.0;
             let isz = ig.size();
-            ui.painter().galley(pos2(x, cy - isz.y / 2.0), ig, col);
+            ui.painter().galley_with_override_text_color(pos2(x, cy - isz.y / 2.0), ig, col);
             x += isz.x + 7.0;
             let tsz = tg.size();
-            ui.painter().galley(pos2(x, cy - tsz.y / 2.0), tg, if hov { c.text } else { col });
+            ui.painter().galley_with_override_text_color(pos2(x, cy - tsz.y / 2.0), tg, col);
             if selected {
-                let bar = Rect::from_min_max(pos2(rect.left() + 10.0, rect.bottom() - 3.0), pos2(rect.right() - 10.0, rect.bottom()));
-                ui.painter().rect_filled(bar, Rounding::same(1.5), c.accent);
+                bar = Some(Rect::from_min_max(pos2(rect.left() + 10.0, rect.bottom() - 3.0), pos2(rect.right() - 10.0, rect.bottom())));
             }
             if resp.clicked() && !selected {
                 *value = *v;
                 changed = true;
             }
+        }
+        if let Some(b) = bar {
+            let l = anim::value(ui.ctx(), base.with("l"), b.left(), anim::BASE);
+            let r = anim::value(ui.ctx(), base.with("r"), b.right(), anim::BASE);
+            ui.painter().rect_filled(Rect::from_min_max(pos2(l, b.top()), pos2(r, b.bottom())), Rounding::same(1.5), c.accent);
         }
     });
     changed
@@ -498,21 +562,24 @@ pub fn keycap(ui: &mut Ui, label: &str, active: bool) -> Response {
     let c = p();
     let g = ui.painter().layout_no_wrap(label.to_string(), FontId::new(12.5, bold_family()), if active { c.accent } else { c.text });
     let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 22.0, 30.0), Sense::click());
-    let bg = if resp.hovered() { c.control_hi } else { c.control };
+    let hov = anim::flag(ui.ctx(), resp.id.with("hov"), resp.hovered(), anim::FAST);
+    let down = anim::flag(ui.ctx(), resp.id.with("down"), resp.is_pointer_button_down_on(), 0.07);
+    // La touche s'enfonce vers son ombre.
+    let face = rect.translate(vec2(0.0, 1.6 * down));
     ui.painter().rect_filled(rect.translate(vec2(0.0, 2.0)), Rounding::same(7.0), c.shadow.gamma_multiply(0.7));
-    ui.painter().rect_filled(rect, Rounding::same(7.0), bg);
+    ui.painter().rect_filled(face, Rounding::same(7.0), lerp_color(c.control, c.control_hi, hov));
     if active {
-        ui.painter().rect_stroke(rect, Rounding::same(7.0), Stroke::new(1.5_f32, c.accent));
+        ui.painter().rect_stroke(face, Rounding::same(7.0), Stroke::new(1.5_f32, c.accent));
     }
     let sz = g.size();
-    ui.painter().galley(rect.center() - sz / 2.0, g, c.text);
+    ui.painter().galley(face.center() - sz / 2.0, g, c.text);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Champ de recherche arrondi avec loupe.
+/// Champ de recherche arrondi avec loupe ; liseré turquoise quand on écrit dedans.
 pub fn search_field(ui: &mut Ui, value: &mut String, width: f32) -> Response {
     let c = p();
-    egui::Frame::none()
+    let out = egui::Frame::none()
         .fill(c.control)
         .rounding(Rounding::same(8.0))
         .inner_margin(Margin::symmetric(10.0, 0.0))
@@ -529,8 +596,12 @@ pub fn search_field(ui: &mut Ui, value: &mut String, width: f32) -> Response {
                 )
             })
             .inner
-        })
-        .inner
+        });
+    let focus = anim::flag(ui.ctx(), out.inner.id.with("focus"), out.inner.has_focus(), anim::BASE);
+    if focus > 0.0 {
+        ui.painter().rect_stroke(out.response.rect, Rounding::same(8.0), Stroke::new(1.2_f32, c.accent.gamma_multiply(0.8 * focus)));
+    }
+    out.inner
 }
 
 /// Titre de page (grand, gras) avec icône d'accent.

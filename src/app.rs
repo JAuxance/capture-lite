@@ -124,6 +124,8 @@ struct Toast {
     text: String,
     error: bool,
     at: Instant,
+    /// Création (animation d'entrée) ; `at` est repoussé quand le message se répète.
+    born: Instant,
 }
 
 struct Status {
@@ -212,6 +214,8 @@ struct YtDialog {
 }
 
 const SIDEBAR_W: f32 = 236.0;
+/// Barre latérale réduite : icônes seules.
+const SIDEBAR_FOLDED_W: f32 = 64.0;
 
 mod coach;
 mod coaching;
@@ -458,14 +462,16 @@ impl App {
         // voile
         egui::Area::new(egui::Id::new("yt-veil")).order(egui::Order::Foreground).fixed_pos(pos2(0.0, 0.0)).show(ctx, |ui| {
             let r = ctx.screen_rect();
-            ui.painter().rect_filled(r, Rounding::ZERO, Color32::from_black_alpha(110));
+            ui.painter().rect_filled(r, Rounding::ZERO, Color32::from_black_alpha((110.0 * theme::anim::appear(ctx, egui::Id::new("yt-dlg"))) as u8));
             if ui.allocate_rect(r, Sense::click()).clicked() {
                 keep = false;
             }
         });
-        egui::Area::new(egui::Id::new("yt-sheet")).order(egui::Order::Tooltip).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+        egui::Area::new(egui::Id::new("yt-sheet")).order(egui::Order::Tooltip).anchor(Align2::CENTER_CENTER, vec2(0.0, 14.0 * (1.0 - theme::anim::appear(ctx, egui::Id::new("yt-dlg"))))).show(ctx, |ui| {
             theme::popup_frame()
+                .multiply_with_opacity(theme::anim::appear(ctx, egui::Id::new("yt-dlg")))
                 .show(ui, |ui| {
+                    ui.multiply_opacity(theme::anim::appear(ctx, egui::Id::new("yt-dlg")));
                     ui.set_width(420.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(ic::YOUTUBE_LOGO).size(22.0).color(Color32::from_rgb(0xFF, 0x30, 0x30)));
@@ -593,15 +599,17 @@ impl App {
         let (mut keep, mut save, mut remove) = (true, false, false);
         egui::Area::new(egui::Id::new("stats-veil")).order(egui::Order::Foreground).fixed_pos(pos2(0.0, 0.0)).show(ctx, |ui| {
             let r = ctx.screen_rect();
-            ui.painter().rect_filled(r, Rounding::ZERO, Color32::from_black_alpha(110));
+            ui.painter().rect_filled(r, Rounding::ZERO, Color32::from_black_alpha((110.0 * theme::anim::appear(ctx, egui::Id::new("stats-dlg"))) as u8));
             if ui.allocate_rect(r, Sense::click()).clicked() {
                 keep = false;
             }
         });
         let icons = &self.site_icons;
-        egui::Area::new(egui::Id::new("stats-sheet")).order(egui::Order::Tooltip).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+        egui::Area::new(egui::Id::new("stats-sheet")).order(egui::Order::Tooltip).anchor(Align2::CENTER_CENTER, vec2(0.0, 14.0 * (1.0 - theme::anim::appear(ctx, egui::Id::new("stats-dlg"))))).show(ctx, |ui| {
             theme::popup_frame()
+                .multiply_with_opacity(theme::anim::appear(ctx, egui::Id::new("stats-dlg")))
                 .show(ui, |ui| {
+                    ui.multiply_opacity(theme::anim::appear(ctx, egui::Id::new("stats-dlg")));
                     ui.set_width(420.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(ic::LINK_SIMPLE).size(20.0).color(c.accent));
@@ -685,7 +693,7 @@ impl App {
             t.at = Instant::now();
             return;
         }
-        self.toasts.push(Toast { text, error, at: Instant::now() });
+        self.toasts.push(Toast { text, error, at: Instant::now(), born: Instant::now() });
         if self.toasts.len() > 4 {
             self.toasts.remove(0);
         }
@@ -820,8 +828,9 @@ impl App {
             .collect();
         drop(live);
 
+        let fold = theme::anim::flag(ctx, egui::Id::new("side_fold"), self.settings.sidebar_collapsed, theme::anim::SLOW);
         egui::SidePanel::left("sidebar")
-            .exact_width(SIDEBAR_W)
+            .exact_width(egui::lerp(SIDEBAR_W..=SIDEBAR_FOLDED_W, fold))
             .resizable(false)
             .show_separator_line(false)
             .frame(egui::Frame::none().fill(c.sidebar).inner_margin(Margin { left: 10.0, right: 10.0, top: 16.0, bottom: 12.0 }))
@@ -879,8 +888,10 @@ impl App {
                     UpdateState::Ready(..) => Some("Mise à jour prête".to_string()),
                     _ => None,
                 };
+                let folded = ui.available_width() < 120.0;
                 let coach_line = if self.coach_watched() { 24.0 } else { 0.0 };
-                let bottom_h = if update_label.is_some() { 160.0 } else { 120.0 } + coach_line;
+                let card_h = if folded { 36.0 } else { 72.0 + coach_line };
+                let bottom_h = card_h + 8.0 + if update_label.is_some() { 40.0 } else { 0.0 } + 80.0;
                 ui.add_space((ui.available_height() - bottom_h).max(8.0));
                 let (dot, title) = match &st.recording {
                     Some(_) => (c.red, "Enregistrement"),
@@ -893,18 +904,36 @@ impl App {
                     None if self.settings.auto_record => "Enregistrement auto des parties".into(),
                     None => format!("{} pour enregistrer", self.settings.hotkey_toggle_record),
                 };
+                // Point d'état : halo qui respire pendant l'enregistrement.
+                let rec = theme::anim::flag(ui.ctx(), egui::Id::new("rec_card"), st.recording.is_some(), theme::anim::SLOW);
+                let pulse = if st.recording.is_some() {
+                    ui.ctx().request_repaint_after(Duration::from_millis(50));
+                    (ui.input(|i| i.time) * 2.4).sin() as f32 * 0.5 + 0.5
+                } else {
+                    0.0
+                };
+                let status_dot = |ui: &mut Ui, at: egui::Pos2| {
+                    if st.recording.is_some() || st.buffer {
+                        ui.painter().circle_filled(at, 6.0 + 2.5 * pulse, dot.gamma_multiply(0.28 - 0.14 * pulse));
+                    }
+                    ui.painter().circle_filled(at, 3.5, dot);
+                };
+                let card_fill = theme::lerp_color(c.group, theme::lerp_color(c.group, c.red, 0.16), rec);
+                if folded {
+                    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
+                    ui.painter().rect_filled(r, Rounding::same(10.0), card_fill);
+                    status_dot(ui, r.center());
+                    resp.on_hover_text(format!("{title}\n{line2}"));
+                } else {
                 egui::Frame::none()
-                    .fill(if st.recording.is_some() { c.red.gamma_multiply(0.12) } else { c.group })
+                    .fill(card_fill)
                     .rounding(Rounding::same(10.0))
                     .inner_margin(Margin { left: 12.0, right: 10.0, top: 10.0, bottom: 10.0 })
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
                             let (r, _) = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());
-                            if st.recording.is_some() || st.buffer {
-                                ui.painter().circle_filled(r.center(), 6.0, dot.gamma_multiply(0.25));
-                            }
-                            ui.painter().circle_filled(r.center(), 3.5, dot);
+                            status_dot(ui, r.center());
                             ui.add_space(2.0);
                             ui.label(theme::bold(title, 13.0));
                         });
@@ -914,11 +943,22 @@ impl App {
                         });
                         self.coach_status(ui);
                     });
+                }
                 ui.add_space(8.0);
                 if let Some(label) = update_label {
                     if side_item(ui, ic::ARROW_CIRCLE_UP, &label, None, false).clicked() {
                         self.open_settings();
                     }
+                }
+                let (fold_icon, fold_label) = if self.settings.sidebar_collapsed {
+                    (ic::CARET_DOUBLE_RIGHT, "Agrandir la barre")
+                } else {
+                    (ic::CARET_DOUBLE_LEFT, "Réduire la barre")
+                };
+                if side_item(ui, fold_icon, fold_label, None, false).clicked() {
+                    self.settings.sidebar_collapsed = !self.settings.sidebar_collapsed;
+                    self.draft.sidebar_collapsed = self.settings.sidebar_collapsed;
+                    let _ = self.db.save_settings(&self.settings);
                 }
                 if side_item(ui, ic::GEAR_SIX, "Réglages", None, self.view == View::Settings).clicked() {
                     self.open_settings();
@@ -999,6 +1039,17 @@ impl App {
                         }
                     }
                     ui.add_space(4.0);
+                    // Taille des cartes : petites, moyennes, grandes.
+                    let mut size = self.settings.tile_size.min(2);
+                    if theme::segmented(ui, &mut size, &[(0u8, ic::DOTS_NINE), (1u8, ic::GRID_FOUR), (2u8, ic::SQUARE)]) {
+                        self.settings.tile_size = size;
+                        self.draft.tile_size = size;
+                        let _ = self.db.save_settings(&self.settings);
+                        if let Some(p) = self.page.as_mut() {
+                            p.1 = ui.input(|i| i.time); // rejoue l'apparition des cartes
+                        }
+                    }
+                    ui.add_space(4.0);
                     theme::search_field(ui, &mut self.search, 200.0);
                 });
             });
@@ -1022,13 +1073,20 @@ impl App {
     }
 
     fn grid(&mut self, ui: &mut Ui, rows: &[VideoRow]) {
+        let c = p();
+        let now = ui.input(|i| i.time);
+        let entered = self.page.as_ref().map_or(now - 10.0, |p| p.1);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             egui::Frame::none().inner_margin(Margin { left: 28.0, right: 28.0, top: 18.0, bottom: 28.0 }).show(ui, |ui| {
                 let gap = 18.0;
                 let avail = ui.available_width();
-                let cols = ((avail + gap) / (232.0 + gap)).floor().max(1.0) as usize;
+                let base = [176.0, 232.0, 320.0][self.settings.tile_size.min(2) as usize];
+                let cols = ((avail + gap) / (base + gap)).floor().max(1.0) as usize;
                 let w = (avail - gap * (cols as f32 - 1.0)) / cols as f32;
+                let clip = ui.clip_rect();
                 let mut open: Option<VideoRow> = None;
+                let mut sticky: Option<(String, usize)> = None;
+                let mut drawn = 0usize;
                 let mut i = 0;
                 while i < rows.len() {
                     let key = util::day_key(rows[i].created_ms);
@@ -1036,16 +1094,33 @@ impl App {
                     while j < rows.len() && util::day_key(rows[j].created_ms) == key {
                         j += 1;
                     }
-                    ui.horizontal(|ui| {
-                        ui.label(theme::bold(util::day_label(rows[i].created_ms), 16.0));
-                        theme::pill(ui, &(j - i).to_string(), p().text2);
-                    });
+                    let head = ui
+                        .horizontal(|ui| {
+                            ui.label(theme::bold(util::day_label(rows[i].created_ms), 16.0));
+                            theme::pill(ui, &(j - i).to_string(), c.text2);
+                        })
+                        .response
+                        .rect;
                     ui.add_space(10.0);
                     for chunk in rows[i..j].chunks(cols) {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
                             for v in chunk {
-                                if self.tile(ui, v, w).clicked() {
+                                // Apparition en cascade à l'arrivée sur la page.
+                                let delay = drawn.min(14) as f64 * 0.022;
+                                let e = theme::anim::ease_out(((now - entered - delay) / 0.26) as f32);
+                                drawn += 1;
+                                let resp = if e < 1.0 {
+                                    ui.ctx().request_repaint();
+                                    ui.scope(|ui| {
+                                        ui.multiply_opacity(e);
+                                        self.tile(ui, v, w, (1.0 - e) * 14.0)
+                                    })
+                                    .inner
+                                } else {
+                                    self.tile(ui, v, w, 0.0)
+                                };
+                                if resp.clicked() {
                                     open = Some(v.clone());
                                 }
                             }
@@ -1053,7 +1128,22 @@ impl App {
                         ui.add_space(gap);
                     }
                     ui.add_space(8.0);
+                    // Le jour en cours de lecture reste affiché en haut de la liste.
+                    if head.top() < clip.top() && ui.cursor().top() > clip.top() + 44.0 {
+                        sticky = Some((util::day_label(rows[i].created_ms), j - i));
+                    }
                     i = j;
+                }
+                if let Some((label, n)) = sticky {
+                    let band = Rect::from_min_max(clip.left_top(), pos2(clip.right(), clip.top() + 38.0));
+                    let painter = ui.painter().with_clip_rect(clip);
+                    painter.rect_filled(band, Rounding::ZERO, c.bg.gamma_multiply(0.94));
+                    painter.hline(band.x_range(), band.bottom(), Stroke::new(1.0_f32, c.separator.gamma_multiply(0.6)));
+                    let g = painter.layout_no_wrap(label, FontId::new(14.0, theme::bold_family()), c.text);
+                    let x = band.left() + 28.0;
+                    let gw = g.size().x;
+                    painter.galley(pos2(x, band.center().y - g.size().y / 2.0), g, c.text);
+                    painter.text(pos2(x + gw + 10.0, band.center().y), Align2::LEFT_CENTER, n.to_string(), FontId::new(11.5, theme::bold_family()), c.text2);
                 }
                 if let Some(v) = open {
                     self.open_player(v);
@@ -1062,25 +1152,45 @@ impl App {
         });
     }
 
-    fn tile(&mut self, ui: &mut Ui, v: &VideoRow, w: f32) -> egui::Response {
+    /// Carte d'une vidéo. `dy` : décalage vertical de l'animation d'entrée.
+    fn tile(&mut self, ui: &mut Ui, v: &VideoRow, w: f32, dy: f32) -> egui::Response {
         let c = p();
         let th = w * 9.0 / 16.0;
-        let (rect, resp) = ui.allocate_exact_size(vec2(w, th + 60.0), Sense::click());
-        if !ui.is_rect_visible(rect) {
+        let (slot, resp) = ui.allocate_exact_size(vec2(w, th + 60.0), Sense::click());
+        if !ui.is_rect_visible(slot) {
             return resp;
         }
         let tex = self.thumb(v);
         let hovered = resp.hovered();
-        // Carte : fond relevé, liseré turquoise au survol.
-        let lift = ui.ctx().animate_bool_with_time(resp.id.with("lift"), hovered, 0.12);
+        // Animations liées à la vidéo (pas à sa place dans la grille).
+        let id = egui::Id::new(("tile", &v.uuid));
+        let lift = theme::anim::flag(ui.ctx(), id.with("lift"), hovered, theme::anim::BASE);
+        let down = theme::anim::flag(ui.ctx(), id.with("down"), resp.is_pointer_button_down_on(), 0.08);
+        // Carte : se soulève au survol, s'enfonce au clic.
+        let rect = slot.translate(vec2(0.0, dy - 3.0 * lift + 1.5 * down)).shrink(1.5 * down);
         let card_r = Rounding::same(12.0);
+        if lift > 0.0 {
+            let shadow = egui::epaint::Shadow { offset: vec2(0.0, 8.0 * lift), blur: 22.0, spread: 0.0, color: c.shadow.gamma_multiply(lift) };
+            ui.painter().add(shadow.as_shape(rect, card_r));
+        }
         ui.painter().rect_filled(rect, card_r, theme::lerp_color(c.group, c.selected, lift));
+        let trect = Rect::from_min_size(rect.min, vec2(rect.width(), rect.width() * 9.0 / 16.0));
+        let rr = Rounding { nw: 12.0, ne: 12.0, sw: 0.0, se: 0.0 };
+        match tex {
+            Some(tid) => {
+                // Zoom léger de la miniature dans son cadre.
+                let z = 0.5 / (1.0 + 0.06 * lift);
+                let uv = Rect::from_min_max(pos2(0.5 - z, 0.5 - z), pos2(0.5 + z, 0.5 + z));
+                let mut img = egui::epaint::RectShape::filled(trect, rr, Color32::WHITE);
+                img.fill_texture_id = tid;
+                img.uv = uv;
+                ui.painter().add(img);
+            }
+            None => Self::paint_image(ui, trect, None, rr),
+        }
         if lift > 0.0 {
             ui.painter().rect_stroke(rect, card_r, Stroke::new(1.0_f32, c.accent.gamma_multiply(0.7 * lift)));
         }
-        let trect = Rect::from_min_size(rect.min, vec2(w, th));
-        let rr = Rounding { nw: 12.0, ne: 12.0, sw: 0.0, se: 0.0 };
-        Self::paint_image(ui, trect, tex, rr);
         let painter = ui.painter();
         // dégradé bas pour la lisibilité
         let band = Rect::from_min_max(pos2(trect.left(), trect.bottom() - 34.0), trect.max);
@@ -1094,10 +1204,17 @@ impl App {
         mesh.add_triangle(0, 1, 2);
         mesh.add_triangle(0, 2, 3);
         painter.add(egui::Shape::mesh(mesh));
-        if hovered {
-            painter.rect_filled(trect, rr, Color32::from_black_alpha(50));
-            painter.circle_filled(trect.center(), 23.0, c.accent);
-            painter.text(trect.center() + vec2(2.0, 0.0), Align2::CENTER_CENTER, icf::PLAY, FontId::new(18.0, theme::fill_family()), c.on_accent);
+        if lift > 0.0 {
+            painter.rect_filled(trect, rr, Color32::from_black_alpha((50.0 * lift) as u8));
+            let pop = 0.8 + 0.2 * lift;
+            painter.circle_filled(trect.center(), 23.0 * pop, c.accent.gamma_multiply(lift));
+            painter.text(
+                trect.center() + vec2(2.0, 0.0),
+                Align2::CENTER_CENTER,
+                icf::PLAY,
+                FontId::new(18.0 * pop, theme::fill_family()),
+                c.on_accent.gamma_multiply(lift),
+            );
         }
         let kind_icon = match v.kind.as_str() {
             "replay" => ic::ARROW_COUNTER_CLOCKWISE,
@@ -1453,21 +1570,26 @@ impl App {
         self.notes_tick(&mut pl, &v);
 
         // Panneau latéral en cartes sur fond bg (coaching puis revue des morts).
-        if self.panel_open {
+        // Le panneau glisse depuis la droite ; la vidéo se resserre en même temps.
+        let slide = theme::anim::flag(ui.ctx(), egui::Id::new("player_panel_slide"), self.panel_open, theme::anim::SLOW);
+        if slide > 0.0 {
             egui::SidePanel::right("player_panel")
                 .resizable(false)
                 .show_separator_line(false)
-                .exact_width(320.0)
-                .frame(egui::Frame::none().fill(c.bg).inner_margin(Margin { left: 8.0, right: 24.0, top: 20.0, bottom: 20.0 }))
+                .exact_width(320.0 * slide)
+                .frame(egui::Frame::none().fill(c.bg))
                 .show_inside(ui, |ui| {
-                    egui::ScrollArea::vertical().id_salt("player_panel_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                    ui.multiply_opacity(slide);
+                    let full = Rect::from_min_size(ui.max_rect().min + vec2(8.0, 20.0), vec2(288.0, (ui.max_rect().height() - 40.0).max(0.0)));
+                    let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(full));
+                    egui::ScrollArea::vertical().id_salt("player_panel_scroll").auto_shrink([false, false]).show(&mut inner, |ui| {
                         self.coaching_panel(ui, &mut pl, &v);
                         self.notes_panel(ui, &mut pl, &v);
                     });
                 });
         }
 
-        let right_margin = if self.panel_open { 16.0 } else { 30.0 };
+        let right_margin = egui::lerp(30.0..=16.0, slide);
         egui::Frame::none().inner_margin(Margin { left: 30.0, right: right_margin, top: 20.0, bottom: 20.0 }).show(ui, |ui| {
             let avail = ui.available_rect_before_wrap();
             let controls_h = 48.0;
@@ -2386,7 +2508,7 @@ impl App {
         {
             if let Some(hk) = self.hotkeys.as_mut() {
                 for e in hk.apply(&new) {
-                    self.toasts.push(Toast { text: e, error: true, at: Instant::now() });
+                    self.toasts.push(Toast { text: e, error: true, at: Instant::now(), born: Instant::now() });
                 }
             }
         }
@@ -2509,38 +2631,52 @@ impl App {
     // ================================================================ Notifications
 
     fn toasts_ui(&mut self, ctx: &egui::Context) {
-        self.toasts.retain(|t| t.at.elapsed() < Duration::from_secs(if t.error { 7 } else { 4 }));
+        let life = |t: &Toast| if t.error { 7.0_f32 } else { 4.0 };
+        self.toasts.retain(|t| t.at.elapsed().as_secs_f32() < life(t));
         if self.toasts.is_empty() {
             return;
         }
         let c = p();
+        let mut moving = false;
         egui::Area::new(egui::Id::new("toasts"))
             .anchor(Align2::RIGHT_BOTTOM, vec2(-16.0, -8.0))
             .order(egui::Order::Foreground)
             .interactable(false)
             .show(ctx, |ui| {
                 for t in &self.toasts {
-                    let age = t.at.elapsed().as_secs_f32();
-                    let alpha = (age / 0.18).min(1.0);
-                    egui::Frame::none()
-                        .fill(theme::popup_fill())
-                        .stroke(Stroke::new(1.0_f32, c.separator))
-                        .rounding(Rounding::same(12.0))
-                        .shadow(egui::epaint::Shadow { offset: vec2(0.0, 6.0), blur: 20.0, spread: 0.0, color: c.shadow })
-                        .inner_margin(Margin::symmetric(12.0, 10.0))
-                        .multiply_with_opacity(alpha)
-                        .show(ui, |ui| {
-                            ui.set_width(300.0);
-                            ui.horizontal(|ui| {
-                                let (icon, col) = if t.error { (icf::WARNING_CIRCLE, c.red) } else { (icf::CHECK_CIRCLE, c.accent) };
-                                ui.label(RichText::new(icon).family(theme::fill_family()).size(18.0).color(col));
-                                ui.add(egui::Label::new(RichText::new(&t.text).size(12.5).color(c.text)).wrap());
+                    // Entrée : glisse depuis la droite. Sortie : fondu.
+                    let enter = theme::anim::ease_out(t.born.elapsed().as_secs_f32() / 0.24);
+                    let left = life(t) - t.at.elapsed().as_secs_f32();
+                    let exit = (left / 0.3).clamp(0.0, 1.0);
+                    moving |= enter < 1.0 || exit < 1.0;
+                    let alpha = enter * exit;
+                    let shift = egui::emath::TSTransform::from_translation(vec2((1.0 - enter) * 46.0 + (1.0 - exit) * 16.0, 0.0));
+                    ui.with_visual_transform(shift, |ui| {
+                        ui.multiply_opacity(alpha);
+                        egui::Frame::none()
+                            .fill(theme::popup_fill())
+                            .stroke(Stroke::new(1.0_f32, c.separator))
+                            .rounding(Rounding::same(12.0))
+                            .shadow(egui::epaint::Shadow { offset: vec2(0.0, 6.0), blur: 20.0, spread: 0.0, color: c.shadow })
+                            .inner_margin(Margin::symmetric(12.0, 10.0))
+                            .multiply_with_opacity(alpha)
+                            .show(ui, |ui| {
+                                ui.set_width(300.0);
+                                ui.horizontal(|ui| {
+                                    let (icon, col) = if t.error { (icf::WARNING_CIRCLE, c.red) } else { (icf::CHECK_CIRCLE, c.accent) };
+                                    ui.label(RichText::new(icon).family(theme::fill_family()).size(18.0).color(col));
+                                    ui.add(egui::Label::new(RichText::new(&t.text).size(12.5).color(c.text)).wrap());
+                                });
                             });
-                        });
+                    });
                     ui.add_space(8.0);
                 }
             });
-        ctx.request_repaint_after(Duration::from_millis(100));
+        if moving {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
     }
 }
 
@@ -2579,50 +2715,79 @@ fn brand(ui: &mut Ui) {
         ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
         t
     });
+    let wide = side_wide(ui.available_width());
     ui.horizontal(|ui| {
-        ui.add_space(8.0);
+        ui.add_space(egui::lerp(7.0..=8.0, wide));
         ui.add(egui::Image::new((tex.id(), vec2(30.0, 30.0))).rounding(Rounding::same(8.0)));
-        ui.add_space(4.0);
-        ui.label(theme::bold(util::APP_NAME, 19.0));
+        if wide > 0.0 {
+            ui.add_space(4.0);
+            ui.label(RichText::new(util::APP_NAME).family(theme::bold_family()).size(19.0).color(p().text.gamma_multiply(wide)));
+        }
     });
 }
 
+/// 1 quand la barre latérale est large, 0 quand elle est réduite aux icônes.
+fn side_wide(width: f32) -> f32 {
+    ((width - 70.0) / 110.0).clamp(0.0, 1.0)
+}
+
 fn side_header(ui: &mut Ui, label: &str) {
-    ui.horizontal(|ui| {
-        ui.add_space(14.0);
-        ui.label(RichText::new(label.to_uppercase()).size(10.5).color(p().text3).family(theme::bold_family()));
-    });
+    let wide = side_wide(ui.available_width());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
+    if wide > 0.0 {
+        ui.painter().with_clip_rect(rect).text(
+            rect.left_center() + vec2(14.0, 0.0),
+            Align2::LEFT_CENTER,
+            label.to_uppercase(),
+            FontId::new(10.5, theme::bold_family()),
+            p().text3.gamma_multiply(wide),
+        );
+    }
+    if wide < 1.0 {
+        let y = rect.center().y;
+        ui.painter().hline(rect.left() + 10.0..=rect.right() - 10.0, y, Stroke::new(1.0_f32, p().separator.gamma_multiply(1.0 - wide)));
+    }
     ui.add_space(4.0);
 }
 
 /// Élément de la barre latérale : pastille claire + trait d'accent à gauche
-/// quand il est sélectionné.
+/// quand il est sélectionné. Barre réduite : icône seule, nom en info-bulle.
 fn side_item(ui: &mut Ui, icon: &str, label: &str, count: Option<usize>, selected: bool) -> egui::Response {
     let c = p();
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
-    let hov = resp.hovered();
-    let painter = ui.painter();
-    if selected {
-        painter.rect_filled(rect, Rounding::same(9.0), c.selected);
-        let bar = Rect::from_center_size(pos2(rect.left() + 1.5, rect.center().y), vec2(3.0, 18.0));
+    let wide = side_wide(rect.width());
+    let ctx = ui.ctx().clone();
+    let hov = theme::anim::flag(&ctx, resp.id.with("hov"), resp.hovered(), theme::anim::FAST);
+    let on = theme::anim::flag(&ctx, resp.id.with("on"), selected, theme::anim::BASE);
+    let down = theme::anim::flag(&ctx, resp.id.with("down"), resp.is_pointer_button_down_on(), 0.07);
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let bg = theme::lerp_color(theme::lerp_color(Color32::TRANSPARENT, c.hover, hov), c.selected, on);
+    if bg.a() > 0 {
+        painter.rect_filled(rect.shrink(down), Rounding::same(9.0), bg);
+    }
+    if on > 0.0 {
+        let bar = Rect::from_center_size(pos2(rect.left() + 1.5, rect.center().y), vec2(3.0, 18.0 * on));
         painter.rect_filled(bar, Rounding::same(1.5), c.accent);
-    } else if hov {
-        painter.rect_filled(rect, Rounding::same(9.0), c.hover);
     }
-    let icon_col = if selected { c.accent } else if hov { c.text } else { c.text2 };
-    painter.text(rect.left_center() + vec2(16.0, 0.0), Align2::LEFT_CENTER, icon, FontId::proportional(18.0), icon_col);
-    let (font, col) = if selected {
-        (FontId::new(13.5, theme::bold_family()), c.text)
+    let fg = theme::lerp_color(c.text2, c.text, hov.max(on));
+    let icon_col = theme::lerp_color(fg, c.accent, on);
+    let ix = egui::lerp(13.0..=16.0, wide);
+    painter.text(rect.left_center() + vec2(ix, 0.0), Align2::LEFT_CENTER, icon, FontId::proportional(18.0), icon_col);
+    if wide > 0.0 {
+        let font = if selected { FontId::new(13.5, theme::bold_family()) } else { FontId::proportional(13.5) };
+        let max_w = rect.width() - 46.0 - if count.is_some() { 34.0 } else { 8.0 };
+        let shown = fit_text(ui, label, &font, max_w.max(0.0));
+        painter.text(rect.left_center() + vec2(44.0, 0.0), Align2::LEFT_CENTER, shown, font, fg.gamma_multiply(wide));
+        if let Some(n) = count {
+            painter.text(rect.right_center() - vec2(12.0, 0.0), Align2::RIGHT_CENTER, n.to_string(), FontId::proportional(12.0), c.text3.gamma_multiply(wide));
+        }
+    }
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if wide < 0.5 {
+        resp.on_hover_text(label)
     } else {
-        (FontId::proportional(13.5), if hov { c.text } else { c.text2 })
-    };
-    let max_w = rect.width() - 46.0 - if count.is_some() { 34.0 } else { 8.0 };
-    let shown = fit_text(ui, label, &font, max_w);
-    painter.text(rect.left_center() + vec2(44.0, 0.0), Align2::LEFT_CENTER, shown, font, col);
-    if let Some(n) = count {
-        painter.text(rect.right_center() - vec2(12.0, 0.0), Align2::RIGHT_CENTER, n.to_string(), FontId::proportional(12.0), c.text3);
+        resp
     }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Coupe `s` avec « … » pour tenir dans `max_w`.
@@ -2792,7 +2957,9 @@ impl eframe::App for App {
             if t < 1.0 {
                 ctx.request_repaint();
             }
-            let shift = egui::emath::TSTransform::from_translation(vec2(0.0, (1.0 - e) * 14.0));
+            // Bibliothèque : ce sont les cartes qui entrent une à une, la page ne glisse pas.
+            let slide = if self.view == View::Library { 0.0 } else { (1.0 - e) * 14.0 };
+            let shift = egui::emath::TSTransform::from_translation(vec2(0.0, slide));
             ui.with_visual_transform(shift, |ui| {
                 ui.multiply_opacity(0.15 + 0.85 * e);
                 match self.view {

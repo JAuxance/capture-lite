@@ -112,12 +112,14 @@ pub(super) fn settings_group(ui: &mut Ui, d: &mut Settings, info: &SettingsInfo,
 pub(super) fn sheet(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(&mut Ui)) {
     egui::Area::new(egui::Id::new((id, "veil"))).order(egui::Order::Foreground).fixed_pos(pos2(0.0, 0.0)).show(ctx, |ui| {
         let r = ctx.screen_rect();
-        ui.painter().rect_filled(r, Rounding::ZERO, Color32::from_black_alpha(110));
+        ui.painter().rect_filled(r, Rounding::ZERO, Color32::from_black_alpha((110.0 * theme::anim::appear(ctx, egui::Id::new((id, "dlg")))) as u8));
         ui.allocate_rect(r, Sense::click());
     });
-    egui::Area::new(egui::Id::new((id, "sheet"))).order(egui::Order::Tooltip).anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0)).show(ctx, |ui| {
+    egui::Area::new(egui::Id::new((id, "sheet"))).order(egui::Order::Tooltip).anchor(Align2::CENTER_CENTER, vec2(0.0, 14.0 * (1.0 - theme::anim::appear(ctx, egui::Id::new((id, "dlg")))))).show(ctx, |ui| {
         theme::popup_frame()
+            .multiply_with_opacity(theme::anim::appear(ctx, egui::Id::new((id, "dlg"))))
             .show(ui, |ui| {
+                ui.multiply_opacity(theme::anim::appear(ctx, egui::Id::new((id, "dlg"))));
                 ui.set_width(width);
                 add(ui);
             });
