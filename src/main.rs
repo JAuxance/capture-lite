@@ -16,6 +16,7 @@ mod notes;
 mod overlay;
 mod paths;
 mod player;
+mod preview;
 mod recorder;
 mod annotate;
 mod remote;

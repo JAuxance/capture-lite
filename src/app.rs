@@ -120,6 +120,31 @@ enum TrimHandle {
     End,
 }
 
+/// Miniature qui vole de la carte vers le lecteur (ouverture) ou l'inverse (retour).
+struct Hero {
+    uuid: String,
+    tex: Option<TextureId>,
+    from: Rect,
+    at: Instant,
+    closing: bool,
+}
+
+const HERO_SECS: f32 = 0.30;
+
+/// Dessine la miniature en vol, au-dessus de la page.
+fn paint_hero(ctx: &egui::Context, tex: TextureId, from: Rect, to: Rect, e: f32, alpha: f32) {
+    let rect = Rect::from_min_max(from.min + (to.min - from.min) * e, from.max + (to.max - from.max) * e);
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("hero")));
+    let c = p();
+    let shadow = egui::epaint::Shadow { offset: vec2(0.0, 10.0), blur: 30.0, spread: 0.0, color: c.shadow.gamma_multiply(alpha) };
+    painter.add(shadow.as_shape(rect, Rounding::same(12.0)));
+    let mut img = egui::epaint::RectShape::filled(rect, Rounding::same(12.0), Color32::WHITE.gamma_multiply(alpha));
+    img.fill_texture_id = tex;
+    img.uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    painter.add(img);
+    ctx.request_repaint();
+}
+
 struct Toast {
     text: String,
     error: bool,
@@ -199,6 +224,18 @@ pub struct App {
     panel_open: bool,
     /// Dernière page affichée et instant du changement (animation d'entrée).
     page: Option<((View, Coll, SettingsTab), f64)>,
+    /// Miniature de la carte cliquée à cette image (départ de l'animation d'ouverture).
+    hero_from: Option<(Rect, Option<TextureId>)>,
+    /// Miniature en vol entre la carte et le lecteur.
+    hero: Option<Hero>,
+    /// Dernier rectangle de la vidéo dans le lecteur.
+    player_rect: Rect,
+    /// Aperçu vidéo de la carte survolée.
+    preview: Option<crate::preview::Preview>,
+    /// Carte survolée et depuis quand (l'aperçu part après un court délai).
+    hover_since: Option<(String, Instant)>,
+    /// La carte de l'aperçu a été survolée pendant cette image.
+    hover_seen: bool,
     // 1.6.0 : un état par module, chacun propriétaire de son fichier.
     export: export::ExportUi,
     notes: notes_panel::NotesUi,
@@ -279,6 +316,12 @@ impl App {
             live_requests: Vec::new(),
             panel_open: false,
             page: None,
+            hero_from: None,
+            hero: None,
+            player_rect: Rect::NOTHING,
+            preview: None,
+            hover_since: None,
+            hover_seen: false,
             export: Default::default(),
             notes: Default::default(),
             coaching: Default::default(),
@@ -1084,6 +1127,7 @@ impl App {
                 let cols = ((avail + gap) / (base + gap)).floor().max(1.0) as usize;
                 let w = (avail - gap * (cols as f32 - 1.0)) / cols as f32;
                 let clip = ui.clip_rect();
+                self.hover_seen = false;
                 let mut open: Option<VideoRow> = None;
                 let mut sticky: Option<(String, usize)> = None;
                 let mut drawn = 0usize;
@@ -1145,11 +1189,44 @@ impl App {
                     painter.galley(pos2(x, band.center().y - g.size().y / 2.0), g, c.text);
                     painter.text(pos2(x + gw + 10.0, band.center().y), Align2::LEFT_CENTER, n.to_string(), FontId::new(11.5, theme::bold_family()), c.text2);
                 }
+                if !self.hover_seen {
+                    self.hover_since = None;
+                    self.preview = None;
+                }
                 if let Some(v) = open {
+                    self.preview = None;
                     self.open_player(v);
                 }
             });
         });
+    }
+
+    /// Aperçu vidéo de la carte survolée : démarre après un court arrêt de la
+    /// souris, tourne en boucle, jamais pendant un enregistrement (le jeu d'abord).
+    fn hover_preview(&mut self, ctx: &egui::Context, v: &VideoRow) -> Option<(TextureId, f32)> {
+        self.hover_seen = true;
+        if self.hover_since.as_ref().map_or(true, |(u, _)| *u != v.uuid) {
+            self.hover_since = Some((v.uuid.clone(), Instant::now()));
+            self.preview = None;
+        }
+        let waited = self.hover_since.as_ref().map_or(0.0, |(_, t)| t.elapsed().as_secs_f32());
+        if waited < 0.45 {
+            ctx.request_repaint_after(Duration::from_millis(60));
+            return None;
+        }
+        let restart = self.preview.as_ref().map_or(true, |pv| pv.done);
+        if restart {
+            if is_remote(v) || v.duration < 2.0 || self.status().recording.is_some() {
+                return None;
+            }
+            let ff = self.shared.lock().unwrap().ffmpeg.clone()?;
+            let keep = self.preview.as_mut().and_then(|pv| pv.take_texture());
+            let at = (v.duration * 0.3).min(v.duration - crate::preview::LOOP_SECS as f64).max(0.0);
+            self.preview = crate::preview::Preview::start(&ff, std::path::Path::new(&v.path), at, keep);
+        }
+        let pv = self.preview.as_mut()?;
+        let tex = pv.tick(ctx)?;
+        Some((tex, pv.progress()))
     }
 
     /// Carte d'une vidéo. `dy` : décalage vertical de l'animation d'entrée.
@@ -1188,9 +1265,21 @@ impl App {
             }
             None => Self::paint_image(ui, trect, None, rr),
         }
+        // Aperçu vidéo : fondu par-dessus la miniature, fine barre d'avancement.
+        let live = if hovered { self.hover_preview(ui.ctx(), v) } else { None };
+        let pv = theme::anim::flag(ui.ctx(), id.with("pv"), live.is_some(), theme::anim::SLOW);
+        if let Some((tid, progress)) = live {
+            let mut img = egui::epaint::RectShape::filled(trect, rr, Color32::WHITE.gamma_multiply(pv));
+            img.fill_texture_id = tid;
+            img.uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            ui.painter().add(img);
+            let bar = Rect::from_min_max(pos2(trect.left(), trect.bottom() - 2.5), pos2(trect.left() + trect.width() * progress, trect.bottom()));
+            ui.painter().rect_filled(bar, Rounding::ZERO, c.accent.gamma_multiply(pv));
+        }
         if lift > 0.0 {
             ui.painter().rect_stroke(rect, card_r, Stroke::new(1.0_f32, c.accent.gamma_multiply(0.7 * lift)));
         }
+        let lift_play = lift * (1.0 - pv);
         let painter = ui.painter();
         // dégradé bas pour la lisibilité
         let band = Rect::from_min_max(pos2(trect.left(), trect.bottom() - 34.0), trect.max);
@@ -1204,7 +1293,8 @@ impl App {
         mesh.add_triangle(0, 1, 2);
         mesh.add_triangle(0, 2, 3);
         painter.add(egui::Shape::mesh(mesh));
-        if lift > 0.0 {
+        if lift_play > 0.0 {
+            let lift = lift_play;
             painter.rect_filled(trect, rr, Color32::from_black_alpha((50.0 * lift) as u8));
             let pop = 0.8 + 0.2 * lift;
             painter.circle_filled(trect.center(), 23.0 * pop, c.accent.gamma_multiply(lift));
@@ -1298,6 +1388,16 @@ impl App {
         painter.text(rect.min + vec2(12.0, th + 32.0), Align2::LEFT_TOP, util::truncate(&meta, max_chars + 4), FontId::proportional(12.0), c.text2);
         // 1.6.0 offline : progression, « Non téléchargée », menu Télécharger.
         self.offline_tile(ui, &resp, trect, v);
+        if resp.clicked() {
+            self.hero_from = Some((trect, tex));
+        }
+        // Retour du lecteur : la vidéo revient se poser sur sa carte.
+        if let Some(h) = self.hero.as_ref().filter(|h| h.closing && h.uuid == v.uuid) {
+            let t = h.at.elapsed().as_secs_f32() / HERO_SECS;
+            if let (Some(tid), true) = (tex, t < 1.0) {
+                paint_hero(ui.ctx(), tid, h.from, trect, theme::anim::ease_out(t), 1.0 - t * t * t);
+            }
+        }
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
     }
 
@@ -1325,6 +1425,7 @@ impl App {
                     let _ = self.db.mark_reviews_seen(&v.uuid);
                     self.reviews = self.db.reviews();
                 }
+                self.hero = self.hero_from.take().map(|(from, tex)| Hero { uuid: v.uuid.clone(), tex, from, at: Instant::now(), closing: false });
                 self.player = Some(pl);
                 self.player_video = Some(v);
                 self.ann.drawing = None;
@@ -1346,6 +1447,13 @@ impl App {
             self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         }
         self.live_stop();
+        self.hero = None;
+        if let (View::Player, Some(v)) = (self.view, &self.player_video) {
+            if self.player_rect.is_positive() {
+                self.hero = Some(Hero { uuid: v.uuid.clone(), tex: None, from: self.player_rect, at: Instant::now(), closing: true });
+            }
+        }
+        self.player_rect = Rect::NOTHING;
         self.player = None;
         self.player_video = None;
         self.trim = None;
@@ -1610,6 +1718,19 @@ impl App {
             ui.painter().rect_filled(vr, Rounding::same(12.0), Color32::BLACK);
             if let Some(t) = pl.texture() {
                 egui::Image::new((t, vr.size())).rounding(Rounding::same(12.0)).paint_at(ui, vr);
+            }
+            self.player_rect = vr;
+            // Ouverture : la miniature de la carte s'agrandit jusqu'ici, puis laisse place à la vidéo.
+            if let Some(h) = self.hero.as_ref().filter(|h| !h.closing) {
+                let t = h.at.elapsed().as_secs_f32() / HERO_SECS;
+                let waiting = pl.texture().is_none() && t < 4.0;
+                match h.tex {
+                    Some(tid) if t < 1.0 || waiting => {
+                        let fade = if t < 1.0 || waiting { 1.0 } else { 0.0 };
+                        paint_hero(ui.ctx(), tid, h.from, vr, theme::anim::ease_out(t), fade);
+                    }
+                    _ => self.hero = None,
+                }
             }
             let drawing = self.ann.drawing.is_some();
             if pl.paused && !pl.ended && !drawing {
@@ -2956,6 +3077,10 @@ impl eframe::App for App {
             let e = 1.0 - (1.0 - t).powi(3);
             if t < 1.0 {
                 ctx.request_repaint();
+            }
+            if self.view != View::Library {
+                self.preview = None;
+                self.hover_since = None;
             }
             // Bibliothèque : ce sont les cartes qui entrent une à une, la page ne glisse pas.
             let slide = if self.view == View::Library { 0.0 } else { (1.0 - e) * 14.0 };
