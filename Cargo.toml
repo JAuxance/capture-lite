@@ -2,7 +2,7 @@
 name = "lookout"
 version = "1.9.0"
 edition = "2021"
-description = "Enregistreur de parties minimaliste : enregistrement auto, bibliothèque, clips, YouTube."
+description = "Lightweight game recorder and League of Legends companion: automatic recording, library, clips, client automation."
 
 [dependencies]
 eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow"] }
@@ -25,6 +25,7 @@ raw-window-handle = "0.6"
 iroh = "1.6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
 tiny_http = "0.12"
+tungstenite = { version = "0.24", default-features = false, features = ["handshake", "native-tls"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Foundation", "Media_Ocr", "Graphics_Imaging", "Globalization", "Storage_Streams", "Security_Cryptography", "Foundation", "Foundation_Collections", "Win32_System_WinRT"] }

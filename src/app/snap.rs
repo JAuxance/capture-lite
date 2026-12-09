@@ -91,6 +91,23 @@ impl App {
                 self.toast("Clip saved to the library.".into(), false);
                 self.toast("Microphone unavailable: no input device.".into(), true);
             }
+            // `league-<page>` (and `league-automation-<tab>`): a League client page.
+            n if n.starts_with("league-") => {
+                let rest = n.trim_start_matches("league-");
+                let page = match rest {
+                    r if r.starts_with("history") => super::league::Page::History,
+                    r if r.starts_with("automation") => super::league::Page::Automation,
+                    r if r.starts_with("toolkit") => super::league::Page::Toolkit,
+                    _ => super::league::Page::Ongoing,
+                };
+                self.league.automation.tab = match rest {
+                    "automation-select" => super::league::automation::Tab::Select,
+                    "automation-champ" => super::league::automation::Tab::Champ,
+                    "automation-misc" => super::league::automation::Tab::Misc,
+                    _ => super::league::automation::Tab::Gameflow,
+                };
+                self.view = View::Client(page);
+            }
             // `settings-<tab>`: the suffix picks the settings tab.
             n if n.starts_with("settings") => {
                 self.open_settings();

@@ -108,6 +108,8 @@ enum View {
     Player,
     /// Settings tabs.
     Settings,
+    /// A page of the League client section.
+    Client(league::Page),
 }
 
 /// Settings tabs.
@@ -124,15 +126,18 @@ enum SettingsTab {
     Coach,
     /// Linked accounts and advanced options.
     Advanced,
+    /// League client connection and ongoing-game options.
+    Client,
 }
 
 impl SettingsTab {
     /// Every tab in display order, with its icon and label.
-    const ALL: [(SettingsTab, &'static str, &'static str); 5] = [
+    const ALL: [(SettingsTab, &'static str, &'static str); 6] = [
         (SettingsTab::General, ic::SLIDERS_HORIZONTAL, "General"),
         (SettingsTab::Capture, ic::VIDEO_CAMERA, "Capture"),
         (SettingsTab::Lol, ic::CROSSHAIR, "LoL assistant"),
         (SettingsTab::Coach, ic::CHALKBOARD_TEACHER, "Coach"),
+        (SettingsTab::Client, ic::PLUGS_CONNECTED, "League client"),
         (SettingsTab::Advanced, ic::WRENCH, "Accounts & advanced"),
     ];
 
@@ -144,6 +149,7 @@ impl SettingsTab {
             "lol" => Self::Lol,
             "coach" => Self::Coach,
             "advanced" => Self::Advanced,
+            "client" => Self::Client,
             _ => Self::General,
         }
     }
@@ -220,6 +226,8 @@ pub struct App {
     snap: Option<crate::snapshot::State>,
     /// Settings tab currently shown.
     settings_tab: SettingsTab,
+    /// UI state of the League client pages.
+    league: league::ClientUi,
     /// egui context, kept so background threads and helpers can request repaints.
     ctx: egui::Context,
     /// Video database.
@@ -369,6 +377,7 @@ mod inbox;
 mod live;
 mod notes_panel;
 mod snap;
+mod league;
 
 impl App {
     /// Builds the app: fonts and theme, initial state, then (outside snapshot
@@ -438,6 +447,7 @@ impl App {
             shared,
             snap: crate::snapshot::active().then(Default::default),
             settings_tab: SettingsTab::General,
+            league: Default::default(),
         };
         window::init(cc);
         // Snapshot mode: no tray, updater, hotkeys or network; just load the data.
@@ -445,6 +455,7 @@ impl App {
             app.reload();
             return app;
         }
+        crate::lcu::spawn(cc.egui_ctx.clone());
         match window::create_tray(app.shared.clone()) {
             Ok(t) => app.tray = Some(t),
             Err(e) => app.toast(format!("Notification area icon unavailable: {e}"), true),
@@ -1102,6 +1113,26 @@ impl App {
                             self.go_collection(coll);
                         }
                     }
+                }
+
+                ui.add_space(12.0);
+                side_header(ui, "League client");
+                for (pg, icon, label) in league::Page::ALL {
+                    let item = side_item(ui, icon, label, None, self.view == View::Client(pg));
+                    if item.clicked() {
+                        theme::title_fly(ui.ctx(), item.rect);
+                        self.close_player();
+                        self.view = View::Client(pg);
+                    }
+                }
+                // Respawn countdown while dead in game (setting in Automation > Chat & status).
+                if let Some((left, total)) = crate::lcu::respawn::status() {
+                    ui.ctx().request_repaint_after(Duration::from_millis(250));
+                    let label = format!("Respawn in {:.0} s", left.max(0.0));
+                    let r = side_item(ui, ic::SKULL, &label, None, false);
+                    let frac = if total > 0.0 { (1.0 - left / total).clamp(0.0, 1.0) } else { 0.0 };
+                    let bar = egui::Rect::from_min_size(egui::pos2(r.rect.left() + 8.0, r.rect.bottom() - 3.0), egui::vec2((r.rect.width() - 16.0) * frac, 2.0));
+                    ui.painter().rect_filled(bar, 1.0, c.red);
                 }
 
                 self.coach_sidebar(ui);
@@ -2855,6 +2886,10 @@ impl App {
                     inbox::settings_group(ui, d, width);
                 }
 
+                if tab == SettingsTab::Client {
+                    league::ClientUi::settings_tab(ui, width);
+                }
+
                 if tab == SettingsTab::Advanced {
                     theme::group(ui, "Advanced", Some(&found), width, |g| {
                         g.row("FFmpeg path", None, |ui| {
@@ -3293,7 +3328,7 @@ fn fit_text(ui: &Ui, s: &str, font: &FontId, max_w: f32) -> String {
 
 /// Page header: title on the left, tabs or actions to the right of the title,
 /// separator line below.
-fn page_header(ui: &mut Ui, icon: &str, title: &str, add: impl FnOnce(&mut Ui)) {
+pub(crate) fn page_header(ui: &mut Ui, icon: &str, title: &str, add: impl FnOnce(&mut Ui)) {
     egui::Frame::none().inner_margin(Margin { left: 30.0, right: 24.0, top: 14.0, bottom: 6.0 }).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.set_min_height(44.0);
@@ -3394,6 +3429,16 @@ impl eframe::App for App {
     /// sidebar, the current page with its entry animation, and the overlays
     /// (dialogs, toasts).
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Notifications from the League client features.
+        // Ongoing game: open its page when a champion select or game starts (setting).
+        if crate::lcu::ongoing::take_auto_open() {
+            self.close_player();
+            self.view = View::Client(league::Page::Ongoing);
+        }
+        let lcu_toasts = std::mem::take(&mut crate::lcu::shared().toasts);
+        for (error, msg) in lcu_toasts {
+            self.toast(msg, error);
+        }
         // Closing = going to the background; "Quit" (the icon's menu) really closes.
         if ctx.input(|i| i.viewport().close_requested())
             && self.settings.close_to_tray
@@ -3468,6 +3513,11 @@ impl eframe::App for App {
                     View::Library => self.library(ui),
                     View::Player => self.player_view(ui),
                     View::Settings => self.settings_view(ui),
+                    View::Client(pg) => {
+                        if let Some(next) = self.league.page(ui, pg) {
+                            self.view = View::Client(next);
+                        }
+                    }
                 }
             });
         });

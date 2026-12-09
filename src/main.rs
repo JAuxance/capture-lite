@@ -18,6 +18,7 @@ mod ffmpeg;
 mod games;
 mod hotkeys;
 mod icon_px;
+mod lcu;
 mod lol;
 mod lol_config;
 mod notes;
