@@ -464,6 +464,15 @@ fn player_header(ui: &mut Ui, tab: &mut PlayerTab) {
     });
 }
 
+/// Details panel of a game (both teams, stats, damage bars), for other
+/// pages of the section. `me` is highlighted. Returns the PUUID of a
+/// player whose name was clicked ("Open match history").
+pub(super) fn game_details_panel(ui: &mut Ui, g: &Game, me: &str, width: f32) -> Option<String> {
+    let mut open = None;
+    list::details(ui, g, me, width, &mut open);
+    open.map(|o: OpenPlayer| o.puuid)
+}
+
 // ---------------------------------------------------------------- Shared formatting
 
 /// `MM-DD HH:MM` in local time.
