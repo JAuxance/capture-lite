@@ -1484,7 +1484,7 @@ pub fn items() -> Option<Arc<HashMap<i64, Item>>> {
     if let Some(api) = super::api() {
         if !LOADING.swap(true, Ordering::SeqCst) {
             std::thread::spawn(move || {
-                let table: HashMap<i64, Item> = Some(crate::lcu::assets::english(&api, "items.json"))
+                let table: HashMap<i64, Item> = Some(crate::lcu::assets::game_data(&api, "items.json"))
                     .and_then(|v| v.as_array().cloned())
                     .unwrap_or_default()
                     .iter()

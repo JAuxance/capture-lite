@@ -2449,6 +2449,11 @@ impl App {
                                 &[(Appearance::System, "Auto"), (Appearance::Light, "Light"), (Appearance::Dark, "Dark")],
                             );
                         });
+                        g.row("Language", None, |ui| {
+                            use crate::i18n::Language;
+                            // Each language is named in its own language.
+                            theme::segmented(ui, &mut d.language, &[(Language::System, "Auto"), (Language::English, "English"), (Language::French, "Français")]);
+                        });
                         g.row("Launch when Windows starts", None, |ui| {
                             theme::toggle(ui, &mut d.launch_at_startup);
                         });
@@ -3014,6 +3019,9 @@ impl App {
         }
         if old.appearance != new.appearance {
             theme::apply(&self.ctx, Self::wants_dark(&new));
+        }
+        if old.language != new.language {
+            crate::i18n::set(new.language);
         }
         if old.coach_enabled != new.coach_enabled || old.display_name != new.display_name || old.coach_pause_in_game != new.coach_pause_in_game {
             self.coach_configure();

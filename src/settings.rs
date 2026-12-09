@@ -221,6 +221,8 @@ pub struct Settings {
     pub sidebar_collapsed: bool,
     /// Size of the library cards: 0 small, 1 medium, 2 large.
     pub tile_size: u8,
+    /// Interface language.
+    pub language: crate::i18n::Language,
     /// Last League account seen ("Name#TAG"), shown at the top of the
     /// sidebar while the client is closed.
     pub account_name: String,
@@ -296,6 +298,7 @@ impl Default for Settings {
             overlay_flash_tab_only: true,
             sidebar_collapsed: false,
             tile_size: 1,
+            language: crate::i18n::Language::System,
             account_name: String::new(),
             account_rank: String::new(),
         }
