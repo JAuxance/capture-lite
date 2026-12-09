@@ -604,14 +604,66 @@ pub fn search_field(ui: &mut Ui, value: &mut String, width: f32) -> Response {
     out.inner
 }
 
-/// Titre de page (grand, gras) avec icône d'accent.
+const TITLE_FLY_SECS: f64 = 0.36;
+
+fn title_fly_id() -> egui::Id {
+    egui::Id::new("title_fly")
+}
+
+/// À appeler au clic sur un élément de la barre latérale : le titre de la
+/// page suivante partira de `from` pour voler jusqu'à sa place.
+pub fn title_fly(ctx: &egui::Context, from: Rect) {
+    let now = ctx.input(|i| i.time);
+    ctx.data_mut(|d| d.insert_temp(title_fly_id(), (from, now)));
+}
+
+/// Un titre est en vol : la page attend un instant avant de se déployer.
+pub fn title_flying(ctx: &egui::Context) -> bool {
+    let now = ctx.input(|i| i.time);
+    ctx.data(|d| d.get_temp::<(Rect, f64)>(title_fly_id())).is_some_and(|(_, s)| now - s < TITLE_FLY_SECS)
+}
+
+/// Titre de page (grand, gras) avec icône d'accent. Après un clic dans la
+/// barre latérale, il arrive en volant depuis l'élément cliqué, en grossissant.
 pub fn page_title(ui: &mut Ui, icon: &str, title: &str) {
     let c = p();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
-        ui.label(RichText::new(icon).family(fill_family()).size(22.0).color(c.accent));
-        ui.label(bold(title, 22.0));
-    });
+    let now = ui.input(|i| i.time);
+    let fly = ui
+        .ctx()
+        .data(|d| d.get_temp::<(Rect, f64)>(title_fly_id()))
+        .map(|(from, s)| (from, ((now - s) / TITLE_FLY_SECS) as f32))
+        .filter(|(_, t)| *t < 1.0);
+    let rect = ui
+        .scope(|ui| {
+            if fly.is_some() {
+                ui.set_opacity(0.0); // la place est réservée, le titre arrive
+            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui.label(RichText::new(icon).family(fill_family()).size(22.0).color(c.accent));
+                ui.label(bold(title, 22.0));
+            });
+        })
+        .response
+        .rect;
+    if let Some((from, t)) = fly {
+        // Départ lent, vol rapide, arrivée douce.
+        let e = t * t * (3.0 - 2.0 * t);
+        let e = anim::ease_out(e);
+        let a = pos2(from.left() + 16.0, from.center().y);
+        let b = rect.left_center();
+        let pos = a + (b - a) * e;
+        let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, title_fly_id()));
+        painter.text(pos, Align2::LEFT_CENTER, icon, FontId::new(egui::lerp(18.0..=22.0, e), fill_family()), c.accent);
+        painter.text(
+            pos + vec2(egui::lerp(28.0..=32.0, e), 0.0),
+            Align2::LEFT_CENTER,
+            title,
+            FontId::new(egui::lerp(13.5..=22.0, e), bold_family()),
+            c.text,
+        );
+        ui.ctx().request_repaint();
+    }
 }
 
 /// Carte : fond légèrement relevé, coins 12, sans bordure.

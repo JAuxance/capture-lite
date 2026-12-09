@@ -894,7 +894,9 @@ impl App {
                             continue; // anciens replays seulement
                         }
                     let sel = matches!(self.view, View::Library | View::Player) && self.coll == coll;
-                    if side_item(ui, icon, label, Some(n), sel).clicked() {
+                    let item = side_item(ui, icon, label, Some(n), sel);
+                    if item.clicked() {
+                        theme::title_fly(ui.ctx(), item.rect);
                         self.go_collection(coll);
                     }
                 }
@@ -905,7 +907,9 @@ impl App {
                     (Coll::Trash, ic::TRASH, "Supprimés récemment", counts[5]),
                 ] {
                     let sel = matches!(self.view, View::Library | View::Player) && self.coll == coll;
-                    if side_item(ui, icon, label, Some(n), sel).clicked() {
+                    let item = side_item(ui, icon, label, Some(n), sel);
+                    if item.clicked() {
+                        theme::title_fly(ui.ctx(), item.rect);
                         self.go_collection(coll);
                     }
                 }
@@ -915,7 +919,9 @@ impl App {
                     for (g, n) in games {
                         let coll = Coll::Game(g.clone());
                         let sel = matches!(self.view, View::Library | View::Player) && self.coll == coll;
-                        if side_item(ui, ic::GAME_CONTROLLER, &g, Some(n), sel).clicked() {
+                        let item = side_item(ui, ic::GAME_CONTROLLER, &g, Some(n), sel);
+                        if item.clicked() {
+                            theme::title_fly(ui.ctx(), item.rect);
                             self.go_collection(coll);
                         }
                     }
@@ -989,7 +995,9 @@ impl App {
                 }
                 ui.add_space(8.0);
                 if let Some(label) = update_label {
-                    if side_item(ui, ic::ARROW_CIRCLE_UP, &label, None, false).clicked() {
+                    let item = side_item(ui, ic::ARROW_CIRCLE_UP, &label, None, false);
+                    if item.clicked() {
+                        theme::title_fly(ui.ctx(), item.rect);
                         self.open_settings();
                     }
                 }
@@ -1003,7 +1011,9 @@ impl App {
                     self.draft.sidebar_collapsed = self.settings.sidebar_collapsed;
                     let _ = self.db.save_settings(&self.settings);
                 }
-                if side_item(ui, ic::GEAR_SIX, "Réglages", None, self.view == View::Settings).clicked() {
+                let item = side_item(ui, ic::GEAR_SIX, "Réglages", None, self.view == View::Settings);
+                if item.clicked() {
+                    theme::title_fly(ui.ctx(), item.rect);
                     self.open_settings();
                 }
             });
@@ -3071,7 +3081,9 @@ impl eframe::App for App {
             let now = ui.input(|i| i.time);
             if self.page.as_ref().map_or(true, |(k, _)| *k != key) {
                 let first = self.page.is_none();
-                self.page = Some((key, if first { now - 1.0 } else { now }));
+                // Titre en vol depuis la barre latérale : la page se déploie juste après son départ.
+                let wait = if theme::title_flying(ctx) { 0.12 } else { 0.0 };
+                self.page = Some((key, if first { now - 1.0 } else { now + wait }));
             }
             let t = ((now - self.page.as_ref().map_or(now, |p| p.1)) / 0.22).clamp(0.0, 1.0) as f32;
             let e = 1.0 - (1.0 - t).powi(3);
