@@ -18,6 +18,16 @@ pub fn dir() -> Option<PathBuf> {
     std::env::var_os("LOOKOUT_SNAPSHOT").map(PathBuf::from)
 }
 
+/// Window size for the screenshots, from `LOOKOUT_SNAPSHOT_SIZE` ("WIDTHxHEIGHT"),
+/// to check how the interface fits in a small window. `None` outside
+/// snapshot mode or when unset.
+pub fn size() -> Option<[f32; 2]> {
+    dir()?;
+    let s = std::env::var("LOOKOUT_SNAPSHOT_SIZE").ok()?;
+    let (w, h) = s.split_once('x')?;
+    Some([w.trim().parse().ok()?, h.trim().parse().ok()?])
+}
+
 /// Whether the app runs in snapshot mode.
 pub fn active() -> bool {
     dir().is_some()

@@ -221,6 +221,11 @@ pub struct Settings {
     pub sidebar_collapsed: bool,
     /// Size of the library cards: 0 small, 1 medium, 2 large.
     pub tile_size: u8,
+    /// Last League account seen ("Name#TAG"), shown at the top of the
+    /// sidebar while the client is closed.
+    pub account_name: String,
+    /// Rank of that account ("Diamond III"), or its level.
+    pub account_rank: String,
 }
 
 impl Default for Settings {
@@ -291,6 +296,8 @@ impl Default for Settings {
             overlay_flash_tab_only: true,
             sidebar_collapsed: false,
             tile_size: 1,
+            account_name: String::new(),
+            account_rank: String::new(),
         }
     }
 }

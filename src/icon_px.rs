@@ -1,42 +1,37 @@
-//! App icon ("Night": the O of the Lookout wordmark, a white lens ring with a
-//! violet pupil, on a rounded violet-night square), rendered in pure Rust.
+//! App icon: a lens (white ring, violet pupil) on a round violet-night disc,
+//! with no square tile behind it. Rendered in pure Rust.
 //! Shared by the app, its build.rs (icon of the .exe) and the installer, so
 //! no image file or image crate is needed at build time.
 
 /// Background (violet night), as RGB.
 const NIGHT: [u8; 3] = [0x11, 0x0E, 0x18];
-/// Hairline around the square, so the icon holds on a dark taskbar.
+/// Hairline around the disc, so the icon holds on a dark taskbar.
 const EDGE: [u8; 3] = [0x3A, 0x33, 0x47];
 /// Lens ring (off-white).
 const RING: [u8; 3] = [0xF4, 0xF1, 0xFA];
 /// Pupil (violet accent).
 const PUPIL: [u8; 3] = [0xA7, 0x8B, 0xFF];
 
-/// Margin between the square and the edge of the image (256×256 frame).
-const M: f32 = 3.0;
-/// Corner radius of the square (≈ 22 % of the side).
-const R: f32 = 54.0;
+/// Radius of the disc (256×256 frame), with a small margin for anti-aliasing.
+const R: f32 = 125.0;
 
-/// Distance from the point to the outline of the rounded square, negative
-/// inside (256×256 frame).
-fn square_sd(x: f32, y: f32) -> f32 {
-    let h = 128.0 - M - R;
-    let (dx, dy) = ((x - 128.0).abs() - h, (y - 128.0).abs() - h);
-    let outside = dx.max(0.0).hypot(dy.max(0.0));
-    outside + dx.max(dy).min(0.0) - R
+/// Distance from the point to the edge of the disc, negative inside
+/// (256×256 frame).
+fn disc_sd(x: f32, y: f32) -> f32 {
+    (x - 128.0).hypot(y - 128.0) - R
 }
 
-/// Colour of one subsample inside the square. Small sizes get a thicker ring
+/// Colour of one subsample inside the disc. Small sizes get a thicker ring
 /// and a larger pupil so the shape survives the taskbar.
 fn color_at(x: f32, y: f32, n: usize) -> [u8; 3] {
     let small = n <= 20;
     // Hairline only where it is at least about a pixel wide.
     let edge_w = 256.0 / n as f32;
-    if n >= 32 && square_sd(x, y) > -edge_w {
+    if n >= 32 && disc_sd(x, y) > -edge_w {
         return EDGE;
     }
     let d = (x - 128.0).hypot(y - 128.0);
-    let (ring_r, ring_w, pupil_r) = if small { (68.0, 36.0, 30.0) } else { (68.0, 28.0, 26.0) };
+    let (ring_r, ring_w, pupil_r) = if small { (70.0, 38.0, 30.0) } else { (70.0, 30.0, 27.0) };
     if d <= pupil_r {
         PUPIL
     } else if (d - ring_r).abs() <= ring_w / 2.0 {
@@ -55,13 +50,13 @@ pub fn icon_rgba(n: usize) -> Vec<u8> {
     let scale = 256.0 / n as f32;
     for y in 0..n {
         for x in 0..n {
-            // Sum of the colours of the subsamples inside the square, and their count.
+            // Sum of the colours of the subsamples inside the disc, and their count.
             let (mut cov, mut sum) = (0.0f32, [0.0f32; 3]);
             for sy in 0..SS {
                 for sx in 0..SS {
                     let px = (x as f32 + (sx as f32 + 0.5) / SS as f32) * scale;
                     let py = (y as f32 + (sy as f32 + 0.5) / SS as f32) * scale;
-                    if square_sd(px, py) <= 0.0 {
+                    if disc_sd(px, py) <= 0.0 {
                         cov += 1.0;
                         let c = color_at(px, py, n);
                         for k in 0..3 {
@@ -70,12 +65,12 @@ pub fn icon_rgba(n: usize) -> Vec<u8> {
                     }
                 }
             }
-            // Fully outside the rounded square: leave the pixel transparent.
+            // Fully outside the disc: leave the pixel transparent.
             if cov == 0.0 {
                 continue;
             }
             // The colour is averaged over the covered subsamples only and the
-            // coverage goes into alpha: no dark fringe on the rounded corners.
+            // coverage goes into alpha: no dark fringe on the edge.
             let i = (y * n + x) * 4;
             for k in 0..3 {
                 out[i + k] = (sum[k] / cov).round() as u8;

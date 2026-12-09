@@ -103,8 +103,8 @@ fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(util::APP_NAME)
-            .with_inner_size([1260.0, 820.0])
-            .with_min_inner_size([920.0, 620.0])
+            .with_inner_size(snapshot::size().unwrap_or([1260.0, 820.0]))
+            .with_min_inner_size([760.0, 540.0])
             .with_icon(theme::app_icon()),
         ..Default::default()
     };

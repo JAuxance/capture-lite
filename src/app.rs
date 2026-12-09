@@ -366,9 +366,12 @@ struct YtDialog {
 
 /// Width of the expanded sidebar.
 const SIDEBAR_W: f32 = 236.0;
+/// Below this window width the sidebar folds to icons by itself.
+const NARROW_W: f32 = 1000.0;
 /// Width of the collapsed sidebar: icons only.
 const SIDEBAR_FOLDED_W: f32 = 64.0;
 
+mod account;
 mod coach;
 mod coaching;
 mod draw;
@@ -1058,7 +1061,9 @@ impl App {
         drop(live);
 
         // 0 = expanded, 1 = collapsed; animated so the width slides.
-        let fold = theme::anim::flag(ctx, egui::Id::new("side_fold"), self.settings.sidebar_collapsed, theme::anim::SLOW);
+        // Also folded while the window is narrow, without changing the saved choice.
+        let narrow = ctx.screen_rect().width() < NARROW_W;
+        let fold = theme::anim::flag(ctx, egui::Id::new("side_fold"), self.settings.sidebar_collapsed || narrow, theme::anim::SLOW);
         egui::SidePanel::left("sidebar")
             .exact_width(egui::lerp(SIDEBAR_W..=SIDEBAR_FOLDED_W, fold))
             .resizable(false)
@@ -1066,78 +1071,11 @@ impl App {
             .frame(egui::Frame::none().fill(c.sidebar).inner_margin(Margin { left: 10.0, right: 10.0, top: 16.0, bottom: 12.0 }))
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                brand(ui);
+                self.account_header(ui);
                 ui.add_space(18.0);
 
-                let items: [(Coll, &str, &str, usize); 4] = [
-                    (Coll::All, ic::MONITOR_PLAY, "All videos", counts[0]),
-                    (Coll::Replays, ic::ARROW_COUNTER_CLOCKWISE, "Replays", counts[1]),
-                    (Coll::Recordings, ic::RECORD, "Recordings", counts[2]),
-                    (Coll::Clips, ic::SCISSORS, "Clips", counts[3]),
-                ];
-                side_header(ui, "Library");
-                for (coll, icon, label, n) in items {
-                        if coll == Coll::Replays && n == 0 {
-                            continue; // only shown for replays from older versions
-                        }
-                    // Stays highlighted in the player too: the video was opened from it.
-                    let sel = matches!(self.view, View::Library | View::Player) && self.coll == coll;
-                    let item = side_item(ui, icon, label, Some(n), sel);
-                    if item.clicked() {
-                        theme::title_fly(ui.ctx(), item.rect);
-                        self.go_collection(coll);
-                    }
-                }
-                ui.add_space(12.0);
-                side_header(ui, "Collections");
-                for (coll, icon, label, n) in [
-                    (Coll::Favorites, ic::STAR, "Favorites", counts[4]),
-                    (Coll::Trash, ic::TRASH, "Recently deleted", counts[5]),
-                ] {
-                    let sel = matches!(self.view, View::Library | View::Player) && self.coll == coll;
-                    let item = side_item(ui, icon, label, Some(n), sel);
-                    if item.clicked() {
-                        theme::title_fly(ui.ctx(), item.rect);
-                        self.go_collection(coll);
-                    }
-                }
-                if !games.is_empty() {
-                    ui.add_space(12.0);
-                    side_header(ui, "Games");
-                    for (g, n) in games {
-                        let coll = Coll::Game(g.clone());
-                        let sel = matches!(self.view, View::Library | View::Player) && self.coll == coll;
-                        let item = side_item(ui, ic::GAME_CONTROLLER, &g, Some(n), sel);
-                        if item.clicked() {
-                            theme::title_fly(ui.ctx(), item.rect);
-                            self.go_collection(coll);
-                        }
-                    }
-                }
-
-                ui.add_space(12.0);
-                side_header(ui, "League client");
-                for (pg, icon, label) in league::Page::ALL {
-                    let item = side_item(ui, icon, label, None, self.view == View::Client(pg));
-                    if item.clicked() {
-                        theme::title_fly(ui.ctx(), item.rect);
-                        self.close_player();
-                        self.view = View::Client(pg);
-                    }
-                }
-                // Respawn countdown while dead in game (setting in Automation > Chat & status).
-                if let Some((left, total)) = crate::lcu::respawn::status() {
-                    ui.ctx().request_repaint_after(Duration::from_millis(250));
-                    let label = format!("Respawn in {:.0} s", left.max(0.0));
-                    let r = side_item(ui, ic::SKULL, &label, None, false);
-                    let frac = if total > 0.0 { (1.0 - left / total).clamp(0.0, 1.0) } else { 0.0 };
-                    let bar = egui::Rect::from_min_size(egui::pos2(r.rect.left() + 8.0, r.rect.bottom() - 3.0), egui::vec2((r.rect.width() - 16.0) * frac, 2.0));
-                    ui.painter().rect_filled(bar, 1.0, c.red);
-                }
-
-                self.coach_sidebar(ui);
-
-                // ---- Bottom: capture status + Settings
+                // ---- Bottom (capture status, Settings): its height is needed first,
+                // so the list above can scroll in a short window.
                 let update = self.update.lock().unwrap().clone();
                 let update_label = match &update {
                     UpdateState::Available(r) => Some(format!("Update {}", r.version)),
@@ -1164,7 +1102,78 @@ impl App {
                 let card_h = if folded { 36.0 } else if line2.is_empty() { 48.0 + coach_line } else { 72.0 + coach_line };
                 // Height of everything below, to push it against the bottom
                 // edge with a spacer.
-                let bottom_h = card_h + 8.0 + if update_label.is_some() { 40.0 } else { 0.0 } + 80.0;
+                let bottom_h = card_h + 8.0 + if update_label.is_some() { 40.0 } else { 0.0 } + if narrow { 40.0 } else { 80.0 };
+                let list_h = (ui.available_height() - bottom_h - 8.0).max(48.0);
+                egui::ScrollArea::vertical().id_salt("side_list").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
+                    let items: [(Coll, &str, &str, usize); 4] = [
+                        (Coll::All, ic::MONITOR_PLAY, "All videos", counts[0]),
+                        (Coll::Replays, ic::ARROW_COUNTER_CLOCKWISE, "Replays", counts[1]),
+                        (Coll::Recordings, ic::RECORD, "Recordings", counts[2]),
+                        (Coll::Clips, ic::SCISSORS, "Clips", counts[3]),
+                    ];
+                    side_header(ui, "Library");
+                    for (coll, icon, label, n) in items {
+                            if coll == Coll::Replays && n == 0 {
+                                continue; // only shown for replays from older versions
+                            }
+                        // Stays highlighted in the player too: the video was opened from it.
+                        let sel = matches!(self.view, View::Library | View::Player) && self.coll == coll;
+                        let item = side_item(ui, icon, label, Some(n), sel);
+                        if item.clicked() {
+                            theme::title_fly(ui.ctx(), item.rect);
+                            self.go_collection(coll);
+                        }
+                    }
+                    ui.add_space(12.0);
+                    side_header(ui, "Collections");
+                    for (coll, icon, label, n) in [
+                        (Coll::Favorites, ic::STAR, "Favorites", counts[4]),
+                        (Coll::Trash, ic::TRASH, "Recently deleted", counts[5]),
+                    ] {
+                        let sel = matches!(self.view, View::Library | View::Player) && self.coll == coll;
+                        let item = side_item(ui, icon, label, Some(n), sel);
+                        if item.clicked() {
+                            theme::title_fly(ui.ctx(), item.rect);
+                            self.go_collection(coll);
+                        }
+                    }
+                    if !games.is_empty() {
+                        ui.add_space(12.0);
+                        side_header(ui, "Games");
+                        for (g, n) in games {
+                            let coll = Coll::Game(g.clone());
+                            let sel = matches!(self.view, View::Library | View::Player) && self.coll == coll;
+                            let item = side_item(ui, ic::GAME_CONTROLLER, &g, Some(n), sel);
+                            if item.clicked() {
+                                theme::title_fly(ui.ctx(), item.rect);
+                                self.go_collection(coll);
+                            }
+                        }
+                    }
+
+                    ui.add_space(12.0);
+                    side_header(ui, "League client");
+                    for (pg, icon, label) in league::Page::ALL {
+                        let item = side_item(ui, icon, label, None, self.view == View::Client(pg));
+                        if item.clicked() {
+                            theme::title_fly(ui.ctx(), item.rect);
+                            self.close_player();
+                            self.view = View::Client(pg);
+                        }
+                    }
+                    // Respawn countdown while dead in game (setting in Automation > Chat & status).
+                    if let Some((left, total)) = crate::lcu::respawn::status() {
+                        ui.ctx().request_repaint_after(Duration::from_millis(250));
+                        let label = format!("Respawn in {:.0} s", left.max(0.0));
+                        let r = side_item(ui, ic::SKULL, &label, None, false);
+                        let frac = if total > 0.0 { (1.0 - left / total).clamp(0.0, 1.0) } else { 0.0 };
+                        let bar = egui::Rect::from_min_size(egui::pos2(r.rect.left() + 8.0, r.rect.bottom() - 3.0), egui::vec2((r.rect.width() - 16.0) * frac, 2.0));
+                        ui.painter().rect_filled(bar, 1.0, c.red);
+                    }
+
+                    self.coach_sidebar(ui);
+                });
+
                 ui.add_space((ui.available_height() - bottom_h).max(8.0));
                 // Status dot: a halo that breathes while recording.
                 let rec = theme::anim::flag(ui.ctx(), egui::Id::new("rec_card"), st.recording.is_some(), theme::anim::SLOW);
@@ -1223,7 +1232,8 @@ impl App {
                 } else {
                     (ic::CARET_DOUBLE_LEFT, "Collapse sidebar")
                 };
-                if side_item(ui, fold_icon, fold_label, None, false).clicked() {
+                // Hidden while the window is narrow: the sidebar is folded anyway.
+                if !narrow && side_item(ui, fold_icon, fold_label, None, false).clicked() {
                     // Saved immediately, and mirrored in the draft so the
                     // settings page does not see it as a pending change.
                     self.settings.sidebar_collapsed = !self.settings.sidebar_collapsed;
@@ -2424,8 +2434,7 @@ impl App {
         // One scroll area per tab (salted id), so each tab keeps its own scroll position.
         egui::ScrollArea::vertical().id_salt(("settings", tab as u8)).auto_shrink([false, false]).show(ui, |ui| {
             // Content column capped at 760 px and centered.
-            let width = ui.available_width().min(760.0);
-            let pad = ((ui.available_width() - width) / 2.0).max(28.0);
+            let (width, pad) = theme::column(ui.available_width(), 760.0);
             egui::Frame::none().inner_margin(Margin { left: pad, right: pad, top: 26.0, bottom: 48.0 }).show(ui, |ui| {
                 ui.set_width(width);
                 // Split borrow: the rows below need several fields of `self` at once.
@@ -3213,29 +3222,6 @@ fn fit(area: Rect, aspect: f32) -> Rect {
         w = h * aspect;
     }
     Rect::from_center_size(area.center(), vec2(w, h))
-}
-
-/// App logo and name at the top of the sidebar.
-fn brand(ui: &mut Ui) {
-    let id = egui::Id::new("brand_icon");
-    // The texture is built once and kept in egui's temporary data store, so
-    // this free function needs no state of its own.
-    let tex = ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
-        let n = 64;
-        let img = egui::ColorImage::from_rgba_unmultiplied([n, n], &crate::icon_px::icon_rgba(n));
-        let t = ui.ctx().load_texture("brand", img, egui::TextureOptions::LINEAR);
-        ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
-        t
-    });
-    let wide = side_wide(ui.available_width());
-    ui.horizontal(|ui| {
-        ui.add_space(egui::lerp(7.0..=8.0, wide));
-        ui.add(egui::Image::new((tex.id(), vec2(30.0, 30.0))).rounding(Rounding::same(8.0)));
-        if wide > 0.0 {
-            ui.add_space(4.0);
-            ui.label(RichText::new(util::APP_NAME).family(theme::bold_family()).size(19.0).color(p().text.gamma_multiply(wide)));
-        }
-    });
 }
 
 /// 1 when the sidebar is wide, 0 when it is collapsed to icons; in between
