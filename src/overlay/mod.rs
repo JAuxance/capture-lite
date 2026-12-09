@@ -1,23 +1,20 @@
-//! In-game overlay (League of Legends): building respawn timers laid over
-//! the minimap, and a panel of the enemy summoner spells, styled like the
-//! game's own interface.
+//! In-game overlay (League of Legends): a small panel of the enemy summoner
+//! spells, drawn in the app's own style.
 //!
-//! Two Win32 layered windows with per-pixel transparency (anti-aliased GDI+
-//! drawing, see `gfx`), always on top, run by their own thread: the main
-//! (egui) window is hidden during games and stops painting, so the overlay
-//! cannot depend on it.
-//! - Minimap: click-through (`WS_EX_TRANSPARENT`), aligned on the game's
-//!   minimap according to the game config (`lol_config`).
-//! - Spell panel: clickable but never takes focus (`WS_EX_NOACTIVATE`), so
-//!   the game keeps the keyboard. It is moved by dragging its header; the
-//!   S/M/L button changes the size of the whole overlay.
+//! One Win32 layered window with per-pixel transparency (anti-aliased GDI+
+//! drawing, see `gfx`), always on top, run by its own thread: the main (egui)
+//! window is hidden during games and stops painting, so the overlay cannot
+//! depend on it. The panel is clickable but never takes focus
+//! (`WS_EX_NOACTIVATE`), so the game keeps the keyboard; it is moved by
+//! dragging it anywhere outside the spell icons. Its size is chosen in the
+//! app's settings.
 //!
-//! Enemy spell timers start when their icon is clicked, or on their own when
-//! an ally calls them out in chat (read on screen by `chat`).
+//! A spell timer starts only when the player clicks its icon: nothing is read
+//! from the screen or the chat.
 //!
 //! The file is split in two halves: platform-independent logic that turns
 //! the game state into a [`Scene`] (tested at the bottom), and the `win`
-//! module that owns the windows and paints the scene.
+//! module that owns the window and paints the scene.
 //!
 //! The game must run in "borderless windowed" mode: in exclusive fullscreen
 //! no window can be shown on top of it.
@@ -27,9 +24,9 @@ pub mod timers;
 #[cfg(windows)]
 mod gfx;
 #[cfg(windows)]
-pub mod chat;
+pub mod setup;
 
-use crate::i18n::{self, trk};
+use crate::i18n;
 use crate::lol::{LivePlayer, LiveSnapshot};
 use crate::recorder::Shared;
 use crate::settings::Settings;
@@ -37,7 +34,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use timers::{Lane, Obj, PingKind, Spell};
+use timers::Spell;
 
 /// Deadline of the placement preview requested from the settings page.
 static PREVIEW_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
@@ -45,9 +42,6 @@ static PREVIEW_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
 static INPUT: Mutex<Vec<Input>> = Mutex::new(Vec::new());
 /// What is on screen, read by the window procedure for hit-testing.
 static SCENE: Mutex<Option<Scene>> = Mutex::new(None);
-/// Latest state of the chat read on screen (wrapped messages re-joined), not
-/// processed yet. Written by the chat thread, taken by the overlay thread.
-pub static CHAT_LINES: Mutex<Option<Vec<String>>> = Mutex::new(None);
 
 /// A user action on the panel, queued from the window procedure.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -55,8 +49,6 @@ enum Input {
     /// Click on an enemy row (row index, spell slot, right button?): on a
     /// spell icon (slot), or a right-click anywhere on the row (Cosmic Insight).
     Row(usize, Option<usize>, bool),
-    /// S/M/L button.
-    CycleSize,
     /// Panel dropped at this position (screen coordinates).
     Moved(i32, i32),
 }
@@ -85,28 +77,24 @@ fn previewing() -> bool {
 struct Cfg {
     /// Master switch of the overlay.
     enabled: bool,
-    /// Building timers on the minimap.
-    objectives: bool,
-    /// Enemy spell panel (the setting is named "flash" for historical reasons).
-    flash: bool,
-    /// Spell panel only while Tab is held.
+    /// Panel only while Tab is held.
     tab_only: bool,
+    /// Index into `SIZES`.
+    size: usize,
 }
 
 impl Cfg {
     /// Extracts the overlay settings from the app settings.
     fn from(s: &Settings) -> Self {
-        Self { enabled: s.overlay_enabled, objectives: s.overlay_objectives, flash: s.overlay_flash, tab_only: s.overlay_flash_tab_only }
+        Self { enabled: s.overlay_enabled, tab_only: s.overlay_flash_tab_only, size: s.overlay_size.min(SIZES.len() - 1) }
     }
 }
 
-/// Scale factors of the small / medium / large sizes.
+/// Scale factors of the small / medium / large sizes (`Settings::overlay_size`).
 pub const SIZES: [f32; 3] = [0.8, 1.0, 1.3];
-/// Letter shown on the size button for each entry of `SIZES`.
-const SIZE_NAMES: [&str; 3] = [trk("S"), trk("M"), trk("L")];
 
-/// Position and size chosen in game, kept in `overlay.json`. The field names
-/// are that file's JSON keys: data, never rename them.
+/// Position chosen in game, kept in `overlay.json`. The field names are that
+/// file's JSON keys: data, never rename them.
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(default)]
 struct Layout {
@@ -114,7 +102,9 @@ struct Layout {
     panel_x_pct: f32,
     /// Top-left corner of the panel, in % of the game window (y).
     panel_y_pct: f32,
-    /// Index into `SIZES`.
+    /// Index into `SIZES`, from the app settings (older versions saved it
+    /// here: that key is now ignored).
+    #[serde(skip)]
     size: usize,
 }
 
@@ -167,32 +157,6 @@ pub struct Area {
     pub h: i32,
 }
 
-/// A timer label drawn on the minimap.
-#[derive(Clone, PartialEq, Debug)]
-pub struct Label {
-    /// Centre of the text, relative to the minimap (x).
-    pub x: i32,
-    /// Centre of the text, relative to the minimap (y).
-    pub y: i32,
-    /// Timer text, e.g. "4:12" or "1:48 · 2:05".
-    pub text: String,
-    /// Less than 30 s left: highlighted.
-    pub soon: bool,
-}
-
-/// Contents of the minimap window.
-#[derive(Clone, PartialEq, Debug)]
-pub struct MinimapScene {
-    /// Where the game's minimap is on screen.
-    pub area: Area,
-    /// Timer labels to draw.
-    pub labels: Vec<Label>,
-    /// Visible frame (preview) to check the alignment.
-    pub outline: bool,
-    /// User-chosen size factor (text size).
-    pub scale: f32,
-}
-
 /// Cell of one summoner spell in a panel row.
 #[derive(Clone, PartialEq, Debug)]
 pub struct SpellCell {
@@ -215,7 +179,7 @@ pub struct PanelRow {
     pub key: String,
     /// Data Dragon id of the portrait.
     pub champ_id: String,
-    /// "MID"; empty when the game has no roles.
+    /// "Mid"; empty when the game has no roles.
     pub role: String,
     /// Text of the row: champion name, or the message of an info row.
     pub name: String,
@@ -243,29 +207,23 @@ pub struct Panel {
     pub y: i32,
     /// Interface scale (see `ui_scale`).
     pub scale: f32,
-    /// Letter on the size button.
-    pub size_name: &'static str,
     /// Rows, top to bottom.
     pub rows: Vec<PanelRow>,
 }
 
 /// Panel width at scale 1 (1080p, medium size). All the constants below are
 /// in the same unit.
-pub const PANEL_W: i32 = 270;
+pub const PANEL_W: i32 = 256;
 /// Width of each of the two spell cells, at the right of every row.
-pub const CELL_W: i32 = 48;
+pub const CELL_W: i32 = 42;
 /// Gap between the last spell cell and the panel's right edge.
 pub const CELLS_RIGHT: i32 = 8;
-/// Height of the header (title and size button).
-pub const HEADER_H: i32 = 30;
 /// Height of an enemy row.
-pub const ROW_H: i32 = 44;
+pub const ROW_H: i32 = 46;
 /// Height of an info row.
-pub const INFO_ROW_H: i32 = 30;
-/// Padding under the last row.
+pub const INFO_ROW_H: i32 = 34;
+/// Padding above the first row and under the last one.
 pub const PANEL_PAD: i32 = 6;
-/// Width of the S/M/L button zone, at the right of the header.
-pub const SIZE_BTN_W: i32 = 40;
 
 /// Scales a design-unit length to pixels.
 fn px(v: i32, scale: f32) -> i32 {
@@ -288,39 +246,37 @@ impl Panel {
         px(PANEL_W, self.scale)
     }
 
-    /// Height in pixels: header, rows, bottom padding.
+    /// Height in pixels: padding, rows, padding.
     pub fn height(&self) -> i32 {
         let rows: i32 = self.rows.iter().map(|r| row_h(r.key.is_empty(), self.scale)).sum();
-        px(HEADER_H, self.scale) + rows + px(PANEL_PAD, self.scale)
+        rows + 2 * px(PANEL_PAD, self.scale)
     }
 }
 
 /// Part of the panel under the mouse (coordinates relative to the panel).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Hit {
-    /// Header: drag handle.
-    Drag,
-    /// The S/M/L button.
-    SizeButton,
     /// Icon of a tracked spell: (row, slot).
     Spell(usize, usize),
-    /// Elsewhere on a row (including an untracked spell).
+    /// Elsewhere on a row (including an untracked spell): drag handle, and
+    /// right-click target.
     Row(usize),
-    /// Outside everything.
+    /// Padding around the rows: drag handle.
+    Edge,
+    /// Outside the panel.
     Nothing,
 }
 
 /// Finds what lies at (x, y) in the panel. Pure geometry, shared by the
 /// window procedure and the tests so both agree with the drawing code.
 pub fn hit_test(p: &Panel, x: i32, y: i32) -> Hit {
-    let header = px(HEADER_H, p.scale);
-    if y < header {
-        return if x >= px(PANEL_W - SIZE_BTN_W, p.scale) { Hit::SizeButton } else { Hit::Drag };
+    if x < 0 || y < 0 || x >= p.width() || y >= p.height() {
+        return Hit::Nothing;
     }
-    let mut top = header;
+    let mut top = px(PANEL_PAD, p.scale);
     for (i, r) in p.rows.iter().enumerate() {
         let h = row_h(r.key.is_empty(), p.scale);
-        if y < top + h {
+        if y >= top && y < top + h {
             let slot = (0..r.spells.len().min(2)).find(|&s| x >= px(cell_x(s), p.scale) && x < px(cell_x(s) + CELL_W, p.scale));
             return match slot {
                 Some(s) if r.spells[s].tracked => Hit::Spell(i, s),
@@ -329,17 +285,15 @@ pub fn hit_test(p: &Panel, x: i32, y: i32) -> Hit {
         }
         top += h;
     }
-    Hit::Nothing
+    Hit::Edge
 }
 
 /// Everything the overlay shows at one instant. Comparing two scenes tells
 /// whether anything needs repainting.
 #[derive(Clone, PartialEq, Debug)]
 pub struct Scene {
-    /// Minimap window contents, `None` to hide it.
-    pub minimap: Option<MinimapScene>,
-    /// Spell panel contents, `None` to hide it.
-    pub panel: Option<Panel>,
+    /// Spell panel contents.
+    pub panel: Panel,
     /// Number of images downloaded so far: forces a repaint when a portrait arrives.
     pub icons: u32,
 }
@@ -351,8 +305,6 @@ struct SpellState {
     back_at: Option<f64>,
     /// Full length of the running cooldown (for the gauge).
     total: f64,
-    /// Cooldown given by the game or by a player: not recomputed if the rune changes.
-    exact: bool,
 }
 
 /// Enemy spell timers of the current game.
@@ -363,9 +315,6 @@ struct Tracker {
     /// Cosmic Insight per champion, corrected by right-click; otherwise
     /// assumed from the Inspiration rune tree.
     cosmic: HashMap<String, bool>,
-    /// Messages without a timestamp already handled (normalised text → game
-    /// time): reopening the chat shows them again.
-    chat_seen: HashMap<String, f64>,
 }
 
 impl Tracker {
@@ -387,7 +336,7 @@ impl Tracker {
     /// Starts the timer of a spell used at `used_at`.
     fn start(&mut self, p: &LivePlayer, spell: Spell, used_at: f64) {
         let total = self.cooldown(p, spell, used_at);
-        self.spells.insert((p.champion.clone(), spell), SpellState { back_at: Some(used_at + total), total, exact: false });
+        self.spells.insert((p.champion.clone(), spell), SpellState { back_at: Some(used_at + total), total });
     }
 }
 
@@ -442,7 +391,7 @@ fn spell_rows(snap: &LiveSnapshot, tr: &Tracker, now: f64) -> Vec<PanelRow> {
         .map(|p| PanelRow {
             key: p.champion.clone(),
             champ_id: p.champ_id.clone(),
-            role: timers::role_short(&p.position).map(|r| r.to_uppercase()).unwrap_or_default(),
+            role: timers::role_name(&p.position).unwrap_or_default().to_string(),
             name: p.champion.clone(),
             ionian: p.ionian,
             cosmic: tr.cosmic(p),
@@ -460,79 +409,10 @@ fn spell_rows(snap: &LiveSnapshot, tr: &Tracker, now: f64) -> Vec<PanelRow> {
         .collect()
 }
 
-/// The game's minimap as set in its options.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct MinimapHud {
-    /// `MinimapScale` from the game config.
-    pub scale: f32,
-    /// `FlipMiniMap`: minimap on the left.
-    pub flip: bool,
-    /// `ChatScale`: chat size, in %.
-    pub chat: f32,
-}
-
-/// Side of the minimap as a fraction of the game's height, from `MinimapScale`.
-/// Measured: 2.34 → 462 px at 1440p (32.1 %).
-fn minimap_frac(scale: f32) -> f32 {
-    // Linear fit through the origin; BASE is kept as an explicit term in
-    // case more measurements show an offset.
-    const BASE: f32 = 0.0;
-    const PER_SCALE: f32 = 0.321 / 2.34;
-    (BASE + PER_SCALE * scale).clamp(0.05, 0.6)
-}
-
-/// Horizontal margin between the minimap and the screen corner, as a
-/// fraction of the game's height (measured at 1440p).
-const MINIMAP_MARGIN_X: f32 = 10.0 / 1440.0;
-/// Vertical margin, same unit.
-const MINIMAP_MARGIN_Y: f32 = 21.0 / 1440.0;
-
-/// The game's default values, used when its config cannot be read.
-const FALLBACK_HUD: MinimapHud = MinimapHud { scale: 1.0, flip: false, chat: 100.0 };
-
-/// Where the game's minimap is on screen.
-fn minimap_area(hud: MinimapHud, game: Area) -> Area {
-    let h = game.h as f32;
-    let size = (h * minimap_frac(hud.scale)).round().max(40.0) as i32;
-    let mx = (h * MINIMAP_MARGIN_X).round() as i32;
-    let my = (h * MINIMAP_MARGIN_Y).round() as i32;
-    let x = if hud.flip { game.x + mx } else { game.x + game.w - size - mx };
-    Area { x, y: game.y + game.h - size - my, w: size, h: size }
-}
-
-/// Chat area (bottom left), where the pings are read.
-/// Measured with `ChatScale` = 100; the chat grows upwards and to the right.
-pub fn chat_area(game: Area, chat_scale: f32) -> Area {
-    let h = game.h as f32;
-    let k = (chat_scale / 100.0).clamp(0.5, 2.0);
-    let bottom = h * 0.86;
-    let height = h * 0.31 * k;
-    Area { x: game.x, y: game.y + (bottom - height).max(0.0) as i32, w: (h * 0.42 * k) as i32, h: height as i32 }
-}
-
-/// Label for a building, placed at its position on the minimap.
-fn label_at(area: Area, obj: Obj, text: String, soon: bool) -> Label {
-    let (fx, fy) = obj.map_pos();
-    Label { x: (fx * area.w as f32) as i32, y: (fy * area.h as f32) as i32, text, soon }
-}
-
-/// One label per building slot with a running respawn timer.
-fn objective_labels(snap: &LiveSnapshot, area: Area, now: f64) -> Vec<Label> {
-    timers::objective_timers(&snap.events, now)
-        .into_iter()
-        .map(|t| {
-            // Both Nexus turrets share a label: "1:48 · 2:05".
-            let text = t.at.iter().map(|at| timers::fmt_clock(at - now)).collect::<Vec<_>>().join(" · ");
-            let soon = t.at.first().is_some_and(|at| at - now < 30.0);
-            label_at(area, t.obj, text, soon)
-        })
-        .collect()
-}
-
 /// Builds the panel at the saved position, converted from % to pixels.
 fn panel_at(layout: &Layout, game: Area, rows: Vec<PanelRow>) -> Panel {
     let scale = ui_scale(layout, game);
-    let mut p = Panel { x: 0, y: 0, scale, size_name: SIZE_NAMES[layout.size.min(2)], rows };
+    let mut p = Panel { x: 0, y: 0, scale, rows };
     let x = game.x + (game.w as f32 * layout.panel_x_pct / 100.0) as i32;
     let y = game.y + (game.h as f32 * layout.panel_y_pct / 100.0) as i32;
     // Always entirely inside the game window.
@@ -543,13 +423,7 @@ fn panel_at(layout: &Layout, game: Area, rows: Vec<PanelRow>) -> Panel {
 
 /// Sample scene for the placement preview: plausible timers and enemies.
 /// Champion names, roles and clock values are sample data.
-fn preview_scene(layout: &Layout, hud: MinimapHud, game: Area) -> Scene {
-    let area = minimap_area(hud, game);
-    let labels = vec![
-        label_at(area, Obj::Inhib { blue: false, lane: Lane::Mid }, "4:12".into(), false),
-        label_at(area, Obj::Inhib { blue: false, lane: Lane::Bot }, "0:21".into(), true),
-        label_at(area, Obj::NexusTurret { blue: false }, "1:48 · 2:05".into(), false),
-    ];
+fn preview_scene(layout: &Layout, game: Area) -> Scene {
     // (spell, come-back time, share remaining); empty time = available.
     let cell = |spell: Spell, right: &str, progress: f32| SpellCell {
         icon: spell.icon().into(),
@@ -569,28 +443,18 @@ fn preview_scene(layout: &Layout, hud: MinimapHud, game: Area) -> Scene {
     };
     let smite = SpellCell { icon: "spell-SummonerSmite".into(), tracked: false, right: String::new(), down: false, progress: 0.0 };
     let rows = vec![
-        row("TOP", "Garen", "Garen", false, false, vec![cell(Spell::Flash, "", 0.0), cell(Spell::Teleport, "16:05", 0.85)]),
-        row("JGL", "LeeSin", "Lee Sin", false, true, vec![cell(Spell::Flash, "", 0.0), smite]),
-        row("MID", "Ahri", "Ahri", true, false, vec![cell(Spell::Flash, "14:32", 0.7), cell(Spell::Ignite, "", 0.0)]),
-        row("ADC", "Jinx", "Jinx", false, false, vec![cell(Spell::Flash, "", 0.0), cell(Spell::Heal, "", 0.0)]),
-        row("SUPP", "Thresh", "Thresh", false, true, vec![cell(Spell::Flash, "12:08", 0.19), cell(Spell::Ignite, "13:40", 0.6)]),
+        row("Top", "Garen", "Garen", false, false, vec![cell(Spell::Flash, "", 0.0), cell(Spell::Teleport, "16:05", 0.85)]),
+        row("Jungle", "LeeSin", "Lee Sin", false, true, vec![cell(Spell::Flash, "", 0.0), smite]),
+        row("Mid", "Ahri", "Ahri", true, false, vec![cell(Spell::Flash, "14:32", 0.7), cell(Spell::Ignite, "", 0.0)]),
+        row("Bot", "Jinx", "Jinx", false, false, vec![cell(Spell::Flash, "", 0.0), cell(Spell::Heal, "", 0.0)]),
+        row("Support", "Thresh", "Thresh", false, true, vec![cell(Spell::Flash, "12:08", 0.19), cell(Spell::Ignite, "13:40", 0.6)]),
     ];
-    Scene {
-        minimap: Some(MinimapScene { area, labels, outline: true, scale: layout.scale() }),
-        panel: Some(panel_at(layout, game, rows)),
-        icons: icons::generation(),
-    }
+    Scene { panel: panel_at(layout, game, rows), icons: icons::generation() }
 }
 
-/// Scene for the running game, according to which parts are enabled.
-fn game_scene(cfg: &Cfg, layout: &Layout, hud: MinimapHud, game: Area, snap: &LiveSnapshot, tr: &Tracker) -> Scene {
-    let now = snap.now();
-    let minimap = cfg.objectives.then(|| {
-        let area = minimap_area(hud, game);
-        MinimapScene { area, labels: objective_labels(snap, area, now), outline: false, scale: layout.scale() }
-    });
-    let panel = cfg.flash.then(|| panel_at(layout, game, spell_rows(snap, tr, now)));
-    Scene { minimap, panel, icons: icons::generation() }
+/// Scene for the running game.
+fn game_scene(layout: &Layout, game: Area, snap: &LiveSnapshot, tr: &Tracker) -> Scene {
+    Scene { panel: panel_at(layout, game, spell_rows(snap, tr, snap.now())), icons: icons::generation() }
 }
 
 /// Click on a panel row. Left on an icon: the spell was used just now (or the
@@ -603,15 +467,14 @@ fn handle_click(snap: &LiveSnapshot, rows: &[PanelRow], tr: &mut Tracker, row: u
     if right {
         let cosmic = !tr.cosmic(p);
         tr.cosmic.insert(p.champion.clone(), cosmic);
-        // Recompute from the moment each spell was used. Timers given
-        // exactly by the game or a player are left alone.
+        // Recompute from the moment each spell was used.
         for (_, spell) in tracked_spells(p) {
             let key = (p.champion.clone(), spell);
             let Some(st) = tr.spells.get(&key).copied() else { continue };
-            let Some(back) = st.back_at.filter(|t| *t > now && !st.exact) else { continue };
+            let Some(back) = st.back_at.filter(|t| *t > now) else { continue };
             let used = back - st.total;
             let total = tr.cooldown(p, spell, used);
-            tr.spells.insert(key, SpellState { back_at: Some(used + total), total, exact: false });
+            tr.spells.insert(key, SpellState { back_at: Some(used + total), total });
         }
         return;
     }
@@ -621,100 +484,6 @@ fn handle_click(snap: &LiveSnapshot, rows: &[PanelRow], tr: &mut Tracker, row: u
         return;
     }
     tr.start(p, spell, now);
-}
-
-/// Lines that appeared in the chat since the previous read (a repeated line
-/// counts as many times as it appears in addition).
-fn fresh_lines(prev: &[String], current: &[String]) -> Vec<String> {
-    // Multiset difference on normalised text: OCR spacing jitter between two
-    // reads must not make an old line look new.
-    let mut left: HashMap<String, usize> = HashMap::new();
-    for l in prev {
-        *left.entry(timers::normalize(l)).or_default() += 1;
-    }
-    current
-        .iter()
-        .filter(|l| match left.get_mut(&timers::normalize(l)) {
-            Some(n) if *n > 0 => {
-                *n -= 1;
-                false
-            }
-            _ => true,
-        })
-        .cloned()
-        .collect()
-}
-
-/// Chat messages about enemy spells. The same spell is often called out
-/// several times: only the first message counts while the timer is running.
-/// Returns one log line per message read (`chat.log`).
-fn apply_chat(snap: &LiveSnapshot, tr: &mut Tracker, lines: &[String]) -> Vec<String> {
-    let enemies: Vec<&LivePlayer> = snap.enemies().collect();
-    // Each enemy is matched by its name in the game's language or in English,
-    // and each spell likewise.
-    let words: Vec<timers::EnemyWords> = enemies
-        .iter()
-        .map(|p| timers::EnemyWords {
-            names: vec![p.local_name.clone(), p.champion.clone()],
-            spells: tracked_spells(p).into_iter().map(|(slot, sp)| (slot, vec![p.spells[slot].name.clone(), sp.english_name().to_string()])).collect(),
-        })
-        .collect();
-    let now = snap.now();
-    let mut log = Vec::new();
-    for line in lines {
-        let Some(ping) = timers::parse_spell_ping(line, &words) else {
-            // Not a spell ping: logged with a bare "·" marker.
-            log.push(format!("{line}  ·"));
-            continue;
-        };
-        let p = enemies[ping.enemy];
-        let Some(spell) = Spell::from_key(&p.spells[ping.slot].key) else { continue };
-        let what = format!("{} {}", p.champion, spell.english_name());
-        let mut note = |s: String| log.push(format!("{line}  →  {what}: {s}"));
-        // No timestamps in chat: the message has just appeared, unless it was
-        // already read (chat reopened).
-        if ping.said_at.is_none() {
-            let key = timers::normalize(line);
-            if tr.chat_seen.get(&key).is_some_and(|t| now - t < timers::MAX_COOLDOWN) {
-                note("already read".into());
-                continue;
-            }
-            tr.chat_seen.insert(key, now);
-        }
-        let said = ping.said_at.unwrap_or(now);
-        // Message from another game, or misread: time in the future.
-        if said > now + 5.0 {
-            note("time in the future, ignored".into());
-            continue;
-        }
-        let key = (p.champion.clone(), spell);
-        let (back, total, exact) = match ping.kind {
-            PingKind::Ready => {
-                tr.spells.remove(&key);
-                note("ready".into());
-                continue;
-            }
-            _ if tr.running(&p.champion, spell, now) => {
-                note("already running, ignored".into());
-                continue;
-            }
-            PingKind::Used => {
-                let cd = tr.cooldown(p, spell, said);
-                (said + cd, cd, false)
-            }
-            // Exact values from the game or a player. The gauge's total is at
-            // least the remaining time so that it never starts above 100 %.
-            PingKind::Remaining(r) => (said + r, tr.cooldown(p, spell, said).max(r), true),
-            PingKind::BackAt(t) => (t, tr.cooldown(p, spell, said).max(t - said), true),
-        };
-        if back <= now {
-            note(format!("already back at {}, ignored", timers::fmt_clock(back)));
-            continue;
-        }
-        tr.spells.insert(key, SpellState { back_at: Some(back), total, exact });
-        note(format!("back at {}", timers::fmt_clock(back)));
-    }
-    log
 }
 
 /// Timers that have run out: reset to "available".
@@ -732,16 +501,11 @@ fn moved_layout(layout: Layout, game: Area, x: i32, y: i32) -> Layout {
 pub fn spawn(shared: Shared) {
     #[cfg(windows)]
     {
-        chat::spawn(shared.clone());
+        setup::spawn(shared.clone());
         std::thread::spawn(move || win::run(shared));
     }
     #[cfg(not(windows))]
     let _ = shared;
-}
-
-/// Minimap according to the game config (re-read for each game).
-fn read_hud() -> MinimapHud {
-    crate::lol_config::read().map(|h| MinimapHud { scale: h.minimap_scale, flip: h.flip, chat: h.chat_scale }).unwrap_or(FALLBACK_HUD)
 }
 
 /// State of the overlay loop. One `step`: read the state, handle the
@@ -751,72 +515,39 @@ struct Driver {
     cfg: Option<Cfg>,
     /// Panel position and size.
     layout: Layout,
-    /// Game HUD settings, read once per game.
-    hud: Option<MinimapHud>,
     /// Enemy spell timers.
     tracker: Tracker,
-    /// Last chat state processed.
-    prev_chat: Vec<String>,
-    /// Lines written to `chat.log` for this game.
-    chat_logged: usize,
     /// Game time at the previous step, to detect a new game.
     last_time: f64,
     /// Last known game area (to convert moves to %).
     last_game: Option<Area>,
     /// Rows currently shown, so a click's row index can be resolved.
     rows: Vec<PanelRow>,
-    /// Chat area to read (game in progress and visible).
-    chat_area: Option<Area>,
 }
-
-/// Maximum number of `chat.log` lines per game.
-const CHAT_LOG_MAX: usize = 300;
 
 impl Driver {
     /// Fresh state, with the layout loaded from disk.
     fn new() -> Self {
-        Self {
-            cfg: None,
-            layout: Layout::load(),
-            hud: None,
-            tracker: Tracker::default(),
-            prev_chat: Vec::new(),
-            chat_logged: 0,
-            last_time: 0.0,
-            last_game: None,
-            rows: Vec::new(),
-            chat_area: None,
-        }
-    }
-
-    /// Forgets everything tied to the previous game.
-    fn new_game(&mut self) {
-        self.tracker = Tracker::default();
-        self.prev_chat.clear();
-        self.chat_logged = 0;
+        Self { cfg: None, layout: Layout::load(), tracker: Tracker::default(), last_time: 0.0, last_game: None, rows: Vec::new() }
     }
 
     /// `game`: area of the game on screen, `None` if the game is not visible.
     /// `screen` is the fallback area for the preview; `tab` tells whether Tab
-    /// is held. Returns the scene to show, `None` to hide everything.
+    /// is held. Returns the scene to show, `None` to hide the panel.
     fn step(&mut self, shared: &Shared, game: Option<Area>, screen: Area, tab: bool) -> Option<Scene> {
         // Settings: keep the last known ones if the lock is busy.
         if let Ok(r) = shared.try_lock() {
             self.cfg = Some(Cfg::from(&r.settings));
         }
         let cfg = self.cfg.clone()?;
-        // Drain the queues even when nothing will be shown, so stale clicks
-        // and chat lines do not pile up.
+        self.layout.size = cfg.size;
+        // Drain the queue even when nothing will be shown, so stale clicks
+        // do not pile up.
         let inputs: Vec<Input> = INPUT.lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default();
-        let chat: Option<Vec<String>> = CHAT_LINES.lock().ok().and_then(|mut c| c.take());
         let area = game.unwrap_or(screen);
         let mut clicks = Vec::new();
         for i in inputs {
             match i {
-                Input::CycleSize => {
-                    self.layout.size = (self.layout.size + 1) % SIZES.len();
-                    self.layout.save();
-                }
                 Input::Moved(x, y) => {
                     self.layout = moved_layout(self.layout, self.last_game.unwrap_or(area), x, y);
                     self.layout.save();
@@ -825,61 +556,41 @@ impl Driver {
             }
         }
         self.last_game = Some(area);
-        self.chat_area = None;
 
         if previewing() {
-            let hud = *self.hud.get_or_insert_with(read_hud);
-            return Some(preview_scene(&self.layout, hud, area));
+            return Some(preview_scene(&self.layout, area));
         }
         let Some(snap) = crate::lol::live() else {
-            self.new_game();
+            self.tracker = Tracker::default();
             self.last_time = 0.0;
-            self.hud = None; // re-read at the next game
             return None;
         };
         // Game time going backwards: a new game started without the API
         // going silent in between.
         if snap.game_time + 5.0 < self.last_time {
-            self.new_game();
+            self.tracker = Tracker::default();
         }
         self.last_time = snap.game_time;
         for (row, slot, right) in clicks {
             handle_click(&snap, &self.rows, &mut self.tracker, row, slot, right);
         }
-        if let Some(lines) = chat {
-            let fresh = fresh_lines(&self.prev_chat, &lines);
-            self.prev_chat = lines;
-            let log = apply_chat(&snap, &mut self.tracker, &fresh);
-            // Cap the diagnostic log per game.
-            for l in log.iter().take(CHAT_LOG_MAX.saturating_sub(self.chat_logged)) {
-                #[cfg(windows)]
-                chat::log(&format!("{} {l}", timers::fmt_clock(snap.now())));
-                #[cfg(not(windows))]
-                let _ = l;
-            }
-            self.chat_logged += log.len();
-        }
         take_returned(&mut self.tracker, snap.now());
-        let hud = *self.hud.get_or_insert_with(read_hud);
-        self.chat_area = game.map(|g| chat_area(g, hud.chat));
         // Past this point only drawing remains: timers keep being tracked
-        // above even while the overlay is switched off.
-        if !cfg.enabled {
+        // above even while the panel is hidden. Like the scoreboard, it can
+        // show only while Tab is held.
+        if !cfg.enabled || (cfg.tab_only && !tab) {
             return None;
         }
-        let mut cfg = cfg;
-        // Like the scoreboard: visible while Tab is held.
-        cfg.flash &= !cfg.tab_only || tab;
-        let scene = game_scene(&cfg, &self.layout, hud, game?, &snap, &self.tracker);
-        self.rows = scene.panel.as_ref().map(|p| p.rows.clone()).unwrap_or_default();
+        let scene = game_scene(&self.layout, game?, &snap, &self.tracker);
+        self.rows = scene.panel.rows.clone();
         Some(scene)
     }
 }
 
-/// Win32 side: the two layered windows, their message loop and their drawing.
+/// Win32 side: the panel window, its message loop and its drawing.
 #[cfg(windows)]
 mod win {
-    use super::gfx::{alpha, argb, Align, Canvas, Image};
+    use super::gfx::{argb, Align, Canvas, Image};
     use super::*;
     use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -888,8 +599,6 @@ mod win {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, ReleaseCapture, SetCapture, VK_TAB};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-    /// Handle of the minimap window (0 until created).
-    static MAP: AtomicIsize = AtomicIsize::new(0);
     /// Handle of the spell panel window (0 until created).
     static PANEL: AtomicIsize = AtomicIsize::new(0);
     /// Panel being dragged: its position is no longer imposed.
@@ -897,43 +606,40 @@ mod win {
     /// Offset between the mouse and the panel's corner during a drag.
     static GRAB: Mutex<(i32, i32)> = Mutex::new((0, 0));
 
-    // Palette of the LoL interface.
-    /// Panel background, top of the gradient (night blue, slightly translucent).
-    const BG_TOP: u32 = argb(238, 16, 25, 38);
-    /// Panel background, bottom of the gradient.
-    const BG_BOTTOM: u32 = argb(238, 6, 10, 18);
-    /// Main gold: title, borders.
-    const GOLD: u32 = argb(255, 200, 170, 110);
-    /// Dim gold: secondary borders.
-    const GOLD_DIM: u32 = argb(255, 120, 90, 40);
-    /// Bright gold: timers about to expire.
-    const BRIGHT_GOLD: u32 = argb(255, 240, 210, 130);
+    // The app's dark palette (`theme::DARK`), as GDI+ colours.
+    /// Panel background (`bg`), slightly translucent.
+    const BG: u32 = argb(242, 0x11, 0x0E, 0x18);
+    /// Panel border (`control_hi`).
+    const BORDER: u32 = argb(255, 0x2A, 0x23, 0x36);
+    /// Empty portrait or icon (`control`).
+    const CONTROL: u32 = argb(255, 0x1E, 0x19, 0x28);
     /// Main text.
-    const CREAM: u32 = argb(255, 240, 230, 210);
+    const TEXT: u32 = argb(255, 0xF4, 0xF1, 0xFA);
     /// Secondary text.
-    const GREY: u32 = argb(255, 160, 155, 140);
+    const TEXT2: u32 = argb(255, 0x9B, 0x94, 0xAB);
     /// Tertiary text.
-    const GREY_DARK: u32 = argb(255, 100, 100, 95);
-    /// Teal outline of an available spell.
-    const TEAL: u32 = argb(255, 10, 200, 185);
-    /// Display font (Windows font name: data).
-    const FONT: &str = "Bahnschrift SemiBold";
-    /// Body font (Windows font name: data).
-    const FONT_BODY: &str = "Segoe UI Semibold";
+    const TEXT3: u32 = argb(255, 0x6E, 0x67, 0x82);
+    /// Accent: spells on cooldown, Cosmic Insight.
+    const ACCENT: u32 = argb(255, 0xA7, 0x8B, 0xFF);
+    /// Lucidity boots.
+    const TEAL: u32 = argb(255, 0x5C, 0xB8, 0xF5);
+    /// Interface font, as in the app (embedded, see `gfx`). Font names are data.
+    const FONT: &str = "Inter Tight";
+    /// Emphasis font.
+    const FONT_SEMI: &str = "Inter Tight SemiBold";
 
     /// NUL-terminated UTF-16 copy of `s` for Win32 APIs.
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()
     }
 
-    /// Overlay thread: creates the windows, then loops forever pumping their
+    /// Overlay thread: creates the window, then loops forever pumping its
     /// messages, stepping the driver and repainting when the scene changes.
     pub fn run(shared: Shared) {
-        let (map, panel) = unsafe { create_windows() };
-        if map.is_null() || panel.is_null() {
+        let panel = unsafe { create_window() };
+        if panel.is_null() {
             return;
         }
-        MAP.store(map as isize, Ordering::Relaxed);
         PANEL.store(panel as isize, Ordering::Relaxed);
         let mut driver = Driver::new();
         // Scene currently on screen, to repaint only on change.
@@ -953,10 +659,9 @@ mod win {
             let scene = if in_game {
                 // The overlay only shows while the game (or the overlay
                 // itself) is the foreground window; the preview shows anyway.
-                let gw = unsafe { game_window(map, panel) };
+                let gw = unsafe { game_window(panel) };
                 let visible = gw.area.filter(|_| gw.foreground || previewing());
                 let scene = driver.step(&shared, visible, unsafe { screen_area() }, tab_held());
-                set_chat_area(driver.chat_area);
                 // No value that changes every second in the status line:
                 // one log line per real change.
                 let status = status_line(&gw, &scene);
@@ -966,14 +671,13 @@ mod win {
                 }
                 scene
             } else {
-                set_chat_area(None);
                 if !last_status.is_empty() {
                     log("game ended");
                     last_status.clear();
                 }
                 driver.step(&shared, None, unsafe { screen_area() }, false)
             };
-            unsafe { apply(map, panel, &scene, shown.as_ref(), &mut images) };
+            unsafe { apply(panel, &scene, shown.as_ref(), &mut images) };
             shown = scene;
             // Sleep until the next tick or the next window message.
             let wait = if DRAGGING.load(Ordering::Relaxed) {
@@ -996,19 +700,9 @@ mod win {
         DRAGGING.load(Ordering::Relaxed) || unsafe { GetAsyncKeyState(VK_TAB as i32) } < 0
     }
 
-    /// Chat area to read, `None` out of game or when the game is hidden.
-    pub static CHAT_AREA: Mutex<Option<Area>> = Mutex::new(None);
-
-    /// Publishes the chat area for the chat thread.
-    fn set_chat_area(area: Option<Area>) {
-        if let Ok(mut a) = CHAT_AREA.lock() {
-            *a = area;
-        }
-    }
-
-    /// Registers the window class and creates the two overlay windows
-    /// (minimap, panel), hidden. Returns null handles on failure.
-    unsafe fn create_windows() -> (HWND, HWND) {
+    /// Registers the window class and creates the panel window, hidden.
+    /// Returns a null handle on failure.
+    unsafe fn create_window() -> HWND {
         let hinst = GetModuleHandleW(std::ptr::null());
         let class = wide(&format!("{}Overlay", crate::util::APP_ID));
         let wc = WNDCLASSW {
@@ -1028,24 +722,7 @@ mod win {
         // Tool window: no taskbar button. No-activate: never steals focus.
         let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         let title = [0u16];
-        let make = |ex_style| {
-            CreateWindowExW(
-                ex_style,
-                class.as_ptr(),
-                title.as_ptr(),
-                WS_POPUP,
-                0,
-                0,
-                10,
-                10,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                hinst,
-                std::ptr::null(),
-            )
-        };
-        // Only the minimap window lets clicks through to the game.
-        (make(ex | WS_EX_TRANSPARENT), make(ex))
+        CreateWindowExW(ex, class.as_ptr(), title.as_ptr(), WS_POPUP, 0, 0, 10, 10, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null())
     }
 
     /// The primary screen, used as the area when the game window is unknown.
@@ -1097,7 +774,7 @@ mod win {
 
     /// Game window (process "League of Legends.exe"): client area on screen,
     /// and whether it is in the foreground.
-    unsafe fn game_window(map: HWND, panel: HWND) -> GameWindow {
+    unsafe fn game_window(panel: HWND) -> GameWindow {
         use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
         let mut gw = GameWindow { pid: None, area: None, foreground: false, minimized: false };
         let Some(pid) = crate::games::pid_of("league of legends.exe") else { return gw };
@@ -1125,7 +802,7 @@ mod win {
         let fg = GetForegroundWindow();
         let mut fg_pid = 0u32;
         GetWindowThreadProcessId(fg, &mut fg_pid);
-        gw.foreground = fg_pid == pid || fg == map || fg == panel;
+        gw.foreground = fg_pid == pid || fg == panel;
         gw
     }
 
@@ -1147,27 +824,14 @@ mod win {
     fn status_line(gw: &GameWindow, scene: &Option<Scene>) -> String {
         let snap = crate::lol::live();
         let api = match &snap {
-            Some(s) => format!(
-                "API ok, team {:?}, {} players, {} enemies, {} building events",
-                s.my_team,
-                s.players.len(),
-                s.enemies().count(),
-                s.events.len()
-            ),
+            Some(s) => format!("API ok, team {:?}, {} players, {} enemies", s.my_team, s.players.len(), s.enemies().count()),
             None => "API silent".into(),
         };
         let shown = match scene {
-            Some(sc) => format!(
-                "shown: minimap {:?} (timers {})",
-                sc.minimap.as_ref().map(|m| m.area),
-                sc.minimap.as_ref().map_or(0, |m| m.labels.len()),
-            ),
-            None => "nothing shown".into(),
+            Some(sc) => format!("panel shown, {} rows", sc.panel.rows.len()),
+            None => "panel hidden".into(),
         };
-        format!(
-            "game pid {:?}, window {:?}, foreground {}, minimized {} | {api} | {shown}",
-            gw.pid, gw.area, gw.foreground, gw.minimized
-        )
+        format!("game pid {:?}, window {:?}, foreground {}, minimized {} | {api} | {shown}", gw.pid, gw.area, gw.foreground, gw.minimized)
     }
 
     /// Decoded portraits and icons, kept for the whole session.
@@ -1189,39 +853,25 @@ mod win {
         }
     }
 
-    /// Brings the two windows in line with `scene`: repaint if it changed
-    /// since `shown`, show or hide, and re-assert topmost.
-    unsafe fn apply(map: HWND, panel: HWND, scene: &Option<Scene>, shown: Option<&Scene>, images: &mut Images) {
+    /// Brings the window in line with `scene`: repaint if it changed since
+    /// `shown`, show or hide, and re-assert topmost.
+    unsafe fn apply(panel: HWND, scene: &Option<Scene>, shown: Option<&Scene>, images: &mut Images) {
         let changed = scene.as_ref() != shown;
         // Publish the scene for hit-testing in the window procedure.
         if let Ok(mut s) = SCENE.lock() {
             *s = scene.clone();
         }
-        match scene.as_ref().and_then(|s| s.minimap.as_ref()) {
-            Some(m) => {
-                if changed {
-                    if let Some(c) = draw_map(m) {
-                        c.present(map, m.area.x, m.area.y);
-                    }
-                }
-                // Re-asserted every tick: the game regularly puts itself back on top.
-                ShowWindow(map, SW_SHOWNOACTIVATE);
-                SetWindowPos(map, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
-            None => {
-                ShowWindow(map, SW_HIDE);
-            }
-        }
-        match scene.as_ref().and_then(|s| s.panel.as_ref()) {
-            Some(p) => {
-                let dragging = DRAGGING.load(Ordering::Relaxed);
+        match scene {
+            Some(sc) => {
+                let p = &sc.panel;
                 if changed {
                     if let Some(c) = draw_panel(p, images) {
                         // During a drag, the window stays where the user put it.
-                        let (x, y) = if dragging { window_pos(panel) } else { (p.x, p.y) };
+                        let (x, y) = if DRAGGING.load(Ordering::Relaxed) { window_pos(panel) } else { (p.x, p.y) };
                         c.present(panel, x, y);
                     }
                 }
+                // Re-asserted every tick: the game regularly puts itself back on top.
                 ShowWindow(panel, SW_SHOWNOACTIVATE);
                 SetWindowPos(panel, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
@@ -1238,30 +888,8 @@ mod win {
         (r.left, r.top)
     }
 
-    /// Timers laid over the minimap: dark pills with a gold border.
-    fn draw_map(m: &MinimapScene) -> Option<Canvas> {
-        let c = Canvas::new(m.area.w, m.area.h)?;
-        let (w, h) = (m.area.w as f32, m.area.h as f32);
-        if m.outline {
-            c.stroke_round(1.0, 1.0, w - 2.0, h - 2.0, 4.0, 2.0, GOLD);
-        }
-        // Text size follows the minimap size and the chosen overlay size.
-        let size = (h / 300.0 * 12.5 * m.scale).clamp(10.0, 30.0);
-        for l in &m.labels {
-            let tw = c.measure(&l.text, FONT, size, false);
-            let (bw, bh) = (tw + size * 1.1, size * 1.6);
-            // Keep the pill inside the window.
-            let x = (l.x as f32 - bw / 2.0).clamp(1.0, (w - bw - 1.0).max(1.0));
-            let y = (l.y as f32 - bh / 2.0).clamp(1.0, (h - bh - 1.0).max(1.0));
-            c.fill_round(x + 1.0, y + 1.5, bw, bh, bh / 2.0, argb(110, 0, 0, 0)); // shadow
-            c.fill_round_v(x, y, bw, bh, bh / 2.0, BG_TOP, BG_BOTTOM);
-            c.stroke_round(x + 0.5, y + 0.5, bw - 1.0, bh - 1.0, bh / 2.0, 1.2, if l.soon { BRIGHT_GOLD } else { GOLD_DIM });
-            c.text(&l.text, x, y, bw, bh, FONT, size, false, Align::Center, if l.soon { BRIGHT_GOLD } else { CREAM });
-        }
-        Some(c)
-    }
-
-    /// Paints the spell panel.
+    /// Paints the spell panel: the app's dark surface, one row per enemy
+    /// (portrait, name, role and rune hints, then the two spells).
     fn draw_panel(p: &Panel, images: &mut Images) -> Option<Canvas> {
         let s = p.scale;
         let (w, h) = (p.width(), p.height());
@@ -1270,89 +898,80 @@ mod win {
         // Design units → pixels.
         let u = |v: f32| v * s;
 
-        // Background: night-blue gradient, double gold border.
-        c.fill_round_v(0.0, 0.0, wf, hf, u(7.0), BG_TOP, BG_BOTTOM);
-        c.stroke_round(0.5, 0.5, wf - 1.0, hf - 1.0, u(7.0), 1.0, alpha(GOLD, 200));
-        c.stroke_round(u(2.5), u(2.5), wf - u(5.0), hf - u(5.0), u(5.0), 1.0, alpha(GOLD_DIM, 90));
+        c.fill_round(0.0, 0.0, wf, hf, u(10.0), BG);
+        c.stroke_round(0.5, 0.5, wf - 1.0, hf - 1.0, u(10.0), 1.0, BORDER);
 
-        // Header: diamond, title, size button.
-        let header = px(HEADER_H, s) as f32;
-        c.diamond(u(15.0), header / 2.0, u(4.0), GOLD);
-        c.text(i18n::tr("ENEMY SPELLS"), u(25.0), 0.0, wf, header, FONT, u(12.0), false, Align::Left, GOLD);
-        let (bw, bh) = (u(24.0), u(17.0));
-        let (bx, by) = (wf - u(10.0) - bw, (header - bh) / 2.0);
-        c.fill_round(bx, by, bw, bh, u(4.0), argb(90, 0, 0, 0));
-        c.stroke_round(bx, by, bw, bh, u(4.0), 1.0, GOLD_DIM);
-        c.text(i18n::tr(p.size_name), bx, by, bw, bh, FONT, u(10.5), false, Align::Center, GREY);
-        c.hline_fade(u(8.0), header - 1.0, wf - u(16.0), 1.0, alpha(GOLD, 150));
-
-        let mut top = header;
-        for (i, r) in p.rows.iter().enumerate() {
+        let mut top = px(PANEL_PAD, s) as f32;
+        for r in &p.rows {
             let rh = row_h(r.key.is_empty(), s) as f32;
             // Info row: just a line of dim text.
             if r.key.is_empty() {
-                c.text(&r.name, u(14.0), top, wf - u(28.0), rh, FONT_BODY, u(11.5), false, Align::Left, GREY_DARK);
+                c.text(&r.name, u(12.0), top, wf - u(24.0), rh, FONT, u(12.0), false, Align::Left, TEXT3);
                 top += rh;
                 continue;
             }
-            if i > 0 {
-                c.hline_fade(u(12.0), top, wf - u(24.0), 1.0, argb(28, 255, 255, 255));
+            // Rows with a spell on cooldown are tinted with the accent.
+            if r.down() {
+                c.fill_round(u(4.0), top + u(1.0), wf - u(8.0), rh - u(2.0), u(8.0), argb(24, 0xA7, 0x8B, 0xFF));
             }
-            let down = r.down();
-                // Highlight rows with a spell on cooldown.
-            if down {
-                c.fill_rect(u(3.0), top + 1.0, wf - u(6.0), rh - 2.0, argb(45, 200, 170, 110));
-            }
-            // Round portrait, gold border.
-            let rad = u(15.5);
-            let (cx, cy) = (u(14.0) + rad, top + rh / 2.0);
-            c.fill_circle(cx, cy, rad, argb(255, 20, 28, 40));
+
+            // Portrait: rounded square, as the champion images in the app.
+            let size = u(32.0);
+            let (ix, iy) = (u(10.0), top + (rh - size) / 2.0);
+            c.fill_round(ix, iy, size, size, u(8.0), CONTROL);
             match images.get(&r.champ_id) {
-                Some(img) => c.image_circle(img, cx, cy, rad),
-                    // Portrait not downloaded yet: the champion's initial.
+                Some(img) => c.image_round(img, ix, iy, size, u(8.0)),
+                // Portrait not downloaded yet: the champion's initial.
                 None => {
                     let initial: String = r.name.chars().take(1).collect();
-                    c.text(&initial, cx - rad, cy - rad, rad * 2.0, rad * 2.0, FONT, u(14.0), false, Align::Center, GREY);
+                    c.text(&initial, ix, iy, size, size, FONT_SEMI, u(13.0), false, Align::Center, TEXT2);
                 }
             }
-            c.stroke_circle(cx, cy, rad + u(1.5), u(1.6), GOLD_DIM);
 
-            // Name and details, up to the spell cells.
-            let tx = cx + rad + u(10.0);
+            // Name, then role · Lucidity · Cosmic, up to the spell cells.
+            let tx = ix + size + u(10.0);
             let text_w = px(cell_x(0), s) as f32 - tx - u(4.0);
-            c.text(&r.name, tx, top + u(5.0), text_w, u(19.0), FONT_BODY, u(13.5), false, Align::Left, CREAM);
-            let mut sub = r.role.clone();
-            for (on, label) in [(r.ionian, i18n::tr("Lucidity")), (r.cosmic, i18n::tr("Cosmic"))] {
+            c.text(&r.name, tx, top + u(6.0), text_w, u(18.0), FONT_SEMI, u(13.5), false, Align::Left, TEXT);
+            let mut parts: Vec<(&str, u32)> = Vec::new();
+            if !r.role.is_empty() {
+                parts.push((&r.role, TEXT3));
+            }
+            for (on, label, color) in [(r.ionian, i18n::tr("Lucidity"), TEAL), (r.cosmic, i18n::tr("Cosmic"), ACCENT)] {
                 if on {
-                    if !sub.is_empty() {
-                        sub.push_str(" · ");
+                    if !parts.is_empty() {
+                        parts.push((" · ", TEXT3));
                     }
-                    sub.push_str(label);
+                    parts.push((label, color));
                 }
             }
-            c.text(&sub, tx, top + u(23.0), text_w, u(15.0), FONT, u(10.0), false, Align::Left, GREY_DARK);
+            let (sy, sh, sz) = (top + u(24.0), u(15.0), u(11.0));
+            let mut x = tx;
+            for (text, color) in parts {
+                c.text(text, x, sy, (tx + text_w - x).max(0.0), sh, FONT, sz, false, Align::Left, color);
+                x += c.measure(text, FONT, sz, false);
+            }
 
-            // The two spells: icon (teal border = ready), or a darkened
-            // icon with the cooldown sweep and, below it, the come-back
-            // time in game time (to be typed in chat).
+            // The two spells: plain icon when available; on cooldown, a
+            // darkened icon with the remaining sweep, an accent ring and,
+            // below it, the come-back time in game time (to type in chat).
             for (slot, cell) in r.spells.iter().take(2).enumerate() {
                 let (x0, cw) = (px(cell_x(slot), s) as f32, px(CELL_W, s) as f32);
-                let isz = u(24.0);
-                let (ix, iy) = (x0 + (cw - isz) / 2.0, top + u(3.0));
+                let isz = u(26.0);
+                let rad = u(7.0);
+                // Centred in the row, unless a come-back time must fit below.
+                let iy = if r.down() { top + u(4.0) } else { top + (rh - isz) / 2.0 };
+                let ix = x0 + (cw - isz) / 2.0;
                 match images.get(&cell.icon) {
-                    Some(img) => c.image_round(img, ix, iy, isz, u(4.0)),
-                    None => c.fill_round(ix, iy, isz, isz, u(4.0), argb(255, 30, 36, 48)),
+                    Some(img) => c.image_round(img, ix, iy, isz, rad),
+                    None => c.fill_round(ix, iy, isz, isz, rad, CONTROL),
                 }
                 if !cell.tracked {
-                    c.fill_round(ix, iy, isz, isz, u(4.0), argb(150, 0, 0, 0));
-                    c.stroke_round(ix, iy, isz, isz, u(4.0), 1.0, argb(255, 60, 60, 60));
+                    c.fill_round(ix, iy, isz, isz, rad, argb(160, 0x11, 0x0E, 0x18));
                 } else if cell.down {
-                    c.fill_round(ix, iy, isz, isz, u(4.0), argb(150, 0, 0, 0));
-                    c.pie(ix + isz / 2.0, iy + isz / 2.0, isz * 0.42, cell.progress, argb(120, 200, 170, 110));
-                    c.stroke_round(ix, iy, isz, isz, u(4.0), 1.2, alpha(GOLD, 220));
-                    c.text(&cell.right, x0, iy + isz + u(1.0), cw, u(14.0), FONT, u(11.5), false, Align::Center, GOLD);
-                } else {
-                    c.stroke_round(ix, iy, isz, isz, u(4.0), 1.2, alpha(TEAL, 220));
+                    c.fill_round(ix, iy, isz, isz, rad, argb(120, 0x0C, 0x0A, 0x11));
+                    c.pie(ix + isz / 2.0, iy + isz / 2.0, isz * 0.42, cell.progress, argb(90, 0xA7, 0x8B, 0xFF));
+                    c.stroke_round(ix, iy, isz, isz, rad, u(1.5), ACCENT);
+                    c.text(&cell.right, x0, iy + isz + u(1.0), cw, u(13.0), FONT_SEMI, u(11.0), false, Align::Center, ACCENT);
                 }
             }
             top += rh;
@@ -1362,9 +981,8 @@ mod win {
 
     /// Part of the panel under the point (client coordinates).
     fn panel_hit(x: i32, y: i32) -> Hit {
-        let scene = SCENE.lock().ok().and_then(|s| s.clone());
-        match scene.and_then(|s| s.panel) {
-            Some(p) => hit_test(&p, x, y),
+        match SCENE.lock().ok().and_then(|s| s.clone()) {
+            Some(sc) => hit_test(&sc.panel, x, y),
             None => Hit::Nothing,
         }
     }
@@ -1383,8 +1001,7 @@ mod win {
         }
     }
 
-    /// Window procedure shared by both overlay windows (only the panel
-    /// receives mouse input; the minimap is click-through).
+    /// Window procedure of the panel.
     unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             // A click must never activate the overlay: the game keeps focus.
@@ -1394,19 +1011,23 @@ mod win {
                 GetCursorPos(&mut pt);
                 ScreenToClient(h, &mut pt);
                 let cursor = match panel_hit(pt.x, pt.y) {
-                    Hit::Drag => IDC_SIZEALL,
+                    Hit::Spell(..) => IDC_HAND,
+                    Hit::Row(_) | Hit::Edge => IDC_SIZEALL,
                     Hit::Nothing => IDC_ARROW,
-                    _ => IDC_HAND,
                 };
                 SetCursor(LoadCursorW(std::ptr::null_mut(), cursor));
                 1
             }
             WM_LBUTTONDOWN | WM_RBUTTONDOWN => {
                 let (x, y) = client_point(lp);
+                let right = msg == WM_RBUTTONDOWN;
                 match panel_hit(x, y) {
-                    // Start dragging: remember where the header was grabbed,
-                    // and capture the mouse to follow it outside the window.
-                    Hit::Drag if msg == WM_LBUTTONDOWN => {
+                    Hit::Spell(row, slot) => push_input(Input::Row(row, Some(slot), right)),
+                    Hit::Row(row) if right => push_input(Input::Row(row, None, true)),
+                    // Anywhere else: start dragging. Remember where the panel
+                    // was grabbed, and capture the mouse to follow it
+                    // outside the window.
+                    Hit::Row(_) | Hit::Edge if !right => {
                         let mut pt = POINT { x: 0, y: 0 };
                         GetCursorPos(&mut pt);
                         let (wx, wy) = window_pos(h);
@@ -1416,9 +1037,6 @@ mod win {
                         DRAGGING.store(true, Ordering::Relaxed);
                         SetCapture(h);
                     }
-                    Hit::SizeButton if msg == WM_LBUTTONDOWN => push_input(Input::CycleSize),
-                    Hit::Spell(row, slot) => push_input(Input::Row(row, Some(slot), msg == WM_RBUTTONDOWN)),
-                    Hit::Row(row) if msg == WM_RBUTTONDOWN => push_input(Input::Row(row, None, true)),
                     _ => {}
                 }
                 0
@@ -1449,8 +1067,8 @@ mod win {
     }
 
     /// Visual test without a screen: draws the panel preview to PNG, at the
-    /// three sizes, on a dark background (`cargo test --release panel_png --
-    /// --ignored`, folder `LOOKOUT_PNG_DIR`).
+    /// three sizes, over a grey-green background close to the game's map
+    /// (`cargo test --release panel_png -- --ignored`, folder `LOOKOUT_PNG_DIR`).
     #[test]
     #[ignore]
     fn panel_png() {
@@ -1461,20 +1079,18 @@ mod win {
         }
         std::thread::sleep(Duration::from_secs(4));
         let game = Area { x: 0, y: 0, w: 2560, h: 1440 };
-        for size in 0..3 {
+        for (size, name) in ["S", "M", "L"].iter().enumerate() {
             let layout = Layout { size, ..Layout::default() };
-            let scene = preview_scene(&layout, FALLBACK_HUD, game);
-            let p = scene.panel.unwrap();
+            let p = preview_scene(&layout, game).panel;
             let c = draw_panel(&p, &mut Images::default()).unwrap();
             let mut px = c.pixels();
             for q in px.chunks_exact_mut(4) {
-                // Composited over a grey-green background close to the map.
                 let a = q[3] as u32;
                 let bg = [40u32, 60, 50];
                 let out = [q[2] as u32 + bg[0] * (255 - a) / 255, q[1] as u32 + bg[1] * (255 - a) / 255, q[0] as u32 + bg[2] * (255 - a) / 255];
                 q.copy_from_slice(&[out[0].min(255) as u8, out[1].min(255) as u8, out[2].min(255) as u8, 255]);
             }
-            image::RgbaImage::from_raw(c.w as u32, c.h as u32, px).unwrap().save(dir.join(format!("panel-{}.png", SIZE_NAMES[size]))).unwrap();
+            image::RgbaImage::from_raw(c.w as u32, c.h as u32, px).unwrap().save(dir.join(format!("panel-{name}.png"))).unwrap();
         }
     }
 
@@ -1484,8 +1100,7 @@ mod win {
     #[ignore]
     fn overlay_look() {
         unsafe {
-            let (map, panel) = create_windows();
-            MAP.store(map as isize, Ordering::Relaxed);
+            let panel = create_window();
             PANEL.store(panel as isize, Ordering::Relaxed);
             let screen = screen_area();
             let mut layout = Layout { panel_x_pct: 30.0, panel_y_pct: 30.0, size: 1 };
@@ -1499,14 +1114,12 @@ mod win {
                     DispatchMessageW(&msg);
                 }
                 for i in INPUT.lock().map(|mut c| std::mem::take(&mut *c)).unwrap_or_default() {
-                    match i {
-                        Input::CycleSize => layout.size = (layout.size + 1) % SIZES.len(),
-                        Input::Moved(x, y) => layout = moved_layout(layout, screen, x, y),
-                        Input::Row(..) => {}
+                    if let Input::Moved(x, y) = i {
+                        layout = moved_layout(layout, screen, x, y);
                     }
                 }
-                let scene = Some(preview_scene(&layout, FALLBACK_HUD, screen));
-                apply(map, panel, &scene, shown.as_ref(), &mut images);
+                let scene = Some(preview_scene(&layout, screen));
+                apply(panel, &scene, shown.as_ref(), &mut images);
                 shown = scene;
                 MsgWaitForMultipleObjects(0, std::ptr::null(), 0, 30, QS_ALLINPUT);
             }
@@ -1517,7 +1130,6 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lol::LiveEvent;
 
     /// A game at 10:00 with the local player (Ahri, blue side) and three
     /// enemies. Local names and spell names are in Chinese, as the API gives
@@ -1545,13 +1157,7 @@ mod tests {
                 p("Garen", "盖伦", "CHAOS", "TOP", [("SummonerFlash", "闪现"), ("SummonerTeleport", "传送")], true, false),
                 p("Lee Sin", "李青", "CHAOS", "JUNGLE", [("SummonerSmite", "惩戒"), ("SummonerFlash", "闪现")], false, true),
             ],
-            events: vec![LiveEvent { name: "InhibKilled".into(), time: 500.0, team: "ORDER".into(), detail: "Barracks_T2_C1".into() }],
         }
-    }
-
-    /// Default overlay settings.
-    fn cfg() -> Cfg {
-        Cfg::from(&Settings::default())
     }
 
     /// Come-back time of a champion's spell, if its timer is running.
@@ -1565,7 +1171,7 @@ mod tests {
         let rows = spell_rows(&snap(), &Tracker::default(), 600.0);
         let keys: Vec<_> = rows.iter().map(|r| r.key.as_str()).collect();
         assert_eq!(keys, ["Garen", "Lee Sin", "Jinx"]);
-        assert_eq!((rows[0].role.as_str(), rows[0].ionian), ("TOP", true));
+        assert_eq!((rows[0].role.as_str(), rows[0].ionian), ("Top", true));
         assert_eq!(rows[0].spells.iter().map(|c| c.icon.as_str()).collect::<Vec<_>>(), ["spell-SummonerFlash", "spell-SummonerTeleport"]);
         // Smite: shown, not tracked. Inspiration tree: rune assumed.
         assert!(!rows[1].spells[0].tracked && rows[1].spells[1].tracked);
@@ -1644,87 +1250,8 @@ mod tests {
         assert!(spell_rows(&s, &tr, s.now())[0].cosmic);
     }
 
-    /// Chat lines as OCR reads them. FIXTURE DATA: the Chinese and English
-    /// lines reproduce the game's own messages ("Ami" is just a player name).
-    #[test]
-    fn chat_messages_start_spells() {
-        let s = snap();
-        let mut tr = Tracker::default();
-        let lines = |v: &[&str]| v.iter().map(|l| l.to_string()).collect::<Vec<_>>();
-        // The game's "Jinx used Flash" message, in Chinese with OCR-inserted spaces.
-        let log = apply_chat(&s, &mut tr, &lines(&["09:50 Ami (阿狸): 金 克 丝 使 用 了 闪 现", "09:50 Ami (阿狸): gg"]));
-        assert_eq!(back(&tr, "Jinx", Spell::Flash), Some(890.0));
-        assert_eq!(log.len(), 2);
-        assert!(log[0].contains("Jinx Flash") && log[0].contains("14:50"), "{log:?}");
-        // Second call-out: the first one is kept.
-        apply_chat(&s, &mut tr, &lines(&["09:58 Ami (阿狸): 金克丝 闪现 - 282秒"]));
-        assert_eq!(back(&tr, "Jinx", Spell::Flash), Some(890.0));
-        // In English: Garen's Teleport (before 10:00: 300 s, Ionian boots).
-        apply_chat(&s, &mut tr, &lines(&["09:51 Ami (Ahri): Garen used Teleport"]));
-        assert_eq!(back(&tr, "Garen", Spell::Teleport), Some(591.0 + timers::spell_cooldown(300.0, true, false)));
-        // Ready: timer cleared.
-        apply_chat(&s, &mut tr, &lines(&["09:59 Ami (阿狸): 金克丝 闪现 - 准备就绪"]));
-        assert_eq!(back(&tr, "Jinx", Spell::Flash), None);
-        // No timestamp in chat: cooldown counted from the read; read again later (chat reopened): ignored.
-        let no_clock = lines(&["Ami (阿狸): 金克丝 治疗术 - 120秒"]);
-        apply_chat(&s, &mut tr, &no_clock);
-        let b = back(&tr, "Jinx", Spell::Heal).unwrap();
-        assert!((b - (s.now() + 120.0)).abs() < 1.0);
-        tr.spells.clear();
-        let log = apply_chat(&s, &mut tr, &no_clock);
-        assert!(tr.spells.is_empty() && log[0].contains("already read"), "{log:?}");
-        // Message from another game (time in the future): ignored.
-        apply_chat(&s, &mut tr, &lines(&["25:00 Ami (阿狸): 盖伦 闪现"]));
-        assert_eq!(back(&tr, "Garen", Spell::Flash), None);
-    }
-
-    /// Only lines absent from the previous read are new; spacing is ignored.
-    #[test]
-    fn only_new_chat_lines_are_read() {
-        let v = |x: &[&str]| x.iter().map(|l| l.to_string()).collect::<Vec<_>>();
-        assert_eq!(fresh_lines(&v(&["a", "b"]), &v(&["a", "b", "c", "b"])), v(&["c", "b"]));
-        assert_eq!(fresh_lines(&v(&["a b"]), &v(&["ab"])), Vec::<String>::new());
-        assert_eq!(fresh_lines(&[], &v(&["a"])), v(&["a"]));
-    }
-
-    /// The minimap rectangle matches measurements taken in a real game.
-    #[test]
-    fn minimap_follows_game_config() {
-        let game = Area { x: 0, y: 0, w: 2560, h: 1440 };
-        let a = minimap_area(MinimapHud { scale: 2.34, flip: false, chat: 100.0 }, game);
-        // Measured in a real game: 462 px, 10 px from the right edge, 21 px from the bottom.
-        assert!((a.w - 462).abs() <= 1, "{a:?}");
-        assert_eq!((game.w - (a.x + a.w), game.h - (a.y + a.h)), (10, 21));
-        let left = minimap_area(MinimapHud { scale: 2.34, flip: true, chat: 100.0 }, Area { x: 100, ..game });
-        assert_eq!(left.x, 110);
-        let small = minimap_area(MinimapHud { scale: 1.0, flip: false, chat: 100.0 }, game);
-        assert!(small.w < a.w);
-    }
-
-    /// A larger `ChatScale` enlarges the area read.
-    #[test]
-    fn chat_area_follows_chat_scale() {
-        let game = Area { x: 0, y: 0, w: 2560, h: 1440 };
-        let n = chat_area(game, 100.0);
-        let big = chat_area(game, 150.0);
-        // The chat grows upwards; its bottom does not move.
-        assert!(big.w > n.w && big.h > n.h);
-        assert!(((big.y + big.h) - (n.y + n.h)).abs() <= 1);
-        assert!(big.y >= 0);
-    }
-
-    /// A destroyed inhibitor yields one label with the time left.
-    #[test]
-    fn building_label_on_minimap() {
-        let s = snap();
-        let game = Area { x: 0, y: 0, w: 1920, h: 1080 };
-        let scene = game_scene(&cfg(), &Layout::default(), FALLBACK_HUD, game, &s, &Tracker::default());
-        let labels = scene.minimap.unwrap().labels;
-        assert_eq!(labels.len(), 1);
-        assert!(labels[0].text.starts_with("3:"), "{labels:?}"); // inhib killed at 500 s, back at 800 s
-    }
-
-    /// Hit zones scale with the chosen size.
+    /// Hit zones scale with the chosen size: spells are clickable, the rest
+    /// of the panel is a drag handle.
     #[test]
     fn panel_hit_zones_follow_size() {
         let game = Area { x: 0, y: 0, w: 1920, h: 1080 };
@@ -1732,16 +1259,18 @@ mod tests {
             let layout = Layout { size, ..Layout::default() };
             let p = panel_at(&layout, game, spell_rows(&snap(), &Tracker::default(), 600.0));
             let s = p.scale;
-            let header = px(HEADER_H, s);
-            assert_eq!(hit_test(&p, 5, 2), Hit::Drag);
-            assert_eq!(hit_test(&p, p.width() - 4, 2), Hit::SizeButton);
-            assert_eq!(hit_test(&p, 20, header + 1), Hit::Row(0));
-            assert_eq!(hit_test(&p, 20, header + px(ROW_H, s) + 1), Hit::Row(1));
-            assert_eq!(hit_test(&p, px(cell_x(1) + 5, s), header + 1), Hit::Spell(0, 1));
-            assert_eq!(hit_test(&p, px(cell_x(0) + 5, s), header + 1), Hit::Spell(0, 0));
+            let pad = px(PANEL_PAD, s);
+            let row = px(ROW_H, s);
+            assert_eq!(hit_test(&p, 5, 1), Hit::Edge);
+            assert_eq!(hit_test(&p, 20, pad + 1), Hit::Row(0));
+            assert_eq!(hit_test(&p, 20, pad + row + 1), Hit::Row(1));
+            assert_eq!(hit_test(&p, px(cell_x(1) + 5, s), pad + 1), Hit::Spell(0, 1));
+            assert_eq!(hit_test(&p, px(cell_x(0) + 5, s), pad + 1), Hit::Spell(0, 0));
             // Lee Sin's Smite: not tracked, only the row.
-            assert_eq!(hit_test(&p, px(cell_x(0) + 5, s), header + px(ROW_H, s) + 1), Hit::Row(1));
-            assert_eq!(hit_test(&p, 20, header + px(ROW_H, s) * 3 + 1), Hit::Nothing);
+            assert_eq!(hit_test(&p, px(cell_x(0) + 5, s), pad + row + 1), Hit::Row(1));
+            assert_eq!(hit_test(&p, 20, p.height() - 1), Hit::Edge);
+            assert_eq!(hit_test(&p, 20, p.height()), Hit::Nothing);
+            assert_eq!(hit_test(&p, -1, pad + 1), Hit::Nothing);
         }
     }
 
@@ -1767,14 +1296,24 @@ mod tests {
         let far = Layout { panel_x_pct: 100.0, panel_y_pct: 100.0, size: 2 };
         let p = panel_at(&far, game, vec![info_row("x")]);
         assert_eq!((p.x + p.width(), p.y + p.height()), (game.x + game.w, game.y + game.h));
-        // Saved size out of range: no panic.
+        // Size out of range: no panic.
         assert_eq!(Layout { size: 9, ..Layout::default() }.scale(), SIZES[2]);
     }
 
-    /// Missing keys in `overlay.json` take their default values.
+    /// `overlay.json`: missing keys take their default; the size saved by
+    /// older versions is ignored (it now comes from the settings).
     #[test]
     fn layout_reads_partial_json() {
-        let l: Layout = serde_json::from_str(r#"{"size":0}"#).unwrap();
-        assert_eq!(l, Layout { size: 0, ..Layout::default() });
+        let l: Layout = serde_json::from_str(r#"{"panel_x_pct":5.0,"size":0}"#).unwrap();
+        assert_eq!(l, Layout { panel_x_pct: 5.0, ..Layout::default() });
+        assert!(!serde_json::to_string(&l).unwrap().contains("size"));
+    }
+
+    /// The size comes from the settings, clamped to the known sizes.
+    #[test]
+    fn size_comes_from_settings() {
+        let s = Settings { overlay_size: 7, ..Settings::default() };
+        assert_eq!(Cfg::from(&s).size, SIZES.len() - 1);
+        assert_eq!(Cfg::from(&Settings::default()).size, 1);
     }
 }

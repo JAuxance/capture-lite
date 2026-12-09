@@ -11,7 +11,7 @@
 
 #![cfg(windows)]
 
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
 use windows_sys::Win32::Foundation::{HWND, POINT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Graphics::GdiPlus::*;
@@ -26,11 +26,6 @@ pub const fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
     (a as u32) << 24 | (r as u32) << 16 | (g as u32) << 8 | b as u32
 }
 
-/// Same colour with another opacity.
-pub const fn alpha(c: u32, a: u8) -> u32 {
-    (c & 0x00FF_FFFF) | (a as u32) << 24
-}
-
 /// Starts GDI+ once for the whole process. It is never shut down: the overlay
 /// lives as long as the app does.
 fn startup() {
@@ -40,6 +35,25 @@ fn startup() {
         let input = GdiplusStartupInput { GdiplusVersion: 1, DebugEventCallback: 0, SuppressBackgroundThread: 0, SuppressExternalCodecs: 0 };
         GdiplusStartup(&mut token, &input, std::ptr::null_mut());
     });
+}
+
+/// The app's embedded fonts (Inter Tight), loaded once into a GDI+ private
+/// collection so the overlay uses the same type as the app. Null if loading
+/// failed: text then falls back to the Windows fonts.
+fn app_fonts() -> *mut GpFontCollection {
+    static FONTS: OnceLock<usize> = OnceLock::new();
+    *FONTS.get_or_init(|| unsafe {
+        startup();
+        let mut c = std::ptr::null_mut();
+        if GdipNewPrivateFontCollection(&mut c) != 0 || c.is_null() {
+            return 0;
+        }
+        // The font data is 'static: it outlives the collection.
+        for data in [crate::theme::FONT_REGULAR, crate::theme::FONT_SEMIBOLD] {
+            GdipPrivateAddMemoryFont(c, data.as_ptr() as *const _, data.len() as i32);
+        }
+        c as usize
+    }) as *mut GpFontCollection
 }
 
 /// NUL-terminated UTF-16 copy of `s` for Win32 APIs.
@@ -209,22 +223,6 @@ impl Canvas {
         }
     }
 
-    /// Rounded rectangle filled with a vertical gradient.
-    pub fn fill_round_v(&self, x: f32, y: f32, w: f32, h: f32, r: f32, top: u32, bottom: u32) {
-        unsafe {
-            let p = Self::rounded_path(x, y, w, h, r);
-            // The gradient rect is 1 px taller on each side: a GDI+ line brush
-            // wraps at its edges, which otherwise shows a stray line of the
-            // opposite colour on the first or last row.
-            let rect = RectF { X: x, Y: y - 1.0, Width: w, Height: h + 2.0 };
-            let mut b = std::ptr::null_mut();
-            GdipCreateLineBrushFromRect(&rect, top, bottom, LinearGradientModeVertical, WrapModeTileFlipXY, &mut b);
-            GdipFillPath(self.g, b as *mut GpBrush, p);
-            GdipDeleteBrush(b as *mut GpBrush);
-            GdipDeletePath(p);
-        }
-    }
-
     /// Outline of a rounded rectangle.
     pub fn stroke_round(&self, x: f32, y: f32, w: f32, h: f32, r: f32, width: f32, color: u32) {
         unsafe {
@@ -237,92 +235,6 @@ impl Canvas {
         }
     }
 
-    /// Horizontal line with a gradient: opaque in the middle, transparent at both ends.
-    pub fn hline_fade(&self, x: f32, y: f32, w: f32, h: f32, color: u32) {
-        unsafe {
-            let half = w / 2.0;
-            // Two half-width gradients back to back. The brush rect overlaps
-            // the fill by half a pixel to hide the wrap-around seam.
-            for (x0, c0, c1) in [(x, alpha(color, 0), color), (x + half, color, alpha(color, 0))] {
-                let rect = RectF { X: x0 - 0.5, Y: y, Width: half + 1.0, Height: h };
-                let mut b = std::ptr::null_mut();
-                GdipCreateLineBrushFromRect(&rect, c0, c1, LinearGradientModeHorizontal, WrapModeTileFlipXY, &mut b);
-                GdipFillRectangle(self.g, b as *mut GpBrush, x0, y, half, h);
-                GdipDeleteBrush(b as *mut GpBrush);
-            }
-        }
-    }
-
-    /// Filled rectangle.
-    pub fn fill_rect(&self, x: f32, y: f32, w: f32, h: f32, color: u32) {
-        unsafe {
-            let mut b = std::ptr::null_mut();
-            GdipCreateSolidFill(color, &mut b);
-            GdipFillRectangle(self.g, b as *mut GpBrush, x, y, w, h);
-            GdipDeleteBrush(b as *mut GpBrush);
-        }
-    }
-
-    /// Filled disc.
-    pub fn fill_circle(&self, cx: f32, cy: f32, r: f32, color: u32) {
-        unsafe {
-            let mut b = std::ptr::null_mut();
-            GdipCreateSolidFill(color, &mut b);
-            GdipFillEllipse(self.g, b as *mut GpBrush, cx - r, cy - r, r * 2.0, r * 2.0);
-            GdipDeleteBrush(b as *mut GpBrush);
-        }
-    }
-
-    /// Outline of a circle.
-    pub fn stroke_circle(&self, cx: f32, cy: f32, r: f32, width: f32, color: u32) {
-        unsafe {
-            let mut pen = std::ptr::null_mut();
-            GdipCreatePen1(color, width, UnitPixel, &mut pen);
-            GdipDrawEllipse(self.g, pen, cx - r, cy - r, r * 2.0, r * 2.0);
-            GdipDeletePen(pen);
-        }
-    }
-
-
-    /// Filled diamond (a motif of the LoL interface).
-    pub fn diamond(&self, cx: f32, cy: f32, r: f32, color: u32) {
-        unsafe {
-            let mut p = std::ptr::null_mut();
-            GdipCreatePath(FillModeAlternate, &mut p);
-            GdipAddPathLine(p, cx, cy - r, cx + r, cy);
-            GdipAddPathLine(p, cx + r, cy, cx, cy + r);
-            GdipAddPathLine(p, cx, cy + r, cx - r, cy);
-            GdipClosePathFigure(p);
-            let mut b = std::ptr::null_mut();
-            GdipCreateSolidFill(color, &mut b);
-            GdipFillPath(self.g, b as *mut GpBrush, p);
-            GdipDeleteBrush(b as *mut GpBrush);
-            GdipDeletePath(p);
-        }
-    }
-
-    /// Image clipped to a circle.
-    pub fn image_circle(&self, img: &Image, cx: f32, cy: f32, r: f32) {
-        unsafe {
-            let mut bmp = std::ptr::null_mut();
-            // Wraps the image's pixels without copying; disposed below, before
-            // `img` can go away.
-            GdipCreateBitmapFromScan0(img.w, img.h, img.w * 4, PARGB, img.px.as_ptr(), &mut bmp);
-            if bmp.is_null() {
-                return;
-            }
-            let mut p = std::ptr::null_mut();
-            GdipCreatePath(FillModeAlternate, &mut p);
-            GdipAddPathEllipse(p, cx - r, cy - r, r * 2.0, r * 2.0);
-            GdipSetClipPath(self.g, p, CombineModeReplace);
-            // Data Dragon portraits have a border: zoom in slightly to crop it.
-            let z = r * 1.16;
-            GdipDrawImageRect(self.g, bmp as *mut GpImage, cx - z, cy - z, z * 2.0, z * 2.0);
-            GdipResetClip(self.g);
-            GdipDeletePath(p);
-            GdipDisposeImage(bmp as *mut GpImage);
-        }
-    }
 
     /// Image in a square with rounded corners.
     pub fn image_round(&self, img: &Image, x: f32, y: f32, size: f32, r: f32) {
@@ -361,13 +273,16 @@ impl Canvas {
     fn font(family: &str, px: f32, bold: bool) -> (*mut GpFontFamily, *mut GpFont) {
         unsafe {
             let mut fam = std::ptr::null_mut();
-            // Font family names are data (Windows font names).
-            for name in [family, "Segoe UI Semibold", "Segoe UI"] {
+            // Font family names are data (font names): the app's own fonts
+            // first, then the Windows ones.
+            'search: for name in [family, "Segoe UI Semibold", "Segoe UI"] {
                 let n = wide(name);
-                if GdipCreateFontFamilyFromName(n.as_ptr(), std::ptr::null_mut(), &mut fam) == 0 && !fam.is_null() {
-                    break;
+                for collection in [app_fonts(), std::ptr::null_mut()] {
+                    if GdipCreateFontFamilyFromName(n.as_ptr(), collection, &mut fam) == 0 && !fam.is_null() {
+                        break 'search;
+                    }
+                    fam = std::ptr::null_mut();
                 }
-                fam = std::ptr::null_mut();
             }
             let mut font = std::ptr::null_mut();
             if !fam.is_null() {

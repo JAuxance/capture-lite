@@ -29,7 +29,7 @@ Automatic game recording, 100% GPU capture, video library, clips, League of Lege
 | **Alt-tab resistant** | When Windows takes away access to the screen (exclusive fullscreen game, loading screen, UAC), capture resumes within a second in the same video. |
 | **Sound** | System sound (WASAPI loopback) and microphone, with a choice of devices, volumes and built-in AI noise reduction (also removes keyboard clicks), mixed into the video. The sound of some apps (Spotify, Discord…) can be excluded from the recording without muting them for you (Windows 10 2004+). |
 | **LoL highlights** | Kills, deaths, assists, multikills, dragons, barons… read live through the game's local API, shown on the timeline and as K/D/A on the thumbnails. |
-| **LoL assistant** (off by default) | Minimap reminder beep, inhibitor and Nexus turret timers on the minimap, enemy summoner spell panel (click, or reading of the callouts in the chat with the Windows OCR). Nothing is read from the game's memory or typed on your behalf. If LoL is not in borderless windowed mode, the settings point it out; Lookout only changes the game's config (or installs a Windows language pack) on a click. |
+| **LoL assistant** (off by default) | Minimap reminder beep, and a panel of the enemy summoner spells over the game: click a spell when it is used to time it. Nothing is read from the game's memory or the screen, and nothing is typed on your behalf. If LoL is not in borderless windowed mode, the settings point it out; Lookout only changes the game's config on a click. |
 | **League client** | Ongoing game (every player's rank, stats and premades), match history of any Riot ID, champion select and game flow automation, per-champion runes and summoner spells, and a toolkit of one-shot client tools. See [League client](#league-client). |
 | **Automatic titles** | Champion, K/D/A, best multikill and result of the game. |
 | **Library** | Filters by type and by game, search, favorites, renaming, trash. |
@@ -188,9 +188,9 @@ src/
 │                  game flow, champion select, champion presets, history (LCU / SGP), analysis,
 │                  ongoing game, tagged players, respawn timer, toolkit back end
 ├── lol.rs         game events (Live Client Data API, 127.0.0.1:2999)
-├── lol_config.rs  reading and targeted fixes of the game's config (minimap, window mode)
-├── overlay/       LoL assistant overlay: building timers, enemy summoner spells, chat OCR
-├── beep.rs, chat_ocr.rs   minimap reminder beep, chat reading with the Windows OCR
+├── lol_config.rs  reading and targeted fix of the game's window mode
+├── overlay/       LoL assistant overlay: enemy summoner spell timers
+├── beep.rs        minimap reminder beep
 ├── stats_link.rs  stats site link and logo
 ├── titles.rs      automatic titles
 ├── player.rs      built-in video player
