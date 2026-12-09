@@ -1475,5 +1475,7 @@
   "Start the League client: Lookout connects to it by itself.": "Lancez le client League : Lookout s'y connecte tout seul.",
   "The list of your position is tried first, then the champions of the other lists. \"None\" bans nothing, when the queue allows it.": "La liste de votre poste est essayée en premier, puis les champions des autres listes. \"Aucun\" ne bannit rien, si la file le permet.",
   "Turns off the game's \"Show allied chat\" and \"Show all chat\" settings": "Désactive dans les réglages du jeu l'affichage du chat d'équipe et du chat de tous",
-  "Waiting for a game": "En attente d'une partie"
+  "Waiting for a game": "En attente d'une partie",
+  "Paused for this champion select": "En pause pour cette sélection",
+  "Only for this champion select": "Seulement pour cette sélection"
 }

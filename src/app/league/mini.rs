@@ -131,7 +131,8 @@ fn switch(ui: &mut Ui, label: &str, on: &mut bool) -> bool {
 /// Quick switches of the automation (saved in the client settings).
 fn switches(ui: &mut Ui) {
     let cfg = lcu::config::get();
-    let group = select::status().group;
+    let status = select::status();
+    let group = status.group;
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 6.0;
@@ -150,6 +151,26 @@ fn switches(ui: &mut Ui) {
             if switch(ui, tr("Auto ban"), &mut ban.enabled) {
                 lcu::config::update(|c| {
                     c.select.ban.insert(g.to_string(), ban.clone());
+                });
+            }
+            // Pause of the auto pick and ban, for this champion select only.
+            if status.in_champ_select && (pick.enabled || ban.enabled) {
+                ui.horizontal(|ui| {
+                    if status.temporarily_disabled {
+                        ui.label(theme::text(tr("Paused for this champion select"), 13.0).color(p().yellow));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::button(ui, theme::Kind::Primary, Some(ic::PLAY), tr("Re-enable")).clicked() {
+                                select::set_temporarily_disabled(false);
+                            }
+                        });
+                    } else {
+                        ui.label(theme::secondary(tr("Only for this champion select"), 12.0));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::button(ui, theme::Kind::Secondary, Some(ic::PAUSE), tr("Pause")).clicked() {
+                                select::set_temporarily_disabled(true);
+                            }
+                        });
+                    }
                 });
             }
         }
@@ -201,8 +222,12 @@ fn player_row(ui: &mut Ui, v: &View, pl: &Player) {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
+            // No champion yet (lobby): the profile icon instead.
+            let icon = pl.summoner.get().map(|s| s.profile_icon).unwrap_or(0);
             if pl.champion_id > 0 {
                 super::widgets::asset_image(ui, &assets::champion_icon(pl.champion_id), 30.0, 6.0);
+            } else if icon > 0 {
+                super::widgets::asset_image(ui, &assets::profile_icon(icon), 30.0, 15.0);
             } else {
                 let (r, _) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::hover());
                 ui.painter().rect_filled(r, Rounding::same(6.0), c.separator);
