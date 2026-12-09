@@ -649,11 +649,9 @@ pub fn tabs<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str
                 bar = Some(Rect::from_min_max(pos2(rect.left() + 10.0, rect.bottom() - 3.0), pos2(rect.right() - 10.0, rect.bottom())));
             }
             if resp.clicked() && !selected {
-                // Direction of the content slide: toward the side of the new tab.
-                let from = options.iter().position(|o| o.0 == *value).unwrap_or(0);
-                let to = options.iter().position(|o| o.0 == *v).unwrap_or(0);
+                // Start of the content fade (see `tab_content`).
                 let now = ui.input(|i| i.time);
-                ui.ctx().data_mut(|d| d.insert_temp(tab_change_id(), (now, if to > from { 1.0_f32 } else { -1.0 })));
+                ui.ctx().data_mut(|d| d.insert_temp(tab_change_id(), now));
                 *value = *v;
                 changed = true;
             }
@@ -668,30 +666,27 @@ pub fn tabs<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str
     changed
 }
 
-/// Last tab change (time, direction), shared by every tab bar: a single
+/// Time of the last tab change, shared by every tab bar: a single
 /// tabbed page is shown at a time.
 fn tab_change_id() -> egui::Id {
     egui::Id::new("tab_change")
 }
 
-/// Length of the content slide after a tab change.
-const TAB_SLIDE_SECS: f64 = 0.32;
+/// Length of the content fade after a tab change.
+const TAB_FADE_SECS: f64 = 0.2;
 
-/// Content of a tabbed page. Right after a tab change it slides in from the
-/// side of the chosen tab and fades in; the header and tab bar stay still.
+/// Content of a tabbed page. Right after a tab change it fades in; the
+/// header and tab bar stay still.
 pub fn tab_content<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
     let now = ui.input(|i| i.time);
-    let (at, dir) = ui.ctx().data(|d| d.get_temp::<(f64, f32)>(tab_change_id())).unwrap_or((f64::MIN, 1.0));
-    let t = ((now - at) / TAB_SLIDE_SECS) as f32;
+    let at = ui.ctx().data(|d| d.get_temp::<f64>(tab_change_id())).unwrap_or(f64::MIN);
+    let t = ((now - at) / TAB_FADE_SECS) as f32;
     if !(0.0..1.0).contains(&t) {
         return add(ui);
     }
     ui.ctx().request_repaint();
-    let e = anim::ease_out(t);
-    // A short distance: mostly a fade, the slide only hints at the direction.
-    let shift = egui::emath::TSTransform::from_translation(vec2((1.0 - e) * 12.0 * dir, 0.0));
-    ui.with_visual_transform(shift, |ui| {
-        ui.multiply_opacity(e);
+    ui.scope(|ui| {
+        ui.multiply_opacity(t * t * (3.0 - 2.0 * t));
         add(ui)
     })
     .inner
@@ -743,23 +738,6 @@ pub fn search_field(ui: &mut Ui, value: &mut String, width: f32) -> Response {
         ui.painter().rect_stroke(out.response.rect, Rounding::same(8.0), Stroke::new(1.2_f32, c.accent.gamma_multiply(0.8 * focus)));
     }
     out.inner
-}
-
-/// Key of the clicked sidebar item in egui's temporary data.
-fn grow_from_id() -> egui::Id {
-    egui::Id::new("page_grow_from")
-}
-
-/// Call when a sidebar item is clicked: the next page grows out of `from`.
-pub fn grow_from(ctx: &egui::Context, from: Rect) {
-    let now = ctx.input(|i| i.time);
-    ctx.data_mut(|d| d.insert_temp(grow_from_id(), (from, now)));
-}
-
-/// The sidebar item a page opened at `opened` grows from: only a click made
-/// just before counts (other navigation, such as opening a video, does not).
-pub fn take_grow_from(ctx: &egui::Context, opened: f64) -> Option<Rect> {
-    ctx.data(|d| d.get_temp::<(Rect, f64)>(grow_from_id())).filter(|(_, at)| (opened - at).abs() < 0.25).map(|(r, _)| r)
 }
 
 /// Page title (large, bold) with an accent icon.
