@@ -1118,11 +1118,6 @@ impl App {
                 // through the collapse animation.
                 let folded = ui.available_width() < 120.0;
                 let coach_line = if self.coach_watched() { 24.0 } else { 0.0 };
-                let card_h = if folded { 36.0 } else { 72.0 + coach_line };
-                // Height of everything below, to push it against the bottom
-                // edge with a spacer.
-                let bottom_h = card_h + 8.0 + if update_label.is_some() { 40.0 } else { 0.0 } + 80.0;
-                ui.add_space((ui.available_height() - bottom_h).max(8.0));
                 let (dot, title) = match &st.recording {
                     Some(_) => (c.red, "Recording"),
                     None if st.buffer => (c.green, "Capturing"),
@@ -1131,9 +1126,15 @@ impl App {
                 let line2 = match &st.recording {
                     Some((t, g)) => format!("{} · {}", util::fmt_dur(*t), g.clone().unwrap_or_else(|| "manual".into())),
                     None if !st.ffmpeg => "FFmpeg not found".into(),
-                    None if self.settings.auto_record => "Games are recorded automatically".into(),
+                    // Automatic recording is the normal state: the title says it all.
+                    None if self.settings.auto_record => String::new(),
                     None => format!("{} to record", self.settings.hotkey_toggle_record),
                 };
+                let card_h = if folded { 36.0 } else if line2.is_empty() { 48.0 + coach_line } else { 72.0 + coach_line };
+                // Height of everything below, to push it against the bottom
+                // edge with a spacer.
+                let bottom_h = card_h + 8.0 + if update_label.is_some() { 40.0 } else { 0.0 } + 80.0;
+                ui.add_space((ui.available_height() - bottom_h).max(8.0));
                 // Status dot: a halo that breathes while recording.
                 let rec = theme::anim::flag(ui.ctx(), egui::Id::new("rec_card"), st.recording.is_some(), theme::anim::SLOW);
                 let pulse = if st.recording.is_some() {
@@ -1169,10 +1170,12 @@ impl App {
                             ui.add_space(2.0);
                             ui.label(theme::bold(title, 13.0));
                         });
-                        ui.horizontal(|ui| {
-                            ui.add_space(20.0);
-                            ui.label(RichText::new(line2).size(11.5).color(if st.recording.is_some() { c.red } else { c.text2 }));
-                        });
+                        if !line2.is_empty() {
+                            ui.horizontal(|ui| {
+                                ui.add_space(20.0);
+                                ui.label(RichText::new(&line2).size(11.5).color(if st.recording.is_some() { c.red } else { c.text2 }));
+                            });
+                        }
                         self.coach_status(ui);
                     });
                 }
