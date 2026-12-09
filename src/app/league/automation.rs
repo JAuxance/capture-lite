@@ -1,6 +1,7 @@
 //! Automation page: one tab per family of automations. Every setting is
 //! saved immediately in `client.json` and read by the `lcu` thread.
 
+use crate::i18n::{tr, trk};
 use crate::lcu;
 use crate::theme;
 use eframe::egui::{self, Margin, Ui};
@@ -16,10 +17,10 @@ pub enum Tab {
 }
 
 const TABS: [(Tab, &str, &str); 4] = [
-    (Tab::Gameflow, egui_phosphor::regular::PLAY_CIRCLE, "Game flow"),
-    (Tab::Select, egui_phosphor::regular::USERS_THREE, "Champion select"),
-    (Tab::Champ, egui_phosphor::regular::BOOK_OPEN, "Runes & spells"),
-    (Tab::Misc, egui_phosphor::regular::CHAT_CIRCLE_DOTS, "Chat & status"),
+    (Tab::Gameflow, egui_phosphor::regular::PLAY_CIRCLE, trk("Game flow")),
+    (Tab::Select, egui_phosphor::regular::USERS_THREE, trk("Champion select")),
+    (Tab::Champ, egui_phosphor::regular::BOOK_OPEN, trk("Runes & spells")),
+    (Tab::Misc, egui_phosphor::regular::CHAT_CIRCLE_DOTS, trk("Chat & status")),
 ];
 
 /// UI state of the page.
@@ -34,8 +35,9 @@ pub struct State {
 /// Draws the page. Settings can be edited while disconnected.
 pub fn ui(ui: &mut Ui, st: &mut State) {
     let mut tab = st.tab;
+    let tabs = TABS.map(|(t, icon, label)| (t, icon, tr(label)));
     super::widgets::header(ui, super::Page::Automation, |ui| {
-        theme::tabs(ui, &mut tab, &TABS);
+        theme::tabs(ui, &mut tab, &tabs);
     });
     st.tab = tab;
     let mut cfg = lcu::config::get();

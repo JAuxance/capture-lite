@@ -28,6 +28,17 @@ pub fn size() -> Option<[f32; 2]> {
     Some([w.trim().parse().ok()?, h.trim().parse().ok()?])
 }
 
+/// Interface language forced by `LOOKOUT_SNAPSHOT_LANG` (`fr` or `en`), to
+/// capture both languages from the same data. `None` outside snapshot mode.
+pub fn language() -> Option<crate::i18n::Language> {
+    dir()?;
+    match std::env::var("LOOKOUT_SNAPSHOT_LANG").ok()?.as_str() {
+        "fr" => Some(crate::i18n::Language::French),
+        "en" => Some(crate::i18n::Language::English),
+        _ => None,
+    }
+}
+
 /// Whether the app runs in snapshot mode.
 pub fn active() -> bool {
     dir().is_some()

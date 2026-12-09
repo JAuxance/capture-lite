@@ -13,6 +13,7 @@
 
 use crate::audio::{self, AudioSource};
 use crate::db::{Db, NewVideo};
+use crate::i18n::{tr, trf};
 use crate::{ffmpeg, games, paths, settings::*, util, window};
 use eframe::egui;
 use std::collections::VecDeque;
@@ -252,7 +253,7 @@ impl Recorder {
         game: Option<String>,
         reveal: bool,
     ) -> Result<JoinHandle<()>, String> {
-        let job = self.job_ctx().ok_or("FFmpeg not found")?;
+        let job = self.job_ctx().ok_or(tr("FFmpeg not found"))?;
         let job_dir = paths::get().jobs.join(uuid::Uuid::new_v4().to_string());
         std::fs::create_dir_all(&job_dir).map_err(|e| e.to_string())?;
         let mut linked = Vec::with_capacity(segs.len());
@@ -268,7 +269,7 @@ impl Recorder {
         }
         if linked.is_empty() {
             let _ = std::fs::remove_dir_all(&job_dir);
-            return Err("No segment to save".into());
+            return Err(tr("No segment to save").into());
         }
         // Prefix of the file name, which is also the video's default title.
         // "replay" is the database kind, not UI text.
@@ -292,7 +293,7 @@ impl Recorder {
             let reveal = reveal && window::take_hidden_for_game() && !window::quitting();
             match res {
                 Ok(()) => finish_video(&job, &out, kind, created_ms, game.as_deref(), None, Some(end_ms), false),
-                Err(e) => job.send(AppEvent::Error(format!("Could not save the video: {e}"))),
+                Err(e) => job.send(AppEvent::Error(trf("Could not save the video: {e}", &[("e", &e)]))),
             }
             if reveal {
                 window::show_in_taskbar();
@@ -343,10 +344,10 @@ pub fn finish_video(
         Ok(deleted) => {
             job.send(AppEvent::VideoSaved { uuid, kind: kind.to_string(), open });
             if deleted > 0 {
-                job.send(AppEvent::Info(format!("{deleted} old video(s) deleted automatically")));
+                job.send(AppEvent::Info(trf("{n} old video(s) deleted automatically", &[("n", &deleted)])));
             }
         }
-        Err(e) => job.send(AppEvent::Error(format!("Database: {e}"))),
+        Err(e) => job.send(AppEvent::Error(trf("Database: {e}", &[("e", &e)]))),
     }
 }
 
@@ -533,7 +534,7 @@ fn start_capture(sh: &Shared, resume: bool) -> Result<(), String> {
         }
         (r.settings.clone(), r.ffmpeg.clone())
     };
-    let ff = ff.ok_or("FFmpeg not found. Set its path in Settings › Accounts & advanced.")?;
+    let ff = ff.ok_or(tr("FFmpeg not found. Set its path in Settings › Accounts & advanced."))?;
     // Possibly slow detection: done outside the lock.
     let (enc, fell_back) = ffmpeg::resolve_encoder_for(&ff, ffmpeg::RECORD_ENCODER, ffmpeg::RECORD_CODEC);
     if fell_back && !resume {
@@ -559,7 +560,7 @@ fn start_capture(sh: &Shared, resume: bool) -> Result<(), String> {
             match AudioSource::start_apps(&settings.muted_apps, settings.system_volume) {
                 Ok(s) => Some(s),
                 Err(e) => {
-                    warnings.push(format!("Could not mute some apps (requires Windows 10 2004 or later): {e}"));
+                    warnings.push(trf("Could not mute some apps (requires Windows 10 2004 or later): {e}", &[("e", &e)]));
                     None
                 }
             }
@@ -573,7 +574,7 @@ fn start_capture(sh: &Shared, resume: bool) -> Result<(), String> {
                 sources.push(s);
                 labels.push("System sound");
             }
-            Err(e) => warnings.push(format!("System sound unavailable: {e}")),
+            Err(e) => warnings.push(trf("System sound unavailable: {e}", &[("e", &e)])),
         }
     }
     if settings.mic {
@@ -584,7 +585,7 @@ fn start_capture(sh: &Shared, resume: bool) -> Result<(), String> {
                 sources.push(s);
                 labels.push("Microphone");
             }
-            Err(e) => warnings.push(format!("Microphone unavailable: {e}")),
+            Err(e) => warnings.push(trf("Microphone unavailable: {e}", &[("e", &e)])),
         }
     }
 
@@ -615,7 +616,7 @@ fn start_capture(sh: &Shared, resume: bool) -> Result<(), String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("Could not start FFmpeg: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| trf("Could not start FFmpeg: {e}", &[("e", &e)]))?;
     ffmpeg::bind_to_app_lifetime(&child);
     r.log.lock().unwrap().clear();
     // Flag specific to this process: the reader of a stopped FFmpeg must not
@@ -709,8 +710,8 @@ fn begin_recording(sh: &Shared, game: Option<String>, auto: bool) -> Result<(), 
     // The recording starts at the segment being written right now.
     let idx = list_segments(&paths::get().segments).last().map(|s| s.0).unwrap_or(0);
     let msg = match &game {
-        Some(g) if auto => format!("{g} detected · automatic recording"),
-        _ => "Recording started".into(),
+        Some(g) if auto => trf("{game} detected · automatic recording", &[("game", g)]),
+        _ => tr("Recording started").into(),
     };
     r.recording = Some(RecordingSession { start_idx: idx, started: Instant::now(), created_ms: util::now_ms(), game, auto });
     r.send(AppEvent::Info(msg));
@@ -724,7 +725,7 @@ fn end_recording(sh: &Shared) -> Result<(), String> {
         if r.recording.is_none() {
             return Ok(());
         }
-        r.send(AppEvent::Info("Recording finished, finalising…".into()));
+        r.send(AppEvent::Info(tr("Recording finished, finalising…").into()));
     }
     stop_buffer(sh);
     Ok(())
@@ -764,7 +765,7 @@ fn save_instant_clip(sh: &Shared) -> Result<(), String> {
         return Ok(());
     }
     let Some(sess) = &r.recording else {
-        r.send(AppEvent::Info("Nothing to save: no recording in progress".into()));
+        r.send(AppEvent::Info(tr("Nothing to save: no recording in progress").into()));
         return Ok(());
     };
     let secs = r.settings.replay_secs.clamp(5, 600);
@@ -773,7 +774,7 @@ fn save_instant_clip(sh: &Shared) -> Result<(), String> {
     let game = sess.game.clone();
     // The segment being written is linked as is: the clip ends as close as possible to the key press.
     r.start_job(segs, "replay", util::now_ms(), game, false)?;
-    r.send(AppEvent::Info(format!("Saving a clip of the last {secs} seconds")));
+    r.send(AppEvent::Info(trf("Saving a clip of the last {secs} seconds", &[("secs", &secs)])));
     Ok(())
 }
 
@@ -844,11 +845,11 @@ pub fn housekeeping(sh: &Shared) {
         let early = r.buffer_started.map(|t| t.elapsed() < Duration::from_secs(6)).unwrap_or(false);
         let tail = r.log_tail();
         let hint = if early && r.settings.capture == CaptureMethod::Dda {
-            "\nTip: try the \"GDI\" capture method in the settings."
+            format!("\n{}", tr("Tip: try the \"GDI\" capture method in the settings."))
         } else {
-            ""
+            String::new()
         };
-        r.send(AppEvent::Error(format!("The capture stopped ({status}).\n{tail}{hint}")));
+        r.send(AppEvent::Error(trf("The capture stopped ({status}).\n{tail}{hint}", &[("status", &status), ("tail", &tail), ("hint", &hint)])));
         // Save what was recorded up to the crash.
         if let Some(sess) = r.recording.take() {
             let _ = r.start_job(segments_since(sess.start_idx), "recording", sess.created_ms, sess.game, false);
@@ -934,8 +935,7 @@ fn recover_capture(sh: &Shared, why: &str) {
     match res {
         Err(e) => r.send(AppEvent::Error(e)),
         Ok(()) if storm => r.send(AppEvent::Error(
-            "The capture keeps losing access to the screen. Switch the game to borderless windowed mode if possible."
-                .into(),
+            tr("The capture keeps losing access to the screen. Switch the game to borderless windowed mode if possible.").into(),
         )),
         Ok(()) => {}
     }
@@ -950,7 +950,7 @@ pub fn periodic_cleanup(sh: &Shared) {
         let n = db.auto_delete(&job.settings);
         if n > 0 {
             job.send(AppEvent::LibraryChanged);
-            job.send(AppEvent::Info(format!("{n} old video(s) deleted automatically")));
+            job.send(AppEvent::Info(trf("{n} old video(s) deleted automatically", &[("n", &n)])));
         }
     }
 }

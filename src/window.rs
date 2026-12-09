@@ -11,6 +11,7 @@
 //! At the end of a game, the window comes back minimized (button flashing in
 //! the taskbar) rather than in the foreground.
 
+use crate::i18n::{tr, trf};
 use crate::recorder::{self, Action, Shared};
 use eframe::egui;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -243,9 +244,9 @@ pub fn create_tray(shared: Shared) -> Result<Tray, String> {
     use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
     use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
-    let open = MenuItem::new(format!("Open {}", crate::util::APP_NAME), true, None);
-    let record = MenuItem::new("Start / stop recording", true, None);
-    let quit_item = MenuItem::new("Quit", true, None);
+    let open = MenuItem::new(trf("Open {app}", &[("app", &crate::util::APP_NAME)]), true, None);
+    let record = MenuItem::new(tr("Start / stop recording"), true, None);
+    let quit_item = MenuItem::new(tr("Quit"), true, None);
     let menu = Menu::new();
     menu.append_items(&[&open, &record, &PredefinedMenuItem::separator(), &quit_item]).map_err(|e| e.to_string())?;
 

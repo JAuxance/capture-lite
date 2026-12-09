@@ -25,6 +25,7 @@
 #![allow(dead_code)]
 
 use super::history::{Game, Outcome, Participant, Point, Timeline, EMPTY_PUUID, FLASH, SMITE};
+use crate::i18n::{tr, trk};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -294,18 +295,19 @@ impl Score {
         self
     }
 
-    /// Components with their label and maximum, for breakdown popups.
+    /// Components with their label (English: the UI passes it to `tr`) and
+    /// maximum, for breakdown popups.
     pub fn breakdown(&self) -> [(&'static str, f64, f64); 9] {
         [
             ("KDA", self.kda, SCORE_KDA_MAX),
-            ("Win rate", self.win_rate, SCORE_WIN_RATE_WEIGHT),
-            ("Damage", self.damage, SCORE_DAMAGE_WEIGHT),
-            ("Damage taken", self.damage_taken, SCORE_DAMAGE_TAKEN_WEIGHT),
-            ("Healing", self.healing, SCORE_HEALING_MAX),
+            (trk("Win rate"), self.win_rate, SCORE_WIN_RATE_WEIGHT),
+            (trk("Damage"), self.damage, SCORE_DAMAGE_WEIGHT),
+            (trk("Damage taken"), self.damage_taken, SCORE_DAMAGE_TAKEN_WEIGHT),
+            (trk("Healing"), self.healing, SCORE_HEALING_MAX),
             ("CS", self.cs, SCORE_CS_MAX),
-            ("Gold", self.gold, SCORE_GOLD_WEIGHT),
-            ("Participation", self.participation, SCORE_PARTICIPATION_WEIGHT),
-            ("Vision", self.vision, SCORE_VISION_MAX),
+            (trk("Gold"), self.gold, SCORE_GOLD_WEIGHT),
+            (trk("Participation"), self.participation, SCORE_PARTICIPATION_WEIGHT),
+            (trk("Vision"), self.vision, SCORE_VISION_MAX),
         ]
     }
 }
@@ -1235,12 +1237,12 @@ impl JunglePreference {
     /// Label for the UI.
     pub fn label(self) -> &'static str {
         match self {
-            JunglePreference::Top => "Top side",
-            JunglePreference::Mid => "Mid",
-            JunglePreference::Bot => "Bot side",
-            JunglePreference::TopMid => "Top & mid",
-            JunglePreference::MidBot => "Mid & bot",
-            JunglePreference::Balanced => "Balanced",
+            JunglePreference::Top => tr("Top side"),
+            JunglePreference::Mid => tr("Mid"),
+            JunglePreference::Bot => tr("Bot side"),
+            JunglePreference::TopMid => tr("Top & mid"),
+            JunglePreference::MidBot => tr("Mid & bot"),
+            JunglePreference::Balanced => tr("Balanced"),
         }
     }
 }

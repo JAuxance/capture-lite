@@ -2,6 +2,7 @@
 //! all served by the League client itself (`/lol-game-data/assets/...`).
 
 use super::api::Lcu;
+use crate::i18n::{tr, trf};
 use super::state::{i, s};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -42,12 +43,12 @@ pub fn data() -> Arc<GameData> {
 
 /// Champion name, or `#id` when unknown.
 pub fn champion(id: i64) -> String {
-    data().champions.get(&id).map(|e| e.name.clone()).unwrap_or_else(|| if id <= 0 { "None".into() } else { format!("#{id}") })
+    data().champions.get(&id).map(|e| e.name.clone()).unwrap_or_else(|| if id <= 0 { tr("None").into() } else { format!("#{id}") })
 }
 
 /// Queue name, or `Queue id` when unknown.
 pub fn queue(id: i64) -> String {
-    data().queues.get(&id).map(|e| e.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Queue {id}"))
+    data().queues.get(&id).map(|e| e.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| trf("Queue {id}", &[("id", &id)]))
 }
 
 /// Icon path of a champion (square portrait).
@@ -79,7 +80,7 @@ fn items(v: &Value) -> Vec<&Value> {
 }
 
 fn load(api: &Lcu) -> GameData {
-    let get = |p: &str| english(api, p);
+    let get = |p: &str| game_data(api, p);
     let mut d = GameData::default();
     for c in items(&get("champion-summary.json")) {
         d.champions.insert(
@@ -148,12 +149,14 @@ pub fn texture(ctx: &eframe::egui::Context, path: &str) -> Option<eframe::egui::
     None
 }
 
-/// A game-data table (`v1/<file>`) in English, whatever the client's
-/// language: Lookout's interface is English, so names follow it. The English
-/// copy comes from CommunityDragon (public mirror of the client's game data,
-/// same format and icon paths); the client's own copy is the fallback.
-pub fn english(api: &Lcu, file: &str) -> Value {
-    let url = format!("https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/en_gb/v1/{file}");
+/// A game-data table (`v1/<file>`) in the interface language (French or
+/// English), whatever the client's language. It comes from CommunityDragon
+/// (public mirror of the client's game data, same format and icon paths);
+/// the client's own copy is the fallback.
+pub fn game_data(api: &Lcu, file: &str) -> Value {
+    // Names follow the interface language (read when the client connects).
+    let locale = if crate::i18n::is_french() { "fr_fr" } else { "en_gb" };
+    let url = format!("https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/{locale}/v1/{file}");
     let mut b = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(8));
     if let Ok(tls) = native_tls::TlsConnector::new() {
         b = b.tls_connector(std::sync::Arc::new(tls));

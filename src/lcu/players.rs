@@ -22,6 +22,7 @@
 // Shared API: parts are only used by the ongoing game page (built separately).
 #![allow(dead_code)]
 
+use crate::i18n::tr;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
@@ -321,7 +322,7 @@ impl Store {
             .map_err(err)?;
         if n == 0 {
             if key.region.is_empty() && key.rso_platform_id.is_empty() {
-                return Err("region and platform are needed to tag a new player".into());
+                return Err(tr("region and platform are needed to tag a new player").into());
             }
             self.conn
                 .execute(
@@ -443,24 +444,24 @@ impl Store {
     /// upserted with `update_at = now`, all in one transaction. Returns the
     /// number of entries.
     pub fn import_json(&mut self, text: &str, now: i64) -> Result<usize> {
-        let v: Value = serde_json::from_str(text).map_err(|_| "The file is not a valid tagged players file".to_string())?;
+        let v: Value = serde_json::from_str(text).map_err(|_| tr("The file is not a valid tagged players file").to_string())?;
         let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
         match kind {
             // Lookout files carry our own table version.
             EXPORT_TYPE => {
                 if v.get("databaseVersion").and_then(Value::as_i64).unwrap_or(0) > DB_VERSION {
-                    return Err("The file comes from a newer version of Lookout: update Lookout first".into());
+                    return Err(tr("The file comes from a newer version of Lookout: update Lookout first").into());
                 }
             }
             // Akari's database version numbers its own schema; the five
             // exported fields have not changed, so any version is accepted.
             AKARI_EXPORT_TYPE => {}
-            _ => return Err("The file is not a valid tagged players file".into()),
+            _ => return Err(tr("The file is not a valid tagged players file").into()),
         }
-        let data = v.get("data").and_then(Value::as_array).ok_or("The file is not a valid tagged players file")?;
+        let data = v.get("data").and_then(Value::as_array).ok_or(tr("The file is not a valid tagged players file"))?;
         let fields = ["puuid", "selfPuuid", "region", "rsoPlatformId", "tag"];
         if !data.iter().all(|e| e.is_object() && fields.iter().all(|f| e.get(f).is_some_and(Value::is_string))) {
-            return Err("The tagged players file contains invalid entries".into());
+            return Err(tr("The tagged players file contains invalid entries").into());
         }
         let tx = self.conn.transaction().map_err(err)?;
         for e in data {

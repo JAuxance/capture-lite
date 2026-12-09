@@ -29,6 +29,7 @@ mod gfx;
 #[cfg(windows)]
 pub mod chat;
 
+use crate::i18n::{self, trk};
 use crate::lol::{LivePlayer, LiveSnapshot};
 use crate::recorder::Shared;
 use crate::settings::Settings;
@@ -102,7 +103,7 @@ impl Cfg {
 /// Scale factors of the small / medium / large sizes.
 pub const SIZES: [f32; 3] = [0.8, 1.0, 1.3];
 /// Letter shown on the size button for each entry of `SIZES`.
-const SIZE_NAMES: [&str; 3] = ["S", "M", "L"];
+const SIZE_NAMES: [&str; 3] = [trk("S"), trk("M"), trk("L")];
 
 /// Position and size chosen in game, kept in `overlay.json`. The field names
 /// are that file's JSON keys: data, never rename them.
@@ -434,7 +435,7 @@ fn spell_rows(snap: &LiveSnapshot, tr: &Tracker, now: f64) -> Vec<PanelRow> {
     let mut enemies: Vec<&LivePlayer> = snap.enemies().collect();
     enemies.sort_by_key(|p| role_order(p));
     if enemies.is_empty() {
-        return vec![info_row("No enemies in the game")];
+        return vec![info_row(i18n::tr("No enemies in the game"))];
     }
     enemies
         .into_iter()
@@ -1277,12 +1278,12 @@ mod win {
         // Header: diamond, title, size button.
         let header = px(HEADER_H, s) as f32;
         c.diamond(u(15.0), header / 2.0, u(4.0), GOLD);
-        c.text("ENEMY SPELLS", u(25.0), 0.0, wf, header, FONT, u(12.0), false, Align::Left, GOLD);
+        c.text(i18n::tr("ENEMY SPELLS"), u(25.0), 0.0, wf, header, FONT, u(12.0), false, Align::Left, GOLD);
         let (bw, bh) = (u(24.0), u(17.0));
         let (bx, by) = (wf - u(10.0) - bw, (header - bh) / 2.0);
         c.fill_round(bx, by, bw, bh, u(4.0), argb(90, 0, 0, 0));
         c.stroke_round(bx, by, bw, bh, u(4.0), 1.0, GOLD_DIM);
-        c.text(p.size_name, bx, by, bw, bh, FONT, u(10.5), false, Align::Center, GREY);
+        c.text(i18n::tr(p.size_name), bx, by, bw, bh, FONT, u(10.5), false, Align::Center, GREY);
         c.hline_fade(u(8.0), header - 1.0, wf - u(16.0), 1.0, alpha(GOLD, 150));
 
         let mut top = header;
@@ -1321,7 +1322,7 @@ mod win {
             let text_w = px(cell_x(0), s) as f32 - tx - u(4.0);
             c.text(&r.name, tx, top + u(5.0), text_w, u(19.0), FONT_BODY, u(13.5), false, Align::Left, CREAM);
             let mut sub = r.role.clone();
-            for (on, label) in [(r.ionian, "Lucidity"), (r.cosmic, "Cosmic")] {
+            for (on, label) in [(r.ionian, i18n::tr("Lucidity")), (r.cosmic, i18n::tr("Cosmic"))] {
                 if on {
                     if !sub.is_empty() {
                         sub.push_str(" · ");

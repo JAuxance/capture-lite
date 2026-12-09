@@ -32,17 +32,17 @@ pub(super) enum Tool {
     Laser,
 }
 
-/// Toolbar entries in display order: (tool, icon, tooltip). The index + 1 is
-/// also the number key that selects the tool.
+/// Toolbar entries in display order: (tool, icon, tooltip, translated where
+/// drawn). The index + 1 is also the number key that selects the tool.
 const TOOLS: [(Tool, &str, &str); 8] = [
-    (Tool::Arrow, ic::ARROW_UP_RIGHT, "Arrow (1)"),
-    (Tool::Line, ic::LINE_SEGMENT, "Line (2)"),
-    (Tool::Rect, ic::RECTANGLE, "Rectangle (3)"),
-    (Tool::Triangle, ic::TRIANGLE, "Triangle (4)"),
-    (Tool::Circle, ic::CIRCLE, "Circle (5)"),
-    (Tool::Pen, ic::SCRIBBLE, "Freehand (6)"),
-    (Tool::Text, ic::TEXT_T, "Text: click where to write, Enter to confirm (7)"),
-    (Tool::Laser, ic::CURSOR_CLICK, "Laser pointer, leaves no trace (8)"),
+    (Tool::Arrow, ic::ARROW_UP_RIGHT, trk("Arrow (1)")),
+    (Tool::Line, ic::LINE_SEGMENT, trk("Line (2)")),
+    (Tool::Rect, ic::RECTANGLE, trk("Rectangle (3)")),
+    (Tool::Triangle, ic::TRIANGLE, trk("Triangle (4)")),
+    (Tool::Circle, ic::CIRCLE, trk("Circle (5)")),
+    (Tool::Pen, ic::SCRIBBLE, trk("Freehand (6)")),
+    (Tool::Text, ic::TEXT_T, trk("Text: click where to write, Enter to confirm (7)")),
+    (Tool::Laser, ic::CURSOR_CLICK, trk("Laser pointer, leaves no trace (8)")),
 ];
 
 /// Lifetime of one point of the laser pointer trail.
@@ -172,7 +172,7 @@ impl App {
             }
         } else {
             if let Err(e) = self.db.add_annotation(&a) {
-                self.toast(format!("Annotation not saved: {e}"), true);
+                self.toast(trf("Annotation not saved: {e}", &[("e", &e)]), true);
                 return;
             }
             self.ann.annotated.insert(v.uuid.clone());
@@ -406,7 +406,7 @@ impl App {
         const BTN: f32 = 32.0;
         const SWATCH: f32 = 28.0;
         const GAP: f32 = 4.0;
-        let done_g = ui.painter().layout_no_wrap("Done".to_string(), FontId::new(13.5, theme::bold_family()), c.on_accent);
+        let done_g = ui.painter().layout_no_wrap(tr("Done").to_string(), FontId::new(13.5, theme::bold_family()), c.on_accent);
         let done_w = (28.0 + done_g.size().x).max(32.0);
         let tools_w = TOOLS.len() as f32 * BTN + (TOOLS.len() - 1) as f32 * GAP;
         let colors_w = annotate::COLORS.len() as f32 * SWATCH + (annotate::COLORS.len() - 1) as f32 * GAP;
@@ -428,7 +428,7 @@ impl App {
         let (mut new_tool, mut new_color, mut undo, mut clear, mut close) = (None, None, false, false, false);
 
         for (t, icon, tip) in TOOLS {
-            if theme::icon_button(ui, icon, t == tool, tip).clicked() {
+            if theme::icon_button(ui, icon, t == tool, tr(tip)).clicked() {
                 new_tool = Some(t);
             }
         }
@@ -442,20 +442,21 @@ impl App {
                 ui.painter().circle_stroke(r.center(), 10.0, Stroke::new(2.0_f32, c.accent));
             }
             ui.painter().circle_filled(r.center(), 6.5, *col);
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(*name).clicked() {
+            // Color names are marked for translation in `annotate.rs`.
+            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr(name)).clicked() {
                 new_color = Some(i as u8);
             }
         }
         theme::separator_v(ui, BTN);
-        if theme::icon_button(ui, ic::ARROW_U_UP_LEFT, false, "Undo (Ctrl+Z)").clicked() {
+        if theme::icon_button(ui, ic::ARROW_U_UP_LEFT, false, tr("Undo (Ctrl+Z)")).clicked() {
             undo = true;
         }
-        let tip = if is_remote(v) { "Erase my annotations at this moment (Del)" } else { "Erase the annotations at this moment (Del)" };
+        let tip = if is_remote(v) { tr("Erase my annotations at this moment (Del)") } else { tr("Erase the annotations at this moment (Del)") };
         if theme::icon_button(ui, ic::ERASER, false, tip).clicked() {
             clear = true;
         }
         theme::separator_v(ui, BTN);
-        if theme::button(ui, Kind::Primary, None, "Done").on_hover_text("Leave drawing mode (D or Esc)").clicked() {
+        if theme::button(ui, Kind::Primary, None, tr("Done")).on_hover_text(tr("Leave drawing mode (D or Esc)")).clicked() {
             close = true;
         }
 
@@ -489,7 +490,7 @@ impl App {
     pub(super) fn annotation_marks(&self) -> Vec<(f64, String)> {
         let mut marks: Vec<(f64, String)> = Vec::new();
         for a in &self.ann.list {
-            let who = if a.author.is_empty() { "You".to_string() } else { a.author.clone() };
+            let who = if a.author.is_empty() { tr("You").to_string() } else { a.author.clone() };
             match marks.iter_mut().find(|(t, _)| (t - a.t).abs() < 0.5) {
                 Some((_, names)) if !names.split(", ").any(|n| n == who) => names.push_str(&format!(", {who}")),
                 Some(_) => {}

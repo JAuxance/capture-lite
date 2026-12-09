@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+use crate::i18n::tr;
 
 /// Remote read: (uuid, offset, length) → bytes.
 pub type Fetch = Arc<dyn Fn(&str, u64, u32) -> Result<Vec<u8>, String> + Send + Sync>;
@@ -219,7 +220,7 @@ impl Proxy {
     /// `local`: folder of the complete copies `<uuid>.mp4`, read in priority.
     pub fn start_local(fetch: Fetch, sizes: Arc<Mutex<HashMap<String, u64>>>, local: Option<PathBuf>) -> Result<Self, String> {
         let server = Arc::new(tiny_http::Server::http("127.0.0.1:0").map_err(|e| e.to_string())?);
-        let port = server.server_addr().to_ip().map(|a| a.port()).ok_or("Local port unavailable")?;
+        let port = server.server_addr().to_ip().map(|a| a.port()).ok_or(tr("Local port unavailable"))?;
         // Random token in the URL: other programs on this PC cannot guess the
         // address and read the player's videos through the proxy.
         let token = uuid::Uuid::new_v4().simple().to_string();

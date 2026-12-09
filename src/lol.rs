@@ -11,6 +11,7 @@
 //! [`spawn`] starts the single background thread that polls the API.
 
 use crate::db::{Db, GameEvent};
+use crate::i18n::{tr, trf};
 use crate::{paths, titles};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -419,7 +420,8 @@ impl Poller {
             }
         }
         // Event labels below are shown on the video timeline and in automatic
-        // titles. The `kind` strings are database values: never change them.
+        // titles: they are stored in the interface language of the moment.
+        // The `kind` strings are database values: never change them.
         for e in &events {
             let id = e.get("EventID").and_then(Value::as_i64).unwrap_or(-1);
             if id <= self.last_id {
@@ -440,43 +442,51 @@ impl Poller {
                         .map(|a| a.iter().any(|x| x.as_str().is_some_and(&is_me)))
                         .unwrap_or(false);
                     if is_me(killer) {
-                        out.push(ev("kill", format!("Kill · {}", champ(victim))));
+                        out.push(ev("kill", trf("Kill · {champion}", &[("champion", &champ(victim))])));
                     } else if is_me(victim) {
-                        out.push(ev("death", format!("Death · {}", champ(killer))));
+                        out.push(ev("death", trf("Death · {champion}", &[("champion", &champ(killer))])));
                     } else if assisted {
-                        out.push(ev("assist", format!("Assist · {}", champ(victim))));
+                        out.push(ev("assist", trf("Assist · {champion}", &[("champion", &champ(victim))])));
                     }
                 }
                 "Multikill" if is_me(killer) => {
                     let label = match e.get("KillStreak").and_then(Value::as_i64).unwrap_or(2) {
-                        2 => "Double kill",
-                        3 => "Triple kill",
-                        4 => "Quadra kill",
-                        _ => "Penta kill",
+                        2 => tr("Double kill"),
+                        3 => tr("Triple kill"),
+                        4 => tr("Quadra kill"),
+                        _ => tr("Penta kill"),
                     };
                     out.push(ev("multikill", label.into()));
                 }
-                "FirstBlood" if is_me(str_of(e, "Recipient")) => out.push(ev("multikill", "First blood".into())),
+                "FirstBlood" if is_me(str_of(e, "Recipient")) => out.push(ev("multikill", tr("First blood").into())),
                 "Ace" if is_me(str_of(e, "Acer")) => out.push(ev("multikill", "Ace".into())),
                 "DragonKill" => {
                     let kind = str_of(e, "DragonType");
+                    // The API gives the element in English ("Fire", "Earth"…):
+                    // data, matched to a translated label.
                     let label = match kind {
                         "" => "Dragon".to_string(),
-                        "Elder" => "Elder dragon".to_string(),
-                        // The API gives the element in English ("Fire", "Earth"…).
+                        "Elder" => tr("Elder dragon").to_string(),
+                        "Fire" => tr("Dragon fire").to_string(),
+                        "Earth" => tr("Dragon earth").to_string(),
+                        "Water" => tr("Dragon water").to_string(),
+                        "Air" => tr("Dragon air").to_string(),
+                        "Hextech" => tr("Dragon hextech").to_string(),
+                        "Chemtech" => tr("Dragon chemtech").to_string(),
+                        // Unknown (new) element: its English name.
                         k => format!("Dragon {}", k.to_lowercase()),
                     };
                     out.push(ev("objective", label));
                 }
                 "BaronKill" => out.push(ev("objective", "Baron Nashor".into())),
-                "HeraldKill" => out.push(ev("objective", "Rift Herald".into())),
-                "HordeKill" => out.push(ev("objective", "Voidgrubs".into())),
+                "HeraldKill" => out.push(ev("objective", tr("Rift Herald").into())),
+                "HordeKill" => out.push(ev("objective", tr("Voidgrubs").into())),
                 "AtakhanKill" => out.push(ev("objective", "Atakhan".into())),
-                "TurretKilled" if is_me(killer) => out.push(ev("objective", "Turret".into())),
-                "InhibKilled" if is_me(killer) => out.push(ev("objective", "Inhibitor".into())),
+                "TurretKilled" if is_me(killer) => out.push(ev("objective", tr("Turret").into())),
+                "InhibKilled" if is_me(killer) => out.push(ev("objective", tr("Inhibitor").into())),
                 "GameEnd" => match str_of(e, "Result") {
-                    "Win" => out.push(ev(titles::KIND_RESULT, "Victory".into())),
-                    "Lose" => out.push(ev(titles::KIND_RESULT, "Defeat".into())),
+                    "Win" => out.push(ev(titles::KIND_RESULT, tr("Victory").into())),
+                    "Lose" => out.push(ev(titles::KIND_RESULT, tr("Defeat").into())),
                     _ => {}
                 },
                 _ => {}

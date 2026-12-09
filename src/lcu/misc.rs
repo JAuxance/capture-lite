@@ -11,6 +11,7 @@
 //! (fire-and-forget calls through [`super::spawn_call`]).
 
 use super::state::{i, s};
+use crate::i18n::{tr, trf, trk};
 use super::ws::{Event, Kind};
 use super::{Cx, Feature};
 use serde::{Deserialize, Serialize};
@@ -26,15 +27,15 @@ pub const REPLY_COOLDOWN: Duration = Duration::from_secs(60);
 /// the ranked badge (the client overwrites them while it signs in).
 const LOGIN_SETTLE: Duration = Duration::from_millis(2000);
 
-/// Ranked queues the badge can show, with labels.
+/// Ranked queues the badge can show, with labels (`trk` keys).
 pub const RANKED_QUEUES: [(&str, &str); 7] = [
-    ("RANKED_SOLO_5x5", "Ranked Solo/Duo"),
-    ("RANKED_FLEX_SR", "Ranked Flex"),
-    ("RANKED_TFT", "TFT Ranked"),
-    ("RANKED_FLEX_TT", "Twisted Treeline"),
-    ("CHERRY", "Arena"),
-    ("RANKED_TFT_TURBO", "TFT Hyper Roll"),
-    ("RANKED_TFT_DOUBLE_UP", "TFT Double Up"),
+    ("RANKED_SOLO_5x5", trk("Ranked Solo/Duo")),
+    ("RANKED_FLEX_SR", trk("Ranked Flex")),
+    ("RANKED_TFT", trk("TFT Ranked")),
+    ("RANKED_FLEX_TT", trk("Twisted Treeline")),
+    ("CHERRY", trk("Arena")),
+    ("RANKED_TFT_TURBO", trk("TFT Hyper Roll")),
+    ("RANKED_TFT_DOUBLE_UP", trk("TFT Double Up")),
 ];
 
 /// Tiers, lowest first.
@@ -43,8 +44,8 @@ pub const TIERS: [&str; 10] = ["IRON", "BRONZE", "SILVER", "GOLD", "PLATINUM", "
 /// Divisions.
 pub const DIVISIONS: [&str; 4] = ["I", "II", "III", "IV"];
 
-/// Chat availabilities the UI offers (value, label).
-pub const AVAILABILITIES: [(&str, &str); 4] = [("chat", "Online"), ("away", "Away"), ("mobile", "Mobile"), ("offline", "Offline")];
+/// Chat availabilities the UI offers (value, label as a `trk` key).
+pub const AVAILABILITIES: [(&str, &str); 4] = [("chat", trk("Online")), ("away", trk("Away")), ("mobile", trk("Mobile")), ("offline", trk("Offline"))];
 
 /// Rank shown on the player's chat card.
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
@@ -107,18 +108,18 @@ static CANCEL_LOGIN: AtomicBool = AtomicBool::new(false);
 /// Sets the chat status message ("" removes it).
 pub fn apply_status_message(text: String) {
     CANCEL_LOGIN.store(true, Ordering::Relaxed);
-    super::spawn_call("Status message", move |api| api.put("/lol-chat/v1/me", &json!({"statusMessage": text})).map(|_| ()));
+    super::spawn_call(tr("Status message"), move |api| api.put("/lol-chat/v1/me", &json!({"statusMessage": text})).map(|_| ()));
 }
 
 /// Sets the ranked badge of the chat card.
 pub fn apply_ranked_status(r: RankedStatus) {
     CANCEL_LOGIN.store(true, Ordering::Relaxed);
-    super::spawn_call("Ranked badge", move |api| api.put("/lol-chat/v1/me", &ranked_body(&r)).map(|_| ()));
+    super::spawn_call(tr("Ranked badge"), move |api| api.put("/lol-chat/v1/me", &ranked_body(&r)).map(|_| ()));
 }
 
 /// Sets the chat availability (`chat`, `away`, `mobile`, `offline`...).
 pub fn set_availability(availability: &'static str) {
-    super::spawn_call("Chat status", move |api| api.put("/lol-chat/v1/me", &json!({"availability": availability})).map(|_| ()));
+    super::spawn_call(tr("Chat status"), move |api| api.put("/lol-chat/v1/me", &json!({"availability": availability})).map(|_| ()));
 }
 
 /// True for a one-to-one conversation id. Friends' conversations use the
@@ -198,7 +199,7 @@ impl Feature for Misc {
         }
         self.replied.insert(conv.clone(), cx.now);
         if let Err(e) = super::post_chat(cx.api, &conv, &cx.cfg.misc.reply_text, true) {
-            super::toast(true, format!("Auto reply failed: {e}"));
+            super::toast(true, trf("Auto reply failed: {e}", &[("e", &e)]));
         }
     }
 

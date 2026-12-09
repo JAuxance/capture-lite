@@ -52,9 +52,12 @@ pub enum Strategy {
 }
 
 impl Strategy {
-    /// Choices of the UI's segmented control.
-    pub const ALL: [(Strategy, &'static str); 3] =
-        [(Strategy::JustShow, "Just show"), (Strategy::ShowAndLockIn, "Show and lock in"), (Strategy::LockInImmediately, "Lock in immediately")];
+    /// Choices of the UI's segmented control (labels are `trk` keys).
+    pub const ALL: [(Strategy, &'static str); 3] = [
+        (Strategy::JustShow, crate::i18n::trk("Just show")),
+        (Strategy::ShowAndLockIn, crate::i18n::trk("Show and lock in")),
+        (Strategy::LockInImmediately, crate::i18n::trk("Lock in immediately")),
+    ];
 }
 
 /// Ordered champion ids per position key (`default`, `top`, `jungle`,
@@ -168,17 +171,19 @@ pub enum PendingKind {
 }
 
 impl PendingKind {
-    /// Verb for the UI ("Will lock Ahri in 3.2 s").
-    pub fn verb(self) -> &'static str {
+    /// UI sentence ("Will lock Ahri in 3.2 s"): a `trk` key for `trf`, with
+    /// the `{champion}` and `{s}` (seconds) placeholders.
+    pub fn sentence(self) -> &'static str {
+        use crate::i18n::trk;
         match self {
-            PendingKind::Intent => "hover",
-            PendingKind::ShowPick => "show",
-            PendingKind::LockPick => "lock",
-            PendingKind::ShowBan => "show ban",
-            PendingKind::LockBan => "ban",
-            PendingKind::BenchSwap => "swap to",
-            PendingKind::AcceptTrade => "accept the trade for",
-            PendingKind::DeclineTrade => "decline the trade for",
+            PendingKind::Intent => trk("Will hover {champion} in {s} s"),
+            PendingKind::ShowPick => trk("Will show {champion} in {s} s"),
+            PendingKind::LockPick => trk("Will lock {champion} in {s} s"),
+            PendingKind::ShowBan => trk("Will show ban {champion} in {s} s"),
+            PendingKind::LockBan => trk("Will ban {champion} in {s} s"),
+            PendingKind::BenchSwap => trk("Will swap to {champion} in {s} s"),
+            PendingKind::AcceptTrade => trk("Will accept the trade for {champion} in {s} s"),
+            PendingKind::DeclineTrade => trk("Will decline the trade for {champion} in {s} s"),
         }
     }
 }

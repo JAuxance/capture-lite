@@ -61,11 +61,6 @@ pub(super) struct InboxUi {
     summaries: Option<(u64, HashMap<String, usize>)>,
 }
 
-/// "1 video" / "3 videos": the count followed by the singular or plural form.
-fn plural(n: usize, one: &str, many: &str) -> String {
-    format!("{n} {}", if n > 1 { many } else { one })
-}
-
 /// Pending review requests in a library, counted per video and only for
 /// videos that still exist.
 pub(super) fn pending_requests(lib: &Library) -> usize {
@@ -279,7 +274,7 @@ impl App {
         if s.status() == Link::Connected || offline::is_local(&s.id, &v.uuid) {
             return false;
         }
-        self.toast("Video not downloaded: the player is offline".into(), true);
+        self.toast(tr("Video not downloaded: the player is offline").into(), true);
         true
     }
 
@@ -311,23 +306,23 @@ impl App {
         if !connected && !local {
             painter.rect_filled(trect, Rounding::same(8.0), Color32::from_black_alpha(150));
             painter.text(trect.center(), Align2::CENTER_BOTTOM, ic::CLOUD_SLASH, FontId::proportional(22.0), Color32::from_white_alpha(220));
-            painter.text(trect.center() + vec2(0.0, 4.0), Align2::CENTER_TOP, "Not downloaded", FontId::new(12.0, theme::bold_family()), Color32::from_white_alpha(220));
+            painter.text(trect.center() + vec2(0.0, 4.0), Align2::CENTER_TOP, tr("Not downloaded"), FontId::new(12.0, theme::bold_family()), Color32::from_white_alpha(220));
         }
         resp.context_menu(|ui| {
             let busy = offline::progress(&s.id, &v.uuid).is_some() || offline::is_pinned(&s.id, &v.uuid);
             if local {
                 // The copy being played cannot be deleted from under the player.
                 let playing = self.player_video.as_ref().is_some_and(|p| p.uuid == v.uuid);
-                if ui.add_enabled(!playing, egui::Button::new("Delete local copy")).clicked() {
+                if ui.add_enabled(!playing, egui::Button::new(tr("Delete local copy"))).clicked() {
                     offline::remove_local(&s.id, &v.uuid);
                     ui.close_menu();
                 }
             } else if busy {
-                if ui.button("Cancel download").clicked() {
+                if ui.button(tr("Cancel download")).clicked() {
                     offline::remove_local(&s.id, &v.uuid);
                     ui.close_menu();
                 }
-            } else if ui.add_enabled(connected, egui::Button::new("Download")).on_disabled_hover_text("The player is offline").clicked() {
+            } else if ui.add_enabled(connected, egui::Button::new(tr("Download"))).on_disabled_hover_text(tr("The player is offline")).clicked() {
                 offline::pin(&s, &v.uuid);
                 ui.close_menu();
             }
@@ -338,13 +333,13 @@ impl App {
     pub(super) fn offline_toolbar(&mut self, ui: &mut Ui, v: &VideoRow) {
         let Some(s) = self.coach.remote.clone().filter(|_| is_remote(v)) else { return };
         if offline::is_local(&s.id, &v.uuid) {
-            theme::icon_button(ui, ic::CLOUD_CHECK, true, "Downloaded: playable even without the player");
+            theme::icon_button(ui, ic::CLOUD_CHECK, true, tr("Downloaded: playable even without the player"));
         } else if let Some(f) = offline::progress(&s.id, &v.uuid) {
-            theme::button(ui, Kind::Plain, Some(ic::CLOUD_ARROW_DOWN), &format!("{}%", (f * 100.0) as u32)).on_hover_text("Downloading");
+            theme::button(ui, Kind::Plain, Some(ic::CLOUD_ARROW_DOWN), &format!("{}%", (f * 100.0) as u32)).on_hover_text(tr("Downloading"));
         } else if offline::is_pinned(&s.id, &v.uuid) {
-            theme::icon_button(ui, ic::CLOUD_ARROW_DOWN, false, "Download queued");
+            theme::icon_button(ui, ic::CLOUD_ARROW_DOWN, false, tr("Download queued"));
         } else if s.status() == Link::Connected
-            && theme::icon_button(ui, ic::DOWNLOAD_SIMPLE, false, "Download: to watch it even without the player").clicked()
+            && theme::icon_button(ui, ic::DOWNLOAD_SIMPLE, false, tr("Download: to watch it even without the player")).clicked()
         {
             offline::pin(&s, &v.uuid);
         }
@@ -356,13 +351,21 @@ impl App {
         let c = p();
         let (ready, _) = offline::peer_usage(&s.id);
         let pending = offline::pending(&s.id);
+        // Singular up to 1, as in French.
         let mut text = if s.status().busy() {
-            "Connecting to the player… Downloaded videos can already be played.".to_string()
+            tr("Connecting to the player… Downloaded videos can already be played.").to_string()
+        } else if ready > 1 {
+            trf("Player offline. {n} downloaded videos playable without them.", &[("n", &ready)])
         } else {
-            format!("Player offline. {} playable without them.", plural(ready, "downloaded video", "downloaded videos"))
+            trf("Player offline. {n} downloaded video playable without them.", &[("n", &ready)])
         };
         if pending > 0 {
-            text.push_str(&format!(" {} on reconnection.", plural(pending, "change will be sent", "changes will be sent")));
+            text.push(' ');
+            text.push_str(&if pending > 1 {
+                trf("{n} changes will be sent on reconnection.", &[("n", &pending)])
+            } else {
+                trf("{n} change will be sent on reconnection.", &[("n", &pending)])
+            });
         }
         egui::Frame::none().inner_margin(Margin { left: 28.0, right: 28.0, top: 12.0, bottom: 0.0 }).show(ui, |ui| {
             egui::Frame::none().fill(c.group).rounding(Rounding::same(8.0)).inner_margin(Margin::symmetric(12.0, 8.0)).show(ui, |ui| {
@@ -374,7 +377,7 @@ impl App {
             });
         });
         if rows.is_empty() {
-            empty_state(ui, ic::CLOUD_SLASH, "No videos", "Nothing has been received from this player yet.");
+            empty_state(ui, ic::CLOUD_SLASH, tr("No videos"), tr("Nothing has been received from this player yet."));
         } else {
             self.grid(ui, &rows);
         }
@@ -408,33 +411,34 @@ pub(super) fn settings_group(ui: &mut Ui, d: &mut Settings, width: f32) {
     if offline::peer_count() == 0 && n == 0 {
         return;
     }
-    let footer = "Downloaded videos can be watched even when the player's PC is off. Review requests and the videos you pick are always downloaded. Beyond the maximum space, the oldest reviewed ones are removed first.";
-    theme::group(ui, "Coach: offline videos", Some(footer), width, |g| {
-        g.row("Download new games ahead of time", Some("This month's games not reviewed yet"), |ui| {
+    let footer = tr("Downloaded videos can be watched even when the player's PC is off. Review requests and the videos you pick are always downloaded. Beyond the maximum space, the oldest reviewed ones are removed first.");
+    theme::group(ui, tr("Coach: offline videos"), Some(footer), width, |g| {
+        g.row(tr("Download new games ahead of time"), Some(tr("This month's games not reviewed yet")), |ui| {
             theme::toggle(ui, &mut d.coach_auto_download);
         });
-        g.row("Maximum space", None, |ui| {
+        g.row(tr("Maximum space"), None, |ui| {
             ui.label(theme::secondary(format!("{:.0} GB", d.coach_cache_gb), 12.0));
             theme::slider(ui, &mut d.coach_cache_gb, 2.0..=500.0, true);
         });
-        let used = format!("{} · {}", util::fmt_size(offline::used_bytes() as i64), plural(n, "video", "videos"));
-        g.row("Space used", Some(&used), |ui| {
+        let size = util::fmt_size(offline::used_bytes() as i64);
+        let used = if n > 1 { trf("{size} · {n} videos", &[("size", &size), ("n", &n)]) } else { trf("{size} · {n} video", &[("size", &size), ("n", &n)]) };
+        g.row(tr("Space used"), Some(&used), |ui| {
             // The two-step confirmation lives in egui's temporary memory: this is a
             // free function without access to `App`.
             let id = egui::Id::new("offline-clear-confirm");
             let confirm = ui.data(|m| m.get_temp::<bool>(id)).unwrap_or(false);
             if confirm {
-                if theme::button(ui, Kind::Destructive, None, "Confirm").clicked() {
+                if theme::button(ui, Kind::Destructive, None, tr("Confirm")).clicked() {
                     // Deleting many files can be slow: keep it off the UI thread.
                     std::thread::spawn(offline::clear_all);
                     ui.data_mut(|m| m.insert_temp(id, false));
                 }
-                if theme::button(ui, Kind::Secondary, None, "Cancel").clicked() {
+                if theme::button(ui, Kind::Secondary, None, tr("Cancel")).clicked() {
                     ui.data_mut(|m| m.insert_temp(id, false));
                 }
             } else {
                 ui.add_enabled_ui(n > 0, |ui| {
-                    if theme::button(ui, Kind::Secondary, None, "Clear cache").clicked() {
+                    if theme::button(ui, Kind::Secondary, None, tr("Clear cache")).clicked() {
                         ui.data_mut(|m| m.insert_temp(id, true));
                     }
                 });

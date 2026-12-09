@@ -8,6 +8,7 @@
 
 use super::{conn_key, note, run, Fetch};
 use super::super::widgets::asset_image;
+use crate::i18n::{tr, trf, trk};
 use crate::lcu::{self, assets, state, tools};
 use crate::theme::{self, p};
 use eframe::egui::{self, RichText, Ui};
@@ -25,8 +26,8 @@ pub fn ui(ui: &mut Ui, width: f32, st: &mut State) {
     let snap = lcu::snapshot();
     let Some(cs) = snap.champ_select().cloned() else {
         st.skins.clear();
-        theme::group(ui, "Champion select", None, width, |g| {
-            g.custom(|ui| note(ui, "These tools appear during champion select: ARAM bench swap, skin picker and a summary of your team."));
+        theme::group(ui, tr("Champion select"), None, width, |g| {
+            g.custom(|ui| note(ui, tr("These tools appear during champion select: ARAM bench swap, skin picker and a summary of your team.")));
         });
         return;
     };
@@ -46,10 +47,10 @@ fn bench_group(ui: &mut Ui, width: f32, cs: &Value) {
     if !state::b(cs, "benchEnabled") {
         return;
     }
-    theme::group(ui, "Bench", Some("Click a champion to swap yours with it. The client's own swap cooldown applies."), width, |g| {
+    theme::group(ui, tr("Bench"), Some(tr("Click a champion to swap yours with it. The client's own swap cooldown applies.")), width, |g| {
         g.custom(|ui| {
             if bench.is_empty() {
-                note(ui, "The bench is empty.");
+                note(ui, tr("The bench is empty."));
                 return;
             }
             ui.horizontal_wrapped(|ui| {
@@ -57,7 +58,7 @@ fn bench_group(ui: &mut Ui, width: f32, cs: &Value) {
                 for id in bench {
                     if champion_tile(ui, id, 52.0).clicked() {
                         let name = assets::champion(id);
-                        run("Bench swap", format!("Swapped for {name}"), move |api| {
+                        run(tr("Bench swap"), trf("Swapped for {name}", &[("name", &name)]), move |api| {
                             api.post(&format!("/lol-champ-select/v1/session/bench/swap/{id}"), None).map(|_| ())
                         });
                     }
@@ -75,12 +76,12 @@ fn skins_group(ui: &mut Ui, width: f32, st: &mut State, cs: &Value) {
     }
     st.skins.ensure(format!("{}:{champ}", conn_key()), |api| Ok(tools::carousel_skins(&api.get("/lol-champ-select/v1/skin-carousel-skins")?)));
     let current = tools::my_cell(cs).map(|m| state::i(m, "selectedSkinId")).unwrap_or(0);
-    let title = format!("Skins · {}", assets::champion(champ));
-    theme::group(ui, &title, Some("Only the skins and chromas you own are listed."), width, |g| {
+    let title = trf("Skins · {champion}", &[("champion", &assets::champion(champ))]);
+    theme::group(ui, &title, Some(tr("Only the skins and chromas you own are listed.")), width, |g| {
         g.custom(|ui| {
             let Some(skins) = super::slot_ui(ui, &st.skins) else { return };
             if skins.is_empty() {
-                note(ui, "No skin available for this champion.");
+                note(ui, tr("No skin available for this champion."));
                 return;
             }
             ui.horizontal_wrapped(|ui| {
@@ -93,7 +94,7 @@ fn skins_group(ui: &mut Ui, width: f32, st: &mut State, cs: &Value) {
                     }
                     if r.clicked() && sk.id != current {
                         let (id, name) = (sk.id, sk.name.clone());
-                        run("Skin", format!("Skin set: {name}"), move |api| {
+                        run(tr("Skin"), trf("Skin set: {name}", &[("name", &name)]), move |api| {
                             api.patch("/lol-champ-select/v1/session/my-selection", &json!({ "selectedSkinId": id })).map(|_| ())
                         });
                     }
@@ -103,14 +104,14 @@ fn skins_group(ui: &mut Ui, width: f32, st: &mut State, cs: &Value) {
     });
 }
 
-/// Name of a champion-select position.
+/// Name of a champion-select position, in English (pass it to `tr` to draw it).
 fn position_label(pos: &str) -> &'static str {
     match pos.to_ascii_lowercase().as_str() {
-        "top" => "Top",
-        "jungle" => "Jungle",
-        "middle" | "mid" => "Mid",
-        "bottom" | "bot" => "Bot",
-        "utility" | "support" => "Support",
+        "top" => trk("Top"),
+        "jungle" => trk("Jungle"),
+        "middle" | "mid" => trk("Mid"),
+        "bottom" | "bot" => trk("Bot"),
+        "utility" | "support" => trk("Support"),
         _ => "",
     }
 }
@@ -129,7 +130,7 @@ fn summary_group(ui: &mut Ui, width: f32, cs: &Value) {
                     0 => state::i(m, "championPickIntent"),
                     c => c,
                 };
-                (champ, position_label(state::s(m, "assignedPosition")).to_string(), key == "myTeam" && state::i(m, "cellId") == me)
+                (champ, tr(position_label(state::s(m, "assignedPosition"))).to_string(), key == "myTeam" && state::i(m, "cellId") == me)
             })
             .collect()
     };
@@ -137,21 +138,21 @@ fn summary_group(ui: &mut Ui, width: f32, cs: &Value) {
         cs.pointer(&format!("/bans/{key}")).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_i64).filter(|&c| c > 0).collect()
     };
     let phase = match timer_phase {
-        "PLANNING" => "Declaring intents",
-        "BAN_PICK" => "Bans and picks",
-        "FINALIZATION" => "Finalization",
-        "GAME_STARTING" => "Game starting",
+        "PLANNING" => tr("Declaring intents"),
+        "BAN_PICK" => tr("Bans and picks"),
+        "FINALIZATION" => tr("Finalization"),
+        "GAME_STARTING" => tr("Game starting"),
         _ => "",
     };
-    theme::group(ui, "Session", if phase.is_empty() { None } else { Some(phase) }, width, |g| {
-        for (label, list, ban_key) in [("Your team", team("myTeam"), "myTeamBans"), ("Enemy team", team("theirTeam"), "theirTeamBans")] {
+    theme::group(ui, tr("Session"), if phase.is_empty() { None } else { Some(phase) }, width, |g| {
+        for (label, list, ban_key) in [(tr("Your team"), team("myTeam"), "myTeamBans"), (tr("Enemy team"), team("theirTeam"), "theirTeamBans")] {
             g.custom(|ui| {
                 ui.label(theme::bold(label, 13.5));
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(10.0, 8.0);
                     if list.is_empty() {
-                        note(ui, "Hidden until the game starts.");
+                        note(ui, tr("Hidden until the game starts."));
                     }
                     for (champ, pos, mine) in &list {
                         ui.vertical(|ui| {
@@ -164,7 +165,7 @@ fn summary_group(ui: &mut Ui, width: f32, cs: &Value) {
                                 let (r, _) = ui.allocate_exact_size(egui::vec2(44.0, 44.0), egui::Sense::hover());
                                 ui.painter().rect_filled(r, 8.0, p().group.gamma_multiply(1.6));
                             }
-                            let tag = if *mine { "You".to_string() } else { pos.clone() };
+                            let tag = if *mine { tr("You").to_string() } else { pos.clone() };
                             ui.label(RichText::new(tag).size(11.5).color(if *mine { p().accent } else { p().text3 }));
                         });
                     }
@@ -173,7 +174,7 @@ fn summary_group(ui: &mut Ui, width: f32, cs: &Value) {
                 if !banned.is_empty() {
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(theme::secondary("Bans", 12.0));
+                        ui.label(theme::secondary(tr("Bans"), 12.0));
                         for c in banned {
                             asset_image(ui, &assets::champion_icon(c), 24.0, 5.0).on_hover_text(assets::champion(c));
                         }

@@ -13,6 +13,7 @@
 //! every field is read defensively and a missing one gives a clear error.
 
 use super::{RunePage, Spells};
+use crate::i18n::{tr, trf};
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -63,18 +64,18 @@ fn agent() -> Option<&'static ureq::Agent> {
 
 /// GET of an OP.GG API path, parsed as JSON.
 fn get(path: &str) -> Result<Value, String> {
-    let agent = agent().ok_or("TLS is not available")?;
+    let agent = agent().ok_or(tr("TLS is not available"))?;
     let resp = agent.get(&format!("{BASE}{path}")).set("Accept", "application/json").call().map_err(|e| match e {
-        ureq::Error::Status(code, _) => format!("OP.GG answered HTTP {code}"),
-        e => format!("OP.GG is unreachable: {e}"),
+        ureq::Error::Status(code, _) => trf("OP.GG answered HTTP {code}", &[("code", &code)]),
+        e => trf("OP.GG is unreachable: {e}", &[("e", &e)]),
     })?;
-    resp.into_json::<Value>().map_err(|e| format!("Unexpected OP.GG answer: {e}"))
+    resp.into_json::<Value>().map_err(|e| trf("Unexpected OP.GG answer: {e}", &[("e", &e)]))
 }
 
 /// Fetches the recommended build of `champion` for a preset key. Blocking:
 /// call from a background thread.
 pub fn fetch(champion: i64, preset_key: &str) -> Result<Build, String> {
-    let (mode, pos) = route(preset_key).ok_or("OP.GG has no statistics for this mode")?;
+    let (mode, pos) = route(preset_key).ok_or(tr("OP.GG has no statistics for this mode"))?;
     let pos = match pos {
         Some(p) => p.to_string(),
         None => main_position(champion)?,
@@ -82,7 +83,7 @@ pub fn fetch(champion: i64, preset_key: &str) -> Result<Build, String> {
     let v = get(&format!("/api/{REGION}/champions/{mode}/{champion}/{pos}"))?;
     let build = parse_build(&v);
     if build.runes.is_none() && build.spells.is_none() {
-        return Err("OP.GG has no recommendation for this champion here".into());
+        return Err(tr("OP.GG has no recommendation for this champion here").into());
     }
     Ok(build)
 }
@@ -90,7 +91,7 @@ pub fn fetch(champion: i64, preset_key: &str) -> Result<Build, String> {
 /// Most played position of a champion in ranked (OP.GG position code).
 fn main_position(champion: i64) -> Result<String, String> {
     let v = get(&format!("/api/{REGION}/champions/ranked"))?;
-    parse_main_position(&v, champion).ok_or_else(|| "OP.GG does not list this champion in ranked".into())
+    parse_main_position(&v, champion).ok_or_else(|| tr("OP.GG does not list this champion in ranked").into())
 }
 
 /// Position code (`top`, `jungle`, `mid`, `adc`, `support`) with the most

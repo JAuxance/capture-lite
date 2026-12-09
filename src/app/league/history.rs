@@ -19,6 +19,7 @@ mod list;
 #[path = "history_side.rs"]
 mod side;
 
+use crate::i18n::{tr, trf};
 use crate::lcu::analysis::{self, Analysis, Relationship};
 use crate::lcu::history::{self, Game, MatchPage, Mastery, QueueFilter, Ranked, Source, Summoner, Task};
 use crate::lcu::players::{self, PlayerWithGames};
@@ -109,7 +110,7 @@ impl PlayerTab {
 
     /// Label of the tab.
     pub fn label(&self) -> String {
-        self.summoner.as_ref().map(Summoner::riot_id).filter(|s| !s.is_empty()).unwrap_or_else(|| "Loading…".into())
+        self.summoner.as_ref().map(Summoner::riot_id).filter(|s| !s.is_empty()).unwrap_or_else(|| tr("Loading…").into())
     }
 
     /// True for the connected player.
@@ -255,7 +256,7 @@ impl State {
     fn search(&mut self) {
         let q = self.search.trim().to_string();
         if history::parse_riot_id(&q).is_none() {
-            self.lookup_error = Some("Enter a Riot ID as name#tag".into());
+            self.lookup_error = Some(tr("Enter a Riot ID as name#tag").into());
             return;
         }
         self.lookup_error = None;
@@ -273,7 +274,7 @@ pub fn ui(ui: &mut Ui, st: &mut State) {
         }
         if st.lookup.as_ref().is_some_and(Task::is_pending) {
             ui.spinner();
-        } else if theme::button(ui, Kind::Secondary, Some(ic::MAGNIFYING_GLASS), "Find player").clicked() {
+        } else if theme::button(ui, Kind::Secondary, Some(ic::MAGNIFYING_GLASS), tr("Find player")).clicked() {
             go = true;
         }
     });
@@ -317,7 +318,7 @@ pub fn ui(ui: &mut Ui, st: &mut State) {
             tab_strip(ui, st);
             ui.add_space(14.0);
             let Some(tab) = st.tabs.get_mut(st.active) else {
-                ui.label(theme::secondary("Search a player by Riot ID to see their games.", 13.5));
+                ui.label(theme::secondary(tr("Search a player by Riot ID to see their games."), 13.5));
                 return;
             };
             player_header(ui, tab);
@@ -361,7 +362,7 @@ fn tab_strip(ui: &mut Ui, st: &mut State) {
         for (i, t) in st.tabs.iter().enumerate() {
             let selected = i == st.active;
             let is_self = t.puuid == st.self_puuid;
-            let label = if is_self { format!("{}  ·  You", t.label()) } else { t.label() };
+            let label = if is_self { trf("{name}  ·  You", &[("name", &t.label())]) } else { t.label() };
             let fill = if selected { c.selected } else { c.control };
             let r = egui::Frame::none()
                 .fill(fill)
@@ -423,12 +424,12 @@ fn player_header(ui: &mut Ui, tab: &mut PlayerTab) {
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     let (name, tag) = tab.summoner.as_ref().map(|s| (s.game_name.clone(), s.tag_line.clone())).unwrap_or_default();
-                    ui.label(theme::bold(if name.is_empty() { "Loading…".to_string() } else { name }, 20.0));
+                    ui.label(theme::bold(if name.is_empty() { tr("Loading…").to_string() } else { name }, 20.0));
                     if !tag.is_empty() {
                         ui.label(theme::secondary(format!("#{tag}"), 16.0));
                     }
                     if private {
-                        theme::pill(ui, "Private profile", c.yellow);
+                        theme::pill(ui, tr("Private profile"), c.yellow);
                     }
                 });
                 ui.add_space(6.0);
@@ -436,13 +437,13 @@ fn player_header(ui: &mut Ui, tab: &mut PlayerTab) {
                     ui.spacing_mut().item_spacing.x = 22.0;
                     match &tab.ranked {
                         Some(r) => {
-                            for (label, q) in [("Solo/Duo", r.solo()), ("Flex", r.flex())] {
+                            for (label, q) in [(tr("Solo/Duo"), r.solo()), (tr("Flex"), r.flex())] {
                                 ui.vertical(|ui| {
                                     ui.label(theme::secondary(label, 11.5));
                                     ui.label(theme::bold(q.label(), 13.5));
                                     if q.wins + q.losses > 0 {
                                         ui.label(theme::secondary(
-                                            format!("{}W {}L · {:.0}%", q.wins, q.losses, q.win_rate() * 100.0),
+                                            trf("{w}W {l}L · {rate}%", &[("w", &q.wins), ("l", &q.losses), ("rate", &format!("{:.0}", q.win_rate() * 100.0))]),
                                             11.5,
                                         ));
                                     }
@@ -450,13 +451,13 @@ fn player_header(ui: &mut Ui, tab: &mut PlayerTab) {
                             }
                         }
                         None => {
-                            ui.label(theme::secondary("Ranked: loading…", 12.5));
+                            ui.label(theme::secondary(tr("Ranked: loading…"), 12.5));
                         }
                     }
                 });
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::button(ui, Kind::Secondary, Some(ic::ARROW_CLOCKWISE), "Refresh").clicked() {
+                if theme::button(ui, Kind::Secondary, Some(ic::ARROW_CLOCKWISE), tr("Refresh")).clicked() {
                     tab.reload();
                 }
             });
@@ -486,10 +487,10 @@ pub(super) fn fmt_ago(ms: i64) -> String {
     let now = players::now_ms();
     let s = ((now - ms) / 1000).max(0);
     match s {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{} min ago", s / 60),
-        3600..=86_399 => format!("{} h ago", s / 3600),
-        _ => format!("{} d ago", s / 86_400),
+        0..=59 => tr("just now").into(),
+        60..=3599 => trf("{n} min ago", &[("n", &(s / 60))]),
+        3600..=86_399 => trf("{n} h ago", &[("n", &(s / 3600))]),
+        _ => trf("{n} d ago", &[("n", &(s / 86_400))]),
     }
 }
 
@@ -525,11 +526,11 @@ pub(super) fn outcome_color(o: history::Outcome) -> egui::Color32 {
 /// UI name of a lane position.
 pub(super) fn position_name(pos: &str) -> &'static str {
     match pos {
-        "TOP" => "Top",
-        "JUNGLE" => "Jungle",
-        "MIDDLE" => "Mid",
-        "BOTTOM" => "Bot",
-        "UTILITY" => "Support",
+        "TOP" => tr("Top"),
+        "JUNGLE" => tr("Jungle"),
+        "MIDDLE" => tr("Mid"),
+        "BOTTOM" => tr("Bot"),
+        "UTILITY" => tr("Support"),
         _ => "",
     }
 }

@@ -10,6 +10,7 @@
 
 use super::*;
 use crate::db::Review;
+use crate::i18n::{tr, trf};
 use crate::notes::{self, Note, NoteKind, ReviewRequest};
 
 /// Maximum number of key points in a review wrap-up.
@@ -88,12 +89,12 @@ fn recipients_label(to: &[String], allowed: &[(String, String)]) -> String {
     let names: Vec<&str> = allowed.iter().filter(|(id, _)| to.contains(id)).map(|(_, n)| n.as_str()).collect();
     // An explicit list that happens to cover everyone reads the same as "all".
     if to.is_empty() || names.len() == allowed.len() && allowed.len() > 1 {
-        return if allowed.len() == 1 { format!("Sent to {}", allowed[0].1) } else { "Sent to all your coaches".into() };
+        return if allowed.len() == 1 { trf("Sent to {name}", &[("name", &allowed[0].1)]) } else { tr("Sent to all your coaches").into() };
     }
     match names.as_slice() {
-        [] => "Sent to a coach you no longer have".into(),
-        [one] => format!("Sent to {one}"),
-        [rest @ .., last] => format!("Sent to {} and {last}", rest.join(", ")),
+        [] => tr("Sent to a coach you no longer have").into(),
+        [one] => trf("Sent to {name}", &[("name", one)]),
+        [rest @ .., last] => trf("Sent to {names} and {last}", &[("names", &rest.join(", ")), ("last", last)]),
     }
 }
 
@@ -178,7 +179,7 @@ fn parse_moments(moments: &[Moment], what: &str) -> Result<Parsed, String> {
         if text.is_empty() {
             continue;
         }
-        let t = parse_t(&m.time).ok_or_else(|| format!("{what}: invalid time \"{}\" (m:ss)", m.time.trim()))?;
+        let t = parse_t(&m.time).ok_or_else(|| trf("{what}: invalid time \"{time}\" (m:ss)", &[("what", &what), ("time", &m.time.trim())]))?;
         out.push((m.id.clone(), t, text));
     }
     Ok(out)
@@ -226,7 +227,7 @@ fn moment_row(ui: &mut Ui, t: f64, text: &str) -> egui::Response {
         ui.painter().rect_stroke(resp.rect.expand(2.0), Rounding::same(5.0), Stroke::new(1.0_f32, c.separator));
     }
     ui.add_space(3.0);
-    resp.on_hover_text("Go to this moment").on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp.on_hover_text(tr("Go to this moment")).on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Horizontal bar chart of (tag, count) rows, scaled to the largest count.
@@ -252,11 +253,11 @@ fn moment_editor(ui: &mut Ui, m: &mut Moment, hint: &str) -> bool {
     let mut remove = false;
     ui.horizontal(|ui| {
         ui.add(egui::TextEdit::singleline(&mut m.time).desired_width(52.0).char_limit(8).margin(vec2(6.0, 5.0)))
-            .on_hover_text("Time (m:ss)");
+            .on_hover_text(tr("Time (m:ss)"));
         // Subtract the remove button and spacing (inner margins included).
         let w = ui.available_width() - 54.0;
         ui.add(egui::TextEdit::singleline(&mut m.text).hint_text(hint).desired_width(w).char_limit(SHORT_TEXT).margin(vec2(6.0, 5.0)));
-        if theme::icon_button(ui, ic::X, false, "Remove").clicked() {
+        if theme::icon_button(ui, ic::X, false, tr("Remove")).clicked() {
             remove = true;
         }
     });
@@ -291,11 +292,11 @@ impl App {
                 let done = s.reviewed(&v.uuid);
                 let (kind, icon) = if done { (Kind::Primary, icf::CHECK_SQUARE) } else { (Kind::Secondary, ic::SQUARE) };
                 let hover = if done {
-                    "Untick to undo the review (key points are kept)"
+                    tr("Untick to undo the review (key points are kept)")
                 } else {
-                    "Key points and homework, then the player sees \"Reviewed\" on the video"
+                    tr("Key points and homework, then the player sees \"Reviewed\" on the video")
                 };
-                if theme::button(ui, kind, Some(icon), "Review done").on_hover_text(hover).clicked() {
+                if theme::button(ui, kind, Some(icon), tr("Review done")).on_hover_text(hover).clicked() {
                     if done {
                         s.set_reviewed(&v.uuid, false);
                     } else {
@@ -306,12 +307,12 @@ impl App {
             return;
         }
         if self.local_request(&v.uuid).is_some() {
-            if theme::button(ui, Kind::Primary, Some(ic::HAND_WAVING), "Review requested").on_hover_text("Edit or withdraw the request").clicked() {
+            if theme::button(ui, Kind::Primary, Some(ic::HAND_WAVING), tr("Review requested")).on_hover_text(tr("Edit or withdraw the request")).clicked() {
                 self.open_ask(v, pl.position());
             }
         } else if self.has_allowed_coach()
-            && theme::button(ui, Kind::Secondary, Some(ic::HAND_WAVING), "Request a review")
-                .on_hover_text("Choose which coaches will see your question")
+            && theme::button(ui, Kind::Secondary, Some(ic::HAND_WAVING), tr("Request a review"))
+                .on_hover_text(tr("Choose which coaches will see your question"))
                 .clicked()
         {
             self.open_ask(v, pl.position());
@@ -352,10 +353,10 @@ impl App {
         let mut edit = false;
         for r in &reviews {
             card(ui, |ui| {
-                card_title(ui, ic::CHECK_CIRCLE, &format!("Review by {}", util::truncate(&r.coach_name, 24)));
+                card_title(ui, ic::CHECK_CIRCLE, &trf("Review by {name}", &[("name", &util::truncate(&r.coach_name, 24))]));
                 let keys: Vec<&Note> = notes.iter().filter(|n| n.kind == NoteKind::Key && n.author_id == r.coach_id).collect();
                 if keys.is_empty() && r.homework.is_empty() {
-                    ui.label(theme::secondary("Review done.", 12.0));
+                    ui.label(theme::secondary(tr("Review done."), 12.0));
                 }
                 for n in keys {
                     if moment_row(ui, n.t, &n.text).clicked() {
@@ -364,18 +365,18 @@ impl App {
                 }
                 if !r.homework.is_empty() {
                     ui.add_space(6.0);
-                    ui.label(theme::bold("Homework for the next game", 12.0).color(c.text2));
+                    ui.label(theme::bold(tr("Homework for the next game"), 12.0).color(c.text2));
                     ui.add_space(2.0);
                     ui.add(egui::Label::new(RichText::new(&r.homework).size(12.5).color(c.text)).wrap());
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         let mut on = r.homework_read;
-                        if ui.checkbox(&mut on, "Read").changed() {
+                        if ui.checkbox(&mut on, tr("Read")).changed() {
                             read = Some((r.coach_id.clone(), on));
                         }
                         match r.homework_kept {
-                            Some(true) => ui.label(RichText::new(format!("{} Kept", icf::CHECK_CIRCLE)).size(12.0).color(c.green)),
-                            Some(false) => ui.label(RichText::new(format!("{} Not kept", icf::X_CIRCLE)).size(12.0).color(c.red)),
+                            Some(true) => ui.label(RichText::new(format!("{} {}", icf::CHECK_CIRCLE, tr("Kept"))).size(12.0).color(c.green)),
+                            Some(false) => ui.label(RichText::new(format!("{} {}", icf::X_CIRCLE, tr("Not kept"))).size(12.0).color(c.red)),
                             None => ui.label(""),
                         };
                     });
@@ -384,7 +385,7 @@ impl App {
         }
         if let Some(req) = &request {
             card(ui, |ui| {
-                card_title(ui, ic::HAND_WAVING, "Review requested");
+                card_title(ui, ic::HAND_WAVING, tr("Review requested"));
                 ui.label(theme::secondary(recipients_label(&req.to, &self.coach.allowed), 11.5));
                 ui.add_space(2.0);
                 ui.add(egui::Label::new(RichText::new(&req.question).size(12.5).color(c.text)).wrap());
@@ -396,7 +397,7 @@ impl App {
                     }
                 }
                 ui.add_space(4.0);
-                if theme::button(ui, Kind::Secondary, None, "Edit").clicked() {
+                if theme::button(ui, Kind::Secondary, None, tr("Edit")).clicked() {
                     edit = true;
                 }
             });
@@ -409,7 +410,7 @@ impl App {
         }
         if let Some((coach, on)) = read {
             if let Err(e) = self.db.set_homework_read(&v.uuid, &coach, on) {
-                self.toast(format!("Could not save: {e}"), true);
+                self.toast(trf("Could not save: {e}", &[("e", &e)]), true);
             }
             self.reviews = self.db.reviews();
             // A connected coach sees "read" the next time the library is listed.
@@ -432,7 +433,7 @@ impl App {
         let mut seek = None;
         if let Some(req) = &request {
             card(ui, |ui| {
-                card_title(ui, ic::HAND_WAVING, &format!("{} requests a review", util::truncate(&player, 20)));
+                card_title(ui, ic::HAND_WAVING, &trf("{name} requests a review", &[("name", &util::truncate(&player, 20))]));
                 ui.add(egui::Label::new(RichText::new(&req.question).size(12.5).color(c.text)).wrap());
                 ui.add_space(4.0);
                 for n in notes.iter().filter(|n| n.kind == NoteKind::Ask && n.author_id.is_empty()) {
@@ -444,7 +445,7 @@ impl App {
         }
         if let Some(r) = &review {
             card(ui, |ui| {
-                card_title(ui, ic::CHECK_CIRCLE, "Your review");
+                card_title(ui, ic::CHECK_CIRCLE, tr("Your review"));
                 for n in notes.iter().filter(|n| n.kind == NoteKind::Key && n.author_id == me) {
                     if moment_row(ui, n.t, &n.text).clicked() {
                         seek = Some(n.t);
@@ -452,10 +453,10 @@ impl App {
                 }
                 if !r.homework.is_empty() {
                     ui.add_space(6.0);
-                    ui.label(theme::bold("Homework", 12.0).color(c.text2));
+                    ui.label(theme::bold(tr("Homework"), 12.0).color(c.text2));
                     ui.add(egui::Label::new(RichText::new(&r.homework).size(12.5).color(c.text)).wrap());
                     ui.add_space(4.0);
-                    let (txt, col) = if r.homework_read { ("Read by the player", c.green) } else { ("Not read yet", c.text3) };
+                    let (txt, col) = if r.homework_read { (tr("Read by the player"), c.green) } else { (tr("Not read yet"), c.text3) };
                     ui.label(RichText::new(txt).size(11.5).color(col));
                 }
             });
@@ -484,11 +485,11 @@ impl App {
         // Keep the button while the filter is on, so it can always be turned off.
         if n > 0 || self.coaching.only_requests {
             let kind = if self.coaching.only_requests { Kind::Primary } else { Kind::Secondary };
-            if theme::button(ui, kind, Some(ic::HAND_WAVING), &format!("To review · {n}")).on_hover_text("Videos the player wants reviewed").clicked() {
+            if theme::button(ui, kind, Some(ic::HAND_WAVING), &trf("To review · {n}", &[("n", &n)])).on_hover_text(tr("Videos the player wants reviewed")).clicked() {
                 self.coaching.only_requests = !self.coaching.only_requests;
             }
         }
-        if theme::icon_button(ui, ic::IDENTIFICATION_CARD, self.coaching.profile, "Player profile").clicked() {
+        if theme::icon_button(ui, ic::IDENTIFICATION_CARD, self.coaching.profile, tr("Player profile")).clicked() {
             self.open_profile();
         }
     }
@@ -529,7 +530,7 @@ impl App {
         };
         let reviews = s.reviews();
         let prev = pending_homework(&reviews, &v.uuid).map(|r| {
-            let title = self.coach.videos.iter().find(|x| x.uuid == r.video).map(|x| self.title_of(x)).unwrap_or_else(|| "Video removed".into());
+            let title = self.coach.videos.iter().find(|x| x.uuid == r.video).map(|x| self.title_of(x)).unwrap_or_else(|| tr("Video removed").into());
             (r.video.clone(), title, r.homework.clone())
         });
         let homework = reviews.iter().find(|r| r.video == v.uuid).map(|r| r.homework.clone()).unwrap_or_default();
@@ -608,21 +609,21 @@ impl App {
         super::coach::sheet(ctx, "coaching-finish", 460.0, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(ic::CHECK_CIRCLE).size(20.0).color(c.accent));
-                ui.label(theme::bold("Finish review", 16.0));
+                ui.label(theme::bold(tr("Finish review"), 16.0));
             });
             ui.add_space(4.0);
             ui.label(theme::secondary(util::truncate(&f.title, 60), 12.0));
             ui.add_space(12.0);
             if let Some((_, title, hw)) = &f.prev {
                 card(ui, |ui| {
-                    ui.label(theme::bold("Previous homework", 12.0).color(c.text2));
+                    ui.label(theme::bold(tr("Previous homework"), 12.0).color(c.text2));
                     ui.add_space(2.0);
                     ui.add(egui::Label::new(RichText::new(format!("\"{hw}\"")).size(12.5).color(c.text)).wrap());
                     ui.label(theme::secondary(util::truncate(title, 50), 11.0));
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.label(theme::text("Kept?", 12.5));
-                        for (val, label) in [(Some(true), "Yes"), (Some(false), "No")] {
+                        ui.label(theme::text(tr("Kept?"), 12.5));
+                        for (val, label) in [(Some(true), tr("Yes")), (Some(false), tr("No"))] {
                             let kind = if f.kept == val { Kind::Primary } else { Kind::Secondary };
                             if theme::button(ui, kind, None, label).clicked() {
                                 // Clicking the selected answer again clears it.
@@ -632,27 +633,27 @@ impl App {
                     });
                 });
             }
-            ui.label(theme::bold("Key points", 13.0));
-            ui.label(theme::secondary("Up to 3. The player sees them at the top of the video.", 11.5));
+            ui.label(theme::bold(tr("Key points"), 13.0));
+            ui.label(theme::secondary(tr("Up to 3. The player sees them at the top of the video."), 11.5));
             ui.add_space(6.0);
             let mut remove = None;
             for (i, m) in f.keys.iter_mut().enumerate() {
-                if moment_editor(ui, m, "What to remember") {
+                if moment_editor(ui, m, tr("What to remember")) {
                     remove = Some(i);
                 }
             }
             if let Some(i) = remove {
                 f.keys.remove(i);
             }
-            if f.keys.len() < MAX_KEYS && theme::button(ui, Kind::Plain, Some(ic::PLUS), &format!("Add a key point (at {})", fmt_t(f.now))).clicked() {
+            if f.keys.len() < MAX_KEYS && theme::button(ui, Kind::Plain, Some(ic::PLUS), &trf("Add a key point (at {time})", &[("time", &fmt_t(f.now))])).clicked() {
                 f.keys.push(Moment::at(f.now));
             }
             ui.add_space(12.0);
-            ui.label(theme::bold("Homework for the next game", 13.0));
+            ui.label(theme::bold(tr("Homework for the next game"), 13.0));
             ui.add_space(4.0);
             let hw = ui.add(
                 egui::TextEdit::multiline(&mut f.homework)
-                    .hint_text("E.g. look at the minimap every time the wave comes back")
+                    .hint_text(tr("E.g. look at the minimap every time the wave comes back"))
                     .desired_rows(2)
                     .desired_width(ui.available_width() - 16.0)
                     .char_limit(notes::MAX_QUESTION)
@@ -669,10 +670,10 @@ impl App {
             }
             ui.add_space(16.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::button(ui, Kind::Primary, None, "Finish review").clicked() {
+                if theme::button(ui, Kind::Primary, None, tr("Finish review")).clicked() {
                     go = true;
                 }
-                if theme::button(ui, Kind::Secondary, None, "Cancel").clicked() {
+                if theme::button(ui, Kind::Secondary, None, tr("Cancel")).clicked() {
                     keep = false;
                 }
             });
@@ -681,7 +682,7 @@ impl App {
             keep = false;
         }
         if go {
-            match parse_moments(&f.keys, "Key point") {
+            match parse_moments(&f.keys, tr("Key point")) {
                 Ok(keys) => return self.send_finish(f, keys),
                 Err(e) => f.error = Some(e),
             }
@@ -728,16 +729,16 @@ impl App {
         super::coach::sheet(ctx, "coaching-ask", 460.0, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(ic::HAND_WAVING).size(20.0).color(c.accent));
-                ui.label(theme::bold("Request a review", 16.0));
+                ui.label(theme::bold(tr("Request a review"), 16.0));
             });
             ui.add_space(4.0);
             ui.label(theme::secondary(util::truncate(&a.title, 60), 12.0));
             ui.add_space(12.0);
-            ui.label(theme::bold("Question", 13.0));
+            ui.label(theme::bold(tr("Question"), 13.0));
             ui.add_space(4.0);
             let q = ui.add(
                 egui::TextEdit::multiline(&mut a.question)
-                    .hint_text("E.g. how can I manage my lane better?")
+                    .hint_text(tr("E.g. how can I manage my lane better?"))
                     .desired_rows(2)
                     .desired_width(ui.available_width() - 16.0)
                     .char_limit(notes::MAX_QUESTION)
@@ -749,7 +750,7 @@ impl App {
             }
             if !a.to.is_empty() {
                 ui.add_space(12.0);
-                ui.label(theme::bold("Send to", 13.0));
+                ui.label(theme::bold(tr("Send to"), 13.0));
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     for (_, name, on) in a.to.iter_mut() {
@@ -758,19 +759,19 @@ impl App {
                 });
             }
             ui.add_space(12.0);
-            ui.label(theme::bold("Moments", 13.0));
-            ui.label(theme::secondary("Optional. A specific question about one moment of the video.", 11.5));
+            ui.label(theme::bold(tr("Moments"), 13.0));
+            ui.label(theme::secondary(tr("Optional. A specific question about one moment of the video."), 11.5));
             ui.add_space(6.0);
             let mut remove = None;
             for (i, m) in a.moments.iter_mut().enumerate() {
-                if moment_editor(ui, m, "What should I have done?") {
+                if moment_editor(ui, m, tr("What should I have done?")) {
                     remove = Some(i);
                 }
             }
             if let Some(i) = remove {
                 a.moments.remove(i);
             }
-            if a.moments.len() < MAX_MOMENTS && theme::button(ui, Kind::Plain, Some(ic::PLUS), &format!("Add a moment (at {})", fmt_t(a.now))).clicked() {
+            if a.moments.len() < MAX_MOMENTS && theme::button(ui, Kind::Plain, Some(ic::PLUS), &trf("Add a moment (at {time})", &[("time", &fmt_t(a.now))])).clicked() {
                 a.moments.push(Moment::at(a.now));
             }
             if let Some(e) = &a.error {
@@ -779,16 +780,16 @@ impl App {
             }
             ui.add_space(16.0);
             ui.horizontal(|ui| {
-                if a.existing && theme::button(ui, Kind::Destructive, None, "Withdraw the request").clicked() {
+                if a.existing && theme::button(ui, Kind::Destructive, None, tr("Withdraw the request")).clicked() {
                     withdraw = true;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.add_enabled_ui(!a.question.trim().is_empty(), |ui| {
-                        if theme::button(ui, Kind::Primary, None, if a.existing { "Update" } else { "Send" }).clicked() {
+                        if theme::button(ui, Kind::Primary, None, if a.existing { tr("Update") } else { tr("Send") }).clicked() {
                             go = true;
                         }
                     });
-                    if theme::button(ui, Kind::Secondary, None, "Cancel").clicked() {
+                    if theme::button(ui, Kind::Secondary, None, tr("Cancel")).clicked() {
                         keep = false;
                     }
                 });
@@ -804,22 +805,22 @@ impl App {
                 self.db.delete_note_by(id, "");
             }
             self.after_ask(&a.video);
-            self.toast("Review request withdrawn".into(), false);
+            self.toast(tr("Review request withdrawn").into(), false);
             return;
         }
         if go {
             let question = notes::clean(&a.question, notes::MAX_QUESTION);
-            match parse_moments(&a.moments, "Moment") {
+            match parse_moments(&a.moments, tr("Moment")) {
                 // The guards run first so an empty question is reported before a
                 // malformed moment.
-                _ if question.is_empty() => a.error = Some("Write your question.".into()),
-                _ if !a.to.is_empty() && a.to.iter().all(|(_, _, on)| !on) => a.error = Some("Choose at least one coach.".into()),
+                _ if question.is_empty() => a.error = Some(tr("Write your question.").into()),
+                _ if !a.to.is_empty() && a.to.iter().all(|(_, _, on)| !on) => a.error = Some(tr("Choose at least one coach.").into()),
                 Ok(moments) => match self.save_ask(&a, &question, moments) {
                     Ok(()) => {
-                        self.toast(if a.existing { "Review request updated".into() } else { "Review request sent".into() }, false);
+                        self.toast(if a.existing { tr("Review request updated").into() } else { tr("Review request sent").into() }, false);
                         return;
                     }
-                    Err(e) => a.error = Some(format!("Could not save: {e}")),
+                    Err(e) => a.error = Some(trf("Could not save: {e}", &[("e", &e)])),
                 },
                 Err(e) => a.error = Some(e),
             }
@@ -880,9 +881,14 @@ impl App {
         if let Some(s) = self.coach.remote.clone().filter(|s| s.id == from) {
             s.refresh();
         }
-        let what = if title.trim().is_empty() { String::new() } else { format!(" on \"{}\"", util::truncate(&title, 60)) };
-        let ask = if question.trim().is_empty() { String::new() } else { format!(": {}", util::truncate(&question, 80)) };
-        self.toast(format!("{name} requests a review{what}{ask}"), false);
+        let (title, question) = (util::truncate(title.trim(), 60), util::truncate(question.trim(), 80));
+        let msg = match (title.is_empty(), question.is_empty()) {
+            (true, true) => trf("{name} requests a review", &[("name", &name)]),
+            (false, true) => trf("{name} requests a review on \"{title}\"", &[("name", &name), ("title", &title)]),
+            (true, false) => trf("{name} requests a review: {question}", &[("name", &name), ("question", &question)]),
+            (false, false) => trf("{name} requests a review on \"{title}\": {question}", &[("name", &name), ("title", &title), ("question", &question)]),
+        };
+        self.toast(msg, false);
         // Window hidden in the notification area: show its taskbar button, which
         // flashes without stealing the foreground from what is open.
         if !window::is_visible() && !window::hidden_for_game() {
@@ -919,7 +925,7 @@ impl App {
         super::coach::sheet(ctx, "coaching-profile", 520.0, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(ic::IDENTIFICATION_CARD).size(20.0).color(c.accent));
-                ui.label(theme::bold(format!("{}'s profile", util::truncate(&name, 30)), 16.0));
+                ui.label(theme::bold(trf("{name}'s profile", &[("name", &util::truncate(&name, 30))]), 16.0));
             });
             ui.add_space(12.0);
             // Cap the scroll area so the sheet fits small windows.
@@ -927,39 +933,39 @@ impl App {
             egui::ScrollArea::vertical().id_salt("profile-scroll").max_height(max_h).show(ui, |ui| {
                 if let Some(r) = &pending {
                     card(ui, |ui| {
-                        ui.label(theme::bold("Latest homework", 12.0).color(c.text2));
+                        ui.label(theme::bold(tr("Latest homework"), 12.0).color(c.text2));
                         ui.add_space(2.0);
                         ui.add(egui::Label::new(RichText::new(format!("\"{}\"", r.homework)).size(12.5).color(c.text)).wrap());
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
-                            ui.label(theme::text("Kept?", 12.5));
-                            if theme::button(ui, Kind::Secondary, None, "Yes").clicked() {
+                            ui.label(theme::text(tr("Kept?"), 12.5));
+                            if theme::button(ui, Kind::Secondary, None, tr("Yes")).clicked() {
                                 judge = Some((r.video.clone(), true));
                             }
-                            if theme::button(ui, Kind::Secondary, None, "No").clicked() {
+                            if theme::button(ui, Kind::Secondary, None, tr("No")).clicked() {
                                 judge = Some((r.video.clone(), false));
                             }
                         });
                     });
                 }
-                ui.label(theme::bold("Reviews", 13.0));
+                ui.label(theme::bold(tr("Reviews"), 13.0));
                 ui.add_space(4.0);
                 if reviews.is_empty() {
-                    ui.label(theme::secondary("No finished review yet.", 12.0));
+                    ui.label(theme::secondary(tr("No finished review yet."), 12.0));
                 }
                 for r in reviews.iter().take(30) {
-                    let title = titles.get(&r.video).cloned().unwrap_or_else(|| "Video removed".into());
+                    let title = titles.get(&r.video).cloned().unwrap_or_else(|| tr("Video removed").into());
                     ui.horizontal(|ui| {
                         ui.label(theme::secondary(util::day_label(r.done_ms), 11.5));
                         ui.label(theme::text(util::truncate(&title, 34), 12.5));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             match r.homework_kept {
-                                Some(true) => ui.label(RichText::new("Kept").size(11.5).color(c.green)),
-                                Some(false) => ui.label(RichText::new("Not kept").size(11.5).color(c.red)),
+                                Some(true) => ui.label(RichText::new(tr("Kept")).size(11.5).color(c.green)),
+                                Some(false) => ui.label(RichText::new(tr("Not kept")).size(11.5).color(c.red)),
                                 None => ui.label(""),
                             };
                             if !r.homework.is_empty() {
-                                let (t, col) = if r.homework_read { ("Read", c.text2) } else { ("Unread", c.text3) };
+                                let (t, col) = if r.homework_read { (tr("Read"), c.text2) } else { (tr("Unread"), c.text3) };
                                 ui.label(RichText::new(t).size(11.5).color(col));
                             }
                         });
@@ -967,23 +973,23 @@ impl App {
                     if !r.homework.is_empty() {
                         ui.horizontal(|ui| {
                             ui.add_space(12.0);
-                            ui.add(egui::Label::new(RichText::new(format!("Homework: {}", r.homework)).size(11.5).color(c.text2)).wrap());
+                            ui.add(egui::Label::new(RichText::new(trf("Homework: {text}", &[("text", &r.homework)])).size(11.5).color(c.text2)).wrap());
                         });
                     }
                     ui.add_space(6.0);
                 }
                 ui.add_space(10.0);
-                ui.label(theme::bold("Causes of their deaths", 13.0));
+                ui.label(theme::bold(tr("Causes of their deaths"), 13.0));
                 ui.add_space(4.0);
                 if deaths.is_empty() {
-                    ui.label(theme::secondary("The player has not reviewed their deaths yet.", 12.0));
+                    ui.label(theme::secondary(tr("The player has not reviewed their deaths yet."), 12.0));
                 } else {
                     bars(ui, &deaths, c.red);
                 }
             });
             ui.add_space(16.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::button(ui, Kind::Primary, None, "Close").clicked() {
+                if theme::button(ui, Kind::Primary, None, tr("Close")).clicked() {
                     close = true;
                 }
             });

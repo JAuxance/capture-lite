@@ -6,6 +6,7 @@
 //! and the user can change the choice before claiming.
 
 use super::{conn_key, note, refresh_button, Fetch};
+use crate::i18n::{tr, trf};
 use crate::lcu::{self, api, state, tools};
 use crate::theme::{self, p, Kind};
 use eframe::egui::{self, RichText, Ui};
@@ -87,14 +88,14 @@ fn chip(ui: &mut Ui, icon: &str, name: &str, selected: bool) -> egui::Response {
 
 /// Reward grants.
 fn grants_group(ui: &mut Ui, width: f32, st: &mut State) {
-    theme::group(ui, "Reward grants", Some("Rewards Riot granted you that wait for you to open or choose them."), width, |g| {
+    theme::group(ui, tr("Reward grants"), Some(tr("Rewards Riot granted you that wait for you to open or choose them.")), width, |g| {
         g.custom(|ui| {
-            if header(ui, "Pending", st.grants.loading()) {
+            if header(ui, tr("Pending"), st.grants.loading()) {
                 st.grants.load(conn_key(), load_grants);
             }
             let Some(list) = super::slot_ui(ui, &st.grants) else { return };
             if list.is_empty() {
-                note(ui, "Nothing to claim.");
+                note(ui, tr("Nothing to claim."));
                 return;
             }
             let mut claim: Vec<(Value, Vec<String>)> = Vec::new();
@@ -104,13 +105,13 @@ fn grants_group(ui: &mut Ui, width: f32, st: &mut State) {
                 let choice = st.choices.entry(gid.clone()).or_insert_with(|| tools::default_grant_choice(grant)).clone();
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let title = grant.pointer("/rewardGroup/localizations/title").and_then(Value::as_str).unwrap_or("Reward");
+                    let title = grant.pointer("/rewardGroup/localizations/title").and_then(Value::as_str).unwrap_or(tr("Reward"));
                     ui.label(theme::bold(title, 13.0));
                     if ids.len() > max {
-                        ui.label(theme::secondary(format!("choose {max}"), 12.0));
+                        ui.label(theme::secondary(trf("choose {n}", &[("n", &max)]), 12.0));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::button(ui, Kind::Secondary, Some(ic::GIFT), "Claim").clicked() {
+                        if theme::button(ui, Kind::Secondary, Some(ic::GIFT), tr("Claim")).clicked() {
                             claim.push((grant.clone(), choice.clone()));
                         }
                     });
@@ -136,7 +137,7 @@ fn grants_group(ui: &mut Ui, width: f32, st: &mut State) {
                 });
             }
             ui.add_space(10.0);
-            if theme::button(ui, Kind::Primary, Some(ic::GIFT), "Claim all").clicked() {
+            if theme::button(ui, Kind::Primary, Some(ic::GIFT), tr("Claim all")).clicked() {
                 claim = list.iter().map(|g| {
                     let gid = g.pointer("/info/id").and_then(Value::as_str).unwrap_or("");
                     (g.clone(), st.choices.get(gid).cloned().unwrap_or_else(|| tools::default_grant_choice(g)))
@@ -153,7 +154,7 @@ fn grants_group(ui: &mut Ui, width: f32, st: &mut State) {
                         api.post(&format!("/lol-rewards/v1/grants/{}/select", api::enc(id)), Some(&tools::grant_selection(grant, chosen)))?;
                         n += 1;
                     }
-                    lcu::toast(false, format!("{n} reward{} claimed", if n == 1 { "" } else { "s" }));
+                    lcu::toast(false, if n == 1 { trf("{n} reward claimed", &[("n", &n)]) } else { trf("{n} rewards claimed", &[("n", &n)]) });
                     load_grants(api)
                 });
             }
@@ -163,27 +164,27 @@ fn grants_group(ui: &mut Ui, width: f32, st: &mut State) {
 
 /// Event-hub reward tracks.
 fn events_group(ui: &mut Ui, width: f32, st: &mut State) {
-    theme::group(ui, "Events", Some("Claims every unlocked reward of an event's reward track."), width, |g| {
+    theme::group(ui, tr("Events"), Some(tr("Claims every unlocked reward of an event's reward track.")), width, |g| {
         g.custom(|ui| {
-            if header(ui, "Events with unclaimed rewards", st.events.loading()) {
+            if header(ui, tr("Events with unclaimed rewards"), st.events.loading()) {
                 st.events.load(conn_key(), load_events);
             }
             let Some(list) = super::slot_ui(ui, &st.events) else { return };
             if list.is_empty() {
-                note(ui, "Nothing to claim.");
+                note(ui, tr("Nothing to claim."));
                 return;
             }
             let mut claim: Vec<(String, String)> = Vec::new();
             for e in list.iter() {
                 let id = state::s(e, "eventId").to_string();
-                let name = e.pointer("/eventInfo/eventName").and_then(Value::as_str).unwrap_or("Event").to_string();
+                let name = e.pointer("/eventInfo/eventName").and_then(Value::as_str).unwrap_or(tr("Event")).to_string();
                 let n = e.pointer("/eventInfo/unclaimedRewardCount").and_then(Value::as_i64).unwrap_or(0);
                 ui.horizontal(|ui| {
                     ui.set_min_height(36.0);
                     ui.label(theme::text(&name, 13.5));
-                    ui.label(theme::secondary(format!("{n} unclaimed"), 12.0));
+                    ui.label(theme::secondary(trf("{n} unclaimed", &[("n", &n)]), 12.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::button(ui, Kind::Secondary, Some(ic::GIFT), "Claim all").clicked() {
+                        if theme::button(ui, Kind::Secondary, Some(ic::GIFT), tr("Claim all")).clicked() {
                             claim.push((id.clone(), name.clone()));
                         }
                     });
@@ -193,7 +194,7 @@ fn events_group(ui: &mut Ui, width: f32, st: &mut State) {
                 st.events.load(conn_key(), move |api| {
                     for (id, name) in &claim {
                         api.post(&format!("/lol-event-hub/v1/events/{}/reward-track/claim-all", api::enc(id)), None)?;
-                        lcu::toast(false, format!("Rewards claimed: {name}"));
+                        lcu::toast(false, trf("Rewards claimed: {name}", &[("name", name)]));
                     }
                     load_events(api)
                 });
@@ -204,24 +205,24 @@ fn events_group(ui: &mut Ui, width: f32, st: &mut State) {
 
 /// Mission rewards.
 fn missions_group(ui: &mut Ui, width: f32, st: &mut State) {
-    theme::group(ui, "Missions", Some("Completed missions whose rewards were never collected. Some only unlock a follow-up mission."), width, |g| {
+    theme::group(ui, tr("Missions"), Some(tr("Completed missions whose rewards were never collected. Some only unlock a follow-up mission.")), width, |g| {
         g.custom(|ui| {
-            if header(ui, "Completed missions", st.missions.loading()) {
+            if header(ui, tr("Completed missions"), st.missions.loading()) {
                 st.missions.load(conn_key(), load_missions);
             }
             let Some(list) = super::slot_ui(ui, &st.missions) else { return };
             if list.is_empty() {
-                note(ui, "Nothing to claim.");
+                note(ui, tr("Nothing to claim."));
                 return;
             }
             let mut claim: Vec<Value> = Vec::new();
             for m in list.iter() {
-                let title = [state::s(m, "title"), state::s(m, "internalName")].into_iter().find(|t| !t.is_empty()).unwrap_or("Mission").to_string();
+                let title = [state::s(m, "title"), state::s(m, "internalName")].into_iter().find(|t| !t.is_empty()).unwrap_or(tr("Mission")).to_string();
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.label(theme::bold(&title, 13.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::button(ui, Kind::Secondary, Some(ic::GIFT), "Claim").clicked() {
+                        if theme::button(ui, Kind::Secondary, Some(ic::GIFT), tr("Claim")).clicked() {
                             claim.push(m.clone());
                         }
                     });
@@ -233,7 +234,7 @@ fn missions_group(ui: &mut Ui, width: f32, st: &mut State) {
                 });
             }
             ui.add_space(10.0);
-            if theme::button(ui, Kind::Primary, Some(ic::GIFT), "Claim all").clicked() {
+            if theme::button(ui, Kind::Primary, Some(ic::GIFT), tr("Claim all")).clicked() {
                 claim = list.to_vec();
             }
             if !claim.is_empty() {
@@ -241,7 +242,7 @@ fn missions_group(ui: &mut Ui, width: f32, st: &mut State) {
                     for m in &claim {
                         api.put(&format!("/lol-missions/v1/player/{}", api::enc(state::s(m, "id"))), &tools::mission_claim(m))?;
                     }
-                    lcu::toast(false, format!("{} mission{} claimed", claim.len(), if claim.len() == 1 { "" } else { "s" }));
+                    lcu::toast(false, if claim.len() == 1 { trf("{n} mission claimed", &[("n", &claim.len())]) } else { trf("{n} missions claimed", &[("n", &claim.len())]) });
                     load_missions(api)
                 });
             }

@@ -167,7 +167,7 @@ impl App {
     fn live_accept(&mut self, id: String, name: String, uuid: String) {
         let Some(v) = self.videos.iter().find(|v| v.uuid == uuid && !v.recycled()).cloned() else {
             host::live_answer(&id, false);
-            self.toast("Video not found".into(), true);
+            self.toast(tr("Video not found").into(), true);
             return;
         };
         if self.live.is_some() {
@@ -198,18 +198,18 @@ impl App {
                 l.waiting = false;
                 l.dirty = true;
                 let name = l.with.clone();
-                self.toast(format!("{name} is watching with you"), false);
+                self.toast(trf("{name} is watching with you", &[("name", &name)]), false);
             }
             LiveMsg::Refused { why } if l.waiting => {
                 let name = l.with.clone();
                 self.live = None;
-                let msg = if why.is_empty() { format!("{name} did not accept") } else { why };
+                let msg = if why.is_empty() { trf("{name} did not accept", &[("name", &name)]) } else { why };
                 self.toast(msg, true);
             }
             LiveMsg::Stop => {
                 let name = l.with.clone();
                 self.live = None;
-                self.toast(format!("{name} left the watch-together session"), false);
+                self.toast(trf("{name} left the watch-together session", &[("name", &name)]), false);
             }
             LiveMsg::State { seq, uuid, at, paused, hb } => {
                 // Stale or duplicate state, or we have not been accepted yet.
@@ -354,17 +354,17 @@ impl App {
         let c = p();
         match &self.live {
             Some(l) if l.uuid == v.uuid => {
-                if theme::button(ui, Kind::Secondary, Some(ic::SIGN_OUT), "Leave").clicked() {
+                if theme::button(ui, Kind::Secondary, Some(ic::SIGN_OUT), tr("Leave")).clicked() {
                     self.live_stop();
                     return;
                 }
-                let text = if l.waiting { format!("Waiting for {}…", l.with) } else { format!("Live with {}", l.with) };
+                let text = if l.waiting { trf("Waiting for {name}…", &[("name", &l.with)]) } else { trf("Live with {name}", &[("name", &l.with)]) };
                 ui.label(RichText::new(text).size(12.0).color(c.text));
                 ui.label(RichText::new(icf::CIRCLE).size(9.0).color(if l.waiting { c.text2 } else { p().red }));
             }
             _ if is_remote(v) => {
                 let connected = self.coach.remote.as_ref().is_some_and(|s| s.status() == client::Status::Connected);
-                if connected && theme::button(ui, Kind::Secondary, Some(ic::USERS), "Watch together").on_hover_text("The player sees the same thing as you, at the same time").clicked() {
+                if connected && theme::button(ui, Kind::Secondary, Some(ic::USERS), tr("Watch together")).on_hover_text(tr("The player sees the same thing as you, at the same time")).clicked() {
                     let v = v.clone();
                     self.live_start(&v);
                 }
@@ -382,18 +382,18 @@ impl App {
         coach::sheet(ctx, "live-request", 400.0, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(ic::USERS).size(20.0).color(c.accent));
-                ui.label(theme::bold(format!("{name} wants to watch with you"), 16.0));
+                ui.label(theme::bold(trf("{name} wants to watch with you", &[("name", &name)]), 16.0));
             });
             ui.add_space(6.0);
             ui.label(theme::secondary(format!("\"{title}\""), 12.5));
             ui.add_space(4.0);
-            ui.label(theme::secondary("You will both see the same picture at the same time. Either of you can pause, seek, point and draw.", 12.0));
+            ui.label(theme::secondary(tr("You will both see the same picture at the same time. Either of you can pause, seek, point and draw."), 12.0));
             ui.add_space(16.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if theme::button(ui, Kind::Primary, None, "Watch together").clicked() {
+                if theme::button(ui, Kind::Primary, None, tr("Watch together")).clicked() {
                     answer = Some(true);
                 }
-                if theme::button(ui, Kind::Secondary, None, "Refuse").clicked() {
+                if theme::button(ui, Kind::Secondary, None, tr("Refuse")).clicked() {
                     answer = Some(false);
                 }
             });

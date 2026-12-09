@@ -6,12 +6,14 @@
 //! only. Every built-in group targets every server ("*"), so the SGP server
 //! filter of the original is not needed.
 
+use crate::i18n::trk;
+
 /// A family of game modes sharing one pick and one ban configuration.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Group {
     /// Stable key, used in `client.json` (`ranked`, `aram`...).
     pub id: &'static str,
-    /// Name shown in the UI.
+    /// Name shown in the UI (a `trk` key, to pass to `tr`).
     pub name: &'static str,
     /// Applies to custom games only (and the other groups to matchmade games only).
     pub custom: bool,
@@ -38,7 +40,7 @@ const NO_NONE: &[i64] = &[super::computed::NONE_CHAMPION];
 pub const GROUPS: &[Group] = &[
     Group {
         id: "ranked",
-        name: "Ranked",
+        name: trk("Ranked"),
         custom: false,
         targets: &[("CLASSIC", &["RANKED_SOLO_5x5", "RANKED_FLEX_SR"])],
         positions: LANES,
@@ -47,7 +49,7 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         id: "normal",
-        name: "Normal",
+        name: trk("Normal"),
         custom: false,
         targets: &[("CLASSIC", &["NORMAL"])],
         positions: DEFAULT,
@@ -56,7 +58,7 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         id: "aram",
-        name: "ARAM-like",
+        name: trk("ARAM-like"),
         custom: false,
         targets: &[("ARAM", &["*"]), ("KIWI", &["*"])],
         positions: DEFAULT,
@@ -65,7 +67,7 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         id: "cherry",
-        name: "Arena",
+        name: trk("Arena"),
         custom: false,
         targets: &[("CHERRY", &["*"])],
         positions: DEFAULT,
@@ -83,7 +85,7 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         id: "oneforall",
-        name: "One for All",
+        name: trk("One for All"),
         custom: false,
         targets: &[("ONEFORALL", &["*"])],
         positions: DEFAULT,
@@ -92,7 +94,7 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         id: "ultbook",
-        name: "Ultbook",
+        name: trk("Ultbook"),
         custom: false,
         targets: &[("ULTBOOK", &["*"])],
         positions: DEFAULT,
@@ -101,7 +103,7 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         id: "bot",
-        name: "Bot",
+        name: trk("Bot||game mode"),
         custom: false,
         targets: &[("SWIFTPLAY", &["RIOTSCRIPT_BOT"])],
         positions: DEFAULT,
@@ -110,7 +112,7 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         id: "custom",
-        name: "Custom",
+        name: trk("Custom"),
         custom: true,
         targets: &[("CLASSIC", &["NORMAL"]), ("PRACTICETOOL", &["NORMAL"])],
         positions: LANES,
@@ -137,15 +139,15 @@ pub fn active(game_mode: &str, queue_type: &str, custom: bool) -> Option<&'stati
     })
 }
 
-/// UI name of a position key.
+/// UI name of a position key (a `trk` key, to pass to `tr`).
 pub fn position_label(key: &str) -> &'static str {
     match key {
-        "top" => "Top",
-        "jungle" => "Jungle",
-        "middle" => "Middle",
-        "bottom" => "Bottom",
-        "utility" => "Support",
-        _ => "Any position",
+        "top" => trk("Top"),
+        "jungle" => trk("Jungle"),
+        "middle" => trk("Middle"),
+        "bottom" => trk("Bottom"),
+        "utility" => trk("Support"),
+        _ => trk("Any position"),
     }
 }
 

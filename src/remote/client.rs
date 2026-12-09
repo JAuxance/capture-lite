@@ -11,6 +11,7 @@
 use super::proxy::{Fetch, Proxy};
 use super::{decode, encode, parse_code, runtime, split_frame, CoachEvent, HelloReply, Library, LiveMsg, Notify, Request, ALPN, DECISION_TIMEOUT, MAX_LIST};
 use crate::db::{Db, GameEvent, VideoRow};
+use crate::i18n::{tr, trf};
 use crate::paths;
 use crate::recorder::AppEvent;
 use iroh::endpoint::Connection;
@@ -43,13 +44,13 @@ impl Status {
     /// Text shown to the user for this status.
     pub fn label(&self) -> String {
         match self {
-            Status::Connecting => "Connecting…".into(),
-            Status::Waiting => "Waiting for the player to accept…".into(),
-            Status::Connected => "Connected".into(),
-            Status::Refused => "The player refused access".into(),
-            Status::NoAnswer => "No answer from the player".into(),
+            Status::Connecting => tr("Connecting…").into(),
+            Status::Waiting => tr("Waiting for the player to accept…").into(),
+            Status::Connected => tr("Connected").into(),
+            Status::Refused => tr("The player refused access").into(),
+            Status::NoAnswer => tr("No answer from the player").into(),
             Status::Failed(e) => e.clone(),
-            Status::Lost => "Connection lost".into(),
+            Status::Lost => tr("Connection lost").into(),
         }
     }
     /// True while an attempt is in progress (no point starting another one).
@@ -142,18 +143,18 @@ fn prune_thumbs(dir: &std::path::Path, known: &std::collections::HashSet<&str>) 
 /// `remote::decode`), here and in the functions below.
 fn annotation_error(e: &str) -> String {
     if e.starts_with("Message illisible") {
-        format!("The player must update {} to receive annotations", crate::util::APP_NAME)
+        trf("The player must update {app} to receive annotations", &[("app", &crate::util::APP_NAME)])
     } else {
-        format!("Annotation not sent: {e}")
+        trf("Annotation not sent: {e}", &[("e", &e)])
     }
 }
 
 /// Note refused by the player (1.6.0).
 fn note_error(e: &str) -> String {
     if e.starts_with("Message illisible") {
-        format!("The player must update {} (1.6.0) to receive your notes", crate::util::APP_NAME)
+        trf("The player must update {app} (1.6.0) to receive your notes", &[("app", &crate::util::APP_NAME)])
     } else {
-        format!("Note not sent: {e}")
+        trf("Note not sent: {e}", &[("e", &e)])
     }
 }
 
@@ -165,7 +166,7 @@ pub(super) fn send_or_queue(s: &Arc<Session>, req: Request, on_err: impl FnOnce(
     let conn = s.conn.lock().unwrap().clone();
     let Some(conn) = conn.filter(|_| super::offline::pending(&s.id) == 0) else {
         if !super::offline::queue(&s.id, &req) {
-            on_err(s, "Not connected to the player".into());
+            on_err(s, tr("Not connected to the player").into());
         // Queued while a connection is actually open (the queue was just
         // not empty yet): ask for it to be flushed shortly.
         } else if s.connection().is_some() {
@@ -360,9 +361,9 @@ impl Session {
             }
             me.notify.send(CoachEvent::RemoteChanged);
             let msg = if e.starts_with("Message illisible") {
-                format!("The player must update {} (1.5.2) to receive your review", crate::util::APP_NAME)
+                trf("The player must update {app} (1.5.2) to receive your review", &[("app", &crate::util::APP_NAME)])
             } else {
-                format!("Review not sent: {e}")
+                trf("Review not sent: {e}", &[("e", &e)])
             };
             me.notify.app(AppEvent::Error(msg));
             // The request removed in advance comes back with the player's list.
@@ -387,9 +388,9 @@ impl Session {
             }
             me.notify.send(CoachEvent::RemoteChanged);
             let msg = if e.starts_with("Message illisible") {
-                format!("The player must update {} (1.6.0) for homework tracking", crate::util::APP_NAME)
+                trf("The player must update {app} (1.6.0) for homework tracking", &[("app", &crate::util::APP_NAME)])
             } else {
-                format!("Homework verdict not sent: {e}")
+                trf("Homework verdict not sent: {e}", &[("e", &e)])
             };
             me.notify.app(AppEvent::Error(msg));
         });
@@ -400,7 +401,7 @@ impl Session {
     pub fn live_start(self: &Arc<Self>, uuid: &str) {
         let me = self.clone();
         let Some(conn) = self.conn.lock().unwrap().clone() else {
-            return me.live_event(LiveMsg::Refused { why: "Not connected to the player".into() });
+            return me.live_event(LiveMsg::Refused { why: tr("Not connected to the player").into() });
         };
         let req = Request::Live { m: LiveMsg::Start { uuid: uuid.to_string() } };
         let uuid = uuid.to_string();
@@ -409,9 +410,9 @@ impl Session {
             // network round trip so their own timeout fires first.
             let reply = tokio::time::timeout(DECISION_TIMEOUT + Duration::from_secs(15), request(&conn, &req, 1024)).await;
             let m = match reply {
-                Ok(Ok(b)) => decode::<LiveMsg>(&b).unwrap_or(LiveMsg::Refused { why: "Unreadable reply".into() }),
+                Ok(Ok(b)) => decode::<LiveMsg>(&b).unwrap_or(LiveMsg::Refused { why: tr("Unreadable reply").into() }),
                 Ok(Err(e)) if e.starts_with("Message illisible") => {
-                    LiveMsg::Refused { why: format!("The player must update {} (1.5.0) to watch together", crate::util::APP_NAME) }
+                    LiveMsg::Refused { why: trf("The player must update {app} (1.5.0) to watch together", &[("app", &crate::util::APP_NAME)]) }
                 }
                 Ok(Err(e)) => LiveMsg::Refused { why: e },
                 // No answer at all: refused without a reason.
@@ -650,7 +651,7 @@ impl Session {
                 }
                 _ => {
                     if me.current(gen) {
-                        me.set(Status::Failed(format!("Player unreachable: {} closed, Coach mode off or network blocked", crate::util::APP_NAME)));
+                        me.set(Status::Failed(trf("Player unreachable: {app} closed, Coach mode off or network blocked", &[("app", &crate::util::APP_NAME)])));
                     }
                     return;
                 }
@@ -691,7 +692,7 @@ impl Session {
             }
             Ok(HelloReply::Refused) => me.set(Status::Refused),
             Ok(HelloReply::NoAnswer) => me.set(Status::NoAnswer),
-            Err(e) => me.set(Status::Failed(format!("Connection refused: {e}"))),
+            Err(e) => me.set(Status::Failed(trf("Connection refused: {e}", &[("e", &e)]))),
         }
         // Stay here for the whole life of the connection, whatever the outcome
         // above, so the cleanup below runs exactly once per attempt.
@@ -723,7 +724,7 @@ impl Session {
             self.reload_again.store(false, Ordering::SeqCst);
             let t = tokio::time::Instant::now();
             if let Err(e) = self.load_library().await {
-                self.notify.app(AppEvent::Error(format!("Player's library: {e}")));
+                self.notify.app(AppEvent::Error(trf("Player's library: {e}", &[("e", &e)])));
             }
             if !self.reload_again.load(Ordering::SeqCst) {
                 self.reloading.store(false, Ordering::SeqCst);
@@ -738,7 +739,7 @@ impl Session {
 
     /// Fetches the library, shows it, then fills the thumbnail cache.
     async fn load_library(self: &Arc<Self>) -> Result<(), String> {
-        let conn = self.conn.lock().unwrap().clone().ok_or("Not connected")?;
+        let conn = self.conn.lock().unwrap().clone().ok_or(tr("Not connected"))?;
         let mut lib: Library = decode(&request(&conn, &Request::List, MAX_LIST).await?)?;
         lib.sanitize(); // before any use of the uuids as file names (H1)
         let uuids: Vec<String> = lib.videos.iter().map(|v| v.uuid.clone()).collect();
@@ -801,9 +802,9 @@ fn accept_player_annotation(lib: &Library, a: &crate::annotate::Annotation) -> b
 /// Connects to the player whose code was pasted. The outcome arrives through
 /// `CoachEvent::RemoteChanged` (see `Session::status`).
 pub fn connect(code: &str, my_name: String, notify: Notify) -> Result<Arc<Session>, String> {
-    let peer = parse_code(code).ok_or("Invalid code")?;
+    let peer = parse_code(code).ok_or(tr("Invalid code"))?;
     if super::id_string(&peer) == super::my_code() {
-        return Err("That's your own code".into());
+        return Err(tr("That's your own code").into());
     }
     connect_on(super::endpoint, peer, my_name, notify)
 }
@@ -864,7 +865,7 @@ pub(super) fn connect_on(
             Err(e) if e == super::host::IN_GAME => {
                 if !warned.swap(true, Ordering::Relaxed) {
                     // The wire text stays French (older versions match it); show English.
-                    n.app(AppEvent::Error("The player is in a game: playback is paused until it ends".into()));
+                    n.app(AppEvent::Error(tr("The player is in a game: playback is paused until it ends").into()));
                 }
             }
             Ok(_) => warned.store(false, Ordering::Relaxed),
@@ -872,7 +873,7 @@ pub(super) fn connect_on(
         }
         r
     });
-    let proxy = Proxy::start_local(fetch, s.sizes.clone(), super::offline::videos_dir(&id)).map_err(|e| format!("Local player unavailable: {e}"))?;
+    let proxy = Proxy::start_local(fetch, s.sizes.clone(), super::offline::videos_dir(&id)).map_err(|e| trf("Local player unavailable: {e}", &[("e", &e)]))?;
     *s.proxy.lock().unwrap() = Some(proxy);
     if s.has_library.load(Ordering::Relaxed) {
         s.notify.send(CoachEvent::RemoteChanged);

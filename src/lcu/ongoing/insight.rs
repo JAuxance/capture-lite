@@ -16,6 +16,7 @@
 //! `TeamTagsArea.vue`).
 
 use super::roster::Phase;
+use crate::i18n::{tr, trf};
 use super::{edit_view, view, Met, OrderBy, Player, TagToggles, View};
 use crate::lcu::analysis::{self, Analysis, TeamAnalysis};
 use crate::lcu::history::Game;
@@ -285,8 +286,15 @@ fn tag(kind: TagKind, label: impl Into<String>, tone: Tone, hint: Vec<String>) -
 
 /// Score breakdown lines.
 fn score_lines(a: &Analysis) -> Vec<String> {
-    let mut v = vec![format!("Score {:.2} / {:.0} over {} games", a.score.total, a.score.max, a.count)];
-    v.extend(a.score.breakdown().iter().map(|(l, x, m)| format!("{l}: {x:.2} / {m:.0}")));
+    let mut v = vec![trf("Score {score} / {max} over {n} games",
+        &[("score", &format!("{:.2}", a.score.total)), ("max", &format!("{:.0}", a.score.max)), ("n", &a.count)],
+    )];
+    v.extend(
+        a.score
+            .breakdown()
+            .iter()
+            .map(|(l, x, m)| trf("{label}: {v} / {max}", &[("label", &tr(l)), ("v", &format!("{x:.2}")), ("max", &format!("{m:.0}"))])),
+    );
     v
 }
 
@@ -297,7 +305,7 @@ pub fn player_tags(v: &View, p: &Player, t: &TagToggles) -> Vec<Tag> {
     let a = p.analysis.as_deref();
 
     if t.self_tag && is_self {
-        out.push(tag(TagKind::SelfTag, "Self", Tone::Accent, vec!["This is you".into()]));
+        out.push(tag(TagKind::SelfTag, tr("Self"), Tone::Accent, vec![tr("This is you").into()]));
     }
     if t.tagged && !is_self {
         if let Some(saved) = p.saved.get().filter(|s| !s.tags.is_empty()) {
@@ -306,20 +314,25 @@ pub fn player_tags(v: &View, p: &Player, t: &TagToggles) -> Vec<Tag> {
                 .iter()
                 .map(|x| {
                     if x.marked_by_self {
-                        format!("Tagged: {}", x.tag)
+                        trf("Tagged: {tag}", &[("tag", &x.tag)])
                     } else {
                         let by = v.authors.get(&x.self_puuid).map(|s| s.riot_id()).filter(|s| !s.is_empty());
-                        format!("Tagged by {}: {}", by.unwrap_or_else(|| "another of your accounts".into()), x.tag)
+                        trf("Tagged by {author}: {tag}", &[("author", &by.unwrap_or_else(|| tr("another of your accounts").into())), ("tag", &x.tag)])
                     }
                 })
                 .collect();
-            out.push(tag(TagKind::Tagged, "Tagged", Tone::Special, hint));
+            out.push(tag(TagKind::Tagged, tr("Tagged"), Tone::Special, hint));
         }
     }
     if t.premade {
         if let Some(i) = v.premade_of(&p.puuid) {
             let l = analysis::premade_letter(i);
-            out.push(tag(TagKind::Premade, format!("Team {l}"), Tone::Premade(i), vec![format!("They are a premade team. Labeled as Team {l}.")]));
+            out.push(tag(
+                TagKind::Premade,
+                trf("Team {letter}", &[("letter", &l)]),
+                Tone::Premade(i),
+                vec![trf("They are a premade team. Labeled as Team {letter}.", &[("letter", &l)])],
+            ));
         }
     }
     if let Some(a) = a {
@@ -327,108 +340,156 @@ pub fn player_tags(v: &View, p: &Player, t: &TagToggles) -> Vec<Tag> {
         if t.win_rate_team && w.count >= 16 && w.win_rate >= 0.85 {
             out.push(tag(
                 TagKind::HighWinRate,
-                "High W/R",
+                tr("High W/R"),
                 Tone::Warn,
-                vec![format!("Win rate {:.0}% over the last {} games", w.win_rate * 100.0, w.count)],
+                vec![trf("Win rate {rate}% over the last {n} games", &[("rate", &format!("{:.0}", w.win_rate * 100.0)), ("n", &w.count)])],
             ));
         }
     }
     if t.met && !is_self && !p.met.is_empty() {
         let label = match last_met(v, p) {
-            Some(true) => "Last ally",
-            Some(false) => "Last opponent",
-            None => "Met",
+            Some(true) => tr("Last ally"),
+            Some(false) => tr("Last opponent"),
+            None => tr("Met"),
         };
-        out.push(tag(TagKind::Met, label, Tone::Neutral, vec![format!("Played together in {} recorded games", p.met.len())]));
+        out.push(tag(TagKind::Met, label, Tone::Neutral, vec![trf("Played together in {n} recorded games", &[("n", &p.met.len())])]));
     }
     if t.privacy && p.summoner.get().is_some_and(|s| s.privacy == "PRIVATE") {
-        out.push(tag(TagKind::Private, "Private", Tone::Neutral, vec!["This player's profile is private".into()]));
+        out.push(tag(TagKind::Private, tr("Private"), Tone::Neutral, vec![tr("This player's profile is private").into()]));
     }
     let Some(a) = a else { return out };
     let w = a.win_loss.all;
     let s = &a.summary;
     if t.winning_streak && w.winning_streak >= 3 {
-        out.push(tag(TagKind::WinningStreak, format!("{} Wins", w.winning_streak), Tone::Good, vec![format!("{} wins in a row", w.winning_streak)]));
+        out.push(tag(
+            TagKind::WinningStreak,
+            trf("{n} Wins", &[("n", &w.winning_streak)]),
+            Tone::Good,
+            vec![trf("{n} wins in a row", &[("n", &w.winning_streak)])],
+        ));
     }
     if t.losing_streak && w.losing_streak >= 3 {
-        out.push(tag(TagKind::LosingStreak, format!("{} Losses", w.losing_streak), Tone::Bad, vec![format!("{} losses in a row", w.losing_streak)]));
+        out.push(tag(
+            TagKind::LosingStreak,
+            trf("{n} Losses", &[("n", &w.losing_streak)]),
+            Tone::Bad,
+            vec![trf("{n} losses in a row", &[("n", &w.losing_streak)])],
+        ));
     }
     if t.great_performance {
         if a.score.extraordinary {
-            out.push(tag(TagKind::GreatPerformance, "Extraordinary", Tone::Special, score_lines(a)));
+            out.push(tag(TagKind::GreatPerformance, tr("Extraordinary"), Tone::Special, score_lines(a)));
         } else if a.score.outstanding {
-            out.push(tag(TagKind::GreatPerformance, "Outstanding", Tone::Accent, score_lines(a)));
+            out.push(tag(TagKind::GreatPerformance, tr("Outstanding"), Tone::Accent, score_lines(a)));
         }
     }
     if t.suspicious_flash && a.spells.flash_on_d > 0 && a.spells.flash_on_f > 0 {
         out.push(tag(
             TagKind::SusFlash,
-            "SusFlash",
+            tr("SusFlash"),
             Tone::Warn,
-            vec![format!("Flash on D in {} games, on F in {} games", a.spells.flash_on_d, a.spells.flash_on_f)],
+            vec![trf("Flash on D in {d} games, on F in {f} games", &[("d", &a.spells.flash_on_d), ("f", &a.spells.flash_on_f)])],
         ));
     }
     if t.easy_gank && !p.is_current_jungler() {
         if let Some(x) = a.avg_early_deaths_with_enemy_jungler {
             let label = if x > 2.0 {
-                Some(("Very easy gank", Tone::Bad))
+                Some((tr("Very easy gank"), Tone::Bad))
             } else if x >= 1.5 {
-                Some(("Easy gank", Tone::Warn))
+                Some((tr("Easy gank"), Tone::Warn))
             } else if x < 1.0 {
-                Some(("Hard to gank", Tone::Good))
+                Some((tr("Hard to gank"), Tone::Good))
             } else {
                 None
             };
             if let Some((l, tone)) = label {
-                out.push(tag(TagKind::EasyGank, l, tone, vec![format!("{x:.2} deaths before 15:00 with the enemy jungler involved, per game")]));
+                out.push(tag(TagKind::EasyGank, l, tone, vec![trf("{n} deaths before 15:00 with the enemy jungler involved, per game", &[("n", &format!("{x:.2}"))])]));
             }
         }
     }
     if t.solo_kills {
         if let Some(x) = s.avg_solo_kills.filter(|x| *x > 0.0) {
-            out.push(tag(TagKind::SoloKills, format!("{x:.1} Solo kills"), Tone::Good, vec![format!("{x:.2} solo kills per game")]));
+            out.push(tag(
+                TagKind::SoloKills,
+                trf("{n} Solo kills", &[("n", &format!("{x:.1}"))]),
+                Tone::Good,
+                vec![trf("{n} solo kills per game", &[("n", &format!("{x:.2}"))])],
+            ));
         }
     }
     if t.kill_damage_efficiency && a.count > 0 {
         let x = s.avg_kill_damage_efficiency;
-        let hint = vec![format!("Kill share / damage share: {x:.2}")];
+        let hint = vec![trf("Kill share / damage share: {x}", &[("x", &format!("{x:.2}"))])];
         if x > 1.35 {
-            out.push(tag(TagKind::KillDamage, "KS", Tone::Warn, hint));
+            out.push(tag(TagKind::KillDamage, tr("KS"), Tone::Warn, hint));
         } else if x < 0.65 {
-            out.push(tag(TagKind::KillDamage, "Damage dealer", Tone::Good, hint));
+            out.push(tag(TagKind::KillDamage, tr("Damage dealer"), Tone::Good, hint));
         }
     }
     let pct = |x: f64| format!("{:.0}%", x * 100.0);
     if t.team_damage {
-        out.push(tag(TagKind::TeamDamage, format!("Dmg {}", pct(s.avg_champion_damage_percentage_of_team)), Tone::Neutral, vec!["Average share of the team's champion damage".into()]));
+        out.push(tag(
+            TagKind::TeamDamage,
+            trf("Dmg {pct}", &[("pct", &pct(s.avg_champion_damage_percentage_of_team))]),
+            Tone::Neutral,
+            vec![tr("Average share of the team's champion damage").into()],
+        ));
     }
     if t.team_damage_taken {
-        out.push(tag(TagKind::TeamDamageTaken, format!("Dmg taken {}", pct(s.avg_damage_taken_percentage_of_team)), Tone::Neutral, vec!["Average share of the team's damage taken".into()]));
+        out.push(tag(
+            TagKind::TeamDamageTaken,
+            trf("Dmg taken {pct}", &[("pct", &pct(s.avg_damage_taken_percentage_of_team))]),
+            Tone::Neutral,
+            vec![tr("Average share of the team's damage taken").into()],
+        ));
     }
     if t.team_gold {
-        out.push(tag(TagKind::TeamGold, format!("Gold {}", pct(s.avg_gold_percentage_of_team)), Tone::Neutral, vec!["Average share of the team's gold".into()]));
+        out.push(tag(
+            TagKind::TeamGold,
+            trf("Gold {pct}", &[("pct", &pct(s.avg_gold_percentage_of_team))]),
+            Tone::Neutral,
+            vec![tr("Average share of the team's gold").into()],
+        ));
     }
     if t.cs_per_minute {
         out.push(tag(
             TagKind::CsPerMinute,
             format!("{:.1} CS/min", s.avg_cs_per_minute),
             Tone::Neutral,
-            vec![format!("{:.2} CS per minute", s.avg_cs_per_minute), format!("{} of the team's CS", pct(s.avg_cs_percentage_of_team))],
+            vec![
+                trf("{n} CS per minute", &[("n", &format!("{:.2}", s.avg_cs_per_minute))]),
+                trf("{pct} of the team's CS", &[("pct", &pct(s.avg_cs_percentage_of_team))]),
+            ],
         ));
     }
     if t.damage_gold_efficiency {
-        out.push(tag(TagKind::DamageGold, format!("Dmg-gold {}", pct(s.avg_damage_gold_efficiency)), Tone::Neutral, vec!["Champion damage per gold earned".into()]));
+        out.push(tag(
+            TagKind::DamageGold,
+            trf("Dmg-gold {pct}", &[("pct", &pct(s.avg_damage_gold_efficiency))]),
+            Tone::Neutral,
+            vec![tr("Champion damage per gold earned").into()],
+        ));
     }
     if t.enemy_missing_pings {
         if let Some(x) = s.avg_enemy_missing_pings {
-            out.push(tag(TagKind::MissingPings, format!("Missing pings {x:.1}"), Tone::Neutral, vec!["Average \"enemy missing\" pings per game".into()]));
+            out.push(tag(
+                TagKind::MissingPings,
+                trf("Missing pings {n}", &[("n", &format!("{x:.1}"))]),
+                Tone::Neutral,
+                vec![tr("Average \"enemy missing\" pings per game").into()],
+            ));
         }
     }
     if t.vision_score {
-        out.push(tag(TagKind::Vision, format!("Vision {:.1}", s.avg_vision_score), Tone::Neutral, vec!["Average vision score".into()]));
+        out.push(tag(
+            TagKind::Vision,
+            trf("Vision {n}", &[("n", &format!("{:.1}", s.avg_vision_score))]),
+            Tone::Neutral,
+            vec![tr("Average vision score").into()],
+        ));
     }
     if t.score {
-        out.push(tag(TagKind::Score, format!("Score {:.2}", a.score.total), Tone::Accent, score_lines(a)));
+        out.push(tag(TagKind::Score, trf("Score {n}", &[("n", &format!("{:.2}", a.score.total))]), Tone::Accent, score_lines(a)));
     }
     out
 }

@@ -7,6 +7,7 @@
 //! Ported from League Akari (MIT): `AutoMisc.vue`, the toolkit's chat
 //! status, signature and fake ranked panels, and the respawn timer setting.
 
+use crate::i18n::{tr, trf};
 use crate::lcu::config::Config;
 use crate::lcu::misc::{self, AVAILABILITIES, DIVISIONS, RANKED_QUEUES, TIERS};
 use crate::lcu::state::{i, s};
@@ -59,7 +60,7 @@ pub struct State {
 /// Starts loading the friend list in the background.
 fn load_friends(friends: &Arc<Mutex<Friends>>) {
     let Some(api) = lcu::api() else {
-        friends.lock().unwrap().error = Some("Not connected to the League client".into());
+        friends.lock().unwrap().error = Some(tr("Not connected to the League client").into());
         return;
     };
     friends.lock().unwrap().loading = true;
@@ -139,25 +140,25 @@ fn auto_reply(ui: &mut Ui, width: f32, cfg: &mut Config, st: &mut State) {
     let m = &mut cfg.misc;
     theme::group(
         ui,
-        "Auto reply",
-        Some("Only answers private messages, at most once a minute per person. Lobby and champion select chats are never answered."),
+        tr("Auto reply"),
+        Some(tr("Only answers private messages, at most once a minute per person. Lobby and champion select chats are never answered.")),
         width,
         |g| {
-            g.row("Reply automatically", Some("Answers new private messages with your text"), |ui| {
+            g.row(tr("Reply automatically"), Some(tr("Answers new private messages with your text")), |ui| {
                 theme::toggle(ui, &mut m.auto_reply);
             });
-            g.row("Only when Away", Some("Replies only while your chat status is Away"), |ui| {
+            g.row(tr("Only when Away"), Some(tr("Replies only while your chat status is Away")), |ui| {
                 theme::toggle(ui, &mut m.reply_only_away);
             });
-            g.row("Reply text", None, |ui| {
+            g.row(tr("Reply text"), None, |ui| {
                 let draft = st.reply_draft.get_or_insert_with(|| m.reply_text.clone());
                 let dirty = *draft != m.reply_text;
-                if ui.add_enabled_ui(dirty, |ui| theme::button(ui, Kind::Primary, None, "Save")).inner.clicked() {
+                if ui.add_enabled_ui(dirty, |ui| theme::button(ui, Kind::Primary, None, tr("Save"))).inner.clicked() {
                     m.reply_text = draft.trim().to_string();
                     st.reply_draft = None;
                     return;
                 }
-                text_field(ui, draft, "I'm away, back soon", 240.0);
+                text_field(ui, draft, tr("I'm away, back soon"), 240.0);
             });
         },
     );
@@ -168,12 +169,13 @@ fn chat_status(ui: &mut Ui, width: f32, cfg: &mut Config, st: &mut State, connec
     let m = &mut cfg.misc;
     let snap = lcu::snapshot();
     let current = snap.chat_me().map(|v| s(v, "availability").to_string()).unwrap_or_default();
-    theme::group(ui, "Chat status", None, width, |g| {
+    theme::group(ui, tr("Chat status"), None, width, |g| {
         if connected {
-            g.row("Availability", None, |ui| {
+            g.row(tr("Availability"), None, |ui| {
                 // "" when the status is not one the control offers (dnd...).
                 let mut v: &'static str = AVAILABILITIES.iter().find(|a| a.0 == current).map(|a| a.0).unwrap_or("");
-                if theme::segmented(ui, &mut v, &AVAILABILITIES) {
+                let options = AVAILABILITIES.map(|(a, label)| (a, tr(label)));
+                if theme::segmented(ui, &mut v, &options) {
                     misc::set_availability(v);
                     // Picking Online or Away by hand means the user no longer
                     // wants to stay offline.
@@ -183,20 +185,20 @@ fn chat_status(ui: &mut Ui, width: f32, cfg: &mut Config, st: &mut State, connec
                 }
             });
         }
-        g.row("Stay offline", Some("Switches back to Offline when the client sets you Online or Away by itself"), |ui| {
+        g.row(tr("Stay offline"), Some(tr("Switches back to Offline when the client sets you Online or Away by itself")), |ui| {
             theme::toggle(ui, &mut m.lock_offline);
         });
-        g.row("Status message", Some("Saved and applied now; empty removes it"), |ui| {
+        g.row(tr("Status message"), Some(tr("Saved and applied now; empty removes it")), |ui| {
             let draft = st.status_draft.get_or_insert_with(|| m.status_message.clone());
-            if ui.add_enabled_ui(connected, |ui| theme::button(ui, Kind::Primary, None, "Apply")).inner.clicked() {
+            if ui.add_enabled_ui(connected, |ui| theme::button(ui, Kind::Primary, None, tr("Apply"))).inner.clicked() {
                 m.status_message = draft.clone();
                 misc::apply_status_message(draft.clone());
                 st.status_draft = None;
                 return;
             }
-            text_field(ui, draft, "Status message", 240.0);
+            text_field(ui, draft, tr("Status message"), 240.0);
         });
-        g.row("Reapply at sign-in", Some("Sets the saved status message every time the client signs in"), |ui| {
+        g.row(tr("Reapply at sign-in"), Some(tr("Sets the saved status message every time the client signs in")), |ui| {
             theme::toggle(ui, &mut m.status_message_on_login);
         });
     });
@@ -208,19 +210,19 @@ fn ranked_badge(ui: &mut Ui, width: f32, cfg: &mut Config, connected: bool) {
     let on_login = &mut cfg.misc.ranked_on_login;
     theme::group(
         ui,
-        "Ranked badge",
-        Some("Changes the rank shown on your chat card in the client, which other players can see. Your real rank does not change."),
+        tr("Ranked badge"),
+        Some(tr("Changes the rank shown on your chat card in the client, which other players can see. Your real rank does not change.")),
         width,
         |g| {
-            g.row("Queue", None, |ui| {
-                let shown = RANKED_QUEUES.iter().find(|q| q.0 == r.queue).map(|q| q.1).unwrap_or(&r.queue).to_string();
+            g.row(tr("Queue"), None, |ui| {
+                let shown = RANKED_QUEUES.iter().find(|q| q.0 == r.queue).map(|q| tr(q.1)).unwrap_or(&r.queue).to_string();
                 egui::ComboBox::from_id_salt("ranked_queue").selected_text(shown).width(200.0).show_ui(ui, |ui| {
                     for (k, label) in RANKED_QUEUES {
-                        ui.selectable_value(&mut r.queue, k.to_string(), label);
+                        ui.selectable_value(&mut r.queue, k.to_string(), tr(label));
                     }
                 });
             });
-            g.row("Rank", None, |ui| {
+            g.row(tr("Rank"), None, |ui| {
                 if !misc::is_apex(&r.tier) {
                     egui::ComboBox::from_id_salt("ranked_division").selected_text(r.division.clone()).width(70.0).show_ui(ui, |ui| {
                         for d in DIVISIONS {
@@ -228,22 +230,41 @@ fn ranked_badge(ui: &mut Ui, width: f32, cfg: &mut Config, connected: bool) {
                         }
                     });
                 }
-                egui::ComboBox::from_id_salt("ranked_tier").selected_text(title_case(&r.tier)).width(140.0).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("ranked_tier").selected_text(tier_label(&r.tier)).width(140.0).show_ui(ui, |ui| {
                     for t in TIERS {
-                        ui.selectable_value(&mut r.tier, t.to_string(), title_case(t));
+                        ui.selectable_value(&mut r.tier, t.to_string(), tier_label(t));
                     }
                 });
             });
-            g.row("Show this rank", None, |ui| {
-                if ui.add_enabled_ui(connected, |ui| theme::button(ui, Kind::Primary, None, "Apply")).inner.clicked() {
+            g.row(tr("Show this rank"), None, |ui| {
+                if ui.add_enabled_ui(connected, |ui| theme::button(ui, Kind::Primary, None, tr("Apply"))).inner.clicked() {
                     misc::apply_ranked_status(r.clone());
                 }
             });
-            g.row("Reapply at sign-in", Some("Sets this badge every time the client signs in"), |ui| {
+            g.row(tr("Reapply at sign-in"), Some(tr("Sets this badge every time the client signs in")), |ui| {
                 theme::toggle(ui, on_login);
             });
         },
     );
+}
+
+/// Display name of a tier ("GRANDMASTER" → "Grandmaster"); unknown tiers
+/// are title-cased.
+fn tier_label(tier: &str) -> String {
+    let label = match tier {
+        "IRON" => tr("Iron"),
+        "BRONZE" => tr("Bronze"),
+        "SILVER" => tr("Silver"),
+        "GOLD" => tr("Gold"),
+        "PLATINUM" => tr("Platinum"),
+        "EMERALD" => tr("Emerald"),
+        "DIAMOND" => tr("Diamond"),
+        "MASTER" => tr("Master"),
+        "GRANDMASTER" => tr("Grandmaster"),
+        "CHALLENGER" => tr("Challenger"),
+        _ => return title_case(tier),
+    };
+    label.to_string()
 }
 
 /// "GRANDMASTER" → "Grandmaster".
@@ -259,8 +280,8 @@ fn friend_invites(ui: &mut Ui, width: f32, st: &mut State, connected: bool) {
     let scheduled = gameflow::friends_to_invite();
     theme::group(
         ui,
-        "Invite friends",
-        Some("One-shot: each friend is invited once, as soon as they are available (Online) and you are in a lobby you can invite to. The list is cleared when the lobby closes."),
+        tr("Invite friends"),
+        Some(tr("One-shot: each friend is invited once, as soon as they are available (Online) and you are in a lobby you can invite to. The list is cleared when the lobby closes.")),
         width,
         |g| {
             if !scheduled.is_empty() {
@@ -268,17 +289,18 @@ fn friend_invites(ui: &mut Ui, width: f32, st: &mut State, connected: bool) {
                     let f = st.friends.lock().unwrap();
                     scheduled
                         .iter()
-                        .map(|p| f.list.iter().find(|x| x.puuid == *p).map(|x| x.name.clone()).unwrap_or_else(|| "Friend".into()))
+                        .map(|p| f.list.iter().find(|x| x.puuid == *p).map(|x| x.name.clone()).unwrap_or_else(|| tr("Friend").into()))
                         .collect()
                 };
-                g.row(&format!("Waiting for {} friend{}", scheduled.len(), if scheduled.len() > 1 { "s" } else { "" }), Some(&names.join(", ")), |ui| {
-                    if theme::button(ui, Kind::Secondary, Some(ic::X), "Clear").clicked() {
+                let title = if scheduled.len() > 1 { trf("Waiting for {n} friends", &[("n", &scheduled.len())]) } else { tr("Waiting for 1 friend").to_string() };
+                g.row(&title, Some(&names.join(", ")), |ui| {
+                    if theme::button(ui, Kind::Secondary, Some(ic::X), tr("Clear")).clicked() {
                         gameflow::set_friends_to_invite(Vec::new());
                     }
                 });
             }
             if !connected {
-                g.row("Not connected", Some("Connect to the League client to pick friends"), |_| {});
+                g.row(tr("Not connected"), Some(tr("Connect to the League client to pick friends")), |_| {});
                 return;
             }
             g.custom(|ui| {
@@ -290,13 +312,13 @@ fn friend_invites(ui: &mut Ui, width: f32, st: &mut State, connected: bool) {
                     theme::search_field(ui, &mut st.filter, 220.0);
                     if loading {
                         ui.spinner();
-                    } else if theme::button(ui, Kind::Secondary, Some(ic::ARROWS_CLOCKWISE), if list.is_empty() { "Load friends" } else { "Refresh" }).clicked()
+                    } else if theme::button(ui, Kind::Secondary, Some(ic::ARROWS_CLOCKWISE), if list.is_empty() { tr("Load friends") } else { tr("Refresh") }).clicked()
                     {
                         load_friends(&st.friends);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let n = st.selected.len();
-                        let label = if n > 0 { format!("Invite {n} when available") } else { "Invite when available".to_string() };
+                        let label = if n > 0 { trf("Invite {n} when available", &[("n", &n)]) } else { tr("Invite when available").to_string() };
                         if ui.add_enabled_ui(n > 0, |ui| theme::button(ui, Kind::Primary, Some(ic::USER_PLUS), &label)).inner.clicked() {
                             gameflow::set_friends_to_invite(st.selected.iter().cloned().collect());
                             st.selected.clear();
@@ -327,7 +349,7 @@ fn friend_invites(ui: &mut Ui, width: f32, st: &mut State, connected: bool) {
                             ui.label(egui::RichText::new("●").size(10.0).color(availability_color(&f.availability)));
                             ui.label(theme::text(&f.name, 13.5));
                             if scheduled.contains(&f.puuid) {
-                                theme::pill(ui, "Waiting", c.accent);
+                                theme::pill(ui, tr("Waiting"), c.accent);
                             }
                         });
                     }
@@ -344,17 +366,17 @@ fn respawn_timer(ui: &mut Ui, width: f32, cfg: &mut Config, connected: bool) {
     if live.is_some() {
         ui.ctx().request_repaint_after(Duration::from_millis(200));
     }
-    theme::group(ui, "Respawn timer", Some("Read from the game's own local data API while a game is running."), width, |g| {
-        g.row("Track respawn time", Some("Counts down to your respawn while you are dead"), |ui| {
+    theme::group(ui, tr("Respawn timer"), Some(tr("Read from the game's own local data API while a game is running.")), width, |g| {
+        g.row(tr("Track respawn time"), Some(tr("Counts down to your respawn while you are dead")), |ui| {
             theme::toggle(ui, &mut r.enabled);
         });
         if r.enabled {
-            g.row("Notify on respawn", Some("Shows a notification in Lookout when you are back"), |ui| {
+            g.row(tr("Notify on respawn"), Some(tr("Shows a notification in Lookout when you are back")), |ui| {
                 theme::toggle(ui, &mut r.notify);
             });
         }
         if let Some((left, total)) = live {
-            g.row(&format!("Respawn in {} s", left.ceil() as u32), Some(&format!("Death timer: {} s", total.round() as u32)), |_| {});
+            g.row(&trf("Respawn in {n} s", &[("n", &(left.ceil() as u32))]), Some(&trf("Death timer: {n} s", &[("n", &(total.round() as u32))])), |_| {});
         }
     });
 }

@@ -5,6 +5,7 @@
 //! and the spectate button of its player search sidebar.
 
 use super::{conn_key, refresh_button, run, Fetch};
+use crate::i18n::{tr, trf};
 use crate::lcu::{self, api, state, tools};
 use crate::theme::{self, p, Kind};
 use eframe::egui::{self, RichText, Ui};
@@ -43,19 +44,19 @@ fn status(f: &Value) -> (String, eframe::egui::Color32) {
     let c = p();
     let game = f.pointer("/lol/gameStatus").and_then(Value::as_str).unwrap_or("");
     match state::s(f, "availability") {
-        "chat" | "online" => ("Online".into(), c.green),
-        "away" => ("Away".into(), c.yellow),
-        "mobile" => ("Mobile".into(), c.text3),
+        "chat" | "online" => (tr("Online").into(), c.green),
+        "away" => (tr("Away").into(), c.yellow),
+        "mobile" => (tr("Mobile").into(), c.text3),
         "dnd" => (
             match game.to_ascii_lowercase().as_str() {
-                "ingame" => "In game".into(),
-                "championselect" => "In champion select".into(),
-                "inqueue" => "In queue".into(),
-                _ => "Busy".into(),
+                "ingame" => tr("In game").into(),
+                "championselect" => tr("In champion select").into(),
+                "inqueue" => tr("In queue").into(),
+                _ => tr("Busy").into(),
             },
             c.accent,
         ),
-        _ => ("Offline".into(), c.text3),
+        _ => (tr("Offline").into(), c.text3),
     }
 }
 
@@ -68,18 +69,18 @@ pub fn ui(ui: &mut Ui, width: f32, st: &mut State) {
         st.selected.retain(|id| d.0.iter().any(|f| state::s(f, "id") == id));
     }
     delete_group(ui, width, st);
-    theme::group(ui, "Friends", None, width, |g| {
+    theme::group(ui, tr("Friends"), None, width, |g| {
         g.custom(|ui| {
             ui.horizontal(|ui| {
                 theme::search_field(ui, &mut st.search, 260.0);
                 if let Some(d) = &data {
-                    ui.label(theme::secondary(format!("{} friends", d.0.len()), 12.5));
+                    ui.label(theme::secondary(trf("{n} friends", &[("n", &d.0.len())]), 12.5));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if refresh_button(ui, st.list.loading()) {
                         st.list.load(conn_key(), load);
                     }
-                    if !st.selected.is_empty() && theme::button(ui, Kind::Plain, None, "Clear selection").clicked() {
+                    if !st.selected.is_empty() && theme::button(ui, Kind::Plain, None, tr("Clear selection")).clicked() {
                         st.selected.clear();
                     }
                 });
@@ -122,8 +123,8 @@ pub fn ui(ui: &mut Ui, width: f32, st: &mut State) {
                         }
                     }
                     let name = match gname.as_str() {
-                        "**Default" | "" => "General",
-                        "OFFLINE" => "Offline",
+                        "**Default" | "" => tr("General"),
+                        "OFFLINE" => tr("Offline"),
                         n => n,
                     };
                     ui.label(theme::bold(name, 13.5));
@@ -160,9 +161,9 @@ fn friend_row(ui: &mut Ui, st: &mut State, f: &Value) {
         }
         if tools::friend_spectatable(f) {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::button(ui, Kind::Plain, Some(ic::EYE), "Spectate").clicked() {
+                if theme::button(ui, Kind::Plain, Some(ic::EYE), tr("Spectate")).clicked() {
                     let (body, name) = (tools::spectate_body(f), tools::friend_name(f));
-                    run("Spectate", format!("Spectating {name}"), move |api| api.post("/lol-spectator/v1/spectate/launch", Some(&body)).map(|_| ()));
+                    run(tr("Spectate"), trf("Spectating {name}", &[("name", &name)]), move |api| api.post("/lol-spectator/v1/spectate/launch", Some(&body)).map(|_| ()));
                 }
             });
         }
@@ -176,10 +177,10 @@ fn delete_group(ui: &mut Ui, width: f32, st: &mut State) {
         st.confirm.clear();
         return;
     }
-    let title = format!("Remove {n} friend{}", if n == 1 { "" } else { "s" });
+    let title = if n == 1 { trf("Remove {n} friend", &[("n", &n)]) } else { trf("Remove {n} friends", &[("n", &n)]) };
     theme::group(ui, &title, None, width, |g| {
         g.custom(|ui| {
-            ui.label(RichText::new(format!("This removes the selected friends from your friend list for good. To add them back you will have to send new friend requests. Type {CONFIRM_WORD} to confirm.")).size(13.0).color(p().red));
+            ui.label(RichText::new(trf("This removes the selected friends from your friend list for good. To add them back you will have to send new friend requests. Type {word} to confirm.", &[("word", &CONFIRM_WORD)])).size(13.0).color(p().red));
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut st.confirm).hint_text(CONFIRM_WORD).desired_width(140.0));
@@ -198,13 +199,14 @@ fn delete_group(ui: &mut Ui, width: f32, st: &mut State) {
                             }
                         }
                         match err {
-                            Some(e) => lcu::toast(true, format!("Removed {done} of {} friends; last error: {e}", ids.len())),
-                            None => lcu::toast(false, format!("{done} friend{} removed", if done == 1 { "" } else { "s" })),
+                            Some(e) => lcu::toast(true, trf("Removed {done} of {total} friends; last error: {e}", &[("done", &done), ("total", &ids.len()), ("e", &e)])),
+                            None if done == 1 => lcu::toast(false, trf("{n} friend removed", &[("n", &done)])),
+                            None => lcu::toast(false, trf("{n} friends removed", &[("n", &done)])),
                         }
                         load(api)
                     });
                 }
-                if theme::button(ui, Kind::Plain, None, "Cancel").clicked() {
+                if theme::button(ui, Kind::Plain, None, tr("Cancel")).clicked() {
                     st.selected.clear();
                     st.confirm.clear();
                 }

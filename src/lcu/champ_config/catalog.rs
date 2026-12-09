@@ -143,11 +143,11 @@ pub fn retry() {
 
 /// Loads the styles and spells from the client.
 fn load(api: &crate::lcu::api::Lcu) -> Result<Catalog, String> {
-    let styles = api.get("/lol-perks/v1/styles").map_err(|e| format!("Could not load the rune paths: {e}"))?;
+    let styles = api.get("/lol-perks/v1/styles").map_err(|e| crate::i18n::trf("Could not load the rune paths: {e}", &[("e", &e)]))?;
     let spells = api.get("/lol-game-data/assets/v1/summoner-spells.json").unwrap_or(Value::Null);
     let cat = Catalog { styles: parse_styles(&styles), spells: parse_spells(&spells) };
     if cat.styles.is_empty() {
-        return Err("The client returned no rune paths".into());
+        return Err(crate::i18n::tr("The client returned no rune paths").into());
     }
     Ok(cat)
 }

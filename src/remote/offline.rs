@@ -20,6 +20,7 @@
 use super::client::Session;
 use super::{encode, split_frame, Library, Request, BLOCK, MAX_LIST};
 use crate::notes::valid_uuid;
+use crate::i18n::{tr, trf};
 use crate::recorder::AppEvent;
 use iroh::endpoint::Connection;
 use serde::{Deserialize, Serialize};
@@ -918,7 +919,7 @@ async fn run(s: &Arc<Session>, k: &str) {
             // Only report "not enough space" for videos someone asked for.
             full |= w.prio != Prio::Auto;
         }
-        set_job(k, |j| j.paused = full.then(|| "Not enough space".to_string()));
+        set_job(k, |j| j.paused = full.then(|| tr("Not enough space").to_string()));
         let Some(w) = next else { return };
         set_job(k, |j| {
             j.uuid = Some(w.uuid.clone());
@@ -956,7 +957,7 @@ async fn run(s: &Arc<Session>, k: &str) {
             Err(DlError::Stopped) => rescan(),
             Err(DlError::InGame) => {
                 // The player chose to suspend reads during their games.
-                set_job(k, |j| j.paused = Some("The player is in a game".into()));
+                set_job(k, |j| j.paused = Some(tr("The player is in a game").into()));
                 rescan();
                 let until = Instant::now() + IN_GAME_RETRY;
                 while Instant::now() < until {
@@ -981,7 +982,7 @@ async fn run(s: &Arc<Session>, k: &str) {
                 rescan();
             }
             Err(DlError::Io(e)) => {
-                set_job(k, |j| j.paused = Some(format!("Write failed: {e}")));
+                set_job(k, |j| j.paused = Some(trf("Write failed: {e}", &[("e", &e)])));
                 rescan();
                 return;
             }
@@ -1164,9 +1165,9 @@ pub(super) async fn flush(s: &Arc<Session>) {
     bump();
     if refused > 0 {
         let msg = if refused == 1 {
-            "A change made offline was refused by the player (video deleted?)".to_string()
+            tr("A change made offline was refused by the player (video deleted?)").to_string()
         } else {
-            format!("{refused} changes made offline were refused by the player (videos deleted?)")
+            trf("{refused} changes made offline were refused by the player (videos deleted?)", &[("refused", &refused)])
         };
         s.notify_app(AppEvent::Info(msg));
     }

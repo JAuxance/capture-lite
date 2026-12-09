@@ -3,6 +3,7 @@
 //! Registers the hotkeys chosen in the settings with Windows and forwards
 //! each press to the recorder as an [`Action`].
 
+use crate::i18n::trf;
 use crate::recorder::{self, Action, Shared};
 use crate::settings::Settings;
 use global_hotkey::{hotkey::HotKey, GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -74,9 +75,9 @@ impl Hotkeys {
                         map.insert(hk.id(), action);
                         self.registered.push(hk);
                     }
-                    Err(e) => errors.push(format!("Shortcut \"{txt}\" unavailable: {e}")),
+                    Err(e) => errors.push(trf("Shortcut \"{key}\" unavailable: {e}", &[("key", &txt), ("e", &e)])),
                 },
-                Err(e) => errors.push(format!("Shortcut \"{txt}\" invalid: {e}")),
+                Err(e) => errors.push(trf("Shortcut \"{key}\" invalid: {e}", &[("key", &txt), ("e", &e)])),
             }
         }
         errors

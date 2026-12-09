@@ -6,7 +6,7 @@ use eframe::egui::Ui;
 /// Page header (icon, flying title, then `add` for the toolbar) with the
 /// separator line, like every other page of the app.
 pub fn header(ui: &mut Ui, page: Page, add: impl FnOnce(&mut Ui)) {
-    crate::app::page_header(ui, page.icon(), page.label(), add);
+    crate::app::page_header(ui, page.icon(), crate::i18n::tr(page.label()), add);
 }
 
 /// Square image of a client asset (champion, spell, rune...), with a dim

@@ -5,6 +5,7 @@
 //! `toolkit/lobby/StrawberryTool.vue`.
 
 use super::{conn_key, note, refresh_button, run, Fetch};
+use crate::i18n::{tr, trf};
 use crate::lcu::{self, assets, tools};
 use crate::theme::{self, Kind};
 use eframe::egui::{self, Ui};
@@ -48,7 +49,7 @@ fn load_queues(api: &lcu::api::Lcu) -> lcu::api::Result<Vec<i64>> {
 /// Creates a lobby for `queue`.
 fn create_lobby(queue: i64) {
     let name = assets::queue(queue);
-    run("Create lobby", format!("Lobby created: {name}"), move |api| api.post("/lol-lobby/v2/lobby", Some(&json!({ "queueId": queue }))).map(|_| ()));
+    run(tr("Create lobby"), trf("Lobby created: {name}", &[("name", &name)]), move |api| api.post("/lol-lobby/v2/lobby", Some(&json!({ "queueId": queue }))).map(|_| ()));
 }
 
 /// Draws the tab.
@@ -62,19 +63,19 @@ fn queues_group(ui: &mut Ui, width: f32, st: &mut State) {
     st.queues.ensure(conn_key(), load_queues);
     theme::group(
         ui,
-        "Create a lobby",
-        Some("Creating a lobby leaves the current one. Queues the client hides from its menus can still be opened by id when you are eligible."),
+        tr("Create a lobby"),
+        Some(tr("Creating a lobby leaves the current one. Queues the client hides from its menus can still be opened by id when you are eligible.")),
         width,
         |g| {
-            g.row("Queue id", Some("Any queue id, for example 420 (ranked solo), 450 (ARAM) or 1700 (Arena)"), |ui| {
-                if theme::button(ui, Kind::Primary, Some(ic::PLUS), "Create").clicked() && st.queue_id > 0 {
+            g.row(tr("Queue id"), Some(tr("Any queue id, for example 420 (ranked solo), 450 (ARAM) or 1700 (Arena)")), |ui| {
+                if theme::button(ui, Kind::Primary, Some(ic::PLUS), tr("Create")).clicked() && st.queue_id > 0 {
                     create_lobby(st.queue_id);
                 }
                 ui.add(egui::DragValue::new(&mut st.queue_id).range(0..=99999).speed(0.0));
             });
             g.custom(|ui| {
                 ui.horizontal(|ui| {
-                    ui.label(theme::bold("Eligible queues", 13.5));
+                    ui.label(theme::bold(tr("Eligible queues"), 13.5));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if refresh_button(ui, st.queues.loading()) {
                             st.queues.load(conn_key(), load_queues);
@@ -83,7 +84,7 @@ fn queues_group(ui: &mut Ui, width: f32, st: &mut State) {
                 });
                 let Some(list) = super::slot_ui(ui, &st.queues) else { return };
                 if list.is_empty() {
-                    note(ui, "The client reports no eligible queue right now.");
+                    note(ui, tr("The client reports no eligible queue right now."));
                 }
                 for &q in list.iter() {
                     ui.horizontal(|ui| {
@@ -91,7 +92,7 @@ fn queues_group(ui: &mut Ui, width: f32, st: &mut State) {
                         ui.label(theme::text(assets::queue(q), 13.5));
                         ui.label(theme::secondary(format!("#{q}"), 12.0));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if theme::button(ui, Kind::Secondary, None, "Create").clicked() {
+                            if theme::button(ui, Kind::Secondary, None, tr("Create")).clicked() {
                                 create_lobby(q);
                             }
                         });
@@ -122,13 +123,13 @@ fn swarm_group(ui: &mut Ui, width: f32, st: &mut State) {
         return;
     }
     let in_lobby = lcu::snapshot().lobby().is_some();
-    theme::group(ui, "Swarm", Some("Works in a Swarm lobby. Settings are sent to the client as is: it may refuse a map or difficulty you have not unlocked."), width, |g| {
+    theme::group(ui, tr("Swarm"), Some(tr("Works in a Swarm lobby. Settings are sent to the client as is: it may refuse a map or difficulty you have not unlocked.")), width, |g| {
         let st_map = st.map.min(maps.len() - 1);
-        g.row("Map", None, |ui| {
+        g.row(tr("Map"), None, |ui| {
             ui.add_enabled_ui(in_lobby, |ui| {
-                if theme::button(ui, Kind::Secondary, None, "Set").clicked() {
+                if theme::button(ui, Kind::Secondary, None, tr("Set")).clicked() {
                     let (name, content, item) = maps[st_map].clone();
-                    run("Swarm map", format!("Map set: {name}"), move |api| {
+                    run(tr("Swarm map"), trf("Map set: {name}", &[("name", &name)]), move |api| {
                         api.put("/lol-lobby/v2/lobby/strawberryMapId", &json!({ "contentId": content, "itemId": item })).map(|_| ())
                     });
                 }
@@ -139,23 +140,23 @@ fn swarm_group(ui: &mut Ui, width: f32, st: &mut State) {
                 }
             });
         });
-        g.row("Difficulty", None, |ui| {
+        g.row(tr("Difficulty"), None, |ui| {
             ui.add_enabled_ui(loadout.is_some(), |ui| {
-                if theme::button(ui, Kind::Secondary, None, "Set").clicked() {
+                if theme::button(ui, Kind::Secondary, None, tr("Set")).clicked() {
                     let (id, d) = (loadout.clone().unwrap_or_default(), st.difficulty);
-                    run("Swarm difficulty", format!("Difficulty set to {d}"), move |api| {
+                    run(tr("Swarm difficulty"), trf("Difficulty set to {d}", &[("d", &d)]), move |api| {
                         api.patch(&format!("/lol-loadouts/v4/loadouts/{}", lcu::api::enc(&id)), &tools::strawberry_difficulty(d)).map(|_| ())
                     });
                 }
             });
-            theme::segmented(ui, &mut st.difficulty, &[(1, "Easy"), (2, "Medium"), (3, "Hard")]);
+            theme::segmented(ui, &mut st.difficulty, &[(1, tr("Easy")), (2, tr("Medium")), (3, tr("Hard"))]);
         });
-        g.row("Champion", None, |ui| {
+        g.row(tr("Champion"), None, |ui| {
             ui.add_enabled_ui(in_lobby && st.champion > 0, |ui| {
-                if theme::button(ui, Kind::Secondary, None, "Set").clicked() {
+                if theme::button(ui, Kind::Secondary, None, tr("Set")).clicked() {
                     let (champ, item, d) = (st.champion, maps[st_map].2, st.difficulty);
                     let name = assets::champion(champ);
-                    run("Swarm champion", format!("Champion set: {name}"), move |api| {
+                    run(tr("Swarm champion"), trf("Champion set: {name}", &[("name", &name)]), move |api| {
                         api.put("/lol-lobby/v1/lobby/members/localMember/player-slots", &tools::strawberry_slots(champ, item, d)).map(|_| ())
                     });
                 }
@@ -164,7 +165,7 @@ fn swarm_group(ui: &mut Ui, width: f32, st: &mut State) {
             let mut list: Vec<(i64, String)> =
                 data.champions.iter().filter(|(id, _)| tools::is_swarm_champion(**id)).map(|(id, e)| (*id, e.name.clone())).collect();
             list.sort_by(|a, b| a.1.cmp(&b.1));
-            let shown = if st.champion > 0 { assets::champion(st.champion) } else { "Choose…".into() };
+            let shown = if st.champion > 0 { assets::champion(st.champion) } else { tr("Choose…").into() };
             egui::ComboBox::from_id_salt("swarm_champ").selected_text(shown).width(220.0).show_ui(ui, |ui| {
                 for (id, name) in &list {
                     ui.selectable_value(&mut st.champion, *id, name);

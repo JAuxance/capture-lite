@@ -32,6 +32,7 @@ pub mod select;
 pub mod sgp;
 pub mod tools;
 
+use crate::i18n::{tr, trf};
 use api::Lcu;
 use config::Config;
 use discover::Creds;
@@ -127,12 +128,12 @@ pub fn repaint() {
 /// a red notification prefixed with `what`.
 pub fn spawn_call(what: &'static str, f: impl FnOnce(&Lcu) -> api::Result<()> + Send + 'static) {
     let Some(api) = api() else {
-        toast(true, "Not connected to the League client");
+        toast(true, tr("Not connected to the League client"));
         return;
     };
     std::thread::spawn(move || {
         if let Err(e) = f(&api) {
-            toast(true, format!("{what}: {e}"));
+            toast(true, trf("{action}: {e}", &[("action", &what), ("e", &e)]));
         }
         repaint();
     });

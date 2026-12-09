@@ -7,6 +7,7 @@
 //! about to do during a champion select.
 
 use super::widgets::asset_image;
+use crate::i18n::{tr, trf};
 use crate::lcu::config::Config;
 use crate::lcu::select::computed::{ChampStatus, Expected, BRAVERY, NONE_CHAMPION};
 use crate::lcu::select::groups::{self, Group};
@@ -68,27 +69,36 @@ pub fn ui(ui: &mut Ui, width: f32, cfg: &mut Config, st: &mut State) {
     }
 }
 
+/// UI name of a list entry: champion name, or "None" / "Bravery" translated.
+fn entry_name(id: i64) -> String {
+    match id {
+        NONE_CHAMPION => tr("None").to_string(),
+        BRAVERY => tr("Bravery").to_string(),
+        _ => select::champion_name(id),
+    }
+}
+
 /// "Current champion select" card: active group, planned actions, pause.
 fn live_card(ui: &mut Ui, width: f32, status: &Status) {
     let c = p();
-    theme::group(ui, "Current champion select", None, width, |g| {
-        let name = status.group.and_then(groups::by_id).map(|g| g.name);
+    theme::group(ui, tr("Current champion select"), None, width, |g| {
+        let name = status.group.and_then(groups::by_id).map(|g| tr(g.name));
         g.row(
-            "Active mode",
-            Some(if name.is_some() { "Settings used in this champion select." } else { "Auto-select does not apply to this game mode." }),
+            tr("Active mode"),
+            Some(if name.is_some() { tr("Settings used in this champion select.") } else { tr("Auto-select does not apply to this game mode.") }),
             |ui| {
-                theme::pill(ui, name.unwrap_or("None"), if name.is_some() { c.accent } else { c.text3 });
+                theme::pill(ui, name.unwrap_or(tr("None")), if name.is_some() { c.accent } else { c.text3 });
             },
         );
         if status.temporarily_disabled {
-            g.row("Temporarily disabled", Some("The automation is paused in this champion select only."), |ui| {
-                if theme::button(ui, Kind::Primary, Some(ic::PLAY), "Re-enable").clicked() {
+            g.row(tr("Temporarily disabled"), Some(tr("The automation is paused in this champion select only.")), |ui| {
+                if theme::button(ui, Kind::Primary, Some(ic::PLAY), tr("Re-enable")).clicked() {
                     select::set_temporarily_disabled(false);
                 }
             });
         } else {
-            g.row("Pause automation", Some("Only for this champion select; it resumes in the next one."), |ui| {
-                if theme::button(ui, Kind::Secondary, Some(ic::PAUSE), "Pause").clicked() {
+            g.row(tr("Pause automation"), Some(tr("Only for this champion select; it resumes in the next one.")), |ui| {
+                if theme::button(ui, Kind::Secondary, Some(ic::PAUSE), tr("Pause")).clicked() {
                     select::set_temporarily_disabled(true);
                 }
             });
@@ -96,7 +106,7 @@ fn live_card(ui: &mut Ui, width: f32, status: &Status) {
         if name.is_some() && !status.temporarily_disabled {
             g.custom(|ui| {
                 if status.pending.is_empty() {
-                    ui.label(theme::secondary("Nothing planned right now.", 12.5));
+                    ui.label(theme::secondary(tr("Nothing planned right now."), 12.5));
                     return;
                 }
                 let now = Instant::now();
@@ -105,8 +115,7 @@ fn live_card(ui: &mut Ui, width: f32, status: &Status) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
                         entry_icon(ui, pd.champion, 26.0, 6.0);
-                        let verb = pd.kind.verb();
-                        let text = format!("Will {verb} {} in {left:.1} s", select::champion_name(pd.champion));
+                        let text = trf(pd.kind.sentence(), &[("champion", &entry_name(pd.champion)), ("s", &format!("{left:.1}"))]);
                         ui.label(theme::text(text, 13.5).color(c.text));
                     });
                     ui.add_space(4.0);
@@ -121,14 +130,14 @@ fn live_card(ui: &mut Ui, width: f32, status: &Status) {
 /// Row of group chips; the live group has a green dot.
 fn group_selector(ui: &mut Ui, width: f32, st: &mut State, active: Option<&str>) {
     let c = p();
-    theme::group(ui, "Game mode", Some("Each game mode has its own pick and ban settings. A green dot marks the mode of the current champion select."), width, |g| {
+    theme::group(ui, tr("Game mode"), Some(tr("Each game mode has its own pick and ban settings. A green dot marks the mode of the current champion select.")), width, |g| {
         g.custom(|ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
                 for grp in groups::GROUPS {
                     let selected = st.group == grp.id;
                     let font = FontId::new(13.0, if selected { theme::bold_family() } else { egui::FontFamily::Proportional });
-                    let galley = ui.painter().layout_no_wrap(grp.name.to_string(), font, c.text);
+                    let galley = ui.painter().layout_no_wrap(tr(grp.name).to_string(), font, c.text);
                     let live = active == Some(grp.id);
                     let w = galley.size().x + 24.0 + if live { 12.0 } else { 0.0 };
                     let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
@@ -158,9 +167,9 @@ fn group_selector(ui: &mut Ui, width: f32, st: &mut State, active: Option<&str>)
 /// Title of a position's list.
 fn list_title(group: &Group, position: &str) -> String {
     if group.positions.len() == 1 {
-        "Expected champions".into()
+        tr("Expected champions").into()
     } else {
-        format!("When assigned to {}", groups::position_label(position))
+        trf("When assigned to {position}", &[("position", &tr(groups::position_label(position)))])
     }
 }
 
@@ -172,7 +181,7 @@ fn live_statuses<'a>(status: Option<&'a Status>, position: &str, picks: bool) ->
 
 /// Delay row: slider with its value.
 fn delay_row(g: &mut theme::Group, value: &mut f32) {
-    g.row("Delay", Some("Seconds to wait before showing or locking the champion."), |ui| {
+    g.row(tr("Delay"), Some(tr("Seconds to wait before showing or locking the champion.")), |ui| {
         ui.label(theme::secondary(format!("{value:.1} s"), 12.5));
         theme::slider(ui, value, 0.0..=30.0, false);
     });
@@ -180,9 +189,9 @@ fn delay_row(g: &mut theme::Group, value: &mut f32) {
 
 /// "Auto pick" card.
 fn pick_card(ui: &mut Ui, width: f32, group: &Group, pick: &mut PickConfig, status: Option<&Status>, search: &mut String) {
-    let footer = "Champions are tried in order: the first available one is picked. Drag icons to reorder, right-click for more.";
-    theme::group(ui, "Auto pick", Some(footer), width, |g| {
-        g.row("Enable", Some("Pick a champion of your list on your turn."), |ui| {
+    let footer = tr("Champions are tried in order: the first available one is picked. Drag icons to reorder, right-click for more.");
+    theme::group(ui, tr("Auto pick"), Some(footer), width, |g| {
+        g.row(tr("Enable"), Some(tr("Pick a champion of your list on your turn.")), |ui| {
             theme::toggle(ui, &mut pick.enabled);
         });
         for &pos in group.positions {
@@ -197,14 +206,14 @@ fn pick_card(ui: &mut Ui, width: f32, group: &Group, pick: &mut PickConfig, stat
         }
         // Do not keep empty position lists in the settings file.
         pick.champions.retain(|_, l| !l.is_empty());
-        g.row("Show intent", Some("Show the target champion before the pick."), |ui| {
+        g.row(tr("Show intent"), Some(tr("Show the target champion before the pick.")), |ui| {
             theme::toggle(ui, &mut pick.show_intent);
         });
-        g.row("Ignore intent", Some("Also pick champions that teammates are hovering."), |ui| {
+        g.row(tr("Ignore intent"), Some(tr("Also pick champions that teammates are hovering.")), |ui| {
             theme::toggle(ui, &mut pick.ignore_intent);
         });
-        g.row("Lock strategy", None, |ui| {
-            theme::segmented(ui, &mut pick.strategy, &Strategy::ALL);
+        g.row(tr("Lock strategy"), None, |ui| {
+            theme::segmented(ui, &mut pick.strategy, &strategies());
         });
         delay_row(g, &mut pick.delay_seconds);
     });
@@ -212,25 +221,25 @@ fn pick_card(ui: &mut Ui, width: f32, group: &Group, pick: &mut PickConfig, stat
 
 /// "Bench modes" card (ARAM-like modes, URF...).
 fn bench_card(ui: &mut Ui, width: f32, pick: &mut PickConfig) {
-    theme::group(ui, "Bench modes", Some("For modes that have a bench, such as ARAM or URF. Uses the auto pick list above."), width, |g| {
+    theme::group(ui, tr("Bench modes"), Some(tr("For modes that have a bench, such as ARAM or URF. Uses the auto pick list above.")), width, |g| {
         g.row(
-            "Minimum time on the bench",
-            Some("Only take a champion once it has been on the bench for at least this long."),
+            tr("Minimum time on the bench"),
+            Some(tr("Only take a champion once it has been on the bench for at least this long.")),
             |ui| {
                 ui.label(theme::secondary(format!("{:.1} s", pick.bench_swap_delay_seconds), 12.5));
                 theme::slider(ui, &mut pick.bench_swap_delay_seconds, 0.0..=15.0, false);
             },
         );
         g.row(
-            "Select first available champion",
-            Some("When a champion higher in the list than yours is on the bench, take it."),
+            tr("Select first available champion"),
+            Some(tr("When a champion higher in the list than yours is on the bench, take it.")),
             |ui| {
                 theme::toggle(ui, &mut pick.bench_select_first_available);
             },
         );
         g.row(
-            "Handle swap requests",
-            Some("Accept a swap request when it brings a better champion of your list, decline it otherwise."),
+            tr("Handle swap requests"),
+            Some(tr("Accept a swap request when it brings a better champion of your list, decline it otherwise.")),
             |ui| {
                 theme::toggle(ui, &mut pick.bench_handle_trade);
             },
@@ -240,8 +249,8 @@ fn bench_card(ui: &mut Ui, width: f32, pick: &mut PickConfig) {
 
 /// "Auto ban" card.
 fn ban_card(ui: &mut Ui, width: f32, group: &Group, ban: &mut BanConfig, status: Option<&Status>, search: &mut String) {
-    theme::group(ui, "Auto ban", Some("\"None\" bans nothing, when the queue allows it."), width, |g| {
-        g.row("Enable", Some("Ban a champion of your list on your turn."), |ui| {
+    theme::group(ui, tr("Auto ban"), Some(tr("\"None\" bans nothing, when the queue allows it.")), width, |g| {
+        g.row(tr("Enable"), Some(tr("Ban a champion of your list on your turn.")), |ui| {
             theme::toggle(ui, &mut ban.enabled);
         });
         for &pos in group.positions {
@@ -254,11 +263,16 @@ fn ban_card(ui: &mut Ui, width: f32, group: &Group, ban: &mut BanConfig, status:
             });
         }
         ban.champions.retain(|_, l| !l.is_empty());
-        g.row("Lock strategy", None, |ui| {
-            theme::segmented(ui, &mut ban.strategy, &Strategy::ALL);
+        g.row(tr("Lock strategy"), None, |ui| {
+            theme::segmented(ui, &mut ban.strategy, &strategies());
         });
         delay_row(g, &mut ban.delay_seconds);
     });
+}
+
+/// Lock strategies with translated labels.
+fn strategies() -> [(Strategy, &'static str); 3] {
+    Strategy::ALL.map(|(s, label)| (s, tr(label)))
 }
 
 /// Drag payload of a list entry.
@@ -346,21 +360,21 @@ fn champ_list(ui: &mut Ui, id: Id, list: &mut Vec<i64>, specials: &[i64], status
                     op = Some(Op::Remove(k));
                 }
             }
-            let mut tip = select::champion_name(champ);
+            let mut tip = entry_name(champ);
             if let Some(s) = st {
-                tip = format!("{tip} · {}", s.label());
+                tip = format!("{tip} · {}", tr(s.label()));
             }
             let resp = resp.on_hover_text(tip);
             resp.context_menu(|ui| {
-                if k > 0 && ui.button(format!("{}  Move earlier", ic::ARROW_LEFT)).clicked() {
+                if k > 0 && ui.button(format!("{}  {}", ic::ARROW_LEFT, tr("Move earlier"))).clicked() {
                     op = Some(Op::Move(k, k - 1));
                     ui.close_menu();
                 }
-                if k + 1 < list.len() && ui.button(format!("{}  Move later", ic::ARROW_RIGHT)).clicked() {
+                if k + 1 < list.len() && ui.button(format!("{}  {}", ic::ARROW_RIGHT, tr("Move later"))).clicked() {
                     op = Some(Op::Move(k, k + 1));
                     ui.close_menu();
                 }
-                if ui.button(format!("{}  Remove", ic::TRASH)).clicked() {
+                if ui.button(format!("{}  {}", ic::TRASH, tr("Remove"))).clicked() {
                     op = Some(Op::Remove(k));
                     ui.close_menu();
                 }
@@ -387,7 +401,7 @@ fn add_button(ui: &mut Ui, id: Id, list: &mut Vec<i64>, specials: &[i64], search
     let hov = theme::anim::flag(ui.ctx(), resp.id.with("hov"), resp.hovered(), theme::anim::FAST);
     ui.painter().rect_filled(rect, 8.0, theme::lerp_color(c.control, c.control_hi, hov));
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, ic::PLUS, FontId::proportional(18.0), theme::lerp_color(c.text2, c.accent, hov));
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Add a champion");
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Add a champion"));
     let popup = id.with("picker");
     if resp.clicked() {
         search.clear();
@@ -402,11 +416,11 @@ fn add_button(ui: &mut Ui, id: Id, list: &mut Vec<i64>, specials: &[i64], search
         ui.add_space(8.0);
         let data = assets::data();
         if data.champions.is_empty() {
-            ui.label(theme::secondary("Connect to the League client to load the champions.", 12.5));
+            ui.label(theme::secondary(tr("Connect to the League client to load the champions."), 12.5));
             return;
         }
         let q = search.trim().to_lowercase();
-        let mut champs: Vec<(i64, &str)> = specials.iter().map(|&s| (s, if s == NONE_CHAMPION { "None" } else { "Bravery" })).collect();
+        let mut champs: Vec<(i64, &str)> = specials.iter().map(|&s| (s, if s == NONE_CHAMPION { tr("None") } else { tr("Bravery") })).collect();
         let mut real: Vec<(i64, &str)> = data
             .champions
             .iter()
@@ -426,7 +440,7 @@ fn add_button(ui: &mut Ui, id: Id, list: &mut Vec<i64>, specials: &[i64], search
         egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
             ui.set_width(372.0);
             if champs.is_empty() {
-                ui.label(theme::secondary("No champion found.", 12.5));
+                ui.label(theme::secondary(tr("No champion found."), 12.5));
                 return;
             }
             ui.horizontal_wrapped(|ui| {
@@ -440,7 +454,7 @@ fn add_button(ui: &mut Ui, id: Id, list: &mut Vec<i64>, specials: &[i64], search
                     } else if r.hovered() {
                         ui.painter().rect_stroke(r.rect, 7.0, Stroke::new(1.5_f32, c.accent));
                     }
-                    let r = r.on_hover_text(if added { format!("{name} (already in the list)") } else { name.to_string() });
+                    let r = r.on_hover_text(if added { trf("{name} (already in the list)", &[("name", &name)]) } else { name.to_string() });
                     if r.clicked() {
                         if added {
                             list.retain(|&x| x != cid);
@@ -452,6 +466,6 @@ fn add_button(ui: &mut Ui, id: Id, list: &mut Vec<i64>, specials: &[i64], search
             });
         });
         ui.add_space(6.0);
-        ui.label(theme::secondary("Click to add or remove; the list keeps the order of addition.", 11.5));
+        ui.label(theme::secondary(tr("Click to add or remove; the list keeps the order of addition."), 11.5));
     });
 }

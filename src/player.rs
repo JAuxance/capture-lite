@@ -19,6 +19,7 @@
 //! audio) and starts new ones at the target position.
 
 use crate::ffmpeg::{self, Probe};
+use crate::i18n::tr;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use eframe::egui;
 use std::collections::VecDeque;
@@ -201,9 +202,9 @@ impl Player {
     /// Opens a video and starts decoding from the beginning.
     /// `uuid` is only carried along for the caller.
     pub fn open(ff: &Path, path: &Path, uuid: &str) -> Result<Self, String> {
-        let info = ffmpeg::probe(ff, path).ok_or("Could not read this video")?;
+        let info = ffmpeg::probe(ff, path).ok_or(tr("Could not read this video"))?;
         if info.width == 0 {
-            return Err("No video track".into());
+            return Err(tr("No video track").into());
         }
         // Never decode above 1600×900: raw RGBA frames go through a pipe and
         // a texture upload, and the player area is rarely larger.

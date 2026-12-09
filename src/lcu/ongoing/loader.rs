@@ -17,6 +17,7 @@
 //! match-history-loader,player-data-loader}.ts`.
 
 use super::roster::{Roster, Stage};
+use crate::i18n::tr;
 use super::{edit_view, effective_filter, view, Config, Load, Player};
 use crate::lcu::history::{self, Game, QueueFilter, Source};
 use crate::lcu::players;
@@ -404,7 +405,7 @@ fn run(scope: Scope, epoch: u64, key: &str, gen: u64, puuid: &str, me: &str, sou
         }
         Scope::Saved => {
             let r = if me.is_empty() {
-                Err("Not connected to the League client".to_string())
+                Err(tr("Not connected to the League client").to_string())
             } else {
                 players::with(|s| s.player_with_games(puuid, me, None)).map(Arc::new)
             };

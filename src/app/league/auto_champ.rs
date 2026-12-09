@@ -13,6 +13,7 @@
 //! Save is clicked. "Import from OP.GG" fills the draft with OP.GG's most
 //! played build for the champion and mode.
 
+use crate::i18n::{tr, trf, trk};
 use crate::lcu::champ_config::catalog::{self, Catalog, Load, SlotKind};
 use crate::lcu::champ_config::opgg::{self, Build};
 use crate::lcu::champ_config::{self, RunePage, Spells};
@@ -39,14 +40,14 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// Tabs: mode and label.
+    /// Tabs: mode and label (`trk` keys).
     const ALL: [(Mode, &'static str); 6] = [
-        (Mode::Ranked, "Ranked"),
-        (Mode::Normal, "Normal"),
+        (Mode::Ranked, trk("Ranked")),
+        (Mode::Normal, trk("Normal")),
         (Mode::Aram, "ARAM"),
         (Mode::Urf, "URF"),
-        (Mode::NexusBlitz, "Nexus Blitz"),
-        (Mode::Ultbook, "Ultbook"),
+        (Mode::NexusBlitz, trk("Nexus Blitz")),
+        (Mode::Ultbook, trk("Ultbook")),
     ];
 
     /// Preset key prefix (ranked keys get the position appended).
@@ -73,9 +74,15 @@ impl Mode {
     }
 }
 
-/// Ranked position picker: key suffix and label.
-const POSITIONS: [(&str, &str); 6] =
-    [("default", "Default"), ("top", "Top"), ("jungle", "Jungle"), ("middle", "Mid"), ("bottom", "Bottom"), ("utility", "Support")];
+/// Ranked position picker: key suffix and label (`trk` keys).
+const POSITIONS: [(&str, &str); 6] = [
+    ("default", trk("Default")),
+    ("top", trk("Top")),
+    ("jungle", trk("Jungle")),
+    ("middle", trk("Mid")),
+    ("bottom", trk("Bottom")),
+    ("utility", trk("Support")),
+];
 
 /// Result slot of a running OP.GG import, filled by its thread.
 type ImportSlot = Arc<Mutex<Option<Result<Build, String>>>>;
@@ -116,13 +123,13 @@ pub fn ui(ui: &mut Ui, width: f32, cfg: &mut Config, st: &mut State) {
     }
     theme::group(
         ui,
-        "Auto runes & spells",
-        Some("Presets are per champion and per mode. In ranked, a position preset wins over the Default one, separately for runes and for spells. Lookout reuses its own rune page (named \"[Lookout] …\") or creates one, else overwrites your first editable page."),
+        tr("Auto runes & spells"),
+        Some(tr("Presets are per champion and per mode. In ranked, a position preset wins over the Default one, separately for runes and for spells. Lookout reuses its own rune page (named \"[Lookout] …\") or creates one, else overwrites your first editable page.")),
         width,
         |g| {
             g.row(
-                "Enable",
-                Some("Automatically set runes and summoner spells from your presets when you lock in a champion in champion select"),
+                tr("Enable"),
+                Some(tr("Automatically set runes and summoner spells from your presets when you lock in a champion in champion select")),
                 |ui| {
                     theme::toggle(ui, &mut cfg.champ_config.enabled);
                 },
@@ -135,7 +142,7 @@ pub fn ui(ui: &mut Ui, width: f32, cfg: &mut Config, st: &mut State) {
         if super::require_connection(ui) {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(theme::text("Loading game data…", 13.5));
+                ui.label(theme::text(tr("Loading game data…"), 13.5));
             });
         }
         return;
@@ -143,7 +150,7 @@ pub fn ui(ui: &mut Ui, width: f32, cfg: &mut Config, st: &mut State) {
 
     champion_grid(ui, width, cfg, st);
     let Some(champ) = st.champion else {
-        ui.label(theme::secondary("Pick a champion above to edit its presets.", 13.0));
+        ui.label(theme::secondary(tr("Pick a champion above to edit its presets."), 13.0));
         return;
     };
     editor(ui, width, cfg, st, champ);
@@ -166,7 +173,7 @@ fn champion_grid(ui: &mut Ui, width: f32, cfg: &Config, st: &mut State) {
 
     ui.horizontal(|ui| {
         ui.add_space(2.0);
-        ui.label(theme::bold("Champions", 16.0).color(c.text));
+        ui.label(theme::bold(tr("Champions"), 16.0).color(c.text));
     });
     ui.add_space(6.0);
     theme::card().show(ui, |ui| {
@@ -175,15 +182,15 @@ fn champion_grid(ui: &mut Ui, width: f32, cfg: &Config, st: &mut State) {
             theme::search_field(ui, &mut st.search, 240.0);
             ui.add_space(12.0);
             theme::toggle(ui, &mut st.configured_only);
-            ui.label(theme::text("Configured only", 13.0));
+            ui.label(theme::text(tr("Configured only"), 13.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let n = cfg.champ_config.runes.keys().chain(cfg.champ_config.spells.keys()).collect::<std::collections::BTreeSet<_>>().len();
-                ui.label(theme::secondary(format!("{n} configured"), 12.5));
+                ui.label(theme::secondary(trf("{n} configured", &[("n", &n)]), 12.5));
             });
         });
         ui.add_space(12.0);
         if champs.is_empty() {
-            ui.label(theme::secondary("No champion matches.", 13.0));
+            ui.label(theme::secondary(tr("No champion matches."), 13.0));
             return;
         }
         egui::ScrollArea::vertical().id_salt("champ_config_grid").max_height(196.0).auto_shrink([false, true]).show(ui, |ui| {
@@ -202,7 +209,7 @@ fn champion_grid(ui: &mut Ui, width: f32, cfg: &Config, st: &mut State) {
                         ui.painter().circle_filled(dot, 3.5, c.accent);
                     }
                     let tip = if count > 0 {
-                        let modes: Vec<&str> = cfg.champ_config.preset_keys(id).into_iter().map(champ_config::preset_label).collect();
+                        let modes: Vec<&str> = cfg.champ_config.preset_keys(id).into_iter().map(|k| tr(champ_config::preset_label(k))).collect();
                         format!("{}\n{}", e.name, modes.join(", "))
                     } else {
                         e.name.clone()
@@ -236,17 +243,20 @@ fn sync_draft(cfg: &Config, st: &mut State, champ: i64, key: &str) {
         }
         match res {
             Ok(b) => {
-                let mut got = Vec::new();
+                let (runes, spells) = (b.runes.is_some(), b.spells.is_some());
                 if let Some(r) = b.runes {
                     st.runes = Some(r);
                     st.sub_history.clear();
-                    got.push("runes");
                 }
                 if let Some(s) = b.spells {
                     st.spells = Some(s);
-                    got.push("spells");
                 }
-                st.message = Some((false, format!("Imported {} from OP.GG. Review, then Save.", got.join(" and "))));
+                let msg = match (runes, spells) {
+                    (true, true) => tr("Imported runes and spells from OP.GG. Review, then Save."),
+                    (true, false) => tr("Imported runes from OP.GG. Review, then Save."),
+                    _ => tr("Imported spells from OP.GG. Review, then Save."),
+                };
+                st.message = Some((false, msg.to_string()));
             }
             Err(e) => st.message = Some((true, e)),
         }
@@ -269,16 +279,16 @@ fn editor(ui: &mut Ui, width: f32, cfg: &mut Config, st: &mut State, champ: i64)
             ui.add_space(4.0);
             ui.label(theme::bold(&entry.name, 18.0).color(c.text));
             let n = cfg.champ_config.preset_count(champ);
-            ui.label(theme::secondary(if n == 0 { "No preset yet".to_string() } else { format!("{n} preset{}", if n > 1 { "s" } else { "" }) }, 12.5));
+            ui.label(theme::secondary(if n == 0 { tr("No preset yet").to_string() } else if n == 1 { tr("1 preset").to_string() } else { trf("{n} presets", &[("n", &n)]) }, 12.5));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let busy = st.import.is_some();
             let can = opgg::route(&key).is_some() && !busy;
-            let resp = ui.add_enabled_ui(can, |ui| theme::button(ui, Kind::Secondary, Some(ic::DOWNLOAD_SIMPLE), "Import from OP.GG")).inner;
+            let resp = ui.add_enabled_ui(can, |ui| theme::button(ui, Kind::Secondary, Some(ic::DOWNLOAD_SIMPLE), tr("Import from OP.GG"))).inner;
             if busy {
                 ui.spinner();
             }
-            let resp = if opgg::route(&key).is_none() { resp.on_disabled_hover_text("OP.GG has no statistics for this mode") } else { resp };
+            let resp = if opgg::route(&key).is_none() { resp.on_disabled_hover_text(tr("OP.GG has no statistics for this mode")) } else { resp };
             if resp.clicked() {
                 let slot: ImportSlot = Default::default();
                 let out = slot.clone();
@@ -300,7 +310,7 @@ fn editor(ui: &mut Ui, width: f32, cfg: &mut Config, st: &mut State, champ: i64)
         .iter()
         .map(|(m, l)| {
             let set = if *m == Mode::Ranked { POSITIONS.iter().any(|(pk, _)| has(&m.key(pk))) } else { has(&m.key("")) };
-            (*m, if set { format!("{l} •") } else { l.to_string() })
+            (*m, if set { format!("{} •", tr(l)) } else { tr(l).to_string() })
         })
         .collect();
     let opts: Vec<(Mode, &str)> = mode_labels.iter().map(|(m, l)| (*m, l.as_str())).collect();
@@ -308,7 +318,7 @@ fn editor(ui: &mut Ui, width: f32, cfg: &mut Config, st: &mut State, champ: i64)
     if st.mode == Mode::Ranked {
         ui.add_space(8.0);
         let pos_labels: Vec<(&'static str, String)> =
-            POSITIONS.iter().map(|(pk, l)| (*pk, if has(&Mode::Ranked.key(pk)) { format!("{l} •") } else { l.to_string() })).collect();
+            POSITIONS.iter().map(|(pk, l)| (*pk, if has(&Mode::Ranked.key(pk)) { format!("{} •", tr(l)) } else { tr(l).to_string() })).collect();
         let opts: Vec<(&'static str, &str)> = pos_labels.iter().map(|(k, l)| (*k, l.as_str())).collect();
         theme::segmented(ui, &mut st.position, &opts);
     }
@@ -323,7 +333,7 @@ fn editor(ui: &mut Ui, width: f32, cfg: &mut Config, st: &mut State, champ: i64)
         Load::Failed(e) => {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(e).size(13.0).color(c.red));
-                if theme::button(ui, Kind::Secondary, Some(ic::ARROW_CLOCKWISE), "Retry").clicked() {
+                if theme::button(ui, Kind::Secondary, Some(ic::ARROW_CLOCKWISE), tr("Retry")).clicked() {
                     catalog::retry();
                 }
             });
@@ -334,9 +344,9 @@ fn editor(ui: &mut Ui, width: f32, cfg: &mut Config, st: &mut State, champ: i64)
             ui.horizontal(|ui| {
                 if lcu::api().is_some() {
                     ui.spinner();
-                    ui.label(theme::text("Loading runes…", 13.5));
+                    ui.label(theme::text(tr("Loading runes…"), 13.5));
                 } else {
-                    ui.label(theme::secondary("Connect to the League client to edit runes and spells.", 13.0));
+                    ui.label(theme::secondary(tr("Connect to the League client to edit runes and spells."), 13.0));
                 }
             });
             ui.add_space(12.0);
@@ -353,10 +363,10 @@ fn editor(ui: &mut Ui, width: f32, cfg: &mut Config, st: &mut State, champ: i64)
 
 /// Rune page editor card.
 fn runes_group(ui: &mut Ui, width: f32, cat: &Catalog, st: &mut State) {
-    theme::group(ui, "Runes", None, width, |g| {
+    theme::group(ui, tr("Runes"), None, width, |g| {
         let Some(page) = st.runes.as_mut() else {
-            g.row("No rune page for this mode", Some("Create one, or import OP.GG's most played page"), |ui| {
-                if theme::button(ui, Kind::Secondary, Some(ic::PLUS), "Configure runes").clicked() {
+            g.row(tr("No rune page for this mode"), Some(tr("Create one, or import OP.GG's most played page")), |ui| {
+                if theme::button(ui, Kind::Secondary, Some(ic::PLUS), tr("Configure runes")).clicked() {
                     st.runes = Some(catalog::new_page(cat));
                     st.sub_history.clear();
                 }
@@ -381,10 +391,10 @@ fn runes_group(ui: &mut Ui, width: f32, cat: &Catalog, st: &mut State) {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 if !catalog::is_valid(page, cat) {
-                    ui.label(RichText::new(format!("{} Incomplete page: pick one rune in every row", ic::WARNING)).size(12.5).color(p().yellow));
+                    ui.label(RichText::new(format!("{} {}", ic::WARNING, tr("Incomplete page: pick one rune in every row"))).size(12.5).color(p().yellow));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::button(ui, Kind::Plain, Some(ic::TRASH), "Remove runes").clicked() {
+                    if theme::button(ui, Kind::Plain, Some(ic::TRASH), tr("Remove runes")).clicked() {
                         remove = true;
                     }
                 });
@@ -437,7 +447,7 @@ fn perk_row(ui: &mut Ui, perks: &[i64], selected: &[i64], size: f32) -> Option<i
 
 /// Primary path: path choice, keystone and the three rows.
 fn primary_column(ui: &mut Ui, cat: &Catalog, page: &mut RunePage) {
-    caption(ui, "Primary");
+    caption(ui, tr("Primary"));
     let all: Vec<i64> = cat.styles.iter().map(|s| s.id).collect();
     if let Some(id) = style_row(ui, cat, &all, page.primary_style_id) {
         catalog::set_primary(page, cat, id);
@@ -458,7 +468,7 @@ fn primary_column(ui: &mut Ui, cat: &Catalog, page: &mut RunePage) {
 
 /// Secondary path (two of three rows) and the stat shards.
 fn secondary_column(ui: &mut Ui, cat: &Catalog, page: &mut RunePage, history: &mut Vec<usize>) {
-    caption(ui, "Secondary");
+    caption(ui, tr("Secondary"));
     let allowed = cat.style(page.primary_style_id).map(|s| s.allowed_sub.clone()).unwrap_or_default();
     let allowed: Vec<i64> = if allowed.is_empty() { cat.styles.iter().map(|s| s.id).filter(|&id| id != page.primary_style_id).collect() } else { allowed };
     if let Some(id) = style_row(ui, cat, &allowed, page.sub_style_id) {
@@ -475,7 +485,7 @@ fn secondary_column(ui: &mut Ui, cat: &Catalog, page: &mut RunePage, history: &m
         }
     }
     ui.add_space(8.0);
-    caption(ui, "Shards");
+    caption(ui, tr("Shards"));
     let Some(style) = cat.style(page.primary_style_id) else { return };
     let shards: Vec<_> = style.rows(SlotKind::Shard).into_iter().cloned().collect();
     for (k, row) in shards.iter().enumerate().take(3) {
@@ -490,10 +500,10 @@ fn secondary_column(ui: &mut Ui, cat: &Catalog, page: &mut RunePage, history: &m
 /// Summoner spells card.
 fn spells_group(ui: &mut Ui, width: f32, cat: &Catalog, st: &mut State) {
     let game_mode = st.mode.game_mode();
-    theme::group(ui, "Summoner spells", None, width, |g| {
+    theme::group(ui, tr("Summoner spells"), None, width, |g| {
         let Some(sp) = st.spells.as_mut() else {
-            g.row("No summoner spells for this mode", None, |ui| {
-                if theme::button(ui, Kind::Secondary, Some(ic::PLUS), "Configure spells").clicked() {
+            g.row(tr("No summoner spells for this mode"), None, |ui| {
+                if theme::button(ui, Kind::Secondary, Some(ic::PLUS), tr("Configure spells")).clicked() {
                     let list = cat.spells_for(game_mode);
                     // Start from Flash + the next spell, the most common pair.
                     let first = list.iter().find(|s| s.id == 4).or(list.first()).map(|s| s.id).unwrap_or(0);
@@ -505,7 +515,7 @@ fn spells_group(ui: &mut Ui, width: f32, cat: &Catalog, st: &mut State) {
         };
         let list = cat.spells_for(game_mode);
         let mut remove = false;
-        for (slot, label) in [(0, "First spell (D)"), (1, "Second spell (F)")] {
+        for (slot, label) in [(0, tr("First spell (D)")), (1, tr("Second spell (F)"))] {
             g.custom(|ui| {
                 caption(ui, label);
                 ui.horizontal_wrapped(|ui| {
@@ -522,10 +532,10 @@ fn spells_group(ui: &mut Ui, width: f32, cat: &Catalog, st: &mut State) {
         g.custom(|ui| {
             ui.horizontal(|ui| {
                 if !sp.is_complete() {
-                    ui.label(RichText::new(format!("{} Pick two different spells", ic::WARNING)).size(12.5).color(p().yellow));
+                    ui.label(RichText::new(format!("{} {}", ic::WARNING, tr("Pick two different spells"))).size(12.5).color(p().yellow));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::button(ui, Kind::Plain, Some(ic::TRASH), "Remove spells").clicked() {
+                    if theme::button(ui, Kind::Plain, Some(ic::TRASH), tr("Remove spells")).clicked() {
                         remove = true;
                     }
                 });
@@ -556,23 +566,23 @@ fn actions(ui: &mut Ui, cfg: &mut Config, st: &mut State, champ: i64, key: &str,
     let runes_ok = st.runes.as_ref().is_none_or(|r| cat.is_some_and(|c| catalog::is_valid(r, c)) || (cat.is_none() && r.is_complete()));
     let spells_ok = st.spells.as_ref().is_none_or(Spells::is_complete);
     ui.horizontal(|ui| {
-        let save = ui.add_enabled_ui(dirty && runes_ok && spells_ok, |ui| theme::button(ui, Kind::Primary, Some(ic::FLOPPY_DISK), "Save")).inner;
+        let save = ui.add_enabled_ui(dirty && runes_ok && spells_ok, |ui| theme::button(ui, Kind::Primary, Some(ic::FLOPPY_DISK), tr("Save"))).inner;
         if save.clicked() {
             cfg.champ_config.set_rune(champ, key, st.runes.clone());
             cfg.champ_config.set_spell(champ, key, st.spells);
-            st.message = Some((false, "Saved.".into()));
+            st.message = Some((false, tr("Saved.").into()));
         }
-        let restore = ui.add_enabled_ui(dirty, |ui| theme::button(ui, Kind::Secondary, Some(ic::ARROW_COUNTER_CLOCKWISE), "Restore")).inner;
-        if restore.on_hover_text("Discard the changes since the last save").clicked() {
+        let restore = ui.add_enabled_ui(dirty, |ui| theme::button(ui, Kind::Secondary, Some(ic::ARROW_COUNTER_CLOCKWISE), tr("Restore"))).inner;
+        if restore.on_hover_text(tr("Discard the changes since the last save")).clicked() {
             st.runes = saved_runes.clone();
             st.spells = saved_spells;
             st.sub_history.clear();
             st.message = None;
         }
         let clear = ui
-            .add_enabled_ui(st.runes.is_some() || st.spells.is_some(), |ui| theme::button(ui, Kind::Destructive, Some(ic::ERASER), "Clear"))
+            .add_enabled_ui(st.runes.is_some() || st.spells.is_some(), |ui| theme::button(ui, Kind::Destructive, Some(ic::ERASER), tr("Clear")))
             .inner;
-        if clear.on_hover_text("Remove runes and spells of this mode (Save to confirm)").clicked() {
+        if clear.on_hover_text(tr("Remove runes and spells of this mode (Save to confirm)")).clicked() {
             st.runes = None;
             st.spells = None;
             st.message = None;
@@ -581,7 +591,7 @@ fn actions(ui: &mut Ui, cfg: &mut Config, st: &mut State, champ: i64, key: &str,
         if let Some((err, msg)) = &st.message {
             ui.label(RichText::new(msg).size(12.5).color(if *err { c.red } else { c.text2 }));
         } else if dirty {
-            ui.label(RichText::new("Unsaved changes").size(12.5).color(c.text3));
+            ui.label(RichText::new(tr("Unsaved changes")).size(12.5).color(c.text3));
         }
     });
 }

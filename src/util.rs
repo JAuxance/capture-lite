@@ -5,6 +5,7 @@
 //!
 //! Everything here is stateless; the UI modules call these directly.
 
+use crate::i18n::{tr, trf, trk};
 use chrono::{Datelike, Local, TimeZone};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -60,9 +61,9 @@ pub fn fmt_size(bytes: i64) -> String {
 
 /// Month names, indexed by `month0()` (0 = January).
 const MOIS: [&str; 12] =
-    ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+    [trk("January"), trk("February"), trk("March"), trk("April"), trk("May"), trk("June"), trk("July"), trk("August"), trk("September"), trk("October"), trk("November"), trk("December")];
 /// Weekday names, indexed by `num_days_from_monday()` (0 = Monday).
-const JOURS: [&str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+const JOURS: [&str; 7] = [trk("Monday"), trk("Tuesday"), trk("Wednesday"), trk("Thursday"), trk("Friday"), trk("Saturday"), trk("Sunday")];
 
 /// Local time of day of a Unix-ms timestamp, as `HH:MM` (24-hour clock).
 /// Returns an empty string for an out-of-range timestamp.
@@ -74,7 +75,10 @@ pub fn fmt_time(ms: f64) -> String {
 /// Returns an empty string for an out-of-range timestamp.
 pub fn fmt_date_long(ms: f64) -> String {
     match Local.timestamp_millis_opt(ms as i64).single() {
-        Some(d) => format!("{} {}, {} at {}", MOIS[d.month0() as usize], d.day(), d.year(), d.format("%H:%M")),
+        Some(d) => {
+            let month = tr(MOIS[d.month0() as usize]);
+            trf("{month} {day}, {year} at {time}", &[("month", &month), ("day", &d.day()), ("year", &d.year()), ("time", &d.format("%H:%M"))])
+        }
         None => String::new(),
     }
 }
@@ -91,16 +95,17 @@ pub fn day_label(ms: f64) -> String {
     let today = Local::now().date_naive();
     let day = d.date_naive();
     if day == today {
-        return "Today".into();
+        return tr("Today").into();
     }
     if Some(day) == today.pred_opt() {
-        return "Yesterday".into();
+        return tr("Yesterday").into();
     }
-    let wd = JOURS[d.weekday().num_days_from_monday() as usize];
-    let mut s = format!("{wd}, {} {}", MOIS[d.month0() as usize], d.day());
-    if d.year() != today.year() {
-        s.push_str(&format!(", {}", d.year()));
-    }
+    let (wd, month) = (tr(JOURS[d.weekday().num_days_from_monday() as usize]), tr(MOIS[d.month0() as usize]));
+    let s = if d.year() != today.year() {
+        trf("{weekday}, {month} {day}, {year}", &[("weekday", &wd), ("month", &month), ("day", &d.day()), ("year", &d.year())])
+    } else {
+        trf("{weekday}, {month} {day}", &[("weekday", &wd), ("month", &month), ("day", &d.day())])
+    };
     // Capitalise the first letter (a no-op now that the day names are already
     // capitalised, kept so the label stays correct whatever the name tables hold).
     let mut c = s.chars();
@@ -111,10 +116,10 @@ pub fn day_label(ms: f64) -> String {
 /// database ("replay", "recording", "clip"); anything else falls back to "Video".
 pub fn kind_label(kind: &str) -> &'static str {
     match kind {
-        "replay" => "Replay",
-        "recording" => "Recording",
-        "clip" => "Clip",
-        _ => "Video",
+        "replay" => tr("Replay"),
+        "recording" => tr("Recording"),
+        "clip" => tr("Clip"),
+        _ => tr("Video"),
     }
 }
 

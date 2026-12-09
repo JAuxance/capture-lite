@@ -27,6 +27,7 @@
 #![allow(dead_code)]
 
 use super::api::{enc, Error, Lcu, Result};
+use crate::i18n::{tr, trf, trk};
 use super::sgp::Sgp;
 use super::state::s;
 use serde_json::Value;
@@ -110,8 +111,8 @@ impl Source {
     /// Label for the UI.
     pub fn label(self) -> &'static str {
         match self {
-            Source::Sgp => "Riot servers",
-            Source::Lcu => "Client",
+            Source::Sgp => tr("Riot servers"),
+            Source::Lcu => tr("Client"),
         }
     }
 }
@@ -157,10 +158,10 @@ impl Outcome {
     /// Word for the UI.
     pub fn label(self) -> &'static str {
         match self {
-            Outcome::Win => "Victory",
-            Outcome::Loss => "Defeat",
-            Outcome::Remake => "Remake",
-            Outcome::Abort => "Aborted",
+            Outcome::Win => tr("Victory"),
+            Outcome::Loss => tr("Defeat"),
+            Outcome::Remake => tr("Remake"),
+            Outcome::Abort => tr("Aborted"),
         }
     }
 }
@@ -989,7 +990,7 @@ fn remember(g: Game) -> Arc<Game> {
 
 /// Client API, or a "not connected" error.
 fn lcu() -> Result<Lcu> {
-    super::api().ok_or_else(|| Error::Net("Not connected to the League client".into()))
+    super::api().ok_or_else(|| Error::Net(tr("Not connected to the League client").into()))
 }
 
 /// Source to use for the next request: SGP when the setting asks for it
@@ -1020,13 +1021,14 @@ pub enum QueueFilter {
 }
 
 impl QueueFilter {
-    /// Filters offered by the match history page.
+    /// Filters offered by the match history page (labels in English: the
+    /// page passes them to `tr`).
     pub const MAIN: [(QueueFilter, &'static str); 5] = [
-        (QueueFilter::All, "All"),
-        (QueueFilter::Ranked, "Ranked"),
-        (QueueFilter::Normal, "Normal"),
-        (QueueFilter::Aram, "ARAM"),
-        (QueueFilter::Arena, "Arena"),
+        (QueueFilter::All, trk("All")),
+        (QueueFilter::Ranked, trk("Ranked")),
+        (QueueFilter::Normal, trk("Normal")),
+        (QueueFilter::Aram, trk("ARAM")),
+        (QueueFilter::Arena, trk("Arena")),
     ];
 
     /// SGP tag of the filter (`None` = no filter).
@@ -1168,7 +1170,7 @@ pub fn game(game_id: i64, source: Option<Source>) -> Result<Arc<Game>> {
         }
     }
     let v = lcu()?.get(&format!("/lol-match-history/v1/games/{game_id}"))?;
-    parse_lcu_game(&v).map(remember).ok_or_else(|| Error::Net(format!("game {game_id}: unreadable record")))
+    parse_lcu_game(&v).map(remember).ok_or_else(|| Error::Net(trf("game {id}: unreadable record", &[("id", &game_id)])))
 }
 
 /// Timeline of a game (cache first), from the game's own source (SGP
@@ -1187,7 +1189,7 @@ pub fn timeline(game: &Game) -> Result<Arc<Timeline>> {
     };
     let mut sgp_err = None;
     if src == Source::Sgp {
-        match Sgp::current().ok_or_else(|| Error::Net("SGP unavailable".into())).and_then(|s| s.game_details(game.id)) {
+        match Sgp::current().ok_or_else(|| Error::Net(tr("SGP unavailable").into())).and_then(|s| s.game_details(game.id)) {
             Ok(v) => {
                 if let Some(mut t) = parse_sgp_timeline(&v) {
                     t.game_id = game.id;
@@ -1198,7 +1200,7 @@ pub fn timeline(game: &Game) -> Result<Arc<Timeline>> {
         }
     }
     match lcu().and_then(|api| api.get(&format!("/lol-match-history/v1/game-timelines/{}", game.id))) {
-        Ok(v) => parse_lcu_timeline(&v, game.id).map(store).ok_or_else(|| Error::Net("unreadable timeline".into())),
+        Ok(v) => parse_lcu_timeline(&v, game.id).map(store).ok_or_else(|| Error::Net(tr("unreadable timeline").into())),
         Err(e) => Err(sgp_err.unwrap_or(e)),
     }
 }
@@ -1261,7 +1263,7 @@ pub fn parse_riot_id(text: &str) -> Option<(String, String)> {
 pub fn summoner(puuid: &str) -> Result<Summoner> {
     let first = lcu().and_then(|api| api.get(&format!("/lol-summoner/v2/summoners/puuid/{}", enc(puuid))));
     match first {
-        Ok(v) => Summoner::parse(&v).ok_or_else(|| Error::Net("unreadable summoner".into())),
+        Ok(v) => Summoner::parse(&v).ok_or_else(|| Error::Net(tr("unreadable summoner").into())),
         Err(e) => {
             if let Some(sgp) = Sgp::current() {
                 if let Ok(v) = sgp.summoners(&[puuid.to_string()]) {
@@ -1277,7 +1279,7 @@ pub fn summoner(puuid: &str) -> Result<Summoner> {
 
 /// Finds a player by Riot ID (`name#tag`) on the connected account's server.
 pub fn lookup(riot_id: &str) -> Result<Summoner> {
-    let (name, tag) = parse_riot_id(riot_id).ok_or_else(|| Error::Net("Enter a Riot ID as name#tag".into()))?;
+    let (name, tag) = parse_riot_id(riot_id).ok_or_else(|| Error::Net(tr("Enter a Riot ID as name#tag").into()))?;
     let api = lcu()?;
     // 1. Alias lookup (recent clients).
     if let Ok(v) = api.get(&format!("/lol-summoner/v1/alias/lookup?gameName={}&tagLine={}", enc(&name), enc(&tag))) {
@@ -1295,8 +1297,8 @@ pub fn lookup(riot_id: &str) -> Result<Summoner> {
     }
     // 3. Old by-name endpoint, which accepts `name#tag`.
     match api.get(&format!("/lol-summoner/v1/summoners?name={}", enc(&format!("{name}#{tag}")))) {
-        Ok(v) => Summoner::parse(&v).ok_or_else(|| Error::Net(format!("Player {name}#{tag} not found"))),
-        Err(e) if e.not_found() => Err(Error::Net(format!("Player {name}#{tag} not found"))),
+        Ok(v) => Summoner::parse(&v).ok_or_else(|| Error::Net(trf("Player {name}#{tag} not found", &[("name", &name), ("tag", &tag)]))),
+        Err(e) if e.not_found() => Err(Error::Net(trf("Player {name}#{tag} not found", &[("name", &name), ("tag", &tag)]))),
         Err(e) => Err(e),
     }
 }
@@ -1323,8 +1325,24 @@ impl RankedQueue {
         !matches!(self.tier.as_str(), "" | "NONE" | "NA")
     }
 
-    /// Tier in title case (`Gold`).
+    /// Tier name for the UI (`Gold`), translated.
     pub fn tier_name(&self) -> String {
+        let known = match self.tier.as_str() {
+            "IRON" => tr("Iron"),
+            "BRONZE" => tr("Bronze"),
+            "SILVER" => tr("Silver"),
+            "GOLD" => tr("Gold"),
+            "PLATINUM" => tr("Platinum"),
+            "EMERALD" => tr("Emerald"),
+            "DIAMOND" => tr("Diamond"),
+            "MASTER" => tr("Master"),
+            "GRANDMASTER" => tr("Grandmaster"),
+            "CHALLENGER" => tr("Challenger"),
+            _ => "",
+        };
+        if !known.is_empty() {
+            return known.to_string();
+        }
         let mut c = self.tier.to_lowercase();
         if let Some(first) = c.get_mut(0..1) {
             first.make_ascii_uppercase();
@@ -1335,16 +1353,16 @@ impl RankedQueue {
     /// `Gold II · 45 LP`, or `Unranked`.
     pub fn label(&self) -> String {
         if !self.is_ranked() {
-            return "Unranked".into();
+            return tr("Unranked").into();
         }
         let div = if matches!(self.division.as_str(), "" | "NA") { String::new() } else { format!(" {}", self.division) };
-        format!("{}{div} · {} LP", self.tier_name(), self.lp)
+        trf("{tier}{division} · {lp} LP", &[("tier", &self.tier_name()), ("division", &div), ("lp", &self.lp)])
     }
 
     /// Compact `G2 45` form (Akari's card rank line), or `Unranked`.
     pub fn short(&self) -> String {
         if !self.is_ranked() {
-            return "Unranked".into();
+            return tr("Unranked").into();
         }
         let t = match self.tier.as_str() {
             "GRANDMASTER" => "GM".to_string(),
@@ -1484,7 +1502,7 @@ pub fn items() -> Option<Arc<HashMap<i64, Item>>> {
     if let Some(api) = super::api() {
         if !LOADING.swap(true, Ordering::SeqCst) {
             std::thread::spawn(move || {
-                let table: HashMap<i64, Item> = Some(crate::lcu::assets::english(&api, "items.json"))
+                let table: HashMap<i64, Item> = Some(crate::lcu::assets::game_data(&api, "items.json"))
                     .and_then(|v| v.as_array().cloned())
                     .unwrap_or_default()
                     .iter()
