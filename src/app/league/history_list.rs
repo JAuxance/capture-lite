@@ -253,7 +253,7 @@ fn team_name(key: &str) -> String {
 }
 
 /// Details panel: one table per team with stats and damage bars.
-fn details(ui: &mut Ui, g: &Game, me: &str, width: f32, open: &mut Option<OpenPlayer>) {
+pub(super) fn details(ui: &mut Ui, g: &Game, me: &str, width: f32, open: &mut Option<OpenPlayer>) {
     let c = p();
     let max_dmg = g.participants.iter().map(|p| p.damage_to_champions).max().unwrap_or(1).max(1);
     let max_taken = g.participants.iter().map(|p| p.damage_taken).max().unwrap_or(1).max(1);
