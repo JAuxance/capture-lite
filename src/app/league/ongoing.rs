@@ -117,7 +117,7 @@ pub(super) fn tone_color(t: insight::Tone) -> Color32 {
 }
 
 /// Name of a team block.
-fn team_name(key: &str) -> &'static str {
+pub(super) fn team_name(key: &str) -> &'static str {
     match key {
         "TEAM-100" => tr("Blue side"),
         "TEAM-200" => tr("Red side"),

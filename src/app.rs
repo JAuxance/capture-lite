@@ -481,6 +481,7 @@ impl App {
             app.draft.last_version = app.settings.last_version.clone();
             let _ = app.db.save_settings(&app.settings);
         }
+        crate::mini::spawn_watcher();
         match Hotkeys::new(app.shared.clone()) {
             Ok(mut hk) => {
                 for e in hk.apply(&app.settings) {
@@ -2758,11 +2759,13 @@ impl App {
                             // 1.6.0 capture: instant clip hotkey (F8), captured the same way as F9.
                             // The index identifies the hotkey: 0 = save replay / instant
                             // clip, 1 = toggle recording, anything else = toggle buffer.
-                            let rows: [(&str, usize); 2] = [(tr("Start / stop recording"), 1), (tr("Instant clip"), 0)];
+                            // 3 = Mini Lookout.
+                            let rows: [(&str, usize); 3] = [(tr("Start / stop recording"), 1), (tr("Instant clip"), 0), (tr("Show / hide Mini Lookout"), 3)];
                             for (label, i) in rows {
                                 let value = match i {
                                     0 => d.hotkey_save_replay.clone(),
                                     1 => d.hotkey_toggle_record.clone(),
+                                    3 => d.hotkey_mini.clone(),
                                     _ => d.hotkey_toggle_buffer.clone(),
                                 };
                                 g.row(label, None, |ui| {
@@ -2777,6 +2780,30 @@ impl App {
                                 });
                             }
                         });
+                    }
+
+                    if tab == SettingsTab::General {
+                        theme::group(
+                            ui,
+                            tr("Mini Lookout"),
+                            Some(tr("A small window that stays on top of the game: champion select, quick switches and the players of the game. The game must run in borderless mode.")),
+                            width,
+                            |g| {
+                                g.row(tr("Enable"), Some(tr("Shown and hidden with its shortcut")), |ui| {
+                                    theme::toggle(ui, &mut d.mini_enabled);
+                                });
+                                if d.mini_enabled {
+                                    g.row(tr("Show in champion select"), Some(tr("Opens by itself when a champion select starts and closes after it")), |ui| {
+                                        theme::toggle(ui, &mut d.mini_auto_show);
+                                    });
+                                    g.row(tr("See it now"), None, |ui| {
+                                        if theme::button(ui, Kind::Secondary, None, tr("Show")).clicked() {
+                                            crate::mini::show();
+                                        }
+                                    });
+                                }
+                            },
+                        );
                     }
 
                     if tab == SettingsTab::General {
@@ -2993,6 +3020,7 @@ impl App {
                     match i {
                         0 => self.draft.hotkey_save_replay = s,
                         1 => self.draft.hotkey_toggle_record = s,
+                        3 => self.draft.hotkey_mini = s,
                         _ => self.draft.hotkey_toggle_buffer = s,
                     }
                 } else {
@@ -3014,6 +3042,8 @@ impl App {
         }
         self.shared.lock().unwrap().settings = new.clone();
         if old.hotkey_save_replay != new.hotkey_save_replay
+            || old.hotkey_mini != new.hotkey_mini
+            || old.mini_enabled != new.mini_enabled
             || old.hotkey_toggle_record != new.hotkey_toggle_record
             || old.hotkey_toggle_buffer != new.hotkey_toggle_buffer
             || old.instant_clip != new.instant_clip // 1.6.0 capture: F8 is released when disabled
@@ -3434,6 +3464,17 @@ impl eframe::App for App {
         if crate::lcu::ongoing::take_auto_open() {
             self.close_player();
             self.view = View::Client(league::Page::Ongoing);
+        }
+        // Mini Lookout: the viewport must be kept alive on every frame,
+        // minimized ones included (it lives on while this window is hidden).
+        crate::mini::configure(self.settings.mini_enabled && self.snap.is_none(), self.settings.mini_auto_show);
+        if crate::mini::enabled() {
+            league::mini::keep(ctx, self.settings.mini_pos);
+            if let Some(pos) = crate::mini::take_moved() {
+                self.settings.mini_pos = Some(pos);
+                self.draft.mini_pos = Some(pos);
+                let _ = self.db.save_settings(&self.settings);
+            }
         }
         let lcu_toasts = std::mem::take(&mut crate::lcu::shared().toasts);
         for (error, msg) in lcu_toasts {

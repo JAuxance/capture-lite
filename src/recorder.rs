@@ -56,6 +56,8 @@ pub enum Action {
     ToggleRecord,
     /// Instant clip: saves the last seconds of a recording in progress.
     SaveReplay,
+    /// Shows or hides the Mini Lookout window.
+    ToggleMini,
 }
 
 /// What the engine (and other background modules) report to the UI.
@@ -743,6 +745,10 @@ pub fn dispatch(sh: &Shared, a: Action) {
             if active { end_recording(sh) } else { begin_recording(sh, game, false) }
         }
         Action::SaveReplay => save_instant_clip(sh),
+        Action::ToggleMini => {
+            crate::mini::toggle();
+            Ok(())
+        }
     };
     if let Err(e) = res {
         sh.lock().unwrap().send(AppEvent::Error(e));
