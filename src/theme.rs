@@ -197,6 +197,11 @@ pub fn system_dark() -> bool {
     true
 }
 
+/// Inter Tight Regular, the interface font (also used by the in-game overlay).
+pub const FONT_REGULAR: &[u8] = include_bytes!("../assets/fonts/InterTight-Regular.ttf");
+/// Inter Tight SemiBold, for titles and emphasis.
+pub const FONT_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/InterTight-SemiBold.ttf");
+
 /// Registers the fonts: UI text, semibold, monospace, icons and CJK fallbacks.
 /// Call once at start-up.
 pub fn setup_fonts(ctx: &egui::Context) {
@@ -209,8 +214,8 @@ pub fn setup_fonts(ctx: &egui::Context) {
     // the crate; the filled variant is registered by hand for `fill_family`.
     fonts.font_data.insert("phosphor-fill".into(), egui_phosphor::Variant::Fill.font_data());
 
-    let regular = Some(include_bytes!("../assets/fonts/InterTight-Regular.ttf").to_vec());
-    let semibold = Some(include_bytes!("../assets/fonts/InterTight-SemiBold.ttf").to_vec());
+    let regular = Some(FONT_REGULAR.to_vec());
+    let semibold = Some(FONT_SEMIBOLD.to_vec());
     let mono = read_font(&["SF-Mono-Medium.otf", "SF-Mono-Regular.otf"]);
 
     // A found font is put first; egui's built-in fonts stay as fallbacks.

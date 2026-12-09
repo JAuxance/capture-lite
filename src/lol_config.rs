@@ -1,12 +1,9 @@
-//! Reads, and updates in a targeted way, the League of Legends configuration
-//! (minimap, borderless windowed mode, game language) from the game's `Config`
-//! folder.
+//! Reads, and updates in a targeted way, the League of Legends window mode
+//! from the game's `Config` folder.
 //!
-//! The overlay needs to know where the minimap and the chat are drawn (HUD
-//! scales, flipped minimap), whether the game runs borderless (the only mode
-//! in which the overlay can be shown on top) and whether chat timestamps are
-//! on. The same settings live in two files that the game keeps in sync:
-//! `game.cfg` (INI) and `PersistedSettings.json` (which takes precedence).
+//! The overlay needs the game to run borderless (the only mode in which it
+//! can be shown on top). The setting lives in two files that the game keeps
+//! in sync: `game.cfg` (INI) and `PersistedSettings.json` (which takes precedence).
 //!
 //! Writes only ever happen when the user clicks "Fix" in the settings. They
 //! are surgical text replacements that preserve the rest of each file byte
@@ -17,22 +14,7 @@
 //! "game.cfg"…) are the game's own identifiers: data, never to be translated.
 
 use crate::i18n::{tr, trf};
-use serde_json::Value;
 use std::path::{Path, PathBuf};
-
-/// Game interface settings the overlay depends on.
-#[derive(Clone, Copy, PartialEq, Debug)]
-pub struct LolHud {
-    /// `[HUD] MinimapScale` (e.g. 2.34; the game's default when absent is 1.0).
-    pub minimap_scale: f32,
-    /// `[HUD] FlipMiniMap` = 1: minimap on the left.
-    pub flip: bool,
-    /// `[HUD] GlobalScale` (interface size, 0.0 when absent).
-    #[allow(dead_code)]
-    pub global_scale: f32,
-    /// `[HUD] ChatScale`: chat size in % (default 100).
-    pub chat_scale: f32,
-}
 
 /// Finds the League of Legends `Config` folder: the one of the running game,
 /// otherwise the one declared by the Riot client. No disk is scanned. Returns
@@ -51,8 +33,6 @@ pub fn config_dir() -> Option<PathBuf> {
 pub struct LolCfgStatus {
     /// Borderless windowed (`WindowMode=2`): the only mode in which the overlay shows.
     pub borderless: bool,
-    /// Timestamp in front of each chat message (`ShowTimestamps=1`).
-    pub timestamps: bool,
 }
 
 /// Current state of the game config, without writing anything. `None` if not found.
@@ -77,7 +57,6 @@ fn status_in(dir: &Path) -> Option<LolCfgStatus> {
     };
     Some(LolCfgStatus {
         borderless: get("General", "WindowMode").is_some_and(|v| v.trim() == "2"),
-        timestamps: get("HUD", "ShowTimestamps").is_some_and(|v| parse_bool(&v)),
     })
 }
 
@@ -129,12 +108,6 @@ fn has_config_file(dir: &Path) -> bool {
     dir.is_dir() && (dir.join("game.cfg").is_file() || dir.join("PersistedSettings.json").is_file())
 }
 
-/// Reads the game config. `None` if not found or unreadable.
-pub fn read() -> Option<LolHud> {
-    let dir = config_dir()?;
-    read_from_dir(&dir)
-}
-
 /// Switches League of Legends to borderless windowed mode (`WindowMode=2`)
 /// in `game.cfg` and `PersistedSettings.json`.
 ///
@@ -145,14 +118,6 @@ pub fn ensure_borderless() -> Result<bool, String> {
     let dir = config_dir()
         .ok_or_else(|| tr("League of Legends config folder not found.").to_string())?;
     ensure_borderless_in(&dir)
-}
-
-/// Reads the configured language of the League of Legends client from
-/// `LeagueClientSettings.yaml` (e.g. "fr_FR", "zh_MY").
-pub fn game_locale() -> Option<String> {
-    let dir = config_dir()?;
-    let yaml = std::fs::read_to_string(dir.join("LeagueClientSettings.yaml")).ok()?;
-    parse_locale(&yaml)
 }
 
 /// `Config` folder of the game currently running, derived from its
@@ -198,22 +163,6 @@ fn exe_path_of(_pid: u32) -> Option<PathBuf> {
     None
 }
 
-/// Reads the HUD settings from a `Config` folder: `PersistedSettings.json`
-/// first, `game.cfg` as a fallback.
-fn read_from_dir(dir: &Path) -> Option<LolHud> {
-    if let Ok(json) = std::fs::read_to_string(dir.join("PersistedSettings.json")) {
-        if let Some(hud) = parse_persisted(&json) {
-            return Some(hud);
-        }
-    }
-    if let Ok(ini) = std::fs::read_to_string(dir.join("game.cfg")) {
-        if let Some(hud) = parse_game_cfg(&ini) {
-            return Some(hud);
-        }
-    }
-    None
-}
-
 /// Derives `<root>\Config` from `<root>\Game\League of Legends.exe`.
 fn config_dir_from_exe(exe: &Path) -> Option<PathBuf> {
     let game_dir = exe.parent()?;
@@ -222,116 +171,6 @@ fn config_dir_from_exe(exe: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(root.join("Config"))
-}
-
-/// Reads a boolean as the game writes them: "true"/"false", or a number
-/// where anything non-zero is true. Unparseable text is false.
-fn parse_bool(s: &str) -> bool {
-    let t = s.trim();
-    if t.eq_ignore_ascii_case("true") {
-        return true;
-    }
-    if t.eq_ignore_ascii_case("false") {
-        return false;
-    }
-    t.parse::<f32>().is_ok_and(|v| v != 0.0)
-}
-
-/// Reads a finite float (the game writes e.g. "2.3400").
-fn parse_f32(s: &str) -> Option<f32> {
-    s.trim().parse::<f32>().ok().filter(|v| v.is_finite())
-}
-
-/// Extracts the `[HUD]` settings of `Game.cfg` from the contents of `PersistedSettings.json`.
-/// `None` if `MinimapScale` is missing: without it the overlay cannot be placed.
-fn parse_persisted(json: &str) -> Option<LolHud> {
-    let root: Value = serde_json::from_str(json.trim_start_matches('\u{feff}')).ok()?;
-    let files = root.get("files")?.as_array()?;
-
-    let mut minimap_scale = None;
-    let mut flip = false;
-    // Defaults the game uses when a key is absent.
-    let mut global_scale = 0.0;
-    let mut chat_scale = 100.0;
-
-    for file in files {
-        let Some(name) = file.get("name").and_then(Value::as_str) else { continue };
-        // The JSON also holds other files (Input.ini…) whose sections may
-        // reuse the same names: only `Game.cfg` → `HUD` counts.
-        if !name.eq_ignore_ascii_case("Game.cfg") {
-            continue;
-        }
-        let Some(sections) = file.get("sections").and_then(Value::as_array) else { continue };
-        for section in sections {
-            let Some(sec_name) = section.get("name").and_then(Value::as_str) else { continue };
-            if !sec_name.eq_ignore_ascii_case("HUD") {
-                continue;
-            }
-            let Some(settings) = section.get("settings").and_then(Value::as_array) else { continue };
-            for setting in settings {
-                let Some(key) = setting.get("name").and_then(Value::as_str) else { continue };
-                let Some(val) = setting.get("value").and_then(Value::as_str) else { continue };
-                if key.eq_ignore_ascii_case("MinimapScale") {
-                    minimap_scale = parse_f32(val);
-                } else if key.eq_ignore_ascii_case("FlipMiniMap") {
-                    flip = parse_bool(val);
-                } else if key.eq_ignore_ascii_case("ChatScale") {
-                    if let Some(v) = parse_f32(val) {
-                        chat_scale = v;
-                    }
-                } else if key.eq_ignore_ascii_case("GlobalScale") {
-                    if let Some(v) = parse_f32(val) {
-                        global_scale = v;
-                    }
-                }
-            }
-        }
-    }
-
-    Some(LolHud { minimap_scale: minimap_scale?, flip, global_scale, chat_scale })
-}
-
-/// Extracts the `[HUD]` settings from the INI contents of `game.cfg`.
-fn parse_game_cfg(text: &str) -> Option<LolHud> {
-    let mut in_hud = false;
-    let mut minimap_scale = None;
-    let mut flip = false;
-    let mut global_scale = 0.0;
-    let mut chat_scale = 100.0;
-
-    for raw in text.trim_start_matches('\u{feff}').lines() {
-        let line = raw.trim();
-        // Skip blanks and comments (both `;` and `#` styles).
-        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with('[') && line.ends_with(']') {
-            let sec = line[1..line.len() - 1].trim();
-            in_hud = sec.eq_ignore_ascii_case("HUD");
-            continue;
-        }
-        if !in_hud {
-            continue;
-        }
-        let Some((key, val)) = line.split_once('=') else { continue };
-        let key = key.trim();
-        let val = val.trim();
-        if key.eq_ignore_ascii_case("MinimapScale") {
-            minimap_scale = parse_f32(val);
-        } else if key.eq_ignore_ascii_case("FlipMiniMap") {
-            flip = parse_bool(val);
-        } else if key.eq_ignore_ascii_case("ChatScale") {
-            if let Some(v) = parse_f32(val) {
-                chat_scale = v;
-            }
-        } else if key.eq_ignore_ascii_case("GlobalScale") {
-            if let Some(v) = parse_f32(val) {
-                global_scale = v;
-            }
-        }
-    }
-
-    Some(LolHud { minimap_scale: minimap_scale?, flip, global_scale, chat_scale })
 }
 
 /// Changes `WindowMode=` in the `[General]` section of `game.cfg`.
@@ -833,24 +672,6 @@ fn ensure_borderless_in(dir: &Path) -> Result<bool, String> {
     ensure_in(dir, |text| set_window_mode_cfg(text, 2), |text| set_window_mode_persisted(text, 2))
 }
 
-/// Shows the time in front of each chat message (`ShowTimestamps=1`, section
-/// `HUD`): the overlay then knows when an enemy spell was called out.
-///
-/// Same return convention as [`ensure_borderless`].
-pub fn ensure_timestamps() -> Result<bool, String> {
-    let dir = config_dir().ok_or_else(|| tr("League of Legends config folder not found.").to_string())?;
-    ensure_timestamps_in(&dir)
-}
-
-/// [`ensure_timestamps`] for a given `Config` folder.
-fn ensure_timestamps_in(dir: &Path) -> Result<bool, String> {
-    ensure_in(
-        dir,
-        |text| set_cfg_value(text, "HUD", "ShowTimestamps", "1"),
-        |text| set_persisted_value(text, "HUD", "ShowTimestamps", "1"),
-    )
-}
-
 /// Applies one change to both `game.cfg` and `PersistedSettings.json`.
 /// `cfg` and `persisted` each return the new file contents, or `None` when
 /// the file needs no change.
@@ -1011,36 +832,6 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Extracts the value of the first key named exactly `locale` in a YAML text
-/// (not `locales`, which is the list of installed languages).
-fn parse_locale(yaml: &str) -> Option<String> {
-    for raw in yaml.trim_start_matches('\u{feff}').lines() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        let Some((key, rest)) = trimmed.split_once(':') else {
-            continue;
-        };
-        if key.trim() != "locale" {
-            continue;
-        }
-        let val = rest.trim();
-        // Quoted value, or bare value up to a trailing comment.
-        let extracted = if let Some(inner) = val.strip_prefix('"') {
-            inner.split_once('"')?.0
-        } else if let Some(inner) = val.strip_prefix('\'') {
-            inner.split_once('\'')?.0
-        } else {
-            val.split('#').next().unwrap_or("").trim()
-        };
-        if !extracted.is_empty() {
-            return Some(extracted.to_string());
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1052,78 +843,6 @@ mod tests {
         let yaml = "product_install_full_path: \"D:/Jeux/League of Legends\"\nproduct_install_root: \"D:/Jeux/\"\n";
         assert_eq!(parse_install_path(yaml), Some(PathBuf::from(r"D:\Jeux\League of Legends")));
         assert_eq!(parse_install_path("autre: 1\n"), None);
-    }
-
-    /// Only `Game.cfg` → `HUD` is read; same-named keys elsewhere are ignored.
-    #[test]
-    fn parses_persisted_settings() {
-        let json = r#"{
-            "files": [
-                {
-                    "name": "Input.ini",
-                    "sections": [
-                        { "name": "HUD", "settings": [ { "name": "MinimapScale", "value": "9.9900" } ] }
-                    ]
-                },
-                {
-                    "name": "Game.cfg",
-                    "sections": [
-                        { "name": "General", "settings": [ { "name": "MinimapScale", "value": "0.5000" } ] },
-                        {
-                            "name": "HUD",
-                            "settings": [
-                                { "name": "MinimapScale", "value": "2.3400" },
-                                { "name": "FlipMiniMap", "value": "0" },
-                                { "name": "GlobalScale", "value": "0.0700" }
-                            ]
-                        }
-                    ]
-                }
-            ]
-        }"#;
-        let hud = parse_persisted(json).unwrap();
-        assert!((hud.minimap_scale - 2.34).abs() < 1e-6);
-        assert!(!hud.flip);
-        assert!((hud.global_scale - 0.07).abs() < 1e-6);
-    }
-
-    /// Same from the INI file, with CRLF line endings as the game writes them.
-    #[test]
-    fn parses_game_cfg_ini() {
-        let ini = "[General]\r\nMinimapScale=0.5000\r\n\r\n[HUD]\r\nMinimapScale=2.3400\r\nFlipMiniMap=1\r\nGlobalScale=0.5000\r\n[Performance]\r\nFlipMiniMap=0\r\n";
-        let hud = parse_game_cfg(ini).unwrap();
-        assert!((hud.minimap_scale - 2.34).abs() < 1e-6);
-        assert!(hud.flip);
-        assert!((hud.global_scale - 0.5).abs() < 1e-6);
-    }
-
-    /// Without `MinimapScale` there is nothing usable.
-    #[test]
-    fn returns_none_when_minimap_scale_missing() {
-        let json = r#"{
-            "files": [
-                {
-                    "name": "Game.cfg",
-                    "sections": [
-                        { "name": "HUD", "settings": [ { "name": "FlipMiniMap", "value": "1" } ] }
-                    ]
-                }
-            ]
-        }"#;
-        assert_eq!(parse_persisted(json), None);
-
-        let ini = "[HUD]\r\nFlipMiniMap=1\r\nGlobalScale=0.5000\r\n";
-        assert_eq!(parse_game_cfg(ini), None);
-    }
-
-    /// Optional keys fall back to the game's defaults.
-    #[test]
-    fn defaults_flip_and_global_scale_when_absent() {
-        let ini = "[HUD]\r\nMinimapScale=1.5000\r\n";
-        let hud = parse_game_cfg(ini).unwrap();
-        assert!((hud.minimap_scale - 1.5).abs() < 1e-6);
-        assert!(!hud.flip);
-        assert_eq!(hud.global_scale, 0.0);
     }
 
     /// `<root>\Game\<exe>` → `<root>\Config`.
@@ -1303,7 +1022,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), cfg_orig);
         assert_eq!(std::fs::read_to_string(&persisted_path).unwrap(), persisted_orig);
         assert!(!cfg_backup.exists() && !persisted_backup.exists());
-        assert_eq!(status_in(&dir), Some(LolCfgStatus { borderless: false, timestamps: false }));
+        assert_eq!(status_in(&dir), Some(LolCfgStatus { borderless: false }));
 
         // Writable files: both switch to borderless, with backups.
         set_readonly(&persisted_path, false).unwrap();
@@ -1324,72 +1043,6 @@ mod tests {
 
         // Cleanup.
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// End-to-end for chat timestamps on a temp folder.
-    #[test]
-    fn ensure_timestamps_in_temp_dir() {
-        let dir = std::env::temp_dir().join(format!("lookout-timestamps-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let cfg_path = dir.join("game.cfg");
-        let persisted_path = dir.join("PersistedSettings.json");
-        std::fs::write(&cfg_path, "[General]\r\nWindowMode=2\r\n\r\n[HUD]\r\nShowTimestamps=0\r\nChatScale=100\r\n").unwrap();
-        let persisted = r#"{"files":[{"name":"Game.cfg","sections":[
-            {"name":"General","settings":[{"name":"ShowTimestamps","value":"0"}]},
-            {"name":"HUD","settings":[{"name":"ChatScale","value":"100"},{"name":"ShowTimestamps","value":"0"}]}]}]}"#;
-        std::fs::write(&persisted_path, persisted).unwrap();
-        // General section: same setting name, ignored; WindowMode is absent
-        // from the JSON and read from game.cfg.
-        assert_eq!(status_in(&dir), Some(LolCfgStatus { borderless: true, timestamps: false }));
-
-        assert_eq!(ensure_timestamps_in(&dir), Ok(true));
-        assert_eq!(
-            std::fs::read_to_string(&cfg_path).unwrap(),
-            "[General]\r\nWindowMode=2\r\n\r\n[HUD]\r\nShowTimestamps=1\r\nChatScale=100\r\n"
-        );
-        // Only the setting of the HUD section changes.
-        let after = std::fs::read_to_string(&persisted_path).unwrap();
-        assert_eq!(after, persisted.replacen(r#""ShowTimestamps","value":"0"}]}]"#, r#""ShowTimestamps","value":"1"}]}]"#, 1));
-        assert_eq!(ensure_timestamps_in(&dir), Ok(false));
-        assert_eq!(status_in(&dir).map(|s| s.timestamps), Some(true));
-        // Key absent from game.cfg: added to [HUD].
-        assert_eq!(set_cfg_value("[HUD]\nChatScale=100\n", "HUD", "ShowTimestamps", "1").as_deref(), Some("[HUD]\nChatScale=100\nShowTimestamps=1\n"));
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// `locale` is found whether it comes before or after `locales`.
-    #[test]
-    fn parses_locale_from_yaml() {
-        let yaml = "\
-install:
-    globals:
-        locale: \"zh_MY\"
-        locales:
-        - \"en_US\"
-        - \"zh_MY\"
-";
-        assert_eq!(parse_locale(yaml).as_deref(), Some("zh_MY"));
-
-        let locales_first = "\
-install:
-    globals:
-        locales:
-        - \"en_US\"
-        locale: \"fr_FR\"
-";
-        assert_eq!(parse_locale(locales_first).as_deref(), Some("fr_FR"));
-        assert_eq!(parse_locale("install:\n    locales:\n    - \"en_US\"\n"), None);
-    }
-
-    /// Manual test against the real install.
-    #[test]
-    #[ignore]
-    fn reads_real_config() {
-        let hud = read();
-        println!("{hud:?}");
-        assert!(hud.is_some(), "LoL config not found");
     }
 
     /// Manual test: really switches the installed game to borderless.

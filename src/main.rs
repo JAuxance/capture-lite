@@ -12,7 +12,6 @@ mod app;
 mod appsound;
 mod audio;
 mod beep;
-mod chat_ocr;
 mod db;
 mod ffmpeg;
 mod games;

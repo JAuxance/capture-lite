@@ -2659,7 +2659,7 @@ impl App {
                         theme::group(
                             ui,
                             tr("LoL assistant"),
-                            Some(tr("The overlay only shows when the game runs in \"Borderless\" window mode. Hold Tab to see the enemy summoner spells. Click a spell's icon when the enemy uses it (or when an ally pings it in chat): the game time at which it comes back is shown, ready to type in chat (Ionian Boots included, Cosmic Insight assumed if the enemy runs Inspiration). Click again: cancel. Right-click the row: Cosmic Insight yes / no. In game, drag the panel's title to move it; S/M/L changes the size.")),
+                            Some(tr("The overlay only shows when the game runs in \"Borderless\" window mode. Click a spell's icon when the enemy uses it: the game time at which it comes back is shown, ready to type in chat (Ionian Boots included, Cosmic Insight assumed if the enemy runs Inspiration). Click again: cancel. Right-click the row: Cosmic Insight yes / no. In game, drag the panel to move it.")),
                             width,
                             |g| {
                                 g.row(tr("Minimap beep"), Some(tr("Regular reminder to look at the map")), |ui| {
@@ -2677,73 +2677,33 @@ impl App {
                                         theme::slider(ui, &mut d.map_beep_volume, 0.0..=1.0, false);
                                     });
                                 }
-                                g.row(tr("In-game overlay"), None, |ui| {
+                                g.row(tr("Enemy summoner spells"), Some(tr("Panel over the game to time their spells")), |ui| {
                                     theme::toggle(ui, &mut d.overlay_enabled);
                                 });
                                 if d.overlay_enabled {
-                                    g.row(tr("Inhibitor and Nexus turret timers"), Some(tr("Shown on the minimap, positioned automatically from the game's options")), |ui| {
-                                        theme::toggle(ui, &mut d.overlay_objectives);
+                                    g.row(tr("Only while holding Tab"), Some(tr("The panel appears with the scoreboard")), |ui| {
+                                        theme::toggle(ui, &mut d.overlay_flash_tab_only);
                                     });
-                                    g.row(tr("Enemy spells panel"), None, |ui| {
-                                        theme::toggle(ui, &mut d.overlay_flash);
+                                    g.row(tr("Size"), None, |ui| {
+                                        theme::segmented(ui, &mut d.overlay_size, &[(0, tr("Small")), (1, tr("Medium")), (2, tr("Large"))]);
                                     });
-                                    if d.overlay_flash {
-                                        g.row(tr("Only while holding Tab"), Some(tr("The panel appears with the scoreboard")), |ui| {
-                                            theme::toggle(ui, &mut d.overlay_flash_tab_only);
-                                        });
-                                    }
-                                    if d.overlay_flash {
-                                        // Chat reading (OCR) language: the LoL client's.
-                                        // Windows may not have that OCR language
-                                        // installed; offer to install it in that case.
-                                        #[cfg(windows)]
-                                        let missing = crate::overlay::chat::lang().filter(|l| l.usable.is_none());
-                                        #[cfg(not(windows))]
-                                        let missing: Option<()> = None;
-                                        let hint = match &missing {
-                                            #[cfg(windows)]
-                                            Some(l) => trf("To read the chat, Windows must install the \"{lang}\" text recognition pack. Click Install: Windows will ask for confirmation.", &[("lang", &l.wanted)]),
-                                            #[allow(unreachable_patterns)]
-                                            _ => tr("When an ally pings an enemy spell in chat (click on the spell in the scoreboard), the timer starts by itself (the first message counts)").to_string(),
-                                        };
-                                        g.row(tr("Spells pinged in chat"), Some(&hint), |ui| {
-                                            #[cfg(windows)]
-                                            if let Some(l) = &missing {
-                                                if theme::button(ui, Kind::Secondary, None, tr("Install")).clicked() {
-                                                    crate::chat_ocr::install_language(&l.capability);
-                                                }
-                                            }
-                                            theme::toggle(ui, &mut d.overlay_chat);
-                                        });
-                                    }
-                                    // Game settings: only reported. Lookout changes them
+                                    // Game setting: only reported. Lookout changes it
                                     // only on a click, with the game closed.
                                     #[cfg(windows)]
                                     {
-                                        use crate::overlay::chat;
+                                        use crate::overlay::setup;
                                         // Process name of the game client (data, matched as is).
                                         let game_open = crate::games::pid_of("league of legends.exe").is_some();
-                                        let hint = |base: &str| if game_open { trf("{base} Close the game so Lookout can fix this setting.", &[("base", &base)]) } else { base.to_string() };
-                                        let fix_button = |ui: &mut Ui| ui.add_enabled_ui(!game_open, |ui| theme::button(ui, Kind::Secondary, None, tr("Fix"))).inner.clicked();
-                                        if let Some(s) = chat::cfg_status() {
-                                            if !s.borderless {
-                                                let h = hint(tr("The overlay only shows in this mode. In LoL: Options › Video › Window mode › Borderless."));
-                                                g.row(tr("LoL is not in Borderless mode"), Some(&h), |ui| {
-                                                    if fix_button(ui) {
-                                                        chat::fix(crate::lol_config::ensure_borderless);
-                                                    }
-                                                });
-                                            }
-                                            if d.overlay_flash && d.overlay_chat && !s.timestamps {
-                                                let h = hint(tr("Without them, the time of pinged spells is less accurate."));
-                                                g.row(tr("Timestamps are not shown in LoL's chat"), Some(&h), |ui| {
-                                                    if fix_button(ui) {
-                                                        chat::fix(crate::lol_config::ensure_timestamps);
-                                                    }
-                                                });
-                                            }
+                                        if setup::cfg_status().is_some_and(|s| !s.borderless) {
+                                            let base = tr("The overlay only shows in this mode. In LoL: Options › Video › Window mode › Borderless.");
+                                            let h = if game_open { trf("{base} Close the game so Lookout can fix this setting.", &[("base", &base)]) } else { base.to_string() };
+                                            g.row(tr("LoL is not in Borderless mode"), Some(&h), |ui| {
+                                                if ui.add_enabled_ui(!game_open, |ui| theme::button(ui, Kind::Secondary, None, tr("Fix"))).inner.clicked() {
+                                                    setup::fix(crate::lol_config::ensure_borderless);
+                                                }
+                                            });
                                         }
-                                        if let Some(msg) = chat::fix_result() {
+                                        if let Some(msg) = setup::fix_result() {
                                             g.row(tr("LoL settings"), Some(&msg), |_| {});
                                         }
                                     }

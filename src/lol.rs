@@ -6,7 +6,7 @@
 //!   stored in the database with an absolute timestamp, so they can be placed
 //!   on the timeline of any video (replay, recording, clip);
 //! - the in-game overlay and the minimap beep: [`live`] exposes the latest
-//!   snapshot of the game (players, summoner spells, objective events).
+//!   snapshot of the game (players, summoner spells, runes).
 //!
 //! [`spawn`] starts the single background thread that polls the API.
 
@@ -128,21 +128,6 @@ pub struct LiveSpell {
     pub name: String,
 }
 
-/// Structure event (turret or inhibitor destroyed), in game time. The overlay
-/// uses these for its respawn timers.
-#[derive(Clone, Debug, PartialEq)]
-pub struct LiveEvent {
-    /// API event name: "InhibKilled" or "TurretKilled".
-    pub name: String,
-    /// Game time of the event, in seconds.
-    pub time: f64,
-    /// Killer's team, empty when unknown (minion, monster…).
-    pub team: String,
-    /// Internal name of the destroyed building (e.g. "Barracks_T2_C1"), taken
-    /// from the `InhibKilled` or `TurretKilled` field depending on the event.
-    pub detail: String,
-}
-
 /// Last known state of the current game.
 #[derive(Clone, Debug)]
 pub struct LiveSnapshot {
@@ -154,8 +139,6 @@ pub struct LiveSnapshot {
     pub my_team: String,
     /// All ten players.
     pub players: Vec<LivePlayer>,
-    /// Structure events since the start of the game.
-    pub events: Vec<LiveEvent>,
 }
 
 impl LiveSnapshot {
@@ -205,8 +188,6 @@ pub fn parse_snapshot(data: &Value) -> Option<LiveSnapshot> {
     let game_time = data.pointer("/gameData/gameTime").and_then(Value::as_f64)?;
     let me = data.get("activePlayer").map(names_of).unwrap_or_default();
     let mut my_team = String::new();
-    // (names, team) for every player, to resolve an event's killer to a team.
-    let mut names: Vec<(Vec<String>, String)> = Vec::new();
     let mut players = Vec::new();
     for p in data.get("allPlayers").and_then(Value::as_array).into_iter().flatten() {
         let team = str_of(p, "team").to_string();
@@ -260,29 +241,8 @@ pub fn parse_snapshot(data: &Value) -> Option<LiveSnapshot> {
             riot_id,
             runes,
         });
-        names.push((n, team));
     }
-    let team_of = |n: &str| {
-        let b = base_name(n);
-        names.iter().find(|(ns, _)| ns.contains(&b)).map(|(_, t)| t.clone()).unwrap_or_default()
-    };
-    // Only structure kills are kept: they are the ones with respawn timers.
-    let mut events = Vec::new();
-    for e in data.pointer("/events/Events").and_then(Value::as_array).into_iter().flatten() {
-        let name = str_of(e, "EventName");
-        let detail = match name {
-            "InhibKilled" => str_of(e, "InhibKilled"),
-            "TurretKilled" => str_of(e, "TurretKilled"),
-            _ => continue,
-        };
-        events.push(LiveEvent {
-            name: name.to_string(),
-            time: e.get("EventTime").and_then(Value::as_f64).unwrap_or(0.0),
-            team: team_of(str_of(e, "KillerName")),
-            detail: detail.to_string(),
-        });
-    }
-    Some(LiveSnapshot { game_time, at: Instant::now(), my_team, players, events })
+    Some(LiveSnapshot { game_time, at: Instant::now(), my_team, players })
 }
 
 /// "GeneratedTip_SummonerSpell_SummonerFlash_DisplayName" → "SummonerFlash".
@@ -342,10 +302,6 @@ mod tests {
         assert_eq!(spell_key("GeneratedTip_SummonerSpell_S12_SummonerTeleportUpgrade_DisplayName").as_deref(), Some("S12_SummonerTeleportUpgrade"));
         assert_eq!(spell_key(""), None);
         assert_eq!(e[0].position, "");
-        assert_eq!(s.events.len(), 2);
-        assert_eq!(s.events[0].team, "CHAOS");
-        assert_eq!(s.events[0].detail, "Turret_T1_C_01_A");
-        assert_eq!(s.events[1].detail, "Barracks_T2_C1");
     }
 
     /// Internal ids become readable English names whatever the client language.

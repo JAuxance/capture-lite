@@ -207,16 +207,12 @@ pub struct Settings {
     /// Beep volume (0.0–1.0).
     pub map_beep_volume: f32,
     // LoL assistant: in-game overlay
-    /// Overlay on top of the game (timers and enemy spell panel).
+    /// Panel of enemy summoner spells on top of the game, clicked to time them.
     pub overlay_enabled: bool,
-    /// Respawn timers (inhibitors, Nexus turrets) on the minimap.
-    pub overlay_objectives: bool,
-    /// Clickable panel of enemy summoner spells.
-    pub overlay_flash: bool,
-    /// Tracks enemy spells called out in the chat (by reading the screen).
-    pub overlay_chat: bool,
     /// Spell panel visible only while Tab is held.
     pub overlay_flash_tab_only: bool,
+    /// Size of the spell panel: 0 small, 1 medium, 2 large.
+    pub overlay_size: usize,
     // Interface
     /// Sidebar collapsed to icons.
     pub sidebar_collapsed: bool,
@@ -302,10 +298,8 @@ impl Default for Settings {
             map_beep_interval_s: 10,
             map_beep_volume: 0.4,
             overlay_enabled: false,
-            overlay_objectives: true,
-            overlay_flash: true,
-            overlay_chat: true,
             overlay_flash_tab_only: true,
+            overlay_size: 1,
             sidebar_collapsed: false,
             mini_enabled: true,
             mini_auto_show: true,
@@ -362,9 +356,9 @@ mod tests {
     /// load, and everything else keeps its default value.
     #[test]
     fn old_settings_still_load() {
-        let json = r#"{"lol_force_borderless": true, "goal": "farm", "overlay_enabled": true}"#;
+        let json = r#"{"lol_force_borderless": true, "goal": "farm", "overlay_enabled": true, "overlay_chat": true, "overlay_objectives": false}"#;
         let s: Settings = serde_json::from_str(json).unwrap();
         assert!(s.overlay_enabled);
-        assert_eq!(s.overlay_chat, Settings::default().overlay_chat);
+        assert_eq!(s.overlay_size, Settings::default().overlay_size);
     }
 }
