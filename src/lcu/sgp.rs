@@ -25,6 +25,9 @@
 //! Ported from League Akari (MIT): `main/shards/sgp`, `shared/utils/sgp.ts`,
 //! `main/shards/akari-api/builtin.ts`.
 
+// Shared API: parts are only used by the ongoing game page (built separately).
+#![allow(dead_code)]
+
 use super::api::{Error, Result};
 use super::state::s;
 use serde_json::Value;

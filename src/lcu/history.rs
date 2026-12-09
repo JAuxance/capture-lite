@@ -23,6 +23,9 @@
 //! `main/shards/ongoing-game/match-history-loader.ts`,
 //! `main/shards/ongoing-game/player-data-loader.ts`.
 
+// Shared API: parts are only used by the ongoing game page (built separately).
+#![allow(dead_code)]
+
 use super::api::{enc, Error, Lcu, Result};
 use super::sgp::Sgp;
 use super::state::s;

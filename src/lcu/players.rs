@@ -19,6 +19,9 @@
 //! Ported from League Akari (MIT): `main/shards/saved-player`,
 //! `main/shards/storage/entities/{SavedPlayers,EncounteredGame}.ts`.
 
+// Shared API: parts are only used by the ongoing game page (built separately).
+#![allow(dead_code)]
+
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};

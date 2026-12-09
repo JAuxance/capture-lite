@@ -21,6 +21,9 @@
 //! `shared/data-adapter/utils.ts`, `shared/utils/team-up-calc.ts`,
 //! `renderer-shared/components/jungle-pathing-analysis/preference.ts`.
 
+// Shared API: parts are only used by the ongoing game page (built separately).
+#![allow(dead_code)]
+
 use super::history::{Game, Outcome, Participant, Point, Timeline, EMPTY_PUUID, FLASH, SMITE};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
