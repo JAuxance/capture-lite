@@ -16,6 +16,7 @@ pub struct Entry {
     /// Extra text: champion alias (`MonkeyKing`), queue description...
     pub extra: String,
     /// Summoner spell cooldown in seconds (0 otherwise).
+    #[allow(dead_code)] // kept for spell timers; not displayed yet
     pub cooldown: f32,
 }
 

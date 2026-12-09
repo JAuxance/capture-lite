@@ -239,7 +239,7 @@ pub struct State {
 
 impl State {
     /// Opens (or focuses) a player's tab.
-    fn open(&mut self, puuid: &str, summoner: Option<Summoner>) {
+    pub fn open(&mut self, puuid: &str, summoner: Option<Summoner>) {
         if puuid.is_empty() {
             return;
         }

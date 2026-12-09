@@ -60,14 +60,22 @@ pub struct ClientUi {
 }
 
 impl ClientUi {
-    /// Draws `page` in the central area.
-    pub fn page(&mut self, ui: &mut Ui, page: Page) {
+    /// Draws `page` in the central area. Returns the page to switch to when
+    /// the user asked for another one (e.g. a player's match history).
+    pub fn page(&mut self, ui: &mut Ui, page: Page) -> Option<Page> {
         match page {
-            Page::Ongoing => ongoing::ui(ui, &mut self.ongoing),
+            Page::Ongoing => {
+                ongoing::ui(ui, &mut self.ongoing);
+                if let Some(puuid) = ongoing::take_open_history(&mut self.ongoing) {
+                    self.history.open(&puuid, None);
+                    return Some(Page::History);
+                }
+            }
             Page::History => history::ui(ui, &mut self.history),
             Page::Automation => automation::ui(ui, &mut self.automation),
             Page::Toolkit => toolkit::ui(ui, &mut self.toolkit),
         }
+        None
     }
 
     /// "League client" tab of the settings page.

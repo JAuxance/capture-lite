@@ -3513,7 +3513,11 @@ impl eframe::App for App {
                     View::Library => self.library(ui),
                     View::Player => self.player_view(ui),
                     View::Settings => self.settings_view(ui),
-                    View::Client(pg) => self.league.page(ui, pg),
+                    View::Client(pg) => {
+                        if let Some(next) = self.league.page(ui, pg) {
+                            self.view = View::Client(next);
+                        }
+                    }
                 }
             });
         });
