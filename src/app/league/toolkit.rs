@@ -94,7 +94,7 @@ pub fn ui(ui: &mut Ui, st: &mut State) {
     if st.tab != Tab::Client && !super::require_connection(ui) {
         return;
     }
-    // After a tab change the content slides in; the header stays still.
+    // After a tab change the content fades in; the header stays still.
     theme::tab_content(ui, |ui| {
         egui::ScrollArea::vertical().id_salt(("toolkit", st.tab as u8)).auto_shrink([false, false]).show(ui, |ui| {
             let (width, pad) = theme::column(ui.available_width(), 820.0);
