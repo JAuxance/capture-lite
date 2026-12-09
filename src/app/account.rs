@@ -162,7 +162,7 @@ impl App {
         };
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(trf("{tip}\nClick to open your match history", &[("tip", &tip)]));
         if resp.clicked() {
-            theme::title_fly(ui.ctx(), resp.rect);
+            theme::grow_from(ui.ctx(), resp.rect);
             self.close_player();
             self.view = View::Client(league::Page::History);
         }

@@ -94,19 +94,22 @@ pub fn ui(ui: &mut Ui, st: &mut State) {
     if st.tab != Tab::Client && !super::require_connection(ui) {
         return;
     }
-    egui::ScrollArea::vertical().id_salt(("toolkit", st.tab as u8)).auto_shrink([false, false]).show(ui, |ui| {
-        let (width, pad) = theme::column(ui.available_width(), 820.0);
-        egui::Frame::none().inner_margin(Margin { left: pad, right: pad, top: 26.0, bottom: 48.0 }).show(ui, |ui| {
-            ui.set_width(width);
-            match st.tab {
-                Tab::Client => client::ui(ui, width, &mut st.client),
-                Tab::Flow => flow::ui(ui, width),
-                Tab::Champ => champ::ui(ui, width, &mut st.champ),
-                Tab::Lobby => lobby::ui(ui, width, &mut st.lobby),
-                Tab::Profile => profile::ui(ui, width, &mut st.profile),
-                Tab::Rewards => rewards::ui(ui, width, &mut st.rewards),
-                Tab::Friends => friends::ui(ui, width, &mut st.friends),
-            }
+    // After a tab change the content slides in; the header stays still.
+    theme::tab_content(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt(("toolkit", st.tab as u8)).auto_shrink([false, false]).show(ui, |ui| {
+            let (width, pad) = theme::column(ui.available_width(), 820.0);
+            egui::Frame::none().inner_margin(Margin { left: pad, right: pad, top: 26.0, bottom: 48.0 }).show(ui, |ui| {
+                ui.set_width(width);
+                match st.tab {
+                    Tab::Client => client::ui(ui, width, &mut st.client),
+                    Tab::Flow => flow::ui(ui, width),
+                    Tab::Champ => champ::ui(ui, width, &mut st.champ),
+                    Tab::Lobby => lobby::ui(ui, width, &mut st.lobby),
+                    Tab::Profile => profile::ui(ui, width, &mut st.profile),
+                    Tab::Rewards => rewards::ui(ui, width, &mut st.rewards),
+                    Tab::Friends => friends::ui(ui, width, &mut st.friends),
+                }
+            });
         });
     });
 }

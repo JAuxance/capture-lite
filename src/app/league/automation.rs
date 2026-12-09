@@ -42,16 +42,19 @@ pub fn ui(ui: &mut Ui, st: &mut State) {
     st.tab = tab;
     let mut cfg = lcu::config::get();
     let before = cfg.clone();
-    egui::ScrollArea::vertical().id_salt(("automation", st.tab as u8)).auto_shrink([false, false]).show(ui, |ui| {
-        let (width, pad) = theme::column(ui.available_width(), 820.0);
-        egui::Frame::none().inner_margin(Margin { left: pad, right: pad, top: 26.0, bottom: 48.0 }).show(ui, |ui| {
-            ui.set_width(width);
-            match st.tab {
-                Tab::Gameflow => super::auto_gameflow::ui(ui, width, &mut cfg),
-                Tab::Select => super::auto_select::ui(ui, width, &mut cfg, &mut st.select),
-                Tab::Champ => super::auto_champ::ui(ui, width, &mut cfg, &mut st.champ),
-                Tab::Misc => super::auto_misc::ui(ui, width, &mut cfg, &mut st.misc),
-            }
+    // After a tab change the content slides in; the header stays still.
+    theme::tab_content(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt(("automation", st.tab as u8)).auto_shrink([false, false]).show(ui, |ui| {
+            let (width, pad) = theme::column(ui.available_width(), 820.0);
+            egui::Frame::none().inner_margin(Margin { left: pad, right: pad, top: 26.0, bottom: 48.0 }).show(ui, |ui| {
+                ui.set_width(width);
+                match st.tab {
+                    Tab::Gameflow => super::auto_gameflow::ui(ui, width, &mut cfg),
+                    Tab::Select => super::auto_select::ui(ui, width, &mut cfg, &mut st.select),
+                    Tab::Champ => super::auto_champ::ui(ui, width, &mut cfg, &mut st.champ),
+                    Tab::Misc => super::auto_misc::ui(ui, width, &mut cfg, &mut st.misc),
+                }
+            });
         });
     });
     if cfg != before {
