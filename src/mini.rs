@@ -154,7 +154,7 @@ pub fn spawn_watcher() {
     std::thread::spawn(|| {
         let (mut was_cs, mut was_game) = (false, false);
         loop {
-            std::thread::sleep(Duration::from_millis(400));
+            std::thread::sleep(Duration::from_millis(250));
             let phase = crate::lcu::snapshot().phase().to_string();
             let in_cs = phase == "ChampSelect";
             if in_cs != was_cs && mini_enabled() {
@@ -168,6 +168,13 @@ pub fn spawn_watcher() {
             let game = in_game(&phase);
             if was_game && !game {
                 PLAYERS.hide();
+            }
+            // The game regularly puts itself back on top of the topmost
+            // windows (like the in-game overlay, see `overlay`): re-assert.
+            for panel in [&MINI, &PLAYERS] {
+                if let Some(h) = panel.hwnd().filter(|h| win::visible(*h)) {
+                    win::keep_on_top(h);
+                }
             }
             was_cs = in_cs;
             was_game = game;
@@ -212,6 +219,12 @@ mod win {
             ShowWindowAsync(h as HWND, SW_HIDE);
         }
     }
+    /// Puts the window back above the others (still without the focus).
+    pub fn keep_on_top(h: isize) {
+        unsafe {
+            SetWindowPos(h as HWND, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        }
+    }
     /// Sizes the window to `size` points (at most 94 % of the screen) and
     /// centers it on the monitor of the foreground window.
     pub fn fit_on_foreground_screen(h: isize, size: [f32; 2]) {
@@ -248,5 +261,6 @@ mod win {
     pub fn no_activate(_: isize) {}
     pub fn show(_: isize) {}
     pub fn hide(_: isize) {}
+    pub fn keep_on_top(_: isize) {}
     pub fn fit_on_foreground_screen(_: isize, _: [f32; 2]) {}
 }
