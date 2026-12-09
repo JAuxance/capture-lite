@@ -229,6 +229,11 @@ pub fn spawn(shared: crate::recorder::Shared) {
             };
 
             if due {
+                // The previous beep was never played: the stream died (headset
+                // unplugged, device changed). Open a new one.
+                if output.as_ref().is_some_and(|o| o.ring.lock().map(|r| !r.is_empty()).unwrap_or(true)) {
+                    output = None;
+                }
                 // Retry if opening failed earlier (e.g. the audio device changed).
                 if output.is_none() {
                     output = open_output();

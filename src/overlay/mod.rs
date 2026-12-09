@@ -374,7 +374,8 @@ fn spell_cell(spell: Spell, st: Option<&SpellState>, now: f64) -> SpellCell {
         tracked: true,
         right: st.back_at.filter(|_| left.is_some()).map(timers::fmt_clock).unwrap_or_default(),
         down: left.is_some(),
-        progress: left.map(|l| (l / st.total.max(1.0)) as f32).unwrap_or(0.0).clamp(0.0, 1.0),
+        // In 60 steps: a value changing on every tick would repaint the panel 30 times a second.
+        progress: left.map(|l| ((l / st.total.max(1.0)) as f32 * 60.0).round() / 60.0).unwrap_or(0.0).clamp(0.0, 1.0),
     }
 }
 
@@ -560,11 +561,9 @@ impl Driver {
         if previewing() {
             return Some(preview_scene(&self.layout, area));
         }
-        let Some(snap) = crate::lol::live() else {
-            self.tracker = Tracker::default();
-            self.last_time = 0.0;
-            return None;
-        };
+        // No fresh snapshot (the API stalls for a few seconds on a hitch): the
+        // running timers are kept, only a new game clears them (below).
+        let Some(snap) = crate::lol::live() else { return None };
         // Game time going backwards: a new game started without the API
         // going silent in between.
         if snap.game_time + 5.0 < self.last_time {
@@ -777,7 +776,20 @@ mod win {
     unsafe fn game_window(panel: HWND) -> GameWindow {
         use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
         let mut gw = GameWindow { pid: None, area: None, foreground: false, minimized: false };
-        let Some(pid) = crate::games::pid_of("league of legends.exe") else { return gw };
+        // Looked up once a second: it walks the whole process list.
+        static PID: std::sync::Mutex<Option<(std::time::Instant, Option<u32>)>> = std::sync::Mutex::new(None);
+        let pid = {
+            let mut last = PID.lock().unwrap();
+            match *last {
+                Some((at, pid)) if at.elapsed() < std::time::Duration::from_secs(1) => pid,
+                _ => {
+                    let pid = crate::games::pid_of("league of legends.exe");
+                    *last = Some((std::time::Instant::now(), pid));
+                    pid
+                }
+            }
+        };
+        let Some(pid) = pid else { return gw };
         gw.pid = Some(pid);
         let mut s = Search { pid, best: std::ptr::null_mut(), area: 0 };
         EnumWindows(Some(enum_cb), &mut s as *mut Search as LPARAM);

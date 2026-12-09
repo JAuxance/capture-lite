@@ -1,9 +1,9 @@
-//! Ongoing game settings, drawn in the "League client" tab of the app
-//! settings: the analysis settings, the tags shown on the player cards,
+//! Ongoing game settings, drawn in the "Settings" tab of the Ongoing game
+//! page: the analysis settings, the tags shown on the player cards,
 //! and the tagged players database (count, JSON export and import).
 
 use crate::i18n::{tr, trf};
-use crate::lcu::ongoing::{ChampionUsage, OrderBy, TagPreference, TagToggles};
+use crate::lcu::ongoing::{ChampionUsage, TagPreference, TagToggles};
 use crate::lcu::{self, players};
 use crate::theme::{self, Kind};
 use eframe::egui::{self, Ui};
@@ -25,7 +25,7 @@ pub(super) fn ui(ui: &mut Ui, width: f32, cfg: &mut lcu::config::Config) {
     theme::group(
         ui,
         tr("Ongoing game"),
-        Some(tr("Histories come from the match history source chosen above. Queue filters need the Riot servers; the client always loads every game.")),
+        Some(tr("Histories come from the match history source chosen in Toolkit › Client. Queue filters need the Riot servers; the client always loads every game.")),
         width,
         |g| {
             g.row(tr("Analyse the players"), Some(tr("From champion select to the end of the game: ranks, recent games, stats and premades")), |ui| {
@@ -54,13 +54,6 @@ pub(super) fn ui(ui: &mut Ui, width: f32, cfg: &mut lcu::config::Config) {
             });
             g.row(tr("Premade detection"), Some(tr("Games played together, in the loaded histories, before two players count as a premade")), |ui| {
                 number_slider(ui, &mut o.premade_threshold, 2..=20, true);
-            });
-            g.row(tr("Player order"), None, |ui| {
-                egui::ComboBox::from_id_salt("ongoing-settings-order").selected_text(o.order_by.label()).width(150.0).show_ui(ui, |ui| {
-                    for (v, label) in OrderBy::ALL {
-                        ui.selectable_value(&mut o.order_by, v, tr(label));
-                    }
-                });
             });
             g.row(tr("Champion strip"), Some(tr("Champions shown on each card")), |ui| {
                 theme::segmented(

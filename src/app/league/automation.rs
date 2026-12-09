@@ -58,6 +58,6 @@ pub fn ui(ui: &mut Ui, st: &mut State) {
         });
     });
     if cfg != before {
-        lcu::config::update(|c| *c = cfg);
+        lcu::config::commit(&before, cfg);
     }
 }

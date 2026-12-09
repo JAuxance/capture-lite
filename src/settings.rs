@@ -167,8 +167,10 @@ pub struct Settings {
     /// OAuth client ID of the user's Google Cloud project.
     pub yt_client_id: String,
     /// OAuth client secret of that project.
+    #[serde(with = "secret")]
     pub yt_client_secret: String,
     /// Refresh token obtained when the account was connected.
+    #[serde(with = "secret")]
     pub yt_refresh_token: String,
     /// Name of the connected channel, shown in the settings.
     pub yt_channel: String,
@@ -360,5 +362,88 @@ mod tests {
         let s: Settings = serde_json::from_str(json).unwrap();
         assert!(s.overlay_enabled);
         assert_eq!(s.overlay_size, Settings::default().overlay_size);
+    }
+}
+
+/// Secrets (YouTube client secret and refresh token) are saved encrypted for
+/// the Windows account (DPAPI): another account or a copy of the database
+/// cannot read them. A value saved in clear by an older version still loads
+/// and is encrypted at the next save; one that cannot be decrypted (database
+/// moved to another PC) loads empty, and the account is simply connected again.
+mod secret {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    /// Marks an encrypted value (database content, never shown).
+    const TAG: &str = "dpapi:";
+
+    pub fn serialize<S: Serializer>(v: &str, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&seal(v))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+        Ok(open(&String::deserialize(d)?))
+    }
+
+    pub fn seal(v: &str) -> String {
+        if v.is_empty() {
+            return String::new();
+        }
+        match protect(v.as_bytes(), true) {
+            Some(b) => format!("{TAG}{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>()),
+            // Encryption unavailable: better in clear than lost.
+            None => v.to_string(),
+        }
+    }
+
+    pub fn open(v: &str) -> String {
+        let Some(hex) = v.strip_prefix(TAG) else { return v.to_string() };
+        let bytes: Option<Vec<u8>> = (0..hex.len() / 2).map(|i| hex.get(2 * i..2 * i + 2).and_then(|h| u8::from_str_radix(h, 16).ok())).collect();
+        bytes.and_then(|b| protect(&b, false)).and_then(|b| String::from_utf8(b).ok()).unwrap_or_default()
+    }
+
+    /// Encrypts (`seal`) or decrypts with the key of the Windows account.
+    #[cfg(windows)]
+    fn protect(data: &[u8], seal: bool) -> Option<Vec<u8>> {
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
+        let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
+        let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
+        let null = std::ptr::null();
+        unsafe {
+            let ok = if seal {
+                CryptProtectData(&input, null as _, null as _, null as _, null as _, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+            } else {
+                CryptUnprotectData(&input, std::ptr::null_mut(), null as _, null as _, null as _, CRYPTPROTECT_UI_FORBIDDEN, &mut out)
+            };
+            if ok == 0 || out.pbData.is_null() {
+                return None;
+            }
+            let bytes = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+            LocalFree(out.pbData as _);
+            Some(bytes)
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn protect(_: &[u8], _: bool) -> Option<Vec<u8>> {
+        None
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn round_trip_and_legacy() {
+            let sealed = seal("token-123");
+            #[cfg(windows)]
+            assert!(sealed.starts_with(TAG) && !sealed.contains("token-123"));
+            assert_eq!(open(&sealed), "token-123");
+            // Saved in clear by an older version.
+            assert_eq!(open("plain"), "plain");
+            assert_eq!(seal(""), "");
+            // Not decryptable here: empty, never garbage.
+            assert_eq!(open("dpapi:00ff"), "");
+        }
     }
 }

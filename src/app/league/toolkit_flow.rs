@@ -1,12 +1,12 @@
-//! Toolkit, "Game flow" tab: the current phase with the actions that fit
-//! it (ready check, matchmaking, lobby, champion select, post-game).
+//! Toolkit, first half of the "Queue & lobby" tab: the current phase with
+//! the actions that fit it (ready check, matchmaking, lobby, post-game).
 //!
 //! Ported from League Akari (MIT): `toolkit/in-process/GameflowInProcess.vue`
 //! and the status stack of the secondary window's "Activity" view.
 
-use super::{confirm_button, note, post, run};
+use super::{post, run};
 use crate::i18n::{tr, trf, trk};
-use crate::lcu::{self, state, tools};
+use crate::lcu::{self, state};
 use crate::theme::{self, Kind};
 use eframe::egui::Ui;
 use egui_phosphor::regular as ic;
@@ -132,26 +132,6 @@ pub fn ui(ui: &mut Ui, width: f32) {
         );
     });
 
-    // Champion select.
-    let in_cs = phase == "ChampSelect";
-    theme::group(
-        ui,
-        tr("Champion select"),
-        Some(tr("Dodging leaves champion select for everyone: it costs LP in ranked and adds a queue delay, like closing the client.")),
-        width,
-        |g| {
-            g.row(tr("Dodge"), Some(if in_cs { tr("Leave champion select without closing the client") } else { tr("Only in champion select") }), |ui| {
-                ui.add_enabled_ui(in_cs, |ui| {
-                    if confirm_button(ui, ic::DOOR_OPEN, tr("Dodge"), tr("Confirm dodge")) {
-                        run(tr("Dodge"), tr("Left champion select"), tools::dodge);
-                    }
-                });
-            });
-            if in_cs {
-                g.custom(|ui| note(ui, tr("The Champ select tab has the bench, skins and a summary of your team.")));
-            }
-        },
-    );
     if ready_open || searching {
         // Timers tick between client events.
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));

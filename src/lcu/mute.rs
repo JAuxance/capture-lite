@@ -96,11 +96,15 @@ pub struct Mute {
     last_pass: Option<Instant>,
     /// PUUIDs of the user's group, from the last lobby seen.
     party: HashSet<String>,
+    /// Last attempt at the one-time "show team chat" migration.
+    legacy_try: Option<Instant>,
 }
 
 impl Mute {
     fn check(&mut self, cx: &Cx) {
-        if cx.cfg.mute.in_game {
+        // A blocking request: not on every tick while it keeps failing.
+        if cx.cfg.mute.in_game && self.legacy_try.is_none_or(|t| t.elapsed() > Duration::from_secs(30)) {
+            self.legacy_try = Some(Instant::now());
             match show_team_chat(cx.api) {
                 Ok(()) => super::config::update(|c| c.mute.in_game = false),
                 Err(e) => super::state::log::warn(&format!("show team chat: {e}")),

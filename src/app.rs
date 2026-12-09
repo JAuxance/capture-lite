@@ -116,44 +116,73 @@ enum View {
 /// Settings tabs.
 #[derive(Clone, Copy, PartialEq, Default)]
 enum SettingsTab {
-    /// Appearance, startup, storage, hotkeys.
+    /// Appearance, language, startup, updates.
     #[default]
     General,
-    /// Video and audio capture options.
-    Capture,
-    /// League of Legends in-game assistant.
-    Lol,
+    /// Video and audio capture, automatic recording, recording shortcuts.
+    Recording,
+    /// Videos folder, storage, slimming, YouTube account.
+    Library,
     /// Coaching over the network.
     Coach,
-    /// Linked accounts and advanced options.
-    Advanced,
-    /// League client connection and ongoing-game options.
-    Client,
 }
 
 impl SettingsTab {
     /// Every tab in display order, with its icon and label (translated where drawn).
-    const ALL: [(SettingsTab, &'static str, &'static str); 6] = [
+    /// League settings live on the League pages (see `league::Page`).
+    const ALL: [(SettingsTab, &'static str, &'static str); 4] = [
         (SettingsTab::General, ic::SLIDERS_HORIZONTAL, trk("General")),
-        (SettingsTab::Capture, ic::VIDEO_CAMERA, trk("Capture")),
-        (SettingsTab::Lol, ic::CROSSHAIR, trk("LoL assistant")),
+        (SettingsTab::Recording, ic::VIDEO_CAMERA, trk("Recording")),
+        (SettingsTab::Library, ic::FILM_STRIP, trk("Library & storage")),
         (SettingsTab::Coach, ic::CHALKBOARD_TEACHER, trk("Coach")),
-        (SettingsTab::Client, ic::PLUGS_CONNECTED, trk("League client")),
-        (SettingsTab::Advanced, ic::WRENCH, trk("Accounts & advanced")),
     ];
 
     /// Short name used by snapshot mode (`settings-<name>`). Unknown names fall
     /// back to the General tab.
     fn from_snapshot(name: &str) -> Self {
         match name {
-            "capture" | "video" | "audio" => Self::Capture,
-            "lol" => Self::Lol,
+            "recording" | "capture" | "video" | "audio" | "advanced" => Self::Recording,
+            "library" | "storage" => Self::Library,
             "coach" => Self::Coach,
-            "advanced" => Self::Advanced,
-            "client" => Self::Client,
             _ => Self::General,
         }
     }
+}
+
+/// What a library card shows about a video beyond its row (see `App::video_meta`).
+#[derive(Clone)]
+struct VideoMeta {
+    /// Name and duration the entry was computed for.
+    name: Option<String>,
+    duration: f64,
+    title: String,
+    kda: Option<(usize, usize, usize)>,
+}
+
+/// Largest thumbnail side accepted, in pixels (local ones are 640 px wide).
+const MAX_THUMB_SIDE: u32 = 2048;
+
+/// Index of the instant clip hotkey for `App::capturing_hotkey`.
+pub(crate) const HOTKEY_CLIP: usize = 0;
+/// Index of the start / stop recording hotkey.
+pub(crate) const HOTKEY_RECORD: usize = 1;
+/// Index of the Mini Lookout / players overlay hotkey.
+pub(crate) const HOTKEY_MINI: usize = 3;
+
+/// Settings row with a keycap: a click starts capturing the next key press
+/// for the hotkey `index` (`App::handle_hotkey_capture` stores it in the
+/// draft), a second click cancels.
+pub(crate) fn hotkey_row(g: &mut theme::Group<'_>, label: &str, sub: Option<&str>, index: usize, value: &str, capturing: &mut Option<usize>) {
+    g.row(label, sub, |ui| {
+        let active = *capturing == Some(index);
+        let shown = if active { tr("Press a key…").to_string() } else if value.is_empty() { tr("None").into() } else { value.to_string() };
+        if theme::keycap(ui, &shown, active).clicked() {
+            *capturing = if active { None } else { Some(index) };
+        }
+        if !value.is_empty() && hotkeys::parse(value).is_err() {
+            ui.label(RichText::new(tr("invalid")).size(11.0).color(p().red));
+        }
+    });
 }
 
 /// Which end of the trim range is being dragged on the timeline.
@@ -328,6 +357,10 @@ pub struct App {
     live: Option<live::Live>,
     /// Watch together: invitations received (id, name, video).
     live_requests: Vec<(String, String, String)>,
+    /// Title and KDA of the videos already shown, by uuid: both walk every game
+    /// event, too much for each card on each frame. Emptied when the events,
+    /// the settings or the language change.
+    video_meta: std::cell::RefCell<HashMap<String, VideoMeta>>,
     /// The player's side panel (notes, coaching) is open.
     panel_open: bool,
     /// Last page shown and the time it changed (entry animation).
@@ -438,6 +471,7 @@ impl App {
             ann: draw::AnnUi::default(),
             live: None,
             live_requests: Vec::new(),
+            video_meta: Default::default(),
             panel_open: false,
             page: None,
             hero_from: None,
@@ -495,7 +529,7 @@ impl App {
             Err(e) => app.toast(trf("Global hotkeys unavailable: {e}", &[("e", &e)]), true),
         }
         if app.shared.lock().unwrap().ffmpeg.is_none() {
-            app.toast(tr("FFmpeg not found: set its path in Settings › Accounts & advanced.").into(), true);
+            app.toast(tr("FFmpeg not found: set its path in Settings › Recording.").into(), true);
         }
         app.reload();
         app.coach_init();
@@ -526,8 +560,30 @@ impl App {
             .collect()
     }
 
+    /// Title and KDA of a video, computed once (see `video_meta`).
+    fn meta_of(&self, v: &VideoRow) -> VideoMeta {
+        if let Some(m) = self.video_meta.borrow().get(&v.uuid) {
+            if m.name == v.name && m.duration == v.duration {
+                return m.clone();
+            }
+        }
+        let m = VideoMeta { name: v.name.clone(), duration: v.duration, title: self.compute_title(v), kda: self.compute_kda(v) };
+        self.video_meta.borrow_mut().insert(v.uuid.clone(), m.clone());
+        m
+    }
+
     /// Displayed name: the one chosen by hand, otherwise the automatic title.
     fn title_of(&self, v: &VideoRow) -> String {
+        self.meta_of(v).title
+    }
+
+    /// Kills, deaths and assists counted from the video's game events; `None`
+    /// when the video has no events at all.
+    fn kda(&self, v: &VideoRow) -> Option<(usize, usize, usize)> {
+        self.meta_of(v).kda
+    }
+
+    fn compute_title(&self, v: &VideoRow) -> String {
         let has_custom_name = v.name.as_ref().is_some_and(|n| !n.trim().is_empty());
         if has_custom_name || !self.settings.auto_titles {
             return v.display_name();
@@ -545,9 +601,7 @@ impl App {
         titles::auto_title(util::kind_label(&v.kind), v.kind == "recording", v.game.as_deref(), champion, result, &events, &util::fmt_date_long(v.created_ms))
     }
 
-    /// Kills, deaths and assists counted from the video's game events; `None`
-    /// when the video has no events at all.
-    fn kda(&self, v: &VideoRow) -> Option<(usize, usize, usize)> {
+    fn compute_kda(&self, v: &VideoRow) -> Option<(usize, usize, usize)> {
         let evs = self.video_events(v);
         if evs.is_empty() {
             return None;
@@ -919,6 +973,7 @@ impl App {
         host::library_changed();
         self.videos = self.db.list();
         self.events = self.db.all_events();
+        self.video_meta.borrow_mut().clear();
         self.reviews = self.db.reviews();
         self.yt_urls = self.db.youtube_urls();
         self.ann.annotated = self.db.annotated_videos();
@@ -1003,7 +1058,14 @@ impl App {
             (Some(s), true) => s.thumb_dir().join(format!("{}.jpg", v.uuid)),
             _ => paths::get().thumbs.join(format!("{}.jpg", v.uuid)),
         };
-        let tex = image::open(&path).ok().map(|img| {
+        // Dimensions are checked before decoding: a followed player's thumbnail
+        // comes from another PC, and a texture larger than the GPU limit panics.
+        let sane = image::ImageReader::open(&path)
+            .ok()
+            .and_then(|r| r.with_guessed_format().ok())
+            .and_then(|r| r.into_dimensions().ok())
+            .is_some_and(|(w, h)| w > 0 && h > 0 && w <= MAX_THUMB_SIDE && h <= MAX_THUMB_SIDE);
+        let tex = sane.then(|| image::open(&path).ok()).flatten().map(|img| {
             let img = img.to_rgba8();
             let size = [img.width() as usize, img.height() as usize];
             self.ctx.load_texture(&key, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), egui::TextureOptions::LINEAR)
@@ -1060,16 +1122,6 @@ impl App {
             count(&|v| v.favorite),
             self.videos.iter().filter(|v| v.recycled()).count(),
         ];
-        let mut game_names: Vec<String> = live.iter().filter_map(|v| v.game.clone()).collect();
-        game_names.sort();
-        game_names.dedup();
-        let games: Vec<(String, usize)> = game_names
-            .into_iter()
-            .map(|g| {
-                let n = live.iter().filter(|v| v.game.as_deref() == Some(g.as_str())).count();
-                (g, n)
-            })
-            .collect();
         drop(live);
 
         // 0 = expanded, 1 = collapsed; animated so the width slides.
@@ -1114,69 +1166,41 @@ impl App {
                 let card_h = if folded { 36.0 } else if line2.is_empty() { 48.0 + coach_line } else { 72.0 + coach_line };
                 // Height of everything below, to push it against the bottom
                 // edge with a spacer.
-                let bottom_h = card_h + 8.0 + if update_label.is_some() { 40.0 } else { 0.0 } + if narrow { 40.0 } else { 80.0 };
+                // Collapsed by choice: "Expand sidebar" takes a row of its own.
+                let expand_row = self.settings.sidebar_collapsed && !narrow;
+                let bottom_h = card_h + 8.0 + if update_label.is_some() { 40.0 } else { 0.0 } + if expand_row { 80.0 } else { 40.0 };
                 let list_h = (ui.available_height() - bottom_h - 8.0).max(48.0);
                 egui::ScrollArea::vertical().id_salt("side_list").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
-                    let items: [(Coll, &str, &str, usize); 4] = [
+                    let items: [(Coll, &str, &str, usize); 6] = [
                         (Coll::All, ic::MONITOR_PLAY, tr("All videos"), counts[0]),
                         (Coll::Replays, ic::ARROW_COUNTER_CLOCKWISE, tr("Replays"), counts[1]),
                         (Coll::Recordings, ic::RECORD, tr("Recordings"), counts[2]),
                         (Coll::Clips, ic::SCISSORS, tr("Clips"), counts[3]),
+                        (Coll::Favorites, ic::STAR, tr("Favorites"), counts[4]),
+                        (Coll::Trash, ic::TRASH, tr("Recently deleted"), counts[5]),
                     ];
                     side_header(ui, tr("Library"));
                     for (coll, icon, label, n) in items {
-                            if coll == Coll::Replays && n == 0 {
-                                continue; // only shown for replays from older versions
-                            }
+                        if coll == Coll::Replays && n == 0 {
+                            continue; // only shown for replays from older versions
+                        }
                         // Stays highlighted in the player too: the video was opened from it.
-                        let sel = matches!(self.view, View::Library | View::Player) && self.coll == coll;
+                        // "All videos" also stands for a game picked with the library's filter.
+                        let shown = self.coll == coll || (coll == Coll::All && matches!(self.coll, Coll::Game(_)));
+                        let sel = matches!(self.view, View::Library | View::Player) && shown;
                         let item = side_item(ui, icon, label, Some(n), sel);
                         if item.clicked() {
                             self.go_collection(coll);
-                        }
-                    }
-                    ui.add_space(12.0);
-                    side_header(ui, tr("Collections"));
-                    for (coll, icon, label, n) in [
-                        (Coll::Favorites, ic::STAR, tr("Favorites"), counts[4]),
-                        (Coll::Trash, ic::TRASH, tr("Recently deleted"), counts[5]),
-                    ] {
-                        let sel = matches!(self.view, View::Library | View::Player) && self.coll == coll;
-                        let item = side_item(ui, icon, label, Some(n), sel);
-                        if item.clicked() {
-                            self.go_collection(coll);
-                        }
-                    }
-                    if !games.is_empty() {
-                        ui.add_space(12.0);
-                        side_header(ui, tr("Games"));
-                        for (g, n) in games {
-                            let coll = Coll::Game(g.clone());
-                            let sel = matches!(self.view, View::Library | View::Player) && self.coll == coll;
-                            let item = side_item(ui, ic::GAME_CONTROLLER, &g, Some(n), sel);
-                            if item.clicked() {
-                                self.go_collection(coll);
-                            }
                         }
                     }
 
                     ui.add_space(12.0);
-                    side_header(ui, tr("League client"));
+                    side_header(ui, tr("League"));
                     for (pg, icon, label) in league::Page::ALL {
                         let item = side_item(ui, icon, tr(label), None, self.view == View::Client(pg));
                         if item.clicked() {
-                            self.close_player();
-                            self.view = View::Client(pg);
+                            self.open_client(pg);
                         }
-                    }
-                    // Respawn countdown while dead in game (setting in Automation > Chat & status).
-                    if let Some((left, total)) = crate::lcu::respawn::status() {
-                        ui.ctx().request_repaint_after(Duration::from_millis(250));
-                        let label = trf("Respawn in {s} s", &[("s", &format!("{:.0}", left.max(0.0)))]);
-                        let r = side_item(ui, ic::SKULL, &label, None, false);
-                        let frac = if total > 0.0 { (1.0 - left / total).clamp(0.0, 1.0) } else { 0.0 };
-                        let bar = egui::Rect::from_min_size(egui::pos2(r.rect.left() + 8.0, r.rect.bottom() - 3.0), egui::vec2((r.rect.width() - 16.0) * frac, 2.0));
-                        ui.painter().rect_filled(bar, 1.0, c.red);
                     }
 
                     self.coach_sidebar(ui);
@@ -1231,27 +1255,61 @@ impl App {
                 if let Some(label) = update_label {
                     let item = side_item(ui, ic::ARROW_CIRCLE_UP, &label, None, false);
                     if item.clicked() {
-                        self.open_settings();
+                        self.open_settings_at(SettingsTab::General);
                     }
                 }
-                let (fold_icon, fold_label) = if self.settings.sidebar_collapsed {
-                    (ic::CARET_DOUBLE_RIGHT, tr("Expand sidebar"))
-                } else {
-                    (ic::CARET_DOUBLE_LEFT, tr("Collapse sidebar"))
-                };
-                // Hidden while the window is narrow: the sidebar is folded anyway.
-                if !narrow && side_item(ui, fold_icon, fold_label, None, false).clicked() {
+                // Collapsed: a row of its own to expand again. Hidden while the
+                // window is narrow: the sidebar is folded anyway.
+                let mut toggle_fold = expand_row && side_item(ui, ic::CARET_DOUBLE_RIGHT, tr("Expand sidebar"), None, false).clicked();
+                let item = side_item(ui, ic::SLIDERS_HORIZONTAL, tr("Settings"), None, self.view == View::Settings);
+                // Expanded: the collapse button sits at the end of the Settings
+                // row. Added after the row, so it is on top and takes its clicks.
+                let mut on_fold = false;
+                if !self.settings.sidebar_collapsed && !narrow && !folded {
+                    let r = Rect::from_center_size(item.rect.right_center() - vec2(19.0, 0.0), vec2(28.0, 28.0));
+                    let resp = ui.interact(r, ui.id().with("side_fold_btn"), Sense::click()).on_hover_text(tr("Collapse sidebar")).on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let hov = theme::anim::flag(ui.ctx(), resp.id.with("hov"), resp.hovered(), theme::anim::FAST);
+                    ui.painter().rect_filled(r, Rounding::same(6.0), theme::lerp_color(Color32::TRANSPARENT, c.hover, hov));
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, ic::CARET_DOUBLE_LEFT, FontId::proportional(15.0), theme::lerp_color(c.text3, c.text, hov));
+                    on_fold = resp.hovered();
+                    toggle_fold |= resp.clicked();
+                }
+                if toggle_fold {
                     // Saved immediately, and mirrored in the draft so the
                     // settings page does not see it as a pending change.
                     self.settings.sidebar_collapsed = !self.settings.sidebar_collapsed;
                     self.draft.sidebar_collapsed = self.settings.sidebar_collapsed;
                     let _ = self.db.save_settings(&self.settings);
-                }
-                let item = side_item(ui, ic::SLIDERS_HORIZONTAL, tr("Settings"), None, self.view == View::Settings);
-                if item.clicked() {
+                } else if item.clicked() && !on_fold {
                     self.open_settings();
                 }
             });
+    }
+
+    /// Opens a page of the League section, leaving the player if it was open.
+    fn open_client(&mut self, page: league::Page) {
+        self.close_player();
+        if page == league::Page::Assistant {
+            // The Assistant page edits the settings draft, like the settings page.
+            self.draft = self.settings.clone();
+        }
+        self.view = View::Client(page);
+    }
+
+    /// Opens the settings page on `tab`.
+    fn open_settings_at(&mut self, tab: SettingsTab) {
+        self.open_settings();
+        self.settings_tab = tab;
+    }
+
+    /// A dialog is shown over the page (publish, stats link, Coach requests...).
+    fn modal_open(&self) -> bool {
+        self.yt_dialog.is_some() || self.stats_edit.is_some() || !self.live_requests.is_empty() || self.coach_modal_open() || self.coaching_modal_open()
+    }
+
+    /// True on the pages that edit the settings draft (applied as it changes).
+    fn editing_settings(&self) -> bool {
+        matches!(self.view, View::Settings | View::Client(league::Page::Assistant))
     }
 
     /// Switches the library to `coll`, leaving the player if it was open.
@@ -1305,6 +1363,16 @@ impl App {
             return self.remote_library(ui, rows);
         }
         let st = self.status();
+        // Games of the library with their number of videos, for the filter.
+        let mut games: Vec<(String, usize)> = Vec::new();
+        for g in self.videos.iter().filter(|v| !v.recycled()).filter_map(|v| v.game.as_ref()) {
+            match games.iter_mut().find(|(name, _)| name == g) {
+                Some(e) => e.1 += 1,
+                None => games.push((g.clone(), 1)),
+            }
+        }
+        games.sort();
+        let mut pick_game: Option<Coll> = None;
         Self::toolbar_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.set_min_height(44.0);
@@ -1349,9 +1417,33 @@ impl App {
                     }
                     ui.add_space(4.0);
                     theme::search_field(ui, &mut self.search, 200.0);
+                    // Game filter: only worth showing with several games, or to
+                    // leave a game picked earlier.
+                    let current = match &self.coll {
+                        Coll::Game(g) => Some(g.clone()),
+                        _ => None,
+                    };
+                    if matches!(self.coll, Coll::All | Coll::Game(_)) && (games.len() > 1 || current.is_some()) {
+                        ui.add_space(4.0);
+                        let shown = current.clone().unwrap_or_else(|| tr("All games").to_string());
+                        egui::ComboBox::from_id_salt("library-game").selected_text(util::truncate(&shown, 22)).width(150.0).show_ui(ui, |ui| {
+                            if ui.selectable_label(current.is_none(), tr("All games")).clicked() {
+                                pick_game = Some(Coll::All);
+                            }
+                            for (g, n) in &games {
+                                if ui.selectable_label(current.as_deref() == Some(g.as_str()), format!("{g} · {n}")).clicked() {
+                                    pick_game = Some(Coll::Game(g.clone()));
+                                }
+                            }
+                        });
+                    }
                 });
             });
         });
+        if let Some(coll) = pick_game {
+            self.go_collection(coll);
+            return;
+        }
         let r = ui.max_rect();
         theme::separator_h(ui, ui.cursor().top(), r.left()..=r.right());
 
@@ -1360,9 +1452,12 @@ impl App {
                 Coll::Trash => (ic::TRASH, tr("Nothing deleted"), tr("Deleted videos stay here for 30 days.")),
                 Coll::Favorites => (ic::STAR, tr("No favorites"), tr("Add a video to your favorites from the player.")),
                 _ if !self.search.is_empty() => (ic::MAGNIFYING_GLASS, tr("No results"), tr("Try another name.")),
-                _ => (ic::FILM_STRIP, tr("No videos"), tr("Start a game or press F9 to record.")),
+                _ => (ic::FILM_STRIP, tr("No videos"), ""),
             };
-            empty_state(ui, icon, t, s);
+            // The default text names the recording shortcut actually set.
+            let key = self.settings.hotkey_toggle_record.trim();
+            let hint = if key.is_empty() { tr("Start a game or click Record.").to_string() } else { trf("Start a game or press {key} to record.", &[("key", &key)]) };
+            empty_state(ui, icon, t, if s.is_empty() { &hint } else { s });
             return;
         }
 
@@ -1781,7 +1876,8 @@ impl App {
         let evs = self.video_events(&v);
 
         // Keyboard. Shortcuts are disabled while a text field has focus.
-        let typing = ui.ctx().wants_keyboard_input() || self.yt_dialog.is_some();
+        // A dialog over the player takes the keyboard: its Esc must not also close the video.
+        let typing = ui.ctx().wants_keyboard_input() || self.modal_open();
         let mut esc_used = false;
         if !typing && !self.fullscreen {
             esc_used = self.drawing_keys(ui, &mut pl, &v);
@@ -2425,6 +2521,8 @@ impl App {
         });
         if tab != self.settings_tab {
             self.settings_tab = tab;
+            // A hotkey row left waiting belongs to the tab just left.
+            self.capturing_hotkey = None;
         }
 
         let ffmpeg_found = self.shared.lock().unwrap().ffmpeg.clone();
@@ -2472,16 +2570,10 @@ impl App {
                             g.row(tr("Hide during games"), Some(tr("Shown again on the video when the game ends")), |ui| {
                                 theme::toggle(ui, &mut d.hide_during_games);
                             });
-                            let folder = util::truncate(&d.output_dir.to_string_lossy(), 34);
-                            g.row(tr("Videos folder"), Some(&folder), |ui| {
-                                if theme::button(ui, Kind::Secondary, None, tr("Choose…")).clicked() {
-                                    pick_folder = true;
-                                }
-                            });
                         });
                     }
 
-                    if tab == SettingsTab::Capture {
+                    if tab == SettingsTab::Recording {
                         // Footer: what the current settings actually resolve to
                         // (the encoder and screen size come from caches, never
                         // probed from the UI thread).
@@ -2534,7 +2626,7 @@ impl App {
                         });
                     }
 
-                    if tab == SettingsTab::Capture {
+                    if tab == SettingsTab::Recording {
                         theme::group(
                             ui,
                             tr("Audio"),
@@ -2574,7 +2666,7 @@ impl App {
                         );
                     }
 
-                    if tab == SettingsTab::Capture {
+                    if tab == SettingsTab::Recording {
                         if d.system_audio {
                             let mut refresh = false;
                             // Apps producing sound, plus those already muted but currently closed.
@@ -2615,7 +2707,7 @@ impl App {
                         }
                     }
 
-                    if tab == SettingsTab::Capture {
+                    if tab == SettingsTab::Recording {
                         theme::group(
                             ui,
                             tr("Automatic recording"),
@@ -2643,133 +2735,25 @@ impl App {
                         );
                     }
 
-                    if tab == SettingsTab::Capture {
-                        export::settings_group(ui, d, width);
+                    if tab == SettingsTab::Recording {
+                        export::recording_groups(ui, d, width, capturing_hotkey);
                     }
 
-                    if tab == SettingsTab::General {
+                    if tab == SettingsTab::Library {
                         theme::group(ui, tr("Library"), None, width, |g| {
+                            let folder = util::truncate(&d.output_dir.to_string_lossy(), 34);
+                            g.row(tr("Videos folder"), Some(&folder), |ui| {
+                                if theme::button(ui, Kind::Secondary, None, tr("Choose…")).clicked() {
+                                    pick_folder = true;
+                                }
+                            });
                             g.row(tr("Name videos automatically"), None, |ui| {
                                 theme::toggle(ui, &mut d.auto_titles);
                             });
                         });
                     }
 
-                    if tab == SettingsTab::Lol {
-                        theme::group(
-                            ui,
-                            tr("LoL assistant"),
-                            Some(tr("The overlay only shows when the game runs in \"Borderless\" window mode. Click a spell's icon when the enemy uses it: the game time at which it comes back is shown, ready to type in chat (Ionian Boots included, Cosmic Insight assumed if the enemy runs Inspiration). Click again: cancel. Right-click the row: Cosmic Insight yes / no. In game, drag the panel to move it.")),
-                            width,
-                            |g| {
-                                g.row(tr("Minimap beep"), Some(tr("Regular reminder to look at the map")), |ui| {
-                                    theme::toggle(ui, &mut d.map_beep_enabled);
-                                });
-                                if d.map_beep_enabled {
-                                    g.row(tr("Interval"), None, |ui| {
-                                        ui.label(theme::secondary(format!("{} s", d.map_beep_interval_s), 12.5));
-                                        theme::slider(ui, &mut d.map_beep_interval_s, 3..=60, false);
-                                    });
-                                    g.row(tr("Volume"), None, |ui| {
-                                        if theme::button(ui, Kind::Secondary, None, tr("Test")).clicked() {
-                                            crate::beep::play_test(d.map_beep_volume);
-                                        }
-                                        theme::slider(ui, &mut d.map_beep_volume, 0.0..=1.0, false);
-                                    });
-                                }
-                                g.row(tr("Enemy summoner spells"), Some(tr("Panel over the game to time their spells")), |ui| {
-                                    theme::toggle(ui, &mut d.overlay_enabled);
-                                });
-                                if d.overlay_enabled {
-                                    g.row(tr("Only while holding Tab"), Some(tr("The panel appears with the scoreboard")), |ui| {
-                                        theme::toggle(ui, &mut d.overlay_flash_tab_only);
-                                    });
-                                    g.row(tr("Size"), None, |ui| {
-                                        theme::segmented(ui, &mut d.overlay_size, &[(0, tr("Small")), (1, tr("Medium")), (2, tr("Large"))]);
-                                    });
-                                    // Game setting: only reported. Lookout changes it
-                                    // only on a click, with the game closed.
-                                    #[cfg(windows)]
-                                    {
-                                        use crate::overlay::setup;
-                                        // Process name of the game client (data, matched as is).
-                                        let game_open = crate::games::pid_of("league of legends.exe").is_some();
-                                        if setup::cfg_status().is_some_and(|s| !s.borderless) {
-                                            let base = tr("The overlay only shows in this mode. In LoL: Options › Video › Window mode › Borderless.");
-                                            let h = if game_open { trf("{base} Close the game so Lookout can fix this setting.", &[("base", &base)]) } else { base.to_string() };
-                                            g.row(tr("LoL is not in Borderless mode"), Some(&h), |ui| {
-                                                if ui.add_enabled_ui(!game_open, |ui| theme::button(ui, Kind::Secondary, None, tr("Fix"))).inner.clicked() {
-                                                    setup::fix(crate::lol_config::ensure_borderless);
-                                                }
-                                            });
-                                        }
-                                        if let Some(msg) = setup::fix_result() {
-                                            g.row(tr("LoL settings"), Some(&msg), |_| {});
-                                        }
-                                    }
-                                    g.row(tr("See the overlay"), Some(tr("15 s preview over the game or the screen")), |ui| {
-                                        if theme::button(ui, Kind::Secondary, None, tr("Preview")).clicked() {
-                                            crate::overlay::preview();
-                                        }
-                                    });
-                                }
-                            },
-                        );
-                    }
-
-                    if tab == SettingsTab::General {
-                        theme::group(ui, tr("Hotkeys"), None, width, |g| {
-                            // 1.6.0 capture: instant clip hotkey (F8), captured the same way as F9.
-                            // The index identifies the hotkey: 0 = save replay / instant
-                            // clip, 1 = toggle recording, anything else = toggle buffer.
-                            // 3 = Mini Lookout.
-                            let rows: [(&str, usize); 3] = [(tr("Start / stop recording"), 1), (tr("Instant clip"), 0), (tr("Players of the game / Mini Lookout"), 3)];
-                            for (label, i) in rows {
-                                let value = match i {
-                                    0 => d.hotkey_save_replay.clone(),
-                                    1 => d.hotkey_toggle_record.clone(),
-                                    3 => d.hotkey_mini.clone(),
-                                    _ => d.hotkey_toggle_buffer.clone(),
-                                };
-                                g.row(label, None, |ui| {
-                                    let active = *capturing_hotkey == Some(i);
-                                    let shown = if active { tr("Press a key…").to_string() } else if value.is_empty() { tr("None").into() } else { value.clone() };
-                                    if theme::keycap(ui, &shown, active).clicked() {
-                                        *capturing_hotkey = if active { None } else { Some(i) };
-                                    }
-                                    if !value.is_empty() && hotkeys::parse(&value).is_err() {
-                                        ui.label(RichText::new(tr("invalid")).size(11.0).color(p().red));
-                                    }
-                                });
-                            }
-                        });
-                    }
-
-                    if tab == SettingsTab::General {
-                        theme::group(
-                            ui,
-                            tr("Mini Lookout"),
-                            Some(tr("A small window that stays on top, for the client and the champion select: quick switches, planned picks and bans, players. During a game, its shortcut shows both teams over the game instead (borderless mode only).")),
-                            width,
-                            |g| {
-                                g.row(tr("Enable"), Some(tr("Shown and hidden with its shortcut")), |ui| {
-                                    theme::toggle(ui, &mut d.mini_enabled);
-                                });
-                                if d.mini_enabled {
-                                    g.row(tr("Show in champion select"), Some(tr("Opens by itself when a champion select starts and closes after it")), |ui| {
-                                        theme::toggle(ui, &mut d.mini_auto_show);
-                                    });
-                                    g.row(tr("See it now"), None, |ui| {
-                                        if theme::button(ui, Kind::Secondary, None, tr("Show")).clicked() {
-                                            crate::mini::MINI.show();
-                                        }
-                                    });
-                                }
-                            },
-                        );
-                    }
-
-                    if tab == SettingsTab::General {
+                    if tab == SettingsTab::Library {
                         let limit = d.max_storage_gb as f64 * 1e9;
                         theme::group(ui, tr("Storage"), None, width, |g| {
                             // Usage gauge: turns yellow above 75% and red above 90% of the limit.
@@ -2805,7 +2789,11 @@ impl App {
                         });
                     }
 
-                    if tab == SettingsTab::Advanced {
+                    if tab == SettingsTab::Library {
+                        export::slim_group(ui, d, width);
+                    }
+
+                    if tab == SettingsTab::Library {
                         theme::group(ui, "YouTube", None, width, |g| {
                             // Not connected: the user supplies their own Google OAuth
                             // client, then signs in through the browser.
@@ -2899,11 +2887,7 @@ impl App {
                         inbox::settings_group(ui, d, width);
                     }
 
-                    if tab == SettingsTab::Client {
-                        league::ClientUi::settings_tab(ui, width);
-                    }
-
-                    if tab == SettingsTab::Advanced {
+                    if tab == SettingsTab::Recording {
                         theme::group(ui, tr("Advanced"), Some(&found), width, |g| {
                             g.row(tr("FFmpeg path"), None, |ui| {
                                 ui.add(egui::TextEdit::singleline(&mut d.ffmpeg_path).hint_text(tr("automatic")).desired_width(260.0));
@@ -2950,6 +2934,11 @@ impl App {
     /// hotkey string ("Ctrl+Alt+F9"). Esc cancels.
     fn handle_hotkey_capture(&mut self, ctx: &egui::Context) {
         let Some(i) = self.capturing_hotkey else { return };
+        // Typing in a text field cancels the capture instead of binding the key typed.
+        if ctx.wants_keyboard_input() {
+            self.capturing_hotkey = None;
+            return;
+        }
         // Outer `Some`: a key was pressed; inner `None`: it was Esc (cancel).
         let mut result: Option<Option<String>> = None;
         ctx.input(|inp| {
@@ -2981,10 +2970,10 @@ impl App {
             if let Some(s) = r {
                 if hotkeys::parse(&s).is_ok() {
                     match i {
-                        0 => self.draft.hotkey_save_replay = s,
-                        1 => self.draft.hotkey_toggle_record = s,
-                        3 => self.draft.hotkey_mini = s,
-                        _ => self.draft.hotkey_toggle_buffer = s,
+                        HOTKEY_CLIP => self.draft.hotkey_save_replay = s,
+                        HOTKEY_RECORD => self.draft.hotkey_toggle_record = s,
+                        HOTKEY_MINI => self.draft.hotkey_mini = s,
+                        _ => {}
                     }
                 } else {
                     self.toast(trf("\"{key}\" cannot be used as a hotkey", &[("key", &s)]), true);
@@ -3000,6 +2989,7 @@ impl App {
     fn apply_settings(&mut self) {
         let new = self.draft.clone();
         let old = std::mem::replace(&mut self.settings, new.clone());
+        self.video_meta.borrow_mut().clear();
         if let Err(e) = self.db.save_settings(&new) {
             self.toast(trf("Could not save the settings: {e}", &[("e", &e)]), true);
         }
@@ -3008,7 +2998,6 @@ impl App {
             || old.hotkey_mini != new.hotkey_mini
             || old.mini_enabled != new.mini_enabled
             || old.hotkey_toggle_record != new.hotkey_toggle_record
-            || old.hotkey_toggle_buffer != new.hotkey_toggle_buffer
             || old.instant_clip != new.instant_clip // 1.6.0 capture: F8 is released when disabled
         {
             if let Some(hk) = self.hotkeys.as_mut() {
@@ -3365,7 +3354,8 @@ const UPDATE_COUNTDOWN: Duration = Duration::from_secs(20);
 /// No update during a game or a recording.
 fn update_allowed(sh: &recorder::Shared) -> bool {
     let r = sh.lock().unwrap();
-    r.recording.is_none() && r.current_game.is_none()
+    // Nor while a video is still being written: exiting would truncate it.
+    r.recording.is_none() && r.current_game.is_none() && !recorder::finalising()
 }
 
 /// Finalizes the capture, launches the installer (`--update`) and exits. The
@@ -3422,6 +3412,11 @@ impl eframe::App for App {
     /// sidebar, the current page with its entry animation, and the overlays
     /// (dialogs, toasts).
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // An edit made on the previous frame is applied before anything can change
+        // the page (auto-open below), so it is never dropped with the draft.
+        if self.editing_settings() && self.draft != self.settings {
+            self.apply_settings();
+        }
         // Notifications from the League client features.
         // Ongoing game: open its page when a champion select or game starts (setting).
         if crate::lcu::ongoing::take_auto_open() {
@@ -3472,8 +3467,13 @@ impl eframe::App for App {
         self.poll_uploads();
         self.handle_hotkey_capture(ctx);
         // Settings have no "Save" button: any change to the draft applies immediately.
-        if self.draft != self.settings && self.view == View::Settings {
-            self.apply_settings();
+        if self.editing_settings() {
+            if self.draft != self.settings {
+                self.apply_settings();
+            }
+        } else {
+            // A hotkey row left waiting must not catch keys on another page.
+            self.capturing_hotkey = None;
         }
         self.maybe_restart();
         self.maybe_install_update(ctx);
@@ -3519,6 +3519,9 @@ impl eframe::App for App {
                     View::Library => self.library(ui),
                     View::Player => self.player_view(ui),
                     View::Settings => self.settings_view(ui),
+                    View::Client(league::Page::Assistant) => {
+                        league::assistant::ui(ui, &mut self.league.assistant, &mut self.draft, &mut self.capturing_hotkey);
+                    }
                     View::Client(pg) => {
                         if let Some(next) = self.league.page(ui, pg) {
                             self.view = View::Client(next);

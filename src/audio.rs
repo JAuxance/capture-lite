@@ -390,7 +390,9 @@ fn writer_loop(h: PipeHandle, rings: &Rings, rate: u32, ch: usize, stop: &Atomic
         if target <= written {
             continue;
         }
-        let frames = (target - written) as usize;
+        // At most one second per pass: after a long stall (PC asleep) the gap
+        // is caught up in steps instead of one buffer of several GB.
+        let frames = ((target - written) as usize).min(rate as usize);
         let need = frames * ch;
         mix.clear();
         mix.resize(need, 0.0);

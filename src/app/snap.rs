@@ -94,22 +94,38 @@ impl App {
             }
             // The players overlay of the game, with a sample game.
             "league-overlay" => self.overlay_demo = Some(super::league::overlay::demo()),
-            // `league-<page>` (and `league-automation-<tab>`): a League client page.
+            // `league-<page>[-<tab>]`: a page of the League section, on one of its tabs.
             n if n.starts_with("league-") => {
+                use super::league::{assistant, automation, ongoing, toolkit, Page};
                 let rest = n.trim_start_matches("league-");
                 let page = match rest {
-                    r if r.starts_with("history") => super::league::Page::History,
-                    r if r.starts_with("automation") => super::league::Page::Automation,
-                    r if r.starts_with("toolkit") => super::league::Page::Toolkit,
-                    _ => super::league::Page::Ongoing,
+                    r if r.starts_with("history") => Page::History,
+                    r if r.starts_with("assistant") => Page::Assistant,
+                    r if r.starts_with("automation") => Page::Automation,
+                    r if r.starts_with("toolkit") => Page::Toolkit,
+                    _ => Page::Ongoing,
+                };
+                self.league.ongoing.tab = if rest == "ongoing-settings" { ongoing::Tab::Settings } else { ongoing::Tab::Players };
+                self.league.assistant.tab = match rest {
+                    "assistant-alerts" => assistant::Tab::Alerts,
+                    "assistant-game" => assistant::Tab::Game,
+                    _ => assistant::Tab::Overlays,
                 };
                 self.league.automation.tab = match rest {
-                    "automation-select" => super::league::automation::Tab::Select,
-                    "automation-champ" => super::league::automation::Tab::Champ,
-                    "automation-misc" => super::league::automation::Tab::Misc,
-                    _ => super::league::automation::Tab::Gameflow,
+                    "automation-select" => automation::Tab::Select,
+                    "automation-champ" => automation::Tab::Champ,
+                    "automation-misc" => automation::Tab::Misc,
+                    _ => automation::Tab::Gameflow,
                 };
-                self.view = View::Client(page);
+                self.league.toolkit.tab = match rest {
+                    "toolkit-queue" => toolkit::Tab::Queue,
+                    "toolkit-champ" => toolkit::Tab::Champ,
+                    "toolkit-profile" => toolkit::Tab::Profile,
+                    "toolkit-friends" => toolkit::Tab::Friends,
+                    "toolkit-rewards" => toolkit::Tab::Rewards,
+                    _ => toolkit::Tab::Client,
+                };
+                self.open_client(page);
             }
             // `settings-<tab>`: the suffix picks the settings tab.
             n if n.starts_with("settings") => {

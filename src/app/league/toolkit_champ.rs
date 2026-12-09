@@ -1,17 +1,18 @@
-//! Toolkit, "Champ select" tab: ARAM bench swap, skin picker for the
-//! current champion and a summary of the session.
+//! Toolkit, "Champion select" tab: dodge, ARAM bench swap, skin picker for
+//! the current champion and a summary of the session.
 //!
 //! Ported from League Akari (MIT): the "Champion Bench", skin picker and
 //! session views of the secondary window's "Activity" page. Players are
 //! shown by champion and position only: no names, so nothing Riot hides in
 //! ranked champion select is revealed.
 
-use super::{conn_key, note, run, Fetch};
+use super::{confirm_button, conn_key, note, run, Fetch};
 use super::super::widgets::asset_image;
 use crate::i18n::{tr, trf, trk};
 use crate::lcu::{self, assets, state, tools};
 use crate::theme::{self, p};
 use eframe::egui::{self, RichText, Ui};
+use egui_phosphor::regular as ic;
 use serde_json::{json, Value};
 
 /// UI state of the tab.
@@ -27,13 +28,31 @@ pub fn ui(ui: &mut Ui, width: f32, st: &mut State) {
     let Some(cs) = snap.champ_select().cloned() else {
         st.skins.clear();
         theme::group(ui, tr("Champion select"), None, width, |g| {
-            g.custom(|ui| note(ui, tr("These tools appear during champion select: ARAM bench swap, skin picker and a summary of your team.")));
+            g.custom(|ui| note(ui, tr("These tools appear during champion select: dodge, ARAM bench swap, skin picker and a summary of your team.")));
         });
         return;
     };
     bench_group(ui, width, &cs);
     skins_group(ui, width, st, &cs);
     summary_group(ui, width, &cs);
+    dodge_group(ui, width);
+}
+
+/// Dodge: leave champion select without closing the client.
+fn dodge_group(ui: &mut Ui, width: f32) {
+    theme::group(
+        ui,
+        tr("Dodge"),
+        Some(tr("Dodging leaves champion select for everyone: it costs LP in ranked and adds a queue delay, like closing the client.")),
+        width,
+        |g| {
+            g.row(tr("Dodge"), Some(tr("Leave champion select without closing the client")), |ui| {
+                if confirm_button(ui, ic::DOOR_OPEN, tr("Dodge"), tr("Confirm dodge")) {
+                    run(tr("Dodge"), tr("Left champion select"), tools::dodge);
+                }
+            });
+        },
+    );
 }
 
 /// Clickable champion icon with its name as tooltip.

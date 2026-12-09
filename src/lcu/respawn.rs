@@ -106,7 +106,9 @@ impl Respawn {
         self.dead = false;
         self.total = 0.0;
         self.last_poll = None;
-        *self.result.lock().unwrap() = None;
+        // A new cell: a poll still running answers into the old one, so its
+        // result never reaches the next game.
+        self.result = Arc::new(Mutex::new(None));
         if DEATH.lock().unwrap().take().is_some() {
             super::repaint();
         }

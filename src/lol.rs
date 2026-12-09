@@ -326,6 +326,10 @@ struct Poller {
     last_game_time: f64,
     /// Whether the local player's champion has been stored for this game.
     champion_saved: bool,
+    /// Kills, deaths and assists of the local player at the previous tick.
+    scores: (i64, i64, i64),
+    /// Score changes not matched to an event yet (see `tick`).
+    credit: (i64, i64, i64),
 }
 
 impl Poller {
@@ -340,6 +344,8 @@ impl Poller {
         if game_time + 5.0 < self.last_game_time {
             self.last_id = -1; // new game
             self.champion_saved = false;
+            self.scores = (0, 0, 0);
+            self.credit = (0, 0, 0);
         }
         self.last_game_time = game_time;
         // Wall-clock time of game second 0: events carry a game time, the
@@ -355,6 +361,34 @@ impl Poller {
         let is_me = |n: &str| {
             let n = base_name(n);
             !n.is_empty() && me_names.contains(&n)
+        };
+        // The events only carry the game name, without the tag. When another
+        // player of the game has the same name, a kill, death or assist is
+        // only ours if our own score (found by full Riot ID) moved as well.
+        let all = data.get("allPlayers").and_then(Value::as_array).cloned().unwrap_or_default();
+        let same_name = |p: &Value| ["riotIdGameName", "summonerName", "riotId"].iter().any(|k| is_me(str_of(p, k)));
+        let my_id = str_of(active, "riotId").trim().to_lowercase();
+        let me_entry = all
+            .iter()
+            .find(|p| my_id.contains('#') && str_of(p, "riotId").trim().to_lowercase() == my_id)
+            .or_else(|| all.iter().find(|p| same_name(p)));
+        let ambiguous = all.iter().filter(|p| same_name(p)).count() > 1;
+        let score = |k: &str| me_entry.and_then(|p| p.pointer(&format!("/scores/{k}"))).and_then(Value::as_i64).unwrap_or(0);
+        let now_scores = (score("kills"), score("deaths"), score("assists"));
+        self.credit.0 += (now_scores.0 - self.scores.0).max(0);
+        self.credit.1 += (now_scores.1 - self.scores.1).max(0);
+        self.credit.2 += (now_scores.2 - self.scores.2).max(0);
+        self.scores = now_scores;
+        let mut credit = self.credit;
+        // True when the event is ours: always with a unique name, otherwise
+        // only while a score change is left to explain it.
+        let take = |c: &mut i64| {
+            if !ambiguous {
+                return true;
+            }
+            let ok = *c > 0;
+            *c -= ok as i64;
+            ok
         };
         // name → champion
         let players: Vec<(Vec<String>, String)> = data
@@ -385,9 +419,9 @@ impl Poller {
         // Record once per game which champion the local player is on (used for
         // automatic video titles).
         if !self.champion_saved {
-            let mine = players.iter().find(|(names, c)| !c.is_empty() && names.iter().any(|n| me_names.contains(n)));
-            if let Some((_, c)) = mine {
-                out.push(GameEvent { ts: crate::util::now_ms(), kind: titles::KIND_CHAMPION.into(), label: c.clone() });
+            let mine = me_entry.map(champion_name).filter(|c| !c.is_empty());
+            if let Some(c) = mine {
+                out.push(GameEvent { ts: crate::util::now_ms(), kind: titles::KIND_CHAMPION.into(), label: c });
                 self.champion_saved = true;
             }
         }
@@ -413,11 +447,11 @@ impl Poller {
                         .and_then(Value::as_array)
                         .map(|a| a.iter().any(|x| x.as_str().is_some_and(&is_me)))
                         .unwrap_or(false);
-                    if is_me(killer) {
+                    if is_me(killer) && take(&mut credit.0) {
                         out.push(ev("kill", trf("Kill · {champion}", &[("champion", &champ(victim))])));
-                    } else if is_me(victim) {
+                    } else if is_me(victim) && take(&mut credit.1) {
                         out.push(ev("death", trf("Death · {champion}", &[("champion", &champ(killer))])));
-                    } else if assisted {
+                    } else if assisted && take(&mut credit.2) {
                         out.push(ev("assist", trf("Assist · {champion}", &[("champion", &champ(victim))])));
                     }
                 }
@@ -464,6 +498,9 @@ impl Poller {
                 _ => {}
             }
         }
+        // With a unique name nothing is pending: the credit only matters between
+        // a score change and its event when two players share the name.
+        self.credit = if ambiguous { credit } else { (0, 0, 0) };
         Some(out)
     }
 }
@@ -472,15 +509,15 @@ impl Poller {
 pub fn spawn() {
     std::thread::spawn(|| {
         let Some(agent) = agent() else { return };
-        let mut poller = Poller { agent, last_id: -1, last_game_time: 0.0, champion_saved: false };
+        let mut poller = Poller { agent, last_id: -1, last_game_time: 0.0, champion_saved: false, scores: (0, 0, 0), credit: (0, 0, 0) };
         loop {
             // Process name is data (compared against the process list).
             let in_game = crate::games::running_exes().contains("league of legends.exe");
             if !in_game {
-                // Out of game: reset everything and poll the process list slowly.
-                poller.last_id = -1;
-                poller.last_game_time = 0.0;
-                poller.champion_saved = false;
+                // Out of game: poll the process list slowly. The event counter is
+                // kept: the game client restarting in the same match (crash,
+                // reconnect) must not read every event again. A new game is
+                // detected by its game time going backwards (see `tick`).
                 set_live(None);
                 std::thread::sleep(Duration::from_secs(3));
                 continue;

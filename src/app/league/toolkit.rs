@@ -1,4 +1,5 @@
-//! Toolkit page: one-shot client tools, one tab per family.
+//! Toolkit page: the connection to the client and one-shot client tools,
+//! one tab per family.
 //!
 //! Ported from League Akari (MIT): the Toolkit views (client, in-process,
 //! lobby, misc, claim tools, friend tools) and the champion-select tools of
@@ -18,6 +19,8 @@ mod client;
 mod flow;
 #[path = "toolkit_friends.rs"]
 mod friends;
+#[path = "toolkit_invites.rs"]
+mod invites;
 #[path = "toolkit_lobby.rs"]
 mod lobby;
 #[path = "toolkit_profile.rs"]
@@ -35,32 +38,29 @@ use std::sync::{Arc, Mutex};
 /// Tabs of the page.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 pub enum Tab {
-    /// Client process, window, settings file, install and item sets.
+    /// Connection, client process, window and install.
     #[default]
     Client,
-    /// Ready check, matchmaking, lobby, post-game, dodge.
-    Flow,
-    /// Bench swap, skin picker, session summary.
+    /// Ready check, matchmaking, lobby, post-game, queue lobbies and Swarm tools.
+    Queue,
+    /// Dodge, bench swap, skin picker, session summary.
     Champ,
-    /// Queue lobbies and Swarm tools.
-    Lobby,
-    /// Chat availability and profile cosmetics.
+    /// Profile background, cosmetics and ranked badge.
     Profile,
+    /// Friend list: invites, spectate, bulk delete.
+    Friends,
     /// Reward grants, event hub, missions.
     Rewards,
-    /// Friend list: spectate, bulk delete.
-    Friends,
 }
 
 /// Tab bar entries: tab, icon, label.
-const TABS: [(Tab, &str, &str); 7] = [
+const TABS: [(Tab, &str, &str); 6] = [
     (Tab::Client, ic::DESKTOP, trk("Client")),
-    (Tab::Flow, ic::PLAY_CIRCLE, trk("Game flow")),
-    (Tab::Champ, ic::USERS_THREE, trk("Champ select")),
-    (Tab::Lobby, ic::DOOR_OPEN, trk("Lobby")),
+    (Tab::Queue, ic::PLAY_CIRCLE, trk("Queue & lobby")),
+    (Tab::Champ, ic::USERS_THREE, trk("Champion select")),
     (Tab::Profile, ic::USER_CIRCLE, trk("Profile")),
-    (Tab::Rewards, ic::GIFT, trk("Rewards")),
     (Tab::Friends, ic::ADDRESS_BOOK, trk("Friends")),
+    (Tab::Rewards, ic::GIFT, trk("Rewards")),
 ];
 
 /// UI state of the page (kept while switching pages).
@@ -72,7 +72,7 @@ pub struct State {
     client: client::State,
     /// Champion-select tab.
     champ: champ::State,
-    /// Lobby tab.
+    /// Queue & lobby tab (lobby tools).
     lobby: lobby::State,
     /// Profile tab.
     profile: profile::State,
@@ -80,6 +80,8 @@ pub struct State {
     rewards: rewards::State,
     /// Friends tab.
     friends: friends::State,
+    /// Friends tab (scheduled invites).
+    invites: invites::State,
 }
 
 /// Draws the page. The Client tab works while disconnected (it can launch
@@ -102,12 +104,17 @@ pub fn ui(ui: &mut Ui, st: &mut State) {
                 ui.set_width(width);
                 match st.tab {
                     Tab::Client => client::ui(ui, width, &mut st.client),
-                    Tab::Flow => flow::ui(ui, width),
+                    Tab::Queue => {
+                        flow::ui(ui, width);
+                        lobby::ui(ui, width, &mut st.lobby);
+                    }
                     Tab::Champ => champ::ui(ui, width, &mut st.champ),
-                    Tab::Lobby => lobby::ui(ui, width, &mut st.lobby),
                     Tab::Profile => profile::ui(ui, width, &mut st.profile),
+                    Tab::Friends => {
+                        invites::ui(ui, width, &mut st.invites);
+                        friends::ui(ui, width, &mut st.friends);
+                    }
                     Tab::Rewards => rewards::ui(ui, width, &mut st.rewards),
-                    Tab::Friends => friends::ui(ui, width, &mut st.friends),
                 }
             });
         });
@@ -117,13 +124,13 @@ pub fn ui(ui: &mut Ui, st: &mut State) {
 // ---------------------------------------------------------------- Shared helpers
 
 /// True when connected to the client.
-fn connected() -> bool {
+pub(super) fn connected() -> bool {
     lcu::shared().conn == lcu::Conn::Connected
 }
 
 /// Identifies the current connection, so cached data is reloaded after a
 /// reconnection (another account may be logged in).
-fn conn_key() -> String {
+pub(super) fn conn_key() -> String {
     lcu::shared().creds.as_ref().map(|c| format!("{}:{}", c.pid, c.port)).unwrap_or_default()
 }
 
@@ -226,7 +233,7 @@ impl<T> Default for Fetch<T> {
 
 impl<T: Send + Sync + 'static> Fetch<T> {
     /// Starts loading with `f` (replaces any request in flight).
-    fn load(&self, key: impl Into<String>, f: impl FnOnce(&Lcu) -> api::Result<T> + Send + 'static) {
+    pub(super) fn load(&self, key: impl Into<String>, f: impl FnOnce(&Lcu) -> api::Result<T> + Send + 'static) {
         let gen = {
             let mut g = self.inner.lock().unwrap();
             g.generation += 1;
@@ -254,7 +261,7 @@ impl<T: Send + Sync + 'static> Fetch<T> {
     }
 
     /// Loads when never loaded or when `key` changed since the last load.
-    fn ensure(&self, key: impl Into<String>, f: impl FnOnce(&Lcu) -> api::Result<T> + Send + 'static) {
+    pub(super) fn ensure(&self, key: impl Into<String>, f: impl FnOnce(&Lcu) -> api::Result<T> + Send + 'static) {
         let key = key.into();
         let stale = {
             let g = self.inner.lock().unwrap();
@@ -266,7 +273,7 @@ impl<T: Send + Sync + 'static> Fetch<T> {
     }
 
     /// Current state (cheap clone).
-    fn get(&self) -> Slot<T> {
+    pub(super) fn get(&self) -> Slot<T> {
         self.inner.lock().unwrap().slot.clone()
     }
 

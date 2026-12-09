@@ -144,6 +144,9 @@ pub fn should_reply(cfg: &Config, kind: Kind, conversation: &str, msg: &Value, m
     cfg.auto_reply
         && kind == Kind::Create
         && !cfg.reply_text.trim().is_empty()
+        // The same text coming back is the other side auto-replying: answering
+        // it would bounce the two replies forever.
+        && s(msg, "body").trim() != cfg.reply_text.trim()
         && s(msg, "type") == "chat"
         && my_summoner_id != 0
         && i(msg, "fromSummonerId") != my_summoner_id
@@ -169,7 +172,8 @@ impl Misc {
     /// Reapplies the saved status message and ranked badge after sign-in.
     fn run_login(&self, cx: &Cx) {
         let cfg = &cx.cfg.misc;
-        if cfg.status_message_on_login {
+        // Nothing saved yet: do not wipe the status the player set in the client.
+        if cfg.status_message_on_login && !cfg.status_message.trim().is_empty() {
             if let Err(e) = cx.api.put("/lol-chat/v1/me", &json!({"statusMessage": cfg.status_message})) {
                 super::state::log::warn(&format!("status message: {e}"));
             }

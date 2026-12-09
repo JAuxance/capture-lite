@@ -159,6 +159,11 @@ pub(super) fn sheet(ctx: &egui::Context, id: &str, width: f32, add: impl FnOnce(
 }
 
 impl App {
+    /// One of the Coach dialogs is open.
+    pub(super) fn coach_modal_open(&self) -> bool {
+        !self.coach.requests.is_empty() || self.coach.add.is_some() || self.coach.rename.is_some()
+    }
+
     /// Game events to use for a video: the followed player's or my own.
     pub(super) fn events_for(&self, v: &VideoRow) -> &[GameEvent] {
         if is_remote(v) {
@@ -291,6 +296,7 @@ impl App {
         let status = s.status();
         self.coach.videos = s.rows();
         self.coach.events = s.events();
+        self.video_meta.borrow_mut().clear();
         self.coach.peers = self.db.coach_peers();
         if self.player_video.as_ref().is_some_and(is_remote) {
             // Video moved to the trash by the player: stop showing it.
@@ -434,8 +440,6 @@ impl App {
             return;
         }
         let c = p();
-        ui.add_space(12.0);
-        side_header(ui, tr("My coaches"));
         let mut actions = vec![];
         let mut settings = false;
         for (id, name, online, allowed) in list {
@@ -460,15 +464,16 @@ impl App {
         }
         self.coach_apply(actions);
         if settings {
-            self.open_settings();
+            self.open_settings_at(SettingsTab::Coach);
         }
     }
 
-    /// Sidebar sections of Coach mode: "My coaches", then "Followed players".
+    /// Sidebar section of Coach mode: my coaches (teacher icon), then the
+    /// followed players, under one header.
     pub(super) fn coach_sidebar(&mut self, ui: &mut Ui) {
-        self.my_coaches_sidebar(ui);
         ui.add_space(12.0);
-        side_header(ui, tr("Followed players"));
+        side_header(ui, tr("Coaching"));
+        self.my_coaches_sidebar(ui);
         let current = self.coach.remote.as_ref().map(|s| s.id.clone());
         // Menu choices are collected and applied after the loop, which iterates
         // over a clone of the peers.
@@ -561,7 +566,7 @@ impl App {
             .on_hover_text(trf("{names}\nClick to manage access", &[("names", &names.join(", "))]))
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         if resp.clicked() {
-            self.open_settings();
+            self.open_settings_at(SettingsTab::Coach);
         }
     }
 

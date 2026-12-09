@@ -700,8 +700,11 @@ async fn hello(peer: &Arc<Peer>, name: String) -> HelloReply {
         match tokio::time::timeout(DECISION_TIMEOUT, rx).await {
             Ok(Ok(d)) => d,
             _ => {
-                remove_if(&host().pending, &id, |(n, _)| *n == peer.n);
-                notify(CoachEvent::RequestClosed { id: id.clone() });
+                // Only when the request is still ours: a newer connection of the
+                // same coach replaced it, and its prompt must stay on screen.
+                if remove_if(&host().pending, &id, |(n, _)| *n == peer.n) {
+                    notify(CoachEvent::RequestClosed { id: id.clone() });
+                }
                 return HelloReply::NoAnswer;
             }
         }

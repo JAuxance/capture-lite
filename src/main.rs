@@ -49,6 +49,17 @@ mod snapshot;
 use eframe::egui;
 use std::time::Duration;
 
+/// Shows an error box for a failure that prevents the app from starting.
+fn fatal(msg: &str) {
+    eprintln!("{msg}");
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+        let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        MessageBoxW(std::ptr::null_mut(), wide(msg).as_ptr(), wide("Lookout").as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
 /// Starts the app. Returns only when the window is closed for good.
 fn main() -> eframe::Result<()> {
     // Release-signing commands (--keygen, --sign) run and exit without any UI.
@@ -58,7 +69,14 @@ fn main() -> eframe::Result<()> {
     // Single instance: a 2nd one brings the 1st back to the front, then quits.
     let instance = single::acquire(!std::env::args().any(|a| a == "--minimized"));
     let p = paths::get();
-    let db = db::Db::open(&p.db).expect("Could not open the database");
+    let db = match db::Db::open(&p.db) {
+        Ok(db) => db,
+        Err(e) => {
+            // No console in release builds: say why nothing opens.
+            fatal(&format!("Lookout could not open its database:\n{}\n\n{e}", p.db.display()));
+            std::process::exit(1);
+        }
+    };
     let settings = db.load_settings();
     i18n::set(snapshot::language().unwrap_or(settings.language));
     let (tx, rx) = std::sync::mpsc::channel();
@@ -67,6 +85,14 @@ fn main() -> eframe::Result<()> {
     let snap = snapshot::active();
 
     if !snap {
+        // Leftovers of a previous run (crash, kill during a save): nothing reads
+        // them again and a long game leaves several GB behind.
+        for dir in [&p.jobs, &p.segments] {
+            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+                let path = e.path();
+                let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+            }
+        }
         // Watches FFmpeg and purges old replay segments.
         {
             let sh = shared.clone();

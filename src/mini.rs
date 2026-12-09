@@ -189,10 +189,31 @@ mod win {
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+    /// Window of this process with that exact title. Another program may own
+    /// a window with the same title: it must never be the one we restyle.
     pub fn find(title: &str) -> Option<isize> {
-        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
-        let h = unsafe { FindWindowW(std::ptr::null(), wide.as_ptr()) };
-        (!h.is_null()).then_some(h as isize)
+        struct Search {
+            title: Vec<u16>,
+            found: HWND,
+        }
+        unsafe extern "system" fn each(h: HWND, lp: isize) -> i32 {
+            let s = &mut *(lp as *mut Search);
+            let mut pid = 0;
+            GetWindowThreadProcessId(h, &mut pid);
+            if pid != std::process::id() {
+                return 1;
+            }
+            let mut buf = [0u16; 64];
+            let len = GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32).max(0) as usize;
+            if buf[..len] == s.title[..] {
+                s.found = h;
+                return 0;
+            }
+            1
+        }
+        let mut s = Search { title: title.encode_utf16().collect(), found: std::ptr::null_mut() };
+        unsafe { EnumWindows(Some(each), &mut s as *mut Search as isize) };
+        (!s.found.is_null()).then_some(s.found as isize)
     }
     pub fn exists(h: isize) -> bool {
         unsafe { IsWindow(h as HWND) != 0 }

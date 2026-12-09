@@ -90,6 +90,7 @@ pub fn config_dir(install_dir: &str, region: &str) -> PathBuf {
 }
 
 /// Folder where the client reads extra recommended item sets.
+#[allow(dead_code)] // Kept with `write_item_sets`: no page uses item sets for now.
 pub fn recommended_dir(install_dir: &str, region: &str) -> PathBuf {
     config_dir(install_dir, region).join("Global").join("Recommended")
 }
@@ -172,6 +173,7 @@ pub fn clear_item_sets(dir: &Path) -> std::io::Result<usize> {
 }
 
 /// Number of item-set files from Lookout or Akari in `dir`.
+#[allow(dead_code)] // Kept with `write_item_sets`: no page uses item sets for now.
 pub fn count_item_sets(dir: &Path) -> usize {
     std::fs::read_dir(dir)
         .map(|rd| rd.flatten().filter(|e| is_tool_item_set(&e.file_name().to_string_lossy())).count())

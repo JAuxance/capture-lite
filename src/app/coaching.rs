@@ -266,6 +266,11 @@ fn moment_editor(ui: &mut Ui, m: &mut Moment, hint: &str) -> bool {
 }
 
 impl App {
+    /// One of the coaching dialogs is open.
+    pub(super) fn coaching_modal_open(&self) -> bool {
+        self.coaching.finish.is_some() || self.coaching.ask.is_some() || self.coaching.profile
+    }
+
     /// Reloads the player-side coaching state (requests, panel).
     pub(super) fn coaching_reload(&mut self) {
         self.coaching.requests = self.db.review_requests();

@@ -163,7 +163,8 @@ fn note_error(e: &str) -> String {
 /// otherwise `on_err` receives the error.
 pub(super) fn send_or_queue(s: &Arc<Session>, req: Request, on_err: impl FnOnce(&Arc<Session>, String) + Send + 'static) {
     // 1.6.0 offline: a non-empty queue means we go behind it (writes stay in order).
-    let conn = s.conn.lock().unwrap().clone();
+    // A connection still waiting for the player's approval cannot write yet: queue.
+    let conn = s.conn.lock().unwrap().clone().filter(|_| matches!(s.status(), Status::Connected));
     let Some(conn) = conn.filter(|_| super::offline::pending(&s.id) == 0) else {
         if !super::offline::queue(&s.id, &req) {
             on_err(s, tr("Not connected to the player").into());

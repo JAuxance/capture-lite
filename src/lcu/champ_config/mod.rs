@@ -93,6 +93,9 @@ pub struct Config {
     pub runes: BTreeMap<i64, BTreeMap<String, RunePage>>,
     /// Summoner spell presets: champion id → preset key → spells.
     pub spells: BTreeMap<i64, BTreeMap<String, Spells>>,
+    /// With no free slot and no Lookout page, overwrite one of the player's
+    /// own rune pages. Off by default: that page is lost.
+    pub overwrite_page: bool,
 }
 
 impl Config {
@@ -261,29 +264,30 @@ pub fn put_body(id: i64, name: &str, page: &RunePage) -> Value {
 }
 
 /// Page to overwrite when one cannot (or need not) be created: an editable
-/// page Lookout made earlier if any, else when `can_add` is false the first
-/// editable page, else the first page (Akari's choice). `None` = create one.
-pub fn page_to_reuse(pages: &[Value], can_add: bool) -> Option<i64> {
+/// page Lookout made earlier if any; else, when `can_add` is false and the
+/// player allowed it (`overwrite`), the first editable page, else the first
+/// page. `None` = create one if possible, otherwise leave the pages alone.
+pub fn page_to_reuse(pages: &[Value], can_add: bool, overwrite: bool) -> Option<i64> {
     let editable = |p: &&Value| p.get("isEditable").and_then(Value::as_bool).unwrap_or(true);
     if let Some(p) = pages.iter().filter(editable).find(|p| s(p, "name").starts_with(PAGE_PREFIX)) {
         return Some(i(p, "id"));
     }
-    if can_add {
+    if can_add || !overwrite {
         return None;
     }
     pages.iter().find(editable).or(pages.first()).map(|p| i(p, "id"))
 }
 
 /// Creates or overwrites a rune page with `page` and makes it current.
-pub fn apply_runes(api: &Lcu, name: &str, page: &RunePage) -> api::Result<()> {
+pub fn apply_runes(api: &Lcu, name: &str, page: &RunePage, overwrite: bool) -> api::Result<()> {
     let can_add = api.get("/lol-perks/v1/inventory")?.get("canAddCustomPage").and_then(Value::as_bool).unwrap_or(false);
     let pages = api.get("/lol-perks/v1/pages")?;
     let pages = pages.as_array().cloned().unwrap_or_default();
-    let id = match page_to_reuse(&pages, can_add) {
+    let id = match page_to_reuse(&pages, can_add, overwrite) {
         Some(id) => id,
         None if can_add => i(&api.post("/lol-perks/v1/pages/", Some(&create_body(name, page)))?, "id"),
-        // No page at all and none can be added: nothing to write to.
-        None => return Err(api::Error::Net("no rune page available".into())),
+        // No slot left and no page we may overwrite: nothing to write to.
+        None => return Err(api::Error::Net("no free rune page".into())),
     };
     if id == 0 {
         return Err(api::Error::Net("the client returned no page id".into()));
@@ -377,6 +381,7 @@ impl ChampConfig {
             return;
         }
         let api = cx.api.clone();
+        let overwrite = cfg.overwrite_page;
         let room = cx.st.conversations.get("championSelect").cloned();
         let champ_name = assets::champion(champion);
         let pos = position_label(&position).to_string();
@@ -387,7 +392,7 @@ impl ChampConfig {
                 }
             };
             if let Some(page) = runes {
-                match apply_runes(&api, &page_name(&champ_name, &pos), &page) {
+                match apply_runes(&api, &page_name(&champ_name, &pos), &page, overwrite) {
                     Ok(()) => notice(&runes_message(&champ_name, &pos, &page)),
                     Err(e) => {
                         super::state::log::warn(&format!("runes: {e}"));
@@ -431,7 +436,10 @@ impl super::Feature for ChampConfig {
     fn tick(&mut self, cx: &Cx) {
         let enabled = cx.cfg.champ_config.enabled;
         let pick = (current_champion(cx.st), enabled);
-        if pick != self.last_pick {
+        // Champion select not mirrored yet: the pick is not recorded, so the
+        // preset is applied on a later tick instead of being skipped for good.
+        let ready = !(enabled && pick.0 > 0) || context(cx.st).is_some();
+        if pick != self.last_pick && ready {
             self.last_pick = pick;
             if enabled && pick.0 > 0 {
                 self.apply(cx, pick.0);
@@ -521,10 +529,12 @@ mod tests {
             json!({"id": 2, "name": "Mine", "isEditable": true}),
             json!({"id": 3, "name": "[Lookout] Ahri - Mid", "isEditable": true}),
         ];
-        assert_eq!(page_to_reuse(&pages, true), Some(3));
-        assert_eq!(page_to_reuse(&pages[..2], true), None);
-        assert_eq!(page_to_reuse(&pages[..2], false), Some(2));
-        assert_eq!(page_to_reuse(&[], false), None);
+        assert_eq!(page_to_reuse(&pages, true, false), Some(3));
+        assert_eq!(page_to_reuse(&pages[..2], true, true), None);
+        assert_eq!(page_to_reuse(&pages[..2], false, true), Some(2));
+        // Without the player's consent their own pages are left alone.
+        assert_eq!(page_to_reuse(&pages[..2], false, false), None);
+        assert_eq!(page_to_reuse(&[], false, true), None);
     }
 
     #[test]

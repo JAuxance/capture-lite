@@ -59,12 +59,19 @@ pub fn start(premade_threshold: usize) -> bool {
         return false;
     }
     let spawned = std::thread::Builder::new().name("ongoing-analysis".into()).spawn(move || {
-        let out = compute(&v, premade_threshold);
-        edit_view(|w| {
-            if w.epoch == v.epoch {
-                apply(w, out, v.rev);
-            }
-        });
+        // A panic in the analysis must not leave the page "busy" for good.
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let out = compute(&v, premade_threshold);
+            edit_view(|w| {
+                if w.epoch == v.epoch {
+                    apply(w, out, v.rev);
+                }
+            });
+        }));
+        if done.is_err() {
+            // This revision is given up, the next change starts a new pass.
+            let _ = std::panic::catch_unwind(|| edit_view(|w| w.analysed_rev = v.rev));
+        }
         BUSY.store(false, Ordering::SeqCst);
     });
     if spawned.is_err() {

@@ -54,7 +54,8 @@ pub fn shots() -> Vec<String> {
 }
 
 /// Default scene list. Each name is also the PNG file name. A `light-` prefix
-/// selects the light theme; `settings-<tab>` opens a settings tab. Further
+/// selects the light theme; `settings-<tab>` opens a settings tab and
+/// `league-<page>[-<tab>]` a page of the League section. Further
 /// scenes understood by `App::set_scene` but not captured by default:
 /// `sidebar-collapsed`, `tiles-small`, `tiles-large`.
 pub const DEFAULT: &[&str] = &[
@@ -62,18 +63,24 @@ pub const DEFAULT: &[&str] = &[
     "library-empty",
     "player",
     "settings-general",
-    "settings-capture",
-    "settings-lol",
+    "settings-recording",
+    "settings-library",
     "settings-coach",
-    "settings-advanced",
-    "settings-client",
     "league-ongoing",
+    "league-ongoing-settings",
     "league-history",
+    "league-assistant",
+    "league-assistant-alerts",
+    "league-assistant-game",
     "league-automation",
     "league-automation-select",
     "league-automation-champ",
     "league-automation-misc",
     "league-toolkit",
+    "league-toolkit-queue",
+    "league-toolkit-champ",
+    "league-toolkit-profile",
+    "league-toolkit-friends",
     "league-overlay",
     "light-league-overlay",
     "light-library",

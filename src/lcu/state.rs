@@ -205,7 +205,8 @@ pub fn decode(s: &str) -> String {
     let mut k = 0;
     while k < b.len() {
         if b[k] == b'%' && k + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[k + 1..k + 3], 16) {
+            // `get`: the two bytes may fall inside a multi-byte character.
+            if let Some(v) = s.get(k + 1..k + 3).and_then(|h| u8::from_str_radix(h, 16).ok()) {
                 out.push(v);
                 k += 3;
                 continue;

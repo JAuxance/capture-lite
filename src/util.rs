@@ -200,3 +200,47 @@ pub fn set_autostart(on: bool) {
     old.args(["delete", RUN_KEY, "/v", "Capture Lite", "/f"]);
     let _ = old.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
 }
+
+/// Reads a JSON object into `T`, tolerating invalid fields: a top-level field
+/// that does not fit `T` (unknown enum value written by another version, wrong
+/// type) keeps its default instead of making the whole object unreadable.
+/// None when the text is not a JSON object at all.
+pub fn lenient_json<T>(text: &str) -> Option<T>
+where
+    T: Default + serde::Serialize + serde::de::DeserializeOwned,
+{
+    if let Ok(v) = serde_json::from_str::<T>(text) {
+        return Some(v);
+    }
+    let serde_json::Value::Object(stored) = serde_json::from_str(text).ok()? else { return None };
+    let serde_json::Value::Object(mut good) = serde_json::to_value(T::default()).ok()? else { return None };
+    for (k, v) in stored {
+        let before = good.insert(k.clone(), v);
+        if serde_json::from_value::<T>(serde_json::Value::Object(good.clone())).is_err() {
+            match before {
+                Some(b) => good.insert(k, b),
+                None => good.remove(&k),
+            };
+        }
+    }
+    serde_json::from_value(serde_json::Value::Object(good)).ok()
+}
+
+#[cfg(test)]
+mod lenient_tests {
+    use super::lenient_json;
+    use crate::settings::Settings;
+
+    #[test]
+    fn one_bad_field_keeps_the_rest() {
+        let mut v = serde_json::to_value(Settings::default()).unwrap();
+        v["replay_secs"] = serde_json::json!(42);
+        v["language"] = serde_json::json!("not-a-language");
+        v["max_storage_gb"] = serde_json::json!("oops");
+        let s: Settings = lenient_json(&v.to_string()).unwrap();
+        assert_eq!(s.replay_secs, 42);
+        assert_eq!(s.language, Settings::default().language);
+        assert_eq!(s.max_storage_gb, Settings::default().max_storage_gb);
+        assert!(lenient_json::<Settings>("not json").is_none());
+    }
+}

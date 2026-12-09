@@ -1,14 +1,16 @@
-//! Toolkit, "Profile" tab: chat availability, profile background skin and
-//! a few profile cosmetics (challenge tokens, prestige crest, banner,
-//! emotes).
+//! Toolkit, "Profile" tab: profile background skin, a few profile cosmetics
+//! (challenge tokens, prestige crest, banner, emotes) and the ranked badge
+//! shown on the chat card.
 //!
-//! Ported from League Akari (MIT): `toolkit/misc/ChatAvailability.vue` and
-//! `toolkit/misc/SummonerProfile.vue` (which credits Seraphine for the
-//! regalia and token tricks).
+//! Ported from League Akari (MIT): `toolkit/misc/SummonerProfile.vue` (which
+//! credits Seraphine for the regalia and token tricks) and the fake ranked
+//! panel of `AutoMisc.vue`.
 
-use super::{confirm_button, conn_key, note, run, Fetch};
-use crate::i18n::{tr, trf, trk};
-use crate::lcu::{self, assets, state, tools};
+use super::{confirm_button, conn_key, connected, note, run, Fetch};
+use crate::i18n::{tr, trf};
+use crate::lcu::config::Config;
+use crate::lcu::misc::{self, DIVISIONS, RANKED_QUEUES, TIERS};
+use crate::lcu::{self, assets, tools};
 use crate::theme::{self, p, Kind};
 use eframe::egui::{self, RichText, Ui};
 use egui_phosphor::regular as ic;
@@ -25,38 +27,17 @@ pub struct State {
     skins: Fetch<Vec<tools::ProfileSkin>>,
 }
 
-/// Chat availabilities offered: (client value, label).
-const AVAILABILITIES: [(&str, &str); 4] = [("chat", trk("Online")), ("away", trk("Away")), ("mobile", trk("Mobile")), ("offline", trk("Offline"))];
-
 /// Draws the tab.
 pub fn ui(ui: &mut Ui, width: f32, st: &mut State) {
-    chat_group(ui, width);
     background_group(ui, width, st);
     cosmetics_group(ui, width);
-}
-
-/// Chat availability.
-fn chat_group(ui: &mut Ui, width: f32) {
-    let snap = lcu::snapshot();
-    let current = snap.chat_me().map(|m| state::s(m, "availability").to_string()).unwrap_or_default();
-    theme::group(
-        ui,
-        tr("Chat"),
-        Some(tr("Mobile and offline are not offered by the client's own menu. The client may switch back to online when a game starts.")),
-        width,
-        |g| {
-            g.row(tr("Status shown to friends"), None, |ui| {
-                let mut idx = AVAILABILITIES.iter().position(|a| a.0 == current).unwrap_or(usize::MAX);
-                let opts: Vec<(usize, &str)> = AVAILABILITIES.iter().enumerate().map(|(k, a)| (k, tr(a.1))).collect();
-                if theme::segmented(ui, &mut idx, &opts) {
-                    let (value, label) = AVAILABILITIES[idx];
-                    run(tr("Chat status"), trf("Status set to {status}", &[("status", &tr(label).to_lowercase())]), move |api| {
-                        api.put("/lol-chat/v1/me", &json!({ "availability": value })).map(|_| ())
-                    });
-                }
-            });
-        },
-    );
+    // The badge is saved in `client.json` (it can be reapplied at sign-in).
+    let mut cfg = lcu::config::get();
+    let before = cfg.clone();
+    ranked_badge(ui, width, &mut cfg, connected());
+    if cfg != before {
+        lcu::config::commit(&before, cfg);
+    }
 }
 
 /// Profile background: pick a champion, then one of its skins.
@@ -185,4 +166,83 @@ fn cosmetics_group(ui: &mut Ui, width: f32) {
             }
         });
     });
+}
+
+/// Ranked badge card.
+fn ranked_badge(ui: &mut Ui, width: f32, cfg: &mut Config, connected: bool) {
+    let r = &mut cfg.misc.ranked;
+    let on_login = &mut cfg.misc.ranked_on_login;
+    theme::group(
+        ui,
+        tr("Ranked badge"),
+        Some(tr("Changes the rank shown on your chat card in the client, which other players can see. Your real rank does not change.")),
+        width,
+        |g| {
+            g.row(tr("Queue"), None, |ui| {
+                let shown = RANKED_QUEUES.iter().find(|q| q.0 == r.queue).map(|q| tr(q.1)).unwrap_or(&r.queue).to_string();
+                egui::ComboBox::from_id_salt("ranked_queue").selected_text(shown).width(200.0).show_ui(ui, |ui| {
+                    for (k, label) in RANKED_QUEUES {
+                        ui.selectable_value(&mut r.queue, k.to_string(), tr(label));
+                    }
+                });
+            });
+            g.row(tr("Rank"), None, |ui| {
+                if !misc::is_apex(&r.tier) {
+                    egui::ComboBox::from_id_salt("ranked_division").selected_text(r.division.clone()).width(70.0).show_ui(ui, |ui| {
+                        for d in DIVISIONS {
+                            ui.selectable_value(&mut r.division, d.to_string(), d);
+                        }
+                    });
+                }
+                egui::ComboBox::from_id_salt("ranked_tier").selected_text(tier_label(&r.tier)).width(140.0).show_ui(ui, |ui| {
+                    for t in TIERS {
+                        ui.selectable_value(&mut r.tier, t.to_string(), tier_label(t));
+                    }
+                });
+            });
+            g.row(tr("Show this rank"), None, |ui| {
+                if ui.add_enabled_ui(connected, |ui| theme::button(ui, Kind::Primary, None, tr("Apply"))).inner.clicked() {
+                    misc::apply_ranked_status(r.clone());
+                }
+            });
+            g.row(tr("Reapply at sign-in"), Some(tr("Sets this badge every time the client signs in")), |ui| {
+                theme::toggle(ui, on_login);
+            });
+        },
+    );
+}
+
+/// Display name of a tier ("GRANDMASTER" → "Grandmaster"); unknown tiers
+/// are title-cased.
+fn tier_label(tier: &str) -> String {
+    let label = match tier {
+        "IRON" => tr("Iron"),
+        "BRONZE" => tr("Bronze"),
+        "SILVER" => tr("Silver"),
+        "GOLD" => tr("Gold"),
+        "PLATINUM" => tr("Platinum"),
+        "EMERALD" => tr("Emerald"),
+        "DIAMOND" => tr("Diamond"),
+        "MASTER" => tr("Master"),
+        "GRANDMASTER" => tr("Grandmaster"),
+        "CHALLENGER" => tr("Challenger"),
+        _ => return title_case(tier),
+    };
+    label.to_string()
+}
+
+/// "GRANDMASTER" → "Grandmaster".
+fn title_case(s: &str) -> String {
+    let lower = s.to_lowercase();
+    let mut c = lower.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn tier_labels() {
+        assert_eq!(super::title_case("GRANDMASTER"), "Grandmaster");
+        assert_eq!(super::tier_label("GOLD"), "Gold");
+    }
 }

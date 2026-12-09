@@ -253,6 +253,8 @@ fn session(creds: &Creds, feats: &mut [Box<dyn Feature>]) {
         Err(e) => {
             let mut sh = shared();
             sh.conn = Conn::Disconnected;
+            // Not connected: nothing may keep using this port and token.
+            sh.creds = None;
             sh.error = Some(e);
             return;
         }
