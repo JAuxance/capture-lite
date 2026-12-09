@@ -3430,6 +3430,11 @@ impl eframe::App for App {
     /// (dialogs, toasts).
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Notifications from the League client features.
+        // Ongoing game: open its page when a champion select or game starts (setting).
+        if crate::lcu::ongoing::take_auto_open() {
+            self.close_player();
+            self.view = View::Client(league::Page::Ongoing);
+        }
         let lcu_toasts = std::mem::take(&mut crate::lcu::shared().toasts);
         for (error, msg) in lcu_toasts {
             self.toast(msg, error);
