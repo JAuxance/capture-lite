@@ -13,6 +13,7 @@
 //!
 //! Only files served by this repository's releases are accepted.
 
+use crate::i18n::{tr, trf};
 use eframe::egui;
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -140,13 +141,13 @@ fn check_against(current: &str) -> Result<Option<Release>, String> {
         .set("Accept", "application/vnd.github+json")
         .call()
         .map_err(|e| match e {
-            ureq::Error::Status(404, _) => "no published version".to_string(),
+            ureq::Error::Status(404, _) => tr("no published version").to_string(),
             // 403 is how the unauthenticated API reports its rate limit.
-            ureq::Error::Status(403, _) => "GitHub is limiting requests, try again later".to_string(),
-            e => format!("GitHub unreachable: {e}"),
+            ureq::Error::Status(403, _) => tr("GitHub is limiting requests, try again later").to_string(),
+            e => trf("GitHub unreachable: {e}", &[("e", &e)]),
         })?;
-    let json: serde_json::Value = resp.into_json().map_err(|e| format!("Unreadable response from GitHub: {e}"))?;
-    let tag = json["tag_name"].as_str().ok_or("Release without a version number")?;
+    let json: serde_json::Value = resp.into_json().map_err(|e| trf("Unreadable response from GitHub: {e}", &[("e", &e)]))?;
+    let tag = json["tag_name"].as_str().ok_or(tr("Release without a version number"))?;
     if json["draft"].as_bool() == Some(true) || json["prerelease"].as_bool() == Some(true) || !is_newer(tag, current) {
         return Ok(None);
     }
@@ -161,9 +162,9 @@ fn check_against(current: &str) -> Result<Option<Release>, String> {
             .filter(|u| trusted(u))
             .map(String::from)
     };
-    let setup_url = asset(SETUP_ASSET).ok_or("The release does not contain the installer")?;
-    let sha_url = asset(&format!("{SETUP_ASSET}.sha256")).ok_or("The release does not contain the SHA-256 hash")?;
-    let sig_url = asset(&format!("{SETUP_ASSET}.sig")).ok_or("The release is not signed")?;
+    let setup_url = asset(SETUP_ASSET).ok_or(tr("The release does not contain the installer"))?;
+    let sha_url = asset(&format!("{SETUP_ASSET}.sha256")).ok_or(tr("The release does not contain the SHA-256 hash"))?;
+    let sig_url = asset(&format!("{SETUP_ASSET}.sig")).ok_or(tr("The release is not signed"))?;
     Ok(Some(Release {
         version: tag.trim_start_matches(['v', 'V']).to_string(),
         notes: json["body"].as_str().unwrap_or_default().trim().to_string(),
@@ -197,20 +198,20 @@ pub fn download(rel: &Release, mut progress: impl FnMut(f32)) -> Result<(PathBuf
     let expected = a
         .get(&rel.sha_url)
         .call()
-        .map_err(|e| format!("Hash not found: {e}"))?
+        .map_err(|e| trf("Hash not found: {e}", &[("e", &e)]))?
         .into_string()
         .map_err(|e| e.to_string())
-        .and_then(|t| parse_sha(&t).ok_or_else(|| "Invalid SHA-256 hash".to_string()))?;
+        .and_then(|t| parse_sha(&t).ok_or_else(|| tr("Invalid SHA-256 hash").to_string()))?;
     let sig = a
         .get(&rel.sig_url)
         .call()
-        .map_err(|e| format!("Signature not found: {e}"))?
+        .map_err(|e| trf("Signature not found: {e}", &[("e", &e)]))?
         .into_string()
         .map_err(|e| e.to_string())?;
     // Checked before downloading anything: the hash must come from the
     // release key, not just from GitHub.
     if !crate::signing::verify(&rel.version, &expected, &sig) {
-        return Err(format!("The update is not signed by {}: ignored", crate::util::APP_NAME));
+        return Err(trf("The update is not signed by {app}: ignored", &[("app", &crate::util::APP_NAME)]));
     }
 
     let dir = download_dir();
@@ -221,7 +222,7 @@ pub fn download(rel: &Release, mut progress: impl FnMut(f32)) -> Result<(PathBuf
     // like a runnable installer.
     let part = out.with_extension("part");
 
-    let resp = a.get(&rel.setup_url).call().map_err(|e| format!("Download failed: {e}"))?;
+    let resp = a.get(&rel.setup_url).call().map_err(|e| trf("Download failed: {e}", &[("e", &e)]))?;
     let total: Option<u64> = resp.header("Content-Length").and_then(|v| v.parse().ok());
     let mut reader = resp.into_reader();
     let mut file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
@@ -230,11 +231,11 @@ pub fn download(rel: &Release, mut progress: impl FnMut(f32)) -> Result<(PathBuf
     let mut buf = vec![0u8; 256 * 1024];
     let mut done: u64 = 0;
     loop {
-        let n = reader.read(&mut buf).map_err(|e| format!("Download interrupted: {e}"))?;
+        let n = reader.read(&mut buf).map_err(|e| trf("Download interrupted: {e}", &[("e", &e)]))?;
         if n == 0 {
             break;
         }
-        file.write_all(&buf[..n]).map_err(|e| format!("Could not write the file: {e}"))?;
+        file.write_all(&buf[..n]).map_err(|e| trf("Could not write the file: {e}", &[("e", &e)]))?;
         hasher.update(&buf[..n]);
         done += n as u64;
         // Without a Content-Length there is no meaningful percentage to report.
@@ -247,7 +248,7 @@ pub fn download(rel: &Release, mut progress: impl FnMut(f32)) -> Result<(PathBuf
     let got: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
     if got != expected {
         let _ = std::fs::remove_file(&part);
-        return Err("The downloaded installer is corrupted (different SHA-256 hash)".into());
+        return Err(tr("The downloaded installer is corrupted (different SHA-256 hash)").into());
     }
     std::fs::rename(&part, &out).map_err(|e| e.to_string())?;
     Ok((out, expected))
@@ -268,12 +269,12 @@ fn sha256_file(path: &Path) -> Result<String, String> {
 pub fn launch_installer(rel: &Release, setup: &Path) -> Result<(), String> {
     // An empty hash means the release never went through `download`.
     if rel.sha.is_empty() || sha256_file(setup).ok().as_deref() != Some(rel.sha.as_str()) {
-        return Err("The installer was modified after it was downloaded: installation refused".into());
+        return Err(tr("The installer was modified after it was downloaded: installation refused").into());
     }
     let mut cmd = std::process::Command::new(setup);
     cmd.arg("--update");
     crate::ffmpeg::no_window(&mut cmd);
-    cmd.spawn().map(|_| ()).map_err(|e| format!("Could not launch the installer: {e}"))
+    cmd.spawn().map(|_| ()).map_err(|e| trf("Could not launch the installer: {e}", &[("e", &e)]))
 }
 
 /// Checks in the background (without touching a download in progress).

@@ -59,8 +59,8 @@ pub fn connect(port: u16, api: &Lcu, tx: Sender<Event>) -> Result<Closer, String
     let tcp = TcpStream::connect(("127.0.0.1", port)).map_err(|e| e.to_string())?;
     let closer = Closer(tcp.try_clone().map_err(|e| e.to_string())?);
     let mut req = format!("wss://127.0.0.1:{port}/").into_client_request().map_err(|e| e.to_string())?;
-    req.headers_mut().insert("Authorization", api.auth_header().parse().map_err(|_| "bad auth header".to_string())?);
-    let tls = local_tls().ok_or("TLS unavailable")?;
+    req.headers_mut().insert("Authorization", api.auth_header().parse().map_err(|_| crate::i18n::tr("Bad authorization header").to_string())?);
+    let tls = local_tls().ok_or(crate::i18n::tr("TLS is not available"))?;
     let (mut sock, _) =
         tungstenite::client_tls_with_config(req, tcp, None, Some(Connector::NativeTls(tls))).map_err(|e| e.to_string())?;
     sock.send(Message::Text(r#"[5,"OnJsonApiEvent"]"#.into())).map_err(|e| e.to_string())?;

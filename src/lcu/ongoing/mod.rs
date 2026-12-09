@@ -33,6 +33,7 @@ mod loader;
 pub mod roster;
 
 use super::history::{QueueFilter, Source};
+use crate::i18n::{tr, trk};
 use super::{Cx, Feature};
 use crate::lcu::analysis::{Analysis, TeamAnalysis};
 use crate::lcu::history::{Game, Mastery, Ranked, Summoner, Timeline};
@@ -77,19 +78,19 @@ pub enum OrderBy {
 }
 
 impl OrderBy {
-    /// Choices with their labels.
+    /// Choices with their labels (English: the UI passes them to `tr`).
     pub const ALL: [(OrderBy, &'static str); 6] = [
-        (OrderBy::Default, "Default"),
-        (OrderBy::Position, "Position"),
-        (OrderBy::Premade, "Premade team"),
-        (OrderBy::WinRate, "Win rate"),
+        (OrderBy::Default, trk("Default")),
+        (OrderBy::Position, trk("Position")),
+        (OrderBy::Premade, trk("Premade team")),
+        (OrderBy::WinRate, trk("Win rate")),
         (OrderBy::Kda, "KDA"),
         (OrderBy::Score, "Score"),
     ];
 
-    /// Label for the UI.
+    /// Label for the UI, translated.
     pub fn label(self) -> &'static str {
-        Self::ALL.iter().find(|o| o.0 == self).map(|o| o.1).unwrap_or("")
+        Self::ALL.iter().find(|o| o.0 == self).map(|o| tr(o.1)).unwrap_or("")
     }
 }
 
@@ -439,9 +440,9 @@ pub fn status_badge() -> Option<&'static str> {
     }
     match view().stage.phase {
         Phase::Unavailable => None,
-        Phase::Lobby => Some("Lobby"),
-        Phase::ChampSelect => Some("Champ select"),
-        Phase::InGame => Some("In game"),
+        Phase::Lobby => Some(tr("Lobby")),
+        Phase::ChampSelect => Some(tr("Champ select")),
+        Phase::InGame => Some(tr("In game")),
     }
 }
 

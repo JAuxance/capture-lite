@@ -6,6 +6,10 @@
 //! English string; a missing key falls back to English, so an untranslated
 //! string never shows up empty.
 //!
+//! When one English word needs two French translations, the key carries a
+//! context after `||`: `tr("Bot||game mode")` shows "Bot" in English and
+//! has its own French entry.
+//!
 //! What is not translated: names (League of Legends, Riot ID, OP.GG,
 //! FFmpeg...), values stored or compared, text sent to the League client or
 //! to other players, logs.
@@ -89,10 +93,13 @@ pub const fn trk(s: &'static str) -> &'static str {
 
 /// Translation of an interface string (written in English in the code).
 pub fn tr(s: &str) -> &str {
-    if !is_french() {
-        return s;
+    if is_french() {
+        if let Some(fr) = french().get(s) {
+            return fr;
+        }
     }
-    french().get(s).map(String::as_str).unwrap_or(s)
+    // English, or no translation: drop the `||context` part of the key.
+    s.split_once("||").map_or(s, |(text, _)| text)
 }
 
 /// Translation of a string with named placeholders: `trf("Update {version}",
@@ -121,7 +128,7 @@ mod tests {
                 let p = e.path();
                 if p.is_dir() {
                     stack.push(p);
-                } else if p.extension().is_some_and(|x| x == "rs") {
+                } else if p.extension().is_some_and(|x| x == "rs") && !p.ends_with("i18n.rs") {
                     let src = std::fs::read_to_string(&p).unwrap();
                     keys.extend(literals(&src));
                 }
@@ -142,7 +149,7 @@ mod tests {
     /// String literals that directly follow `tr(`, `trf(` or `trk(`.
     fn literals(src: &str) -> Vec<String> {
         let mut out = Vec::new();
-        for pat in ["tr(\"", "trf(\"", "trk(\""] {
+        for pat in ["tr(", "trf(", "trk("] {
             let mut rest = src;
             while let Some(i) = rest.find(pat) {
                 // Skip identifiers that merely end in `tr` (e.g. `attr(`).
@@ -151,6 +158,12 @@ mod tests {
                 if before.is_some_and(|c| c.is_alphanumeric() || c == '_') {
                     continue;
                 }
+                // The literal may start on the next line (rustfmt).
+                let trimmed = rest.trim_start();
+                if !trimmed.starts_with('"') {
+                    continue;
+                }
+                rest = &trimmed[1..];
                 let mut s = String::new();
                 let mut chars = rest.chars();
                 while let Some(c) = chars.next() {
@@ -191,5 +204,6 @@ mod tests {
     fn placeholders_are_filled() {
         // English is the default in tests: the key itself is the text.
         assert_eq!(trf("{n} games, {w} wins", &[("n", &3), ("w", &"two")]), "3 games, two wins");
+        assert_eq!(tr("Bot||game mode"), "Bot");
     }
 }

@@ -31,6 +31,7 @@ pub mod offline;
 pub mod proxy;
 
 use crate::db::{GameEvent, VideoRow};
+use crate::i18n::{tr, trf};
 use crate::recorder::AppEvent;
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointId, SecretKey};
@@ -342,7 +343,7 @@ pub fn endpoint() -> Result<Endpoint, String> {
     let key = load_or_create_key();
     let ep = runtime()
         .block_on(Endpoint::builder(presets::N0).secret_key(key).alpns(vec![ALPN.to_vec(), notice::ALPN.to_vec()]).bind())
-        .map_err(|e| format!("Network unavailable: {e}"))?;
+        .map_err(|e| trf("Network unavailable: {e}", &[("e", &e)]))?;
     // The same endpoint also receives: the accept loop dispatches by ALPN.
     runtime().spawn(host::accept_loop(ep.clone()));
     *slot = Some(ep.clone());
@@ -440,7 +441,7 @@ pub(crate) fn split_frame(mut v: Vec<u8>) -> Result<Vec<u8>, String> {
             Ok(v)
         }
         Some(1) => Err(String::from_utf8_lossy(&v[1..]).into_owned()),
-        _ => Err("Empty reply".into()),
+        _ => Err(tr("Empty reply").into()),
     }
 }
 

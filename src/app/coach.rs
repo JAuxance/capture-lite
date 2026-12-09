@@ -9,6 +9,7 @@ use super::*;
 use crate::remote::client::Status as Link;
 use crate::remote::host::Decision;
 use crate::remote::CoachEvent;
+use crate::i18n::{tr, trf};
 
 /// Coach mode state kept on `App`, for both roles at once (a user can be
 /// coached and coach someone else).
@@ -84,51 +85,47 @@ fn short_code(code: &str) -> String {
 /// (the closure cannot borrow `App` mutably).
 pub(super) fn settings_group(ui: &mut Ui, d: &mut Settings, info: &SettingsInfo, width: f32) -> Vec<Action> {
     let mut out = Vec::new();
-    let footer = format!(
-        "The coach watches your videos from their own {}, read-only, without downloading them. Your PC must stay on with {} open.",
-        util::APP_NAME,
-        util::APP_NAME
-    );
-    theme::group(ui, "Coaching", Some(&footer), width, |g| {
-        g.row("Let a coach see my videos", Some("You approve each new coach"), |ui| {
+    let footer = trf("The coach watches your videos from their own {app}, read-only, without downloading them. Your PC must stay on with {app} open.", &[("app", &util::APP_NAME)]);
+    theme::group(ui, tr("Coaching"), Some(&footer), width, |g| {
+        g.row(tr("Let a coach see my videos"), Some(tr("You approve each new coach")), |ui| {
             theme::toggle(ui, &mut d.coach_enabled);
         });
-        g.row("Display name", None, |ui| {
-            ui.add(egui::TextEdit::singleline(&mut d.display_name).hint_text("Your nickname").desired_width(180.0).char_limit(40));
+        g.row(tr("Display name"), None, |ui| {
+            ui.add(egui::TextEdit::singleline(&mut d.display_name).hint_text(tr("Your nickname")).desired_width(180.0).char_limit(40));
         });
         if d.coach_enabled {
-            g.row("Pause during my games", Some("The coach's playback costs the game very little, but uses your upload bandwidth"), |ui| {
+            g.row(tr("Pause during my games"), Some(tr("The coach's playback costs the game very little, but uses your upload bandwidth")), |ui| {
                 theme::toggle(ui, &mut d.coach_pause_in_game);
             });
             let sub = short_code(&info.code);
-            g.row("My code", Some(&sub), |ui| {
+            g.row(tr("My code"), Some(&sub), |ui| {
                 if info.confirm_reset {
-                    if theme::button(ui, Kind::Destructive, None, "Confirm").clicked() {
+                    if theme::button(ui, Kind::Destructive, None, tr("Confirm")).clicked() {
                         out.push(Action::Reset);
                     }
-                    if theme::button(ui, Kind::Secondary, None, "Cancel").clicked() {
+                    if theme::button(ui, Kind::Secondary, None, tr("Cancel")).clicked() {
                         out.push(Action::CancelReset);
                     }
                 } else {
-                    if theme::button(ui, Kind::Secondary, None, "Change").on_hover_text("New code: the old one and the accepted coaches stop working").clicked() {
+                    if theme::button(ui, Kind::Secondary, None, tr("Change")).on_hover_text(tr("New code: the old one and the accepted coaches stop working")).clicked() {
                         out.push(Action::AskReset);
                     }
-                    if theme::button(ui, Kind::Primary, Some(ic::COPY), "Copy").clicked() {
+                    if theme::button(ui, Kind::Primary, Some(ic::COPY), tr("Copy")).clicked() {
                         out.push(Action::Copy);
                     }
                 }
             });
         }
         for (id, name) in &info.sessions {
-            g.row(name, Some("Watching your videos"), |ui| {
-                if theme::button(ui, Kind::Destructive, None, "Disconnect").clicked() {
+            g.row(name, Some(tr("Watching your videos")), |ui| {
+                if theme::button(ui, Kind::Destructive, None, tr("Disconnect")).clicked() {
                     out.push(Action::Disconnect(id.clone()));
                 }
             });
         }
         for (id, name) in &info.allowed {
-            g.row(name, Some("Always accepted"), |ui| {
-                if theme::button(ui, Kind::Secondary, None, "Remove").clicked() {
+            g.row(name, Some(tr("Always accepted")), |ui| {
+                if theme::button(ui, Kind::Secondary, None, tr("Remove")).clicked() {
                     out.push(Action::Revoke(id.clone()));
                 }
             });
@@ -213,7 +210,7 @@ impl App {
     pub(super) fn remote_name(&self) -> String {
         match &self.coach.remote {
             Some(s) => self.peer_name(&s.id).unwrap_or_else(|| s.name.lock().unwrap().clone()),
-            None => "Player".into(),
+            None => tr("Player").into(),
         }
     }
 
@@ -250,7 +247,7 @@ impl App {
                 self.coaching_reload(); // the review request is now closed
                 if done {
                     let title = self.videos.iter().find(|v| v.uuid == video).map(|v| self.title_of(v)).unwrap_or_default();
-                    self.toast(format!("{by} finished reviewing \"{title}\""), false);
+                    self.toast(trf("{by} finished reviewing \"{title}\"", &[("by", &by), ("title", &title)]), false);
                 }
             }
             CoachEvent::NotesChanged { video, by } => self.coaching_notes_event(video, by),
@@ -280,7 +277,7 @@ impl App {
                 if let Some(name) = by.filter(|_| !watching) {
                     if self.ann.notified.insert(video.clone()) {
                         let title = self.videos.iter().find(|v| v.uuid == video).map(|v| self.title_of(v)).unwrap_or_default();
-                        self.toast(format!("{name} is annotating \"{title}\""), false);
+                        self.toast(trf("{name} is annotating \"{title}\"", &[("name", &name), ("title", &title)]), false);
                     }
                 }
             }
@@ -301,7 +298,7 @@ impl App {
                 && self.player_video.as_ref().is_some_and(|v| !self.coach.videos.iter().any(|r| r.uuid == v.uuid));
             if gone {
                 self.close_player();
-                self.toast("The player removed this video".into(), false);
+                self.toast(tr("The player removed this video").into(), false);
             } else {
                 self.load_annotations();
                 if let Some(uuid) = self.player_video.as_ref().map(|v| v.uuid.clone()) {
@@ -324,13 +321,13 @@ impl App {
         // 1.6.0 offline: automatic reconnections stay silent.
         if (self.coll != Coll::Remote || self.view != View::Library) && !self.inbox_quiet(&s.id) {
             let name = self.peer_name(&s.id).unwrap_or_else(|| s.name.lock().unwrap().clone());
-            self.toast(format!("{name}: {}", status.label()), true);
+            self.toast(trf("{name}: {status}", &[("name", &name), ("status", &status.label())]), true);
         }
     }
 
     /// Follows the player whose code is given (or reconnects to them).
     pub(super) fn follow(&mut self, code: &str) -> Result<(), String> { // 1.6.0 offline: also called by the inbox
-        let id = remote::parse_code(code).map(|k| remote::id_string(&k)).ok_or("Invalid code")?;
+        let id = remote::parse_code(code).map(|k| remote::id_string(&k)).ok_or(tr("Invalid code"))?;
         // Already following this player over a live link: just show the library.
         if let Some(s) = &self.coach.remote {
             if s.id == id && !matches!(s.status(), Link::Lost | Link::Failed(_) | Link::Refused | Link::NoAnswer) {
@@ -388,7 +385,7 @@ impl App {
             match a {
                 Action::Copy => {
                     self.ctx.copy_text(self.coach.code.clone());
-                    self.toast("Code copied: send it to your coach".into(), false);
+                    self.toast(tr("Code copied: send it to your coach").into(), false);
                 }
                 Action::AskReset => self.coach.confirm_reset = true,
                 Action::CancelReset => self.coach.confirm_reset = false,
@@ -405,7 +402,7 @@ impl App {
                             let _ = remote::endpoint();
                         });
                     }
-                    self.toast("New code created. The old one no longer works.".into(), false);
+                    self.toast(tr("New code created. The old one no longer works.").into(), false);
                 }
                 Action::Disconnect(id) => host::disconnect(&id),
                 Action::Revoke(id) => {
@@ -438,24 +435,24 @@ impl App {
         }
         let c = p();
         ui.add_space(12.0);
-        side_header(ui, "My coaches");
+        side_header(ui, tr("My coaches"));
         let mut actions = vec![];
         let mut settings = false;
         for (id, name, online, allowed) in list {
             let resp = side_item(ui, ic::CHALKBOARD_TEACHER, &name, None, false);
             let dot = if online { c.green } else { c.text3 };
             ui.painter().circle_filled(resp.rect.right_center() - vec2(14.0, 0.0), 3.5, dot);
-            let tip = if online { "Watching your videos right now" } else { "Always accepted · not connected" };
+            let tip = if online { tr("Watching your videos right now") } else { tr("Always accepted · not connected") };
             let resp = resp.on_hover_text(tip);
             if resp.clicked() {
                 settings = true;
             }
             resp.context_menu(|ui| {
-                if online && ui.button("Disconnect").clicked() {
+                if online && ui.button(tr("Disconnect")).clicked() {
                     actions.push(Action::Disconnect(id.clone()));
                     ui.close_menu();
                 }
-                if allowed && ui.button("Remove this coach").clicked() {
+                if allowed && ui.button(tr("Remove this coach")).clicked() {
                     actions.push(Action::Revoke(id.clone()));
                     ui.close_menu();
                 }
@@ -471,7 +468,7 @@ impl App {
     pub(super) fn coach_sidebar(&mut self, ui: &mut Ui) {
         self.my_coaches_sidebar(ui);
         ui.add_space(12.0);
-        side_header(ui, "Followed players");
+        side_header(ui, tr("Followed players"));
         let current = self.coach.remote.as_ref().map(|s| s.id.clone());
         // Menu choices are collected and applied after the loop, which iterates
         // over a clone of the peers.
@@ -486,7 +483,7 @@ impl App {
             let asks = badges.get(&id).copied().unwrap_or(0);
             let resp = if asks > 0 {
                 request_badge(ui, resp.rect, asks);
-                resp.on_hover_text(if asks > 1 { format!("{asks} review requests") } else { "1 review request".into() })
+                resp.on_hover_text(if asks > 1 { trf("{asks} review requests", &[("asks", &asks)]) } else { tr("1 review request").into() })
             } else {
                 resp
             };
@@ -495,21 +492,21 @@ impl App {
             }
             let following = current.as_deref() == Some(id.as_str());
             resp.context_menu(|ui| {
-                if following && ui.button("Player profile").clicked() {
+                if following && ui.button(tr("Player profile")).clicked() {
                     profile = true;
                     ui.close_menu();
                 }
-                if ui.button("Rename…").clicked() {
+                if ui.button(tr("Rename…")).clicked() {
                     rename = Some((id.clone(), name.clone()));
                     ui.close_menu();
                 }
-                if ui.button("Forget this player").clicked() {
+                if ui.button(tr("Forget this player")).clicked() {
                     forget = Some(id.clone());
                     ui.close_menu();
                 }
             });
         }
-        if side_item(ui, ic::PLUS, "Follow a player", None, false).clicked() {
+        if side_item(ui, ic::PLUS, tr("Follow a player"), None, false).clicked() {
             self.coach.add = Some((String::new(), None));
         }
         if let Some(id) = open {
@@ -548,9 +545,9 @@ impl App {
         }
         let watching_live = self.live.as_ref().filter(|l| !l.waiting && l.role == live::Role::Player).map(|l| l.with.clone());
         let text = match (&watching_live, names.len()) {
-            (Some(n), _) => format!("Live with {n}"),
-            (None, 1) => format!("{} can see your videos", names[0]),
-            (None, k) => format!("{k} coaches can see your videos"),
+            (Some(n), _) => trf("Live with {name}", &[("name", n)]),
+            (None, 1) => trf("{name} can see your videos", &[("name", &names[0])]),
+            (None, k) => trf("{k} coaches can see your videos", &[("k", &k)]),
         };
         ui.add_space(6.0);
         let resp = ui
@@ -561,7 +558,7 @@ impl App {
             })
             .response
             .interact(Sense::click())
-            .on_hover_text(format!("{}\nClick to manage access", names.join(", ")))
+            .on_hover_text(trf("{names}\nClick to manage access", &[("names", &names.join(", "))]))
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         if resp.clicked() {
             self.open_settings();
@@ -593,17 +590,17 @@ impl App {
                 ui.painter().circle_filled(r.center(), 4.0, dot);
                 ui.label(theme::secondary(status.label(), 12.0));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if theme::button(ui, Kind::Secondary, None, "Disconnect").clicked() {
+                    if theme::button(ui, Kind::Secondary, None, tr("Disconnect")).clicked() {
                         disconnect = true;
                     }
                     if status == Link::Connected {
-                        if theme::icon_button(ui, ic::ARROW_CLOCKWISE, false, "Refresh the list").clicked() {
+                        if theme::icon_button(ui, ic::ARROW_CLOCKWISE, false, tr("Refresh the list")).clicked() {
                             refresh = true;
                         }
                         self.coaching_library_bar(ui, &s);
                         ui.add_space(4.0);
                         theme::search_field(ui, &mut self.search, 200.0);
-                    } else if !status.busy() && theme::button(ui, Kind::Primary, None, "Retry").clicked() {
+                    } else if !status.busy() && theme::button(ui, Kind::Primary, None, tr("Retry")).clicked() {
                         retry = true;
                     }
                 });
@@ -637,21 +634,21 @@ impl App {
                     ui.label(theme::bold(status.label(), 15.0));
                     if status == Link::Waiting {
                         ui.add_space(4.0);
-                        ui.label(theme::secondary("The player must accept the request on their PC.", 12.0));
+                        ui.label(theme::secondary(tr("The player must accept the request on their PC."), 12.0));
                     }
                 });
             }
             Link::Connected if rows.is_empty() => {
                 if self.search.is_empty() {
-                    empty_state(ui, ic::FILM_STRIP, "No videos", "This player has no videos yet.");
+                    empty_state(ui, ic::FILM_STRIP, tr("No videos"), tr("This player has no videos yet."));
                 } else {
-                    empty_state(ui, ic::MAGNIFYING_GLASS, "No results", "Try another name.");
+                    empty_state(ui, ic::MAGNIFYING_GLASS, tr("No results"), tr("Try another name."));
                 }
             }
             Link::Connected => {
                 let rows = self.coaching_filter(&s, rows);
                 if rows.is_empty() {
-                    empty_state(ui, ic::HAND_WAVING, "Nothing to review", "No pending review request.");
+                    empty_state(ui, ic::HAND_WAVING, tr("Nothing to review"), tr("No pending review request."));
                 } else {
                     self.grid(ui, &rows);
                 }
@@ -660,7 +657,7 @@ impl App {
                 ui,
                 ic::WIFI_SLASH,
                 &status.label(),
-                &format!("The player must have {} open and Coach mode enabled.", util::APP_NAME),
+                &trf("The player must have {app} open and Coach mode enabled.", &[("app", &util::APP_NAME)]),
             ),
         }
     }
@@ -680,21 +677,21 @@ impl App {
             sheet(ctx, "coach-request", 400.0, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(ic::EYE).size(20.0).color(c.accent));
-                    ui.label(theme::bold(format!("{name} wants to see your videos"), 16.0));
+                    ui.label(theme::bold(trf("{name} wants to see your videos", &[("name", &name)]), 16.0));
                 });
                 ui.add_space(6.0);
-                ui.label(theme::secondary("They will be able to watch them from their PC, without editing or downloading them.", 12.0));
+                ui.label(theme::secondary(tr("They will be able to watch them from their PC, without editing or downloading them."), 12.0));
                 ui.add_space(4.0);
-                ui.label(theme::secondary(format!("ID: {}", short_code(&id)), 11.0));
+                ui.label(theme::secondary(trf("ID: {id}", &[("id", &short_code(&id))]), 11.0));
                 ui.add_space(16.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if theme::button(ui, Kind::Primary, None, "Always accept").clicked() {
+                    if theme::button(ui, Kind::Primary, None, tr("Always accept")).clicked() {
                         decision = Some(Decision::Always);
                     }
-                    if theme::button(ui, Kind::Secondary, None, "This time").clicked() {
+                    if theme::button(ui, Kind::Secondary, None, tr("This time")).clicked() {
                         decision = Some(Decision::Once);
                     }
-                    if theme::button(ui, Kind::Destructive, None, "Refuse").clicked() {
+                    if theme::button(ui, Kind::Destructive, None, tr("Refuse")).clicked() {
                         decision = Some(Decision::Refuse);
                     }
                 });
@@ -716,10 +713,10 @@ impl App {
             sheet(ctx, "coach-rename", 380.0, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(ic::PENCIL_SIMPLE).size(20.0).color(c.accent));
-                    ui.label(theme::bold("Rename the player", 16.0));
+                    ui.label(theme::bold(tr("Rename the player"), 16.0));
                 });
                 ui.add_space(6.0);
-                ui.label(theme::secondary("Only visible to you. Empty: their own nickname.", 12.0));
+                ui.label(theme::secondary(tr("Only visible to you. Empty: their own nickname."), 12.0));
                 ui.add_space(12.0);
                 let edit = ui.add(egui::TextEdit::singleline(&mut text).desired_width(f32::INFINITY).char_limit(40).margin(vec2(8.0, 6.0)));
                 if ui.memory(|m| m.focused().is_none()) {
@@ -731,10 +728,10 @@ impl App {
                 }
                 ui.add_space(16.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if theme::button(ui, Kind::Primary, None, "Save").clicked() {
+                    if theme::button(ui, Kind::Primary, None, tr("Save")).clicked() {
                         save = true;
                     }
-                    if theme::button(ui, Kind::Secondary, None, "Cancel").clicked() {
+                    if theme::button(ui, Kind::Secondary, None, tr("Cancel")).clicked() {
                         keep = false;
                     }
                 });
@@ -744,7 +741,7 @@ impl App {
             }
             if save {
                 if let Err(e) = self.db.rename_peer(&id, &text) {
-                    self.toast(format!("Could not rename: {e}"), true);
+                    self.toast(trf("Could not rename: {e}", &[("e", &e)]), true);
                 }
                 self.coach.peers = self.db.coach_peers();
             } else if keep {
@@ -759,12 +756,12 @@ impl App {
         sheet(ctx, "coach-add", 420.0, |ui| {
             ui.horizontal(|ui| {
                 ui.label(RichText::new(ic::USER_PLUS).size(20.0).color(c.accent));
-                ui.label(theme::bold("Follow a player", 16.0));
+                ui.label(theme::bold(tr("Follow a player"), 16.0));
             });
             ui.add_space(6.0);
-            ui.label(theme::secondary("Paste the player's code (Settings › Coaching on their PC).", 12.0));
+            ui.label(theme::secondary(tr("Paste the player's code (Settings › Coaching on their PC)."), 12.0));
             ui.add_space(12.0);
-            let edit = ui.add(egui::TextEdit::singleline(&mut text).hint_text("Player's code").desired_width(f32::INFINITY).margin(vec2(8.0, 6.0)));
+            let edit = ui.add(egui::TextEdit::singleline(&mut text).hint_text(tr("Player's code")).desired_width(f32::INFINITY).margin(vec2(8.0, 6.0)));
             if !edit.has_focus() && text.is_empty() {
                 edit.request_focus();
             }
@@ -778,11 +775,11 @@ impl App {
             ui.add_space(16.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(!text.trim().is_empty(), |ui| {
-                    if theme::button(ui, Kind::Primary, None, "Connect").clicked() {
+                    if theme::button(ui, Kind::Primary, None, tr("Connect")).clicked() {
                         go = true;
                     }
                 });
-                if theme::button(ui, Kind::Secondary, None, "Cancel").clicked() {
+                if theme::button(ui, Kind::Secondary, None, tr("Cancel")).clicked() {
                     keep = false;
                 }
             });

@@ -14,6 +14,7 @@
 //! one app, then mixes the `Rings` it publishes into the PCM pipe fed to
 //! FFmpeg. The settings UI calls `apps_with_sound` to list what can be muted.
 
+use crate::i18n::tr;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -328,12 +329,12 @@ mod imp {
                 &handler,
             )
             .map_err(err)?;
-            rx.recv_timeout(Duration::from_secs(3)).map_err(|_| "Windows is not responding".to_string())?;
+            rx.recv_timeout(Duration::from_secs(3)).map_err(|_| tr("Windows is not responding").to_string())?;
             let mut hr = HRESULT(0);
             let mut unk = None;
             op.GetActivateResult(&mut hr, &mut unk).map_err(err)?;
             hr.ok().map_err(err)?;
-            let client: IAudioClient = unk.ok_or("capture unavailable")?.cast().map_err(err)?;
+            let client: IAudioClient = unk.ok_or(tr("capture unavailable"))?.cast().map_err(err)?;
             // Process loopback has no mix format to query: we impose ours and
             // let Windows convert (AUTOCONVERTPCM below).
             let block = CHANNELS * 4;
@@ -431,7 +432,7 @@ mod imp {
             Err(_) => {
                 // The thread will stop by itself if it ever answers.
                 stop_on_timeout.store(true, Ordering::SeqCst);
-                Err("Windows is not responding".to_string())
+                Err(tr("Windows is not responding").to_string())
             }
         }
     }

@@ -16,6 +16,7 @@
 //! All section, key and file names in this module ("HUD", "WindowMode",
 //! "game.cfg"…) are the game's own identifiers: data, never to be translated.
 
+use crate::i18n::{tr, trf};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -142,7 +143,7 @@ pub fn read() -> Option<LolHud> {
 /// to the user.
 pub fn ensure_borderless() -> Result<bool, String> {
     let dir = config_dir()
-        .ok_or_else(|| "League of Legends config folder not found.".to_string())?;
+        .ok_or_else(|| tr("League of Legends config folder not found.").to_string())?;
     ensure_borderless_in(&dir)
 }
 
@@ -837,7 +838,7 @@ fn ensure_borderless_in(dir: &Path) -> Result<bool, String> {
 ///
 /// Same return convention as [`ensure_borderless`].
 pub fn ensure_timestamps() -> Result<bool, String> {
-    let dir = config_dir().ok_or_else(|| "League of Legends config folder not found.".to_string())?;
+    let dir = config_dir().ok_or_else(|| tr("League of Legends config folder not found.").to_string())?;
     ensure_timestamps_in(&dir)
 }
 
@@ -890,10 +891,7 @@ fn ensure_in(
     }
 
     if !found_any {
-        return Err(format!(
-            "No config file (game.cfg or PersistedSettings.json) found in {}.",
-            dir.display()
-        ));
+        return Err(trf("No config file (game.cfg or PersistedSettings.json) found in {dir}.", &[("dir", &dir.display())]));
     }
 
     Ok(changed)
@@ -910,7 +908,7 @@ fn update_config_file(
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(FileUpdate::Missing),
         Err(e) => {
-            return Err(format!("Could not read {}: {e}", path.display()));
+            return Err(trf("Could not read {path}: {e}", &[("path", &path.display()), ("e", &e)]));
         }
     };
 
@@ -931,18 +929,12 @@ fn update_config_file(
             use std::io::Write;
             if let Err(e) = f.write_all(original.as_bytes()) {
                 let _ = std::fs::remove_file(&backup_path);
-                return Err(format!(
-                    "Could not write the backup {}: {e}",
-                    backup_path.display()
-                ));
+                return Err(trf("Could not write the backup {path}: {e}", &[("path", &backup_path.display()), ("e", &e)]));
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
         Err(e) => {
-            return Err(format!(
-                    "Could not create the backup {}: {e}",
-                backup_path.display()
-            ));
+            return Err(trf("Could not create the backup {path}: {e}", &[("path", &backup_path.display()), ("e", &e)]));
         }
     }
 
@@ -960,7 +952,7 @@ fn is_readonly(path: &Path) -> bool {
 /// User-facing message explaining why a read-only file was left alone.
 fn readonly_error(path: &Path) -> String {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    format!("{name} is read-only: Lookout won't modify it. Change this setting in LoL's options.")
+    trf("{name} is read-only: Lookout won't modify it. Change this setting in LoL's options.", &[("name", &name)])
 }
 /// `path` with `suffix` appended to the file name (keeps the extension:
 /// `game.cfg` → `game.cfg.lookout-backup`).
@@ -1008,15 +1000,12 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<(), String> {
 
     if let Err(e) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!(
-            "Could not write the temporary file {}: {e}",
-            tmp_path.display()
-        ));
+        return Err(trf("Could not write the temporary file {path}: {e}", &[("path", &tmp_path.display()), ("e", &e)]));
     }
 
     if let Err(e) = std::fs::rename(&tmp_path, path) {
         let _ = std::fs::remove_file(&tmp_path);
-        return Err(format!("Could not replace {}: {e}", path.display()));
+        return Err(trf("Could not replace {path}: {e}", &[("path", &path.display()), ("e", &e)]));
     }
 
     Ok(())

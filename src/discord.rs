@@ -6,6 +6,7 @@
 //! FFmpeg command line and [`start`] runs it on a background thread.
 
 use crate::ffmpeg;
+use crate::i18n::{tr, trf};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -174,7 +175,7 @@ fn run(req: &Request, job: &Job) -> Result<(PathBuf, bool), String> {
     let Request { ff, src, range, out_dir, name, .. } = req;
     let range = *range;
     let enc = &ffmpeg::h264_encoder(ff, &req.encoder);
-    std::fs::create_dir_all(out_dir).map_err(|e| format!("Discord folder: {e}"))?;
+    std::fs::create_dir_all(out_dir).map_err(|e| trf("Discord folder: {e}", &[("e", &e)]))?;
     let out = crate::util::unique_path(out_dir, name, "mp4");
     // The duration only scales the progress bar; 0 if the probe fails.
     let duration = match range {
@@ -196,7 +197,7 @@ fn run(req: &Request, job: &Job) -> Result<(PathBuf, bool), String> {
         let size = std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
         if size == 0 {
             let _ = std::fs::remove_file(&out);
-            return Err("Empty file".into());
+            return Err(tr("Empty file").into());
         }
         if attempt == 0 && size as f64 > limit {
             plan.video_kbps = (plan.video_kbps as f64 * 0.85) as u32;

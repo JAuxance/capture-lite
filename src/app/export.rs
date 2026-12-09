@@ -42,7 +42,7 @@ impl App {
         let c = p();
         let popup_id = ui.make_persistent_id("discord_export");
         let open = ui.memory(|m| m.is_popup_open(popup_id));
-        let resp = theme::icon_button(ui, ic::DISCORD_LOGO, open, "Export for Discord");
+        let resp = theme::icon_button(ui, ic::DISCORD_LOGO, open, tr("Export for Discord"));
         if resp.clicked() {
             ui.memory_mut(|m| m.toggle_popup(popup_id));
         }
@@ -50,7 +50,7 @@ impl App {
         // Progress (only one export at a time, whichever video is open).
         if let Some((_, job)) = &self.export.job {
             let job = job.clone();
-            if theme::icon_button(ui, ic::X, false, "Cancel export").clicked() {
+            if theme::icon_button(ui, ic::X, false, tr("Cancel export")).clicked() {
                 job.cancel.store(true, Ordering::Relaxed);
             }
             // The job reports progress in tenths of a percent.
@@ -58,8 +58,8 @@ impl App {
             ui.label(theme::secondary(format!("Discord {f:.0}%"), 12.0));
             ui.add(egui::Spinner::new().size(14.0));
         } else if let Some((_, path)) = self.export.last.clone().filter(|(u, _)| *u == v.uuid) {
-            if theme::button(ui, Kind::Secondary, Some(ic::FOLDER_OPEN), "Show export")
-                .on_hover_text("Show the Discord export in File Explorer")
+            if theme::button(ui, Kind::Secondary, Some(ic::FOLDER_OPEN), tr("Show export"))
+                .on_hover_text(tr("Show the Discord export in File Explorer"))
                 .clicked()
             {
                 util::reveal(&path.to_string_lossy());
@@ -83,18 +83,18 @@ impl App {
         let target = &mut self.export.target_mb;
         egui::popup_below_widget(ui, popup_id, &resp, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
             ui.set_min_width(250.0);
-            ui.label(theme::bold("Export for Discord", 13.0));
-            let what = if range.is_some() { "Selection" } else { "Whole video" };
+            ui.label(theme::bold(tr("Export for Discord"), 13.0));
+            let what = if range.is_some() { tr("Selection") } else { tr("Whole video") };
             ui.label(theme::secondary(format!("{what} · {}", fmt_secs(duration)), 12.0));
             ui.add_space(6.0);
             let mut mb = if *target == 20 { 20 } else { 10 };
             ui.horizontal(|ui| {
-                ui.label(theme::text("Max size", 12.5));
+                ui.label(theme::text(tr("Max size"), 12.5));
                 if theme::segmented(ui, &mut mb, &[(10, "10 MB"), (20, "20 MB")]) {
                     *target = mb;
                 }
             });
-            ui.label(theme::secondary("10 MB works everywhere without Nitro.", 11.0));
+            ui.label(theme::secondary(tr("10 MB works everywhere without Nitro."), 11.0));
             ui.add_space(6.0);
             // The plan picks resolution, frame rate and bitrate to fit the size; it
             // fails with the longest duration (in seconds) that would still fit.
@@ -105,24 +105,24 @@ impl App {
                     ui.label(theme::secondary(format!("H.264 · {}p · {} fps · {mbps} Mb/s", pl.height, pl.fps), 12.0));
                 }
                 Err(n) => {
-                    ui.label(RichText::new(format!("Too long for Discord: trim a clip shorter than {n} s.")).size(12.0).color(c.red));
+                    ui.label(RichText::new(trf("Too long for Discord: trim a clip shorter than {n} s.", &[("n", &n)])).size(12.0).color(c.red));
                 }
             }
             ui.add_space(8.0);
             ui.add_enabled_ui(plan.is_ok() && !busy, |ui| {
-                if theme::button(ui, Kind::Primary, Some(ic::EXPORT), "Export").clicked() {
+                if theme::button(ui, Kind::Primary, Some(ic::EXPORT), tr("Export")).clicked() {
                     start = plan.ok();
                 }
             });
             if busy {
-                ui.label(theme::secondary("An export is already in progress.", 11.0));
+                ui.label(theme::secondary(tr("An export is already in progress."), 11.0));
             }
         });
 
         if let Some(plan) = start {
             ui.memory_mut(|m| m.close_popup());
             let Some(ff) = self.shared.lock().unwrap().ffmpeg.clone() else {
-                self.toast("FFmpeg not found".into(), true);
+                self.toast(tr("FFmpeg not found").into(), true);
                 return;
             };
             let req = discord::Request {
@@ -156,30 +156,30 @@ impl App {
             Ok((path, copied)) => {
                 // `copied`: the file was also put on the clipboard, ready to paste.
                 let msg = if copied {
-                    "Copied: paste it into Discord (Ctrl+V)".to_string()
+                    tr("Copied: paste it into Discord (Ctrl+V)").to_string()
                 } else {
-                    format!("Export ready: {}", path.display())
+                    trf("Export ready: {path}", &[("path", &path.display())])
                 };
                 self.toast(msg, false);
                 self.export.last = Some((uuid, path));
             }
             // `ffmpeg::STOPPED` is the sentinel error of a cancelled job.
-            Err(e) if e == ffmpeg::STOPPED => self.toast("Export cancelled".into(), false),
-            Err(e) => self.toast(format!("Discord export failed: {e}"), true),
+            Err(e) if e == ffmpeg::STOPPED => self.toast(tr("Export cancelled").into(), false),
+            Err(e) => self.toast(trf("Discord export failed: {e}", &[("e", &e)]), true),
         }
     }
 }
 
 /// Settings: instant clip and slimming (groups added under "Video").
 pub(super) fn settings_group(ui: &mut Ui, d: &mut Settings, width: f32) {
-    theme::group(ui, "Recording", None, width, |g| {
-        let key = if d.hotkey_save_replay.trim().is_empty() { "Shortcut not set".to_string() } else { d.hotkey_save_replay.clone() };
-        let sub = format!("{key} during a recording keeps the last few seconds");
-        g.row("Instant clip", Some(&sub), |ui| {
+    theme::group(ui, tr("Recording"), None, width, |g| {
+        let key = if d.hotkey_save_replay.trim().is_empty() { tr("Shortcut not set").to_string() } else { d.hotkey_save_replay.clone() };
+        let sub = trf("{key} during a recording keeps the last few seconds", &[("key", &key)]);
+        g.row(tr("Instant clip"), Some(&sub), |ui| {
             theme::toggle(ui, &mut d.instant_clip);
         });
         if d.instant_clip {
-            g.row("Clip length", None, |ui| {
+            g.row(tr("Clip length"), None, |ui| {
                 theme::segmented(ui, &mut d.replay_secs, &[(15, "15 s"), (30, "30 s"), (60, "1 min"), (120, "2 min")]);
             });
         }
@@ -189,21 +189,22 @@ pub(super) fn settings_group(ui: &mut Ui, d: &mut Settings, width: f32) {
     // has saved so far.
     let st = slim::status();
     let mut foot = match st.done {
-        0 => "Re-encodes non-favorite videos in HEVC, ≈ 2.5× smaller. Never during a game.".to_string(),
-        1 => format!("1 video slimmed, {} saved.", util::fmt_size(st.saved)),
-        n => format!("{n} videos slimmed, {} saved.", util::fmt_size(st.saved)),
+        0 => tr("Re-encodes non-favorite videos in HEVC, ≈ 2.5× smaller. Never during a game.").to_string(),
+        1 => trf("1 video slimmed, {size} saved.", &[("size", &util::fmt_size(st.saved))]),
+        n => trf("{n} videos slimmed, {size} saved.", &[("n", &n), ("size", &util::fmt_size(st.saved))]),
     };
     if st.no_encoder && d.slim_after_days > 0 {
-        foot = "No usable HEVC encoder on this PC.".into();
+        foot = tr("No usable HEVC encoder on this PC.").into();
     }
-    theme::group(ui, "Slim down old videos", Some(&foot), width, |g| {
-        g.row("After", None, |ui| {
-            theme::segmented(ui, &mut d.slim_after_days, &[(0, "Never"), (7, "7 d"), (14, "14 d"), (30, "30 d"), (60, "60 d")]);
+    theme::group(ui, tr("Slim down old videos"), Some(&foot), width, |g| {
+        g.row(tr("After"), None, |ui| {
+            // "d" (days) is "j" in French.
+            theme::segmented(ui, &mut d.slim_after_days, &[(0, tr("Never")), (7, tr("7 d")), (14, tr("14 d")), (30, tr("30 d")), (60, tr("60 d"))]);
         });
         if let Some((name, f)) = st.current {
             // Progress is reported in tenths of a percent.
             let sub = format!("{} · {:.0}%", util::truncate(&name, 34), f as f32 / 10.0);
-            g.row("In progress", Some(&sub), |ui| {
+            g.row(tr("In progress"), Some(&sub), |ui| {
                 ui.add(egui::Spinner::new().size(14.0));
             });
         }

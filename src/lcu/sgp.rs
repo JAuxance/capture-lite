@@ -29,6 +29,7 @@
 #![allow(dead_code)]
 
 use super::api::{Error, Result};
+use crate::i18n::tr;
 use super::state::s;
 use serde_json::Value;
 use std::sync::{Arc, OnceLock};
@@ -180,11 +181,11 @@ pub fn unavailable_reason() -> Option<&'static str> {
         Some(_) => None,
         None => {
             let creds = super::shared().creds.clone();
-            let Some(c) = creds else { return Some("not connected to the League client") };
+            let Some(c) = creds else { return Some(tr("not connected to the League client")) };
             match server(&server_id(&c.region, &c.platform)) {
-                None => Some("this server is not supported by Riot's match history service"),
-                Some(s) if s.tencent => Some("Tencent servers are not supported"),
-                Some(_) => Some("the client has not provided its session tokens yet"),
+                None => Some(tr("this server is not supported by Riot's match history service")),
+                Some(s) if s.tencent => Some(tr("Tencent servers are not supported")),
+                Some(_) => Some(tr("the client has not provided its session tokens yet")),
             }
         }
     }

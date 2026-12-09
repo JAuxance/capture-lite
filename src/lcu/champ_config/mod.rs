@@ -30,6 +30,7 @@ pub mod opgg;
 use super::api::{self, Lcu};
 use super::state::{i, s, State};
 use super::{assets, Cx};
+use crate::i18n::trk;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -148,20 +149,20 @@ fn set_entry<T>(map: &mut BTreeMap<i64, BTreeMap<String, T>>, champion: i64, key
     }
 }
 
-/// Every preset key with its label, in editor order. Ranked keys end with the
-/// client's `assignedPosition` values.
+/// Every preset key with its label (a `trk` key, to pass to `tr`), in
+/// editor order. Ranked keys end with the client's `assignedPosition` values.
 pub const PRESET_KEYS: [(&str, &str); 11] = [
-    ("ranked-default", "Ranked"),
-    ("ranked-top", "Ranked Top"),
-    ("ranked-jungle", "Ranked Jungle"),
-    ("ranked-middle", "Ranked Mid"),
-    ("ranked-bottom", "Ranked Bottom"),
-    ("ranked-utility", "Ranked Support"),
-    ("normal", "Normal"),
+    ("ranked-default", trk("Ranked")),
+    ("ranked-top", trk("Ranked Top")),
+    ("ranked-jungle", trk("Ranked Jungle")),
+    ("ranked-middle", trk("Ranked Mid")),
+    ("ranked-bottom", trk("Ranked Bottom")),
+    ("ranked-utility", trk("Ranked Support")),
+    ("normal", trk("Normal")),
     ("aram", "ARAM"),
     ("urf", "URF"),
-    ("nexusblitz", "Nexus Blitz"),
-    ("ultbook", "Ultimate Spellbook"),
+    ("nexusblitz", trk("Nexus Blitz")),
+    ("ultbook", trk("Ultimate Spellbook")),
 ];
 
 /// Ranked positions as the client names them (`assignedPosition`) with
@@ -170,7 +171,7 @@ pub const POSITIONS: [(&str, &str); 5] =
     [("top", "Top"), ("jungle", "Jungle"), ("middle", "Mid"), ("bottom", "Bottom"), ("utility", "Support")];
 
 /// Display label of a preset key ("Ranked Mid", "ARAM"...), the key itself
-/// when unknown.
+/// when unknown. English: pass it to `tr`.
 pub fn preset_label(key: &str) -> &str {
     PRESET_KEYS.iter().find(|p| p.0 == key).map(|p| p.1).unwrap_or(key)
 }

@@ -12,6 +12,7 @@
 //! simulates input.
 
 use super::api::{self, Lcu};
+use crate::i18n::{tr, trf};
 use super::state::{b, i, s};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -68,7 +69,7 @@ pub fn dodge(api: &Lcu) -> api::Result<()> {
 pub fn install_dir(api: &Lcu) -> api::Result<String> {
     match api.get("/data-store/v1/install-dir")? {
         Value::String(dir) if !dir.is_empty() => Ok(dir),
-        other => Err(api::Error::Net(format!("unexpected install folder: {other}"))),
+        other => Err(api::Error::Net(trf("unexpected install folder: {value}", &[("value", &other)]))),
     }
 }
 
@@ -99,7 +100,7 @@ pub fn zoom_scale(api: &Lcu) -> api::Result<f64> {
     let v = api.get("/riotclient/zoom-scale")?;
     let z = v.as_f64().or_else(|| v.as_str().and_then(|t| t.trim().parse().ok())).unwrap_or(-1.0);
     if z <= 0.0 {
-        return Err(api::Error::Net("the client did not report its zoom scale".into()));
+        return Err(api::Error::Net(tr("the client did not report its zoom scale").into()));
     }
     Ok(z)
 }
@@ -138,7 +139,7 @@ pub fn set_settings_locked(dir: &Path, locked: bool) -> std::io::Result<usize> {
         n += 1;
     }
     if n == 0 {
-        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, format!("no game settings file in {}", dir.display())));
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, trf("no game settings file in {dir}", &[("dir", &dir.display())])));
     }
     Ok(n)
 }
@@ -317,7 +318,7 @@ pub fn kill_processes(exe: &str) -> Result<usize, String> {
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
-            return Err("cannot list processes".into());
+            return Err(tr("cannot list processes").into());
         }
         let mut e: PROCESSENTRY32W = std::mem::zeroed();
         e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
@@ -335,7 +336,7 @@ pub fn kill_processes(exe: &str) -> Result<usize, String> {
         CloseHandle(snap);
     }
     if pids.is_empty() {
-        return Err(format!("{exe} is not running"));
+        return Err(trf("{exe} is not running", &[("exe", &exe)]));
     }
     let mut killed = 0;
     for pid in &pids {
@@ -351,14 +352,14 @@ pub fn kill_processes(exe: &str) -> Result<usize, String> {
         }
     }
     if killed == 0 {
-        return Err(format!("{exe} could not be stopped (start Lookout as administrator)"));
+        return Err(trf("{exe} could not be stopped (start Lookout as administrator)", &[("exe", &exe)]));
     }
     Ok(killed)
 }
 
 #[cfg(not(windows))]
 pub fn kill_processes(exe: &str) -> Result<usize, String> {
-    Err(format!("cannot stop {exe} on this system"))
+    Err(trf("cannot stop {exe} on this system", &[("exe", &exe)]))
 }
 
 // ---------------------------------------------------------------- Client window
@@ -412,14 +413,14 @@ pub fn client_window_size() -> Option<(i32, i32)> {
 #[cfg(windows)]
 pub fn fix_window(zoom: f64, base_w: i32, base_h: i32) -> Result<(i32, i32), String> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SetWindowPos, HWND_TOP, SM_CXSCREEN, SM_CYSCREEN, SWP_NOZORDER};
-    let (main, cef) = client_windows().ok_or("the League client window is not open")?;
+    let (main, cef) = client_windows().ok_or(tr("the League client window is not open"))?;
     let size = window_size(base_w, base_h, zoom);
     unsafe {
         let pos = centered((GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)), size);
         let ok = SetWindowPos(main, HWND_TOP, pos.0, pos.1, size.0, size.1, SWP_NOZORDER) != 0
             && SetWindowPos(cef, HWND_TOP, 0, 0, size.0, size.1, SWP_NOZORDER) != 0;
         if !ok {
-            return Err("Windows refused to resize the client (start Lookout as administrator)".into());
+            return Err(tr("Windows refused to resize the client (start Lookout as administrator)").into());
         }
     }
     Ok(size)
@@ -427,7 +428,7 @@ pub fn fix_window(zoom: f64, base_w: i32, base_h: i32) -> Result<(i32, i32), Str
 
 #[cfg(not(windows))]
 pub fn fix_window(_zoom: f64, _base_w: i32, _base_h: i32) -> Result<(i32, i32), String> {
-    Err("only available on Windows".into())
+    Err(tr("only available on Windows").into())
 }
 
 // ---------------------------------------------------------------- Payloads

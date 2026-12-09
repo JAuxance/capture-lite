@@ -7,6 +7,7 @@
 //! declared here).
 
 use crate::db::GameEvent;
+use crate::i18n::{tr, trk};
 
 /// Champion played, recorded once per game (never shown on the timeline).
 /// The value is an event kind stored in the database: do not change it.
@@ -21,13 +22,15 @@ pub fn is_meta(kind: &str) -> bool {
     kind.starts_with("meta_")
 }
 
-/// Best kill streak of the video.
+/// Best kill streak of the video, as its English label (translate it for display).
 fn best_multikill(events: &[GameEvent]) -> Option<&'static str> {
     // Ordered from best to worst so `find` returns the most impressive one.
-    // These labels are the ones stored with "multikill" events (data).
-    ["Penta kill", "Quadra kill", "Triple kill", "Double kill"]
+    // These labels are the ones stored with "multikill" events (data): in
+    // English for older videos, in the interface language of the moment
+    // since translation, so both spellings are recognised.
+    [trk("Penta kill"), trk("Quadra kill"), trk("Triple kill"), trk("Double kill")]
         .into_iter()
-        .find(|name| events.iter().any(|e| e.kind == "multikill" && e.label == *name))
+        .find(|name| events.iter().any(|e| e.kind == "multikill" && (e.label == *name || e.label == tr(name))))
 }
 
 /// Builds the automatic title of a video.
@@ -67,10 +70,17 @@ pub fn auto_title(
         parts.push(format!("{k}/{d}/{a}"));
     }
     if let Some(best) = best_multikill(events) {
-        parts.push(best.to_string());
+        parts.push(tr(best).to_string());
     }
     if let Some(r) = result {
-        parts.push(r.to_string());
+        // Stored label: "Victory"/"Defeat" in older videos (translated here),
+        // already in the interface language in newer ones (kept as is).
+        parts.push(match r {
+            "Victory" => tr("Victory"),
+            "Defeat" => tr("Defeat"),
+            other => other,
+        }
+        .to_string());
     }
     // Two videos of the same game with no stats would otherwise share a title.
     if !has_stats && result.is_none() {

@@ -8,6 +8,7 @@
 //! is parsed from its stderr / `-progress` output, which is why several
 //! string constants below are FFmpeg output fragments, not UI text.
 
+use crate::i18n::{tr, trf};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -114,7 +115,7 @@ fn run(mut cmd: Command) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .output()
-        .map_err(|e| format!("Could not start FFmpeg: {e}"))?;
+        .map_err(|e| trf("Could not start FFmpeg: {e}", &[("e", &e)]))?;
     if out.status.success() {
         Ok(())
     } else {
@@ -143,7 +144,7 @@ pub fn encoder_label(name: &str) -> &'static str {
         "h264_nvenc" => "NVIDIA NVENC",
         "h264_amf" => "AMD AMF",
         "h264_qsv" => "Intel Quick Sync",
-        "libx264" => "CPU (H.264 only)",
+        "libx264" => tr("CPU (H.264 only)"),
         "hevc_nvenc" => "NVIDIA NVENC (HEVC)",
         "hevc_amf" => "AMD AMF (HEVC)",
         "hevc_qsv" => "Intel Quick Sync (HEVC)",
@@ -151,8 +152,8 @@ pub fn encoder_label(name: &str) -> &'static str {
         "av1_nvenc" => "NVIDIA NVENC (AV1)",
         "av1_amf" => "AMD AMF (AV1)",
         "av1_qsv" => "Intel Quick Sync (AV1)",
-        "auto" => "Automatic",
-        _ => "Unknown",
+        "auto" => tr("Automatic"),
+        _ => tr("Unknown"),
     }
 }
 
@@ -473,8 +474,8 @@ pub fn concat(ffmpeg: &Path, segments: &[PathBuf], out: &Path, has_audio: bool) 
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut child = c.spawn().map_err(|e| format!("Could not start FFmpeg: {e}"))?;
-    let mut stdin = child.stdin.take().ok_or("FFmpeg input unavailable")?;
+    let mut child = c.spawn().map_err(|e| trf("Could not start FFmpeg: {e}", &[("e", &e)]))?;
+    let mut stdin = child.stdin.take().ok_or(tr("FFmpeg input unavailable"))?;
     let stderr = child.stderr.take();
     // Read in parallel: a full error pipe would block FFmpeg.
     let log = std::thread::spawn(move || {
@@ -556,7 +557,7 @@ pub fn run_progress(
     use std::io::BufRead;
     use std::sync::atomic::Ordering;
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("Could not start FFmpeg: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| trf("Could not start FFmpeg: {e}", &[("e", &e)]))?;
     bind_to_app_lifetime(&child);
     // stderr is drained on its own thread so a chatty FFmpeg cannot block on
     // a full pipe while we are reading stdout.

@@ -10,6 +10,7 @@
 //! `ffmpeg_input_args` to the FFmpeg command line and uses `mix_filter` to
 //! merge them into the single audio track of the recording.
 
+use crate::i18n::{tr, trf};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
 use std::io::Write;
@@ -109,7 +110,7 @@ fn build_stream(dev: &cpal::Device, loopback: bool, ring: Ring) -> Result<(cpal:
             err,
             None,
         ),
-        f => return Err(format!("unsupported audio format: {f:?}")),
+        f => return Err(trf("unsupported audio format: {f}", &[("f", &format!("{f:?}"))])),
     }
     .map_err(|e| e.to_string())?;
     stream.play().map_err(|e| e.to_string())?;
@@ -163,7 +164,7 @@ impl AudioSource {
         // only reports its format (or its error) back.
         std::thread::spawn(move || {
             let Some(dev) = find_device(loopback, &device) else {
-                let _ = tx.send(Err(if loopback { "no audio output" } else { "no microphone" }.into()));
+                let _ = tx.send(Err(if loopback { tr("no audio output") } else { tr("no microphone") }.into()));
                 return;
             };
             let ring: Ring = Arc::new(Mutex::new(VecDeque::new()));
@@ -191,7 +192,7 @@ impl AudioSource {
             Err(_) => {
                 // The capture thread will stop by itself (microphone released).
                 stop.store(true, Ordering::SeqCst);
-                return Err("the audio device is not responding".to_string());
+                return Err(tr("the audio device is not responding").to_string());
             }
         };
         Ok(Self { pipe, rate, channels, volume, filter: String::new(), stop })
@@ -325,7 +326,7 @@ fn create_pipe(name: &str) -> Result<PipeHandle, String> {
     use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT};
     let w = wide(name);
     // Without a descriptor we refuse rather than expose the sound to everyone.
-    let (sa, sd) = pipe_security().ok_or("could not secure the audio pipe")?;
+    let (sa, sd) = pipe_security().ok_or(tr("could not secure the audio pipe"))?;
     let h = unsafe {
         // FIRST_PIPE_INSTANCE: fail if someone already created a pipe with
         // this name. REJECT_REMOTE_CLIENTS: never reachable over the network.
@@ -344,7 +345,7 @@ fn create_pipe(name: &str) -> Result<PipeHandle, String> {
     // The pipe keeps its own copy of the descriptor.
     unsafe { LocalFree(sd.cast()) };
     if h == INVALID_HANDLE_VALUE {
-        return Err("could not create the audio pipe".into());
+        return Err(tr("could not create the audio pipe").into());
     }
     Ok(PipeHandle(h))
 }

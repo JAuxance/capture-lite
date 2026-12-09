@@ -4,6 +4,7 @@
 //! (http://127.0.0.1:<port>). The user supplies their own Google Cloud
 //! client ID (free). Upload: "resumable" upload in 8 MB chunks.
 
+use crate::i18n::{tr, trf};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::net::TcpListener;
@@ -120,7 +121,7 @@ fn open_browser(url: &str) {
 /// 2 minutes). Result of a sign-in: (refresh_token, channel name).
 pub fn connect(client_id: &str, client_secret: &str) -> Result<(String, String), String> {
     if client_id.trim().is_empty() {
-        return Err("Enter the Google client ID first".into());
+        return Err(tr("Enter the Google client ID first").into());
     }
     // Port 0: the OS picks a free port, which Google accepts for loopback
     // redirects of desktop apps.
@@ -149,7 +150,7 @@ pub fn connect(client_id: &str, client_secret: &str) -> Result<(String, String),
         // Checked on every pass: repeated local connections do not extend
         // the wait.
         if start.elapsed() >= Duration::from_secs(120) {
-            return Err("Sign-in canceled (timed out)".into());
+            return Err(tr("Sign-in canceled (timed out)").into());
         }
         let mut stream = match listener.accept() {
             Ok((s, _)) => s,
@@ -173,11 +174,15 @@ pub fn connect(client_id: &str, client_secret: &str) -> Result<(String, String),
         // Page shown in the user's browser tab.
         let page = if code.is_some() {
             format!(
-                "<html><meta charset=utf-8><body style=\"font-family:system-ui;text-align:center;padding-top:80px\"><h2>Connected to YouTube</h2><p>You can close this tab and go back to {}.</p></body></html>",
-                crate::util::APP_NAME
+                "<html><meta charset=utf-8><body style=\"font-family:system-ui;text-align:center;padding-top:80px\"><h2>{}</h2><p>{}</p></body></html>",
+                tr("Connected to YouTube"),
+                trf("You can close this tab and go back to {app}.", &[("app", &crate::util::APP_NAME)])
             )
         } else {
-            "<html><meta charset=utf-8><body style=\"font-family:system-ui;text-align:center;padding-top:80px\"><h2>Sign-in refused</h2></body></html>".into()
+            format!(
+                "<html><meta charset=utf-8><body style=\"font-family:system-ui;text-align:center;padding-top:80px\"><h2>{}</h2></body></html>",
+                tr("Sign-in refused")
+            )
         };
         let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}", page.len());
         drop(stream);
@@ -187,7 +192,7 @@ pub fn connect(client_id: &str, client_secret: &str) -> Result<(String, String),
         // Right `state` but no code: Google reported a refusal (e.g. the
         // user clicked "Cancel"). Anything else was not our redirect.
         if state_ok {
-            return Err(get("error").unwrap_or_else(|| "Sign-in refused".into()));
+            return Err(get("error").unwrap_or_else(|| tr("Sign-in refused").into()));
         }
     };
 
@@ -206,7 +211,7 @@ pub fn connect(client_id: &str, client_secret: &str) -> Result<(String, String),
         .map_err(err_text)?
         .into_json()
         .map_err(|e| e.to_string())?;
-    let refresh = tok.get("refresh_token").and_then(Value::as_str).ok_or("Google did not return a token")?.to_string();
+    let refresh = tok.get("refresh_token").and_then(Value::as_str).ok_or(tr("Google did not return a token"))?.to_string();
     let access = tok.get("access_token").and_then(Value::as_str).unwrap_or("");
     // The channel name is only cosmetic: a failure here falls back to a
     // generic label rather than failing the sign-in.
@@ -229,7 +234,7 @@ fn access_token(a: &ureq::Agent, id: &str, secret: &str, refresh: &str) -> Resul
         .map_err(err_text)?
         .into_json()
         .map_err(|e| e.to_string())?;
-    v.get("access_token").and_then(Value::as_str).map(String::from).ok_or_else(|| "YouTube session expired, sign in again".into())
+    v.get("access_token").and_then(Value::as_str).map(String::from).ok_or_else(|| tr("YouTube session expired, sign in again").into())
 }
 
 /// State of the current upload, shared with the UI.
@@ -283,7 +288,7 @@ pub fn upload(req: &Request, file: &Path, state: &Arc<Mutex<Upload>>) -> Result<
         .set("X-Upload-Content-Length", &total.to_string())
         .send_json(meta)
         .map_err(err_text)?;
-    let session = init.header("Location").ok_or("YouTube did not open an upload session")?.to_string();
+    let session = init.header("Location").ok_or(tr("YouTube did not open an upload session"))?.to_string();
 
     // Step 2: send the file chunk by chunk, from wherever YouTube says it is.
     let mut sent: u64 = 0;
@@ -322,7 +327,7 @@ pub fn upload(req: &Request, file: &Path, state: &Arc<Mutex<Upload>>) -> Result<
         match resp.status() {
             200 | 201 => {
                 let v: Value = resp.into_json().map_err(|e| e.to_string())?;
-                let id = v.get("id").and_then(Value::as_str).ok_or("Unexpected response from YouTube")?;
+                let id = v.get("id").and_then(Value::as_str).ok_or(tr("Unexpected response from YouTube"))?;
                 return Ok(format!("https://youtu.be/{id}"));
             }
             308 => {
@@ -335,7 +340,7 @@ pub fn upload(req: &Request, file: &Path, state: &Arc<Mutex<Upload>>) -> Result<
                     .unwrap_or(end);
                 *state.lock().unwrap() = Upload::Running(sent as f32 / total.max(1) as f32);
             }
-            c => return Err(format!("Unexpected status: {c}")),
+            c => return Err(trf("Unexpected status: {c}", &[("c", &c)])),
         }
     }
 }

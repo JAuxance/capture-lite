@@ -25,6 +25,7 @@ mod profile;
 #[path = "toolkit_rewards.rs"]
 mod rewards;
 
+use crate::i18n::{tr, trf, trk};
 use crate::lcu::{self, api, api::Lcu};
 use crate::theme::{self, Kind};
 use eframe::egui::{self, Margin, Ui};
@@ -53,13 +54,13 @@ pub enum Tab {
 
 /// Tab bar entries: tab, icon, label.
 const TABS: [(Tab, &str, &str); 7] = [
-    (Tab::Client, ic::DESKTOP, "Client"),
-    (Tab::Flow, ic::PLAY_CIRCLE, "Game flow"),
-    (Tab::Champ, ic::USERS_THREE, "Champ select"),
-    (Tab::Lobby, ic::DOOR_OPEN, "Lobby"),
-    (Tab::Profile, ic::USER_CIRCLE, "Profile"),
-    (Tab::Rewards, ic::GIFT, "Rewards"),
-    (Tab::Friends, ic::ADDRESS_BOOK, "Friends"),
+    (Tab::Client, ic::DESKTOP, trk("Client")),
+    (Tab::Flow, ic::PLAY_CIRCLE, trk("Game flow")),
+    (Tab::Champ, ic::USERS_THREE, trk("Champ select")),
+    (Tab::Lobby, ic::DOOR_OPEN, trk("Lobby")),
+    (Tab::Profile, ic::USER_CIRCLE, trk("Profile")),
+    (Tab::Rewards, ic::GIFT, trk("Rewards")),
+    (Tab::Friends, ic::ADDRESS_BOOK, trk("Friends")),
 ];
 
 /// UI state of the page (kept while switching pages).
@@ -86,7 +87,8 @@ pub struct State {
 pub fn ui(ui: &mut Ui, st: &mut State) {
     let mut tab = st.tab;
     super::widgets::header(ui, super::Page::Toolkit, |ui| {
-        theme::tabs(ui, &mut tab, &TABS);
+        let tabs = TABS.map(|(t, icon, label)| (t, icon, tr(label)));
+        theme::tabs(ui, &mut tab, &tabs);
     });
     st.tab = tab;
     if st.tab != Tab::Client && !super::require_connection(ui) {
@@ -231,7 +233,7 @@ impl<T: Send + Sync + 'static> Fetch<T> {
         };
         let inner = self.inner.clone();
         let Some(api) = lcu::api() else {
-            inner.lock().unwrap().slot = Slot::Failed("Not connected to the League client".into());
+            inner.lock().unwrap().slot = Slot::Failed(tr("Not connected to the League client").into());
             return;
         };
         std::thread::spawn(move || {
@@ -295,12 +297,12 @@ fn slot_ui<T: Send + Sync + 'static>(ui: &mut Ui, fetch: &Fetch<T>) -> Option<Ar
         Slot::Loading => {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(theme::secondary("Loading…", 13.0));
+                ui.label(theme::secondary(tr("Loading…"), 13.0));
             });
             None
         }
         Slot::Failed(e) => {
-            ui.label(egui::RichText::new(format!("Could not load: {e}")).size(12.5).color(theme::p().red));
+            ui.label(egui::RichText::new(trf("Could not load: {e}", &[("e", &e)])).size(12.5).color(theme::p().red));
             None
         }
         Slot::Idle => None,
@@ -309,5 +311,5 @@ fn slot_ui<T: Send + Sync + 'static>(ui: &mut Ui, fetch: &Fetch<T>) -> Option<Ar
 
 /// Refresh icon button; returns true when clicked.
 fn refresh_button(ui: &mut Ui, busy: bool) -> bool {
-    ui.add_enabled_ui(!busy, |ui| theme::icon_button(ui, ic::ARROWS_CLOCKWISE, false, "Refresh").clicked()).inner
+    ui.add_enabled_ui(!busy, |ui| theme::icon_button(ui, ic::ARROWS_CLOCKWISE, false, tr("Refresh")).clicked()).inner
 }

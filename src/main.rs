@@ -60,7 +60,7 @@ fn main() -> eframe::Result<()> {
     let p = paths::get();
     let db = db::Db::open(&p.db).expect("Could not open the database");
     let settings = db.load_settings();
-    i18n::set(settings.language);
+    i18n::set(snapshot::language().unwrap_or(settings.language));
     let (tx, rx) = std::sync::mpsc::channel();
     let shared = recorder::Recorder::new(settings.clone(), tx);
     // Screenshot mode: interface only, no capture and no background tasks.

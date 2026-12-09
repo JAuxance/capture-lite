@@ -7,6 +7,7 @@
 //! older versions are ignored and missing ones take their default
 //! (`#[serde(default)]`), so old settings files keep loading.
 
+use crate::i18n::tr;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -30,10 +31,10 @@ impl QualityPreset {
     /// Full label shown in the quality picker.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Low => "Low · 720p 30 fps",
-            Self::Standard => "Standard · 720p 60 fps",
-            Self::High => "High · 1080p 60 fps",
-            Self::Custom => "Custom",
+            Self::Low => tr("Low · 720p 30 fps"),
+            Self::Standard => tr("Standard · 720p 60 fps"),
+            Self::High => tr("High · 1080p 60 fps"),
+            Self::Custom => tr("Custom"),
         }
     }
 
@@ -41,10 +42,10 @@ impl QualityPreset {
     #[allow(dead_code)]
     pub fn short(self) -> &'static str {
         match self {
-            Self::Low => "Low",
-            Self::Standard => "Standard",
-            Self::High => "High",
-            Self::Custom => "Custom",
+            Self::Low => tr("Low"),
+            Self::Standard => tr("Standard"),
+            Self::High => tr("High"),
+            Self::Custom => tr("Custom"),
         }
     }
 

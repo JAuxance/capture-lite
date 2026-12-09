@@ -13,6 +13,7 @@ use eframe::egui::{
     RichText, Rounding, Sense, Shadow, Stroke, TextStyle, Ui,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
+use crate::i18n::tr;
 
 /// Filled Phosphor icons (selected / active state). Draw with `fill_family()`.
 pub use egui_phosphor::fill as icf;
@@ -557,9 +558,9 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
     let total: f32 = widths.iter().sum::<f32>() + 6.0;
     let (rect, _) = ui.allocate_exact_size(vec2(total, 32.0), Sense::hover());
     ui.painter().rect_filled(rect, Rounding::same(8.0), c.control);
-    // Id derived from the first label so two controls in the same Ui do not
+    // Id derived from all the labels so two controls in the same Ui do not
     // share their animation state.
-    let base = ui.id().with(("seg", options.first().map(|o| o.1).unwrap_or("")));
+    let base = ui.id().with(("seg", options.iter().map(|o| o.1).collect::<Vec<_>>()));
     // Selection pill: animated position and width.
     let mut off = 3.0;
     for ((v, _), w) in options.iter().zip(&widths) {
@@ -696,7 +697,7 @@ pub fn search_field(ui: &mut Ui, value: &mut String, width: f32) -> Response {
                 ui.add(
                     egui::TextEdit::singleline(value)
                         .frame(false)
-                        .hint_text(RichText::new("Search").color(c.text3))
+                        .hint_text(RichText::new(tr("Search")).color(c.text3))
                         .desired_width(width - 44.0)
                         .vertical_align(egui::Align::Center),
                 )

@@ -17,15 +17,32 @@ struct Shown {
     live: bool,
 }
 
-/// `Diamond III`, `Master`, or `""` when unranked.
+/// `Diamond III`, `Master`, or `""` when unranked (tier names in the
+/// interface language).
 fn rank_label(tier: &str, division: &str) -> String {
     if matches!(tier, "" | "NONE" | "NA") {
         return String::new();
     }
-    let mut t = tier.to_lowercase();
-    if let Some(first) = t.get_mut(0..1) {
-        first.make_ascii_uppercase();
-    }
+    // `tier` is the client's value (`DIAMOND`); unknown tiers are capitalized as is.
+    let t = match tier {
+        "IRON" => tr("Iron").to_string(),
+        "BRONZE" => tr("Bronze").to_string(),
+        "SILVER" => tr("Silver").to_string(),
+        "GOLD" => tr("Gold").to_string(),
+        "PLATINUM" => tr("Platinum").to_string(),
+        "EMERALD" => tr("Emerald").to_string(),
+        "DIAMOND" => tr("Diamond").to_string(),
+        "MASTER" => tr("Master").to_string(),
+        "GRANDMASTER" => tr("Grandmaster").to_string(),
+        "CHALLENGER" => tr("Challenger").to_string(),
+        _ => {
+            let mut t = tier.to_lowercase();
+            if let Some(first) = t.get_mut(0..1) {
+                first.make_ascii_uppercase();
+            }
+            t
+        }
+    };
     // Master and above have no division.
     if matches!(division, "" | "NA") || matches!(tier, "MASTER" | "GRANDMASTER" | "CHALLENGER") {
         t
@@ -52,9 +69,9 @@ fn live_account() -> Option<Shown> {
     let line2 = if !rank.is_empty() {
         rank
     } else if let Some(l) = level {
-        format!("Level {l}")
+        trf("Level {level}", &[("level", &l)])
     } else {
-        "Unranked".into()
+        tr("Unranked").into()
     };
     let icon = me.map(|m| i(m, "profileIconId")).filter(|i| *i > 0).or_else(|| chat.map(|c| i(c, "icon"))).unwrap_or(0);
     Some(Shown { name: name.to_string(), tag: tag.to_string(), line2, icon, live: true })
@@ -79,7 +96,7 @@ impl App {
             }
             None if !self.settings.account_name.is_empty() => {
                 let (name, tag) = self.settings.account_name.split_once('#').unwrap_or((&self.settings.account_name, ""));
-                Some(Shown { name: name.to_string(), tag: tag.to_string(), line2: "Client closed".into(), icon: 0, live: false })
+                Some(Shown { name: name.to_string(), tag: tag.to_string(), line2: tr("Client closed").into(), icon: 0, live: false })
             }
             None => None,
         };
@@ -116,7 +133,7 @@ impl App {
             let max_w = (rect.right() - 8.0 - x).max(0.0);
             let (line1, line2) = match &shown {
                 Some(a) => (a.name.clone(), a.line2.clone()),
-                None => ("Lookout".to_string(), "Waiting for League".to_string()),
+                None => ("Lookout".to_string(), tr("Waiting for League").to_string()),
             };
             let f1 = FontId::new(13.5, theme::bold_family());
             let n = fit_text(ui, &line1, &f1, max_w);
@@ -141,9 +158,9 @@ impl App {
         let tip = match &shown {
             Some(a) if a.tag.is_empty() => format!("{}\n{}", a.name, a.line2),
             Some(a) => format!("{}#{}\n{}", a.name, a.tag, a.line2),
-            None => "Open League to link your account".to_string(),
+            None => tr("Open League to link your account").to_string(),
         };
-        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("{tip}\nClick to open your match history"));
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(trf("{tip}\nClick to open your match history", &[("tip", &tip)]));
         if resp.clicked() {
             theme::title_fly(ui.ctx(), resp.rect);
             self.close_player();

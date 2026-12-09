@@ -12,6 +12,7 @@
 //! `impl App` block and keeps its UI state in a dedicated struct held by `App`.
 
 use crate::db::{Db, GameEvent, VideoRow};
+use crate::i18n::{tr, trf, trk};
 use crate::youtube::{self, Upload};
 use std::sync::{Arc, Mutex};
 use crate::hotkeys::{self, Hotkeys};
@@ -71,14 +72,14 @@ impl Coll {
     /// Page title shown above the grid.
     fn title(&self) -> String {
         match self {
-            Coll::All => "All videos".into(),
-            Coll::Replays => "Replays".into(),
-            Coll::Recordings => "Recordings".into(),
-            Coll::Clips => "Clips".into(),
-            Coll::Favorites => "Favorites".into(),
-            Coll::Trash => "Recently deleted".into(),
+            Coll::All => tr("All videos").into(),
+            Coll::Replays => tr("Replays").into(),
+            Coll::Recordings => tr("Recordings").into(),
+            Coll::Clips => tr("Clips").into(),
+            Coll::Favorites => tr("Favorites").into(),
+            Coll::Trash => tr("Recently deleted").into(),
             Coll::Game(g) => g.clone(),
-            Coll::Remote => "Player".into(),
+            Coll::Remote => tr("Player").into(),
         }
     }
 
@@ -131,14 +132,14 @@ enum SettingsTab {
 }
 
 impl SettingsTab {
-    /// Every tab in display order, with its icon and label.
+    /// Every tab in display order, with its icon and label (translated where drawn).
     const ALL: [(SettingsTab, &'static str, &'static str); 6] = [
-        (SettingsTab::General, ic::SLIDERS_HORIZONTAL, "General"),
-        (SettingsTab::Capture, ic::VIDEO_CAMERA, "Capture"),
-        (SettingsTab::Lol, ic::CROSSHAIR, "LoL assistant"),
-        (SettingsTab::Coach, ic::CHALKBOARD_TEACHER, "Coach"),
-        (SettingsTab::Client, ic::PLUGS_CONNECTED, "League client"),
-        (SettingsTab::Advanced, ic::WRENCH, "Accounts & advanced"),
+        (SettingsTab::General, ic::SLIDERS_HORIZONTAL, trk("General")),
+        (SettingsTab::Capture, ic::VIDEO_CAMERA, trk("Capture")),
+        (SettingsTab::Lol, ic::CROSSHAIR, trk("LoL assistant")),
+        (SettingsTab::Coach, ic::CHALKBOARD_TEACHER, trk("Coach")),
+        (SettingsTab::Client, ic::PLUGS_CONNECTED, trk("League client")),
+        (SettingsTab::Advanced, ic::WRENCH, trk("Accounts & advanced")),
     ];
 
     /// Short name used by snapshot mode (`settings-<name>`). Unknown names fall
@@ -461,7 +462,7 @@ impl App {
         crate::lcu::spawn(cc.egui_ctx.clone());
         match window::create_tray(app.shared.clone()) {
             Ok(t) => app.tray = Some(t),
-            Err(e) => app.toast(format!("Notification area icon unavailable: {e}"), true),
+            Err(e) => app.toast(trf("Notification area icon unavailable: {e}", &[("e", &e)]), true),
         }
         {
             let sh = app.shared.clone();
@@ -474,7 +475,7 @@ impl App {
         // (empty `last_version`), then remember the version.
         if app.settings.last_version != updater::VERSION {
             if !app.settings.last_version.is_empty() {
-                app.toast(format!("{} was updated to version {}.", util::APP_NAME, updater::VERSION), false);
+                app.toast(trf("{app} was updated to version {version}.", &[("app", &util::APP_NAME), ("version", &updater::VERSION)]), false);
             }
             app.settings.last_version = updater::VERSION.to_string();
             app.draft.last_version = app.settings.last_version.clone();
@@ -487,10 +488,10 @@ impl App {
                 }
                 app.hotkeys = Some(hk);
             }
-            Err(e) => app.toast(format!("Global hotkeys unavailable: {e}"), true),
+            Err(e) => app.toast(trf("Global hotkeys unavailable: {e}", &[("e", &e)]), true),
         }
         if app.shared.lock().unwrap().ffmpeg.is_none() {
-            app.toast("FFmpeg not found: set its path in Settings › Accounts & advanced.".into(), true);
+            app.toast(tr("FFmpeg not found: set its path in Settings › Accounts & advanced.").into(), true);
         }
         app.reload();
         app.coach_init();
@@ -557,7 +558,7 @@ impl App {
     /// Requires a connected YouTube account.
     fn open_yt_dialog(&mut self, v: &VideoRow) {
         if self.settings.yt_refresh_token.is_empty() {
-            self.toast("Connect your YouTube account in Settings first".into(), true);
+            self.toast(tr("Connect your YouTube account in Settings first").into(), true);
             return;
         }
         self.yt_dialog = Some(YtDialog { uuid: v.uuid.clone(), title: self.title_of(v), description: String::new(), privacy: "unlisted" });
@@ -615,9 +616,9 @@ impl App {
                 Ok(url) => {
                     self.ctx.copy_text(url.clone());
                     self.yt_urls.insert(uuid, url.clone());
-                    self.toast(format!("Live on YouTube · link copied\n{url}"), false);
+                    self.toast(trf("Live on YouTube · link copied\n{url}", &[("url", &url)]), false);
                 }
-                Err(e) => self.toast(format!("YouTube upload failed: {e}"), true),
+                Err(e) => self.toast(trf("YouTube upload failed: {e}", &[("e", &e)]), true),
             }
         }
         if let Some(c) = self.yt_connect.clone() {
@@ -629,9 +630,9 @@ impl App {
                         self.draft.yt_refresh_token = token;
                         self.draft.yt_channel = channel.clone();
                         self.apply_settings();
-                        self.toast(format!("Connected to {channel}"), false);
+                        self.toast(trf("Connected to {channel}", &[("channel", &channel)]), false);
                     }
-                    Err(e) => self.toast(format!("YouTube sign-in: {e}"), true),
+                    Err(e) => self.toast(trf("YouTube sign-in: {e}", &[("e", &e)]), true),
                 }
             }
         }
@@ -665,29 +666,29 @@ impl App {
                     ui.set_width(420.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(ic::YOUTUBE_LOGO).size(22.0).color(Color32::from_rgb(0xFF, 0x30, 0x30)));
-                        ui.label(theme::bold("Publish to YouTube", 16.0));
+                        ui.label(theme::bold(tr("Publish to YouTube"), 16.0));
                     });
                     ui.add_space(14.0);
-                    ui.label(theme::secondary("Title", 12.0));
+                    ui.label(theme::secondary(tr("Title"), 12.0));
                     // YouTube rejects titles longer than 100 characters.
                     ui.add(egui::TextEdit::singleline(&mut d.title).desired_width(f32::INFINITY).char_limit(100).margin(vec2(8.0, 6.0)));
                     ui.add_space(8.0);
-                    ui.label(theme::secondary("Description", 12.0));
+                    ui.label(theme::secondary(tr("Description"), 12.0));
                     ui.add(egui::TextEdit::multiline(&mut d.description).desired_width(f32::INFINITY).desired_rows(3).margin(vec2(8.0, 6.0)));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        ui.label(theme::secondary("Visibility", 12.0));
+                        ui.label(theme::secondary(tr("Visibility"), 12.0));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             // The first element of each pair is the YouTube API value.
-                            theme::segmented(ui, &mut d.privacy, &[("private", "Private"), ("unlisted", "Unlisted"), ("public", "Public")]);
+                            theme::segmented(ui, &mut d.privacy, &[("private", tr("Private||video")), ("unlisted", tr("Unlisted")), ("public", tr("Public"))]);
                         });
                     });
                     ui.add_space(16.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if theme::button(ui, Kind::Primary, Some(ic::UPLOAD_SIMPLE), "Publish").clicked() {
+                        if theme::button(ui, Kind::Primary, Some(ic::UPLOAD_SIMPLE), tr("Publish")).clicked() {
                             send = true;
                         }
-                        if theme::button(ui, Kind::Secondary, None, "Cancel").clicked() {
+                        if theme::button(ui, Kind::Secondary, None, tr("Cancel")).clicked() {
                             keep = false;
                         }
                     });
@@ -740,7 +741,7 @@ impl App {
         self.draft.stats_link = url.clone();
         self.shared.lock().unwrap().settings.stats_link = url;
         if let Err(e) = self.db.save_settings(&self.settings) {
-            self.toast(format!("Could not save the link: {e}"), true);
+            self.toast(trf("Could not save the link: {e}", &[("e", &e)]), true);
         }
     }
 
@@ -748,8 +749,8 @@ impl App {
     fn stats_button(&mut self, ui: &mut Ui) {
         let url = self.settings.stats_link.clone();
         let Some(host) = stats_link::host(&url) else {
-            if theme::button(ui, Kind::Plain, Some(ic::LINK_SIMPLE), "Stats link")
-                .on_hover_text("Add your U.GG, OP.GG, DPM.LOL… profile")
+            if theme::button(ui, Kind::Plain, Some(ic::LINK_SIMPLE), tr("Stats link"))
+                .on_hover_text(tr("Add your U.GG, OP.GG, DPM.LOL… profile"))
                 .clicked()
             {
                 self.stats_edit = Some(String::new());
@@ -771,21 +772,21 @@ impl App {
         let ns = name.size();
         ui.painter().galley(pos2(logo.right() + 7.0, rect.center().y - ns.y / 2.0), name, c.text);
         ui.painter().text(pos2(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, ic::ARROW_SQUARE_OUT, FontId::proportional(13.0), c.text2);
-        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!("Open {url}"));
+        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(trf("Open {url}", &[("url", &url)]));
         if resp.clicked() {
             util::open_url(&url);
         }
         resp.context_menu(|ui| {
-            if ui.button("Edit link").clicked() {
+            if ui.button(tr("Edit link")).clicked() {
                 self.stats_edit = Some(url.clone());
                 ui.close_menu();
             }
-            if ui.button("Remove link").clicked() {
+            if ui.button(tr("Remove link")).clicked() {
                 self.set_stats_link(String::new());
                 ui.close_menu();
             }
         });
-        if theme::icon_button(ui, ic::PENCIL_SIMPLE, false, "Edit link").clicked() {
+        if theme::icon_button(ui, ic::PENCIL_SIMPLE, false, tr("Edit link")).clicked() {
             self.stats_edit = Some(url);
         }
     }
@@ -813,10 +814,10 @@ impl App {
                     ui.set_width(420.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(ic::LINK_SIMPLE).size(20.0).color(c.accent));
-                        ui.label(theme::bold("Stats link", 16.0));
+                        ui.label(theme::bold(tr("Stats link"), 16.0));
                     });
                     ui.add_space(6.0);
-                    ui.label(theme::secondary("Paste the link to your profile: U.GG, OP.GG, DPM.LOL, League of Graphs, Mobalytics…", 12.0));
+                    ui.label(theme::secondary(tr("Paste the link to your profile: U.GG, OP.GG, DPM.LOL, League of Graphs, Mobalytics…"), 12.0));
                     ui.add_space(12.0);
                     let edit = ui.add(
                         egui::TextEdit::singleline(&mut text)
@@ -839,13 +840,13 @@ impl App {
                             let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
                             site_logo(ui, r, &site, icon);
                             ui.label(theme::bold(site.name, 13.0));
-                            ui.label(theme::secondary("detected", 12.0));
+                            ui.label(theme::secondary(tr("detected"), 12.0));
                         }
                         None if text.trim().is_empty() => {
-                            ui.label(theme::secondary("The site is recognized automatically.", 12.0));
+                            ui.label(theme::secondary(tr("The site is recognized automatically."), 12.0));
                         }
                         None => {
-                            ui.label(RichText::new("This link is not valid").size(12.0).color(c.red));
+                            ui.label(RichText::new(tr("This link is not valid")).size(12.0).color(c.red));
                         }
                     });
                     // egui removes focus from a single-line field on Enter: that
@@ -856,14 +857,14 @@ impl App {
                     ui.add_space(16.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_enabled_ui(link.is_some(), |ui| {
-                            if theme::button(ui, Kind::Primary, None, "Save").clicked() {
+                            if theme::button(ui, Kind::Primary, None, tr("Save")).clicked() {
                                 save = true;
                             }
                         });
-                        if theme::button(ui, Kind::Secondary, None, "Cancel").clicked() {
+                        if theme::button(ui, Kind::Secondary, None, tr("Cancel")).clicked() {
                             keep = false;
                         }
-                        if had_link && theme::button(ui, Kind::Destructive, None, "Remove").clicked() {
+                        if had_link && theme::button(ui, Kind::Destructive, None, tr("Remove")).clicked() {
                             remove = true;
                         }
                     });
@@ -954,7 +955,14 @@ impl App {
                             None => false,
                         };
                     if !opened {
-                        self.toast(format!("{} saved to the library", util::kind_label(&kind)), false);
+                        // One sentence per kind (`kind` is a database value).
+                        let msg = match kind.as_str() {
+                            "replay" => tr("Replay saved to the library"),
+                            "recording" => tr("Recording saved to the library"),
+                            "clip" => tr("Clip saved to the library"),
+                            _ => tr("Video saved to the library"),
+                        };
+                        self.toast(msg.into(), false);
                     }
                 }
                 AppEvent::ThumbReady(uuid) => {
@@ -1078,9 +1086,9 @@ impl App {
                 // so the list above can scroll in a short window.
                 let update = self.update.lock().unwrap().clone();
                 let update_label = match &update {
-                    UpdateState::Available(r) => Some(format!("Update {}", r.version)),
-                    UpdateState::Downloading(_, p) => Some(format!("Downloading… {:.0}%", p * 100.0)),
-                    UpdateState::Ready(..) => Some("Update ready".to_string()),
+                    UpdateState::Available(r) => Some(trf("Update {version}", &[("version", &r.version)])),
+                    UpdateState::Downloading(_, p) => Some(trf("Downloading… {pct}%", &[("pct", &format!("{:.0}", p * 100.0))])),
+                    UpdateState::Ready(..) => Some(tr("Update ready").to_string()),
                     _ => None,
                 };
                 // Based on the actual width, so the layout switches partway
@@ -1088,16 +1096,16 @@ impl App {
                 let folded = ui.available_width() < 120.0;
                 let coach_line = if self.coach_watched() { 24.0 } else { 0.0 };
                 let (dot, title) = match &st.recording {
-                    Some(_) => (c.accent, "Recording"),
-                    None if st.buffer => (c.green, "Capturing"),
-                    None => (c.text3, "Ready to record"),
+                    Some(_) => (c.accent, tr("Recording")),
+                    None if st.buffer => (c.green, tr("Capturing")),
+                    None => (c.text3, tr("Ready to record")),
                 };
                 let line2 = match &st.recording {
-                    Some((t, g)) => format!("{} · {}", util::fmt_dur(*t), g.clone().unwrap_or_else(|| "manual".into())),
-                    None if !st.ffmpeg => "FFmpeg not found".into(),
+                    Some((t, g)) => format!("{} · {}", util::fmt_dur(*t), g.clone().unwrap_or_else(|| tr("manual").into())),
+                    None if !st.ffmpeg => tr("FFmpeg not found").into(),
                     // Automatic recording is the normal state: the title says it all.
                     None if self.settings.auto_record => String::new(),
-                    None => format!("{} to record", self.settings.hotkey_toggle_record),
+                    None => trf("{key} to record", &[("key", &self.settings.hotkey_toggle_record)]),
                 };
                 let card_h = if folded { 36.0 } else if line2.is_empty() { 48.0 + coach_line } else { 72.0 + coach_line };
                 // Height of everything below, to push it against the bottom
@@ -1106,12 +1114,12 @@ impl App {
                 let list_h = (ui.available_height() - bottom_h - 8.0).max(48.0);
                 egui::ScrollArea::vertical().id_salt("side_list").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
                     let items: [(Coll, &str, &str, usize); 4] = [
-                        (Coll::All, ic::MONITOR_PLAY, "All videos", counts[0]),
-                        (Coll::Replays, ic::ARROW_COUNTER_CLOCKWISE, "Replays", counts[1]),
-                        (Coll::Recordings, ic::RECORD, "Recordings", counts[2]),
-                        (Coll::Clips, ic::SCISSORS, "Clips", counts[3]),
+                        (Coll::All, ic::MONITOR_PLAY, tr("All videos"), counts[0]),
+                        (Coll::Replays, ic::ARROW_COUNTER_CLOCKWISE, tr("Replays"), counts[1]),
+                        (Coll::Recordings, ic::RECORD, tr("Recordings"), counts[2]),
+                        (Coll::Clips, ic::SCISSORS, tr("Clips"), counts[3]),
                     ];
-                    side_header(ui, "Library");
+                    side_header(ui, tr("Library"));
                     for (coll, icon, label, n) in items {
                             if coll == Coll::Replays && n == 0 {
                                 continue; // only shown for replays from older versions
@@ -1125,10 +1133,10 @@ impl App {
                         }
                     }
                     ui.add_space(12.0);
-                    side_header(ui, "Collections");
+                    side_header(ui, tr("Collections"));
                     for (coll, icon, label, n) in [
-                        (Coll::Favorites, ic::STAR, "Favorites", counts[4]),
-                        (Coll::Trash, ic::TRASH, "Recently deleted", counts[5]),
+                        (Coll::Favorites, ic::STAR, tr("Favorites"), counts[4]),
+                        (Coll::Trash, ic::TRASH, tr("Recently deleted"), counts[5]),
                     ] {
                         let sel = matches!(self.view, View::Library | View::Player) && self.coll == coll;
                         let item = side_item(ui, icon, label, Some(n), sel);
@@ -1139,7 +1147,7 @@ impl App {
                     }
                     if !games.is_empty() {
                         ui.add_space(12.0);
-                        side_header(ui, "Games");
+                        side_header(ui, tr("Games"));
                         for (g, n) in games {
                             let coll = Coll::Game(g.clone());
                             let sel = matches!(self.view, View::Library | View::Player) && self.coll == coll;
@@ -1152,9 +1160,9 @@ impl App {
                     }
 
                     ui.add_space(12.0);
-                    side_header(ui, "League client");
+                    side_header(ui, tr("League client"));
                     for (pg, icon, label) in league::Page::ALL {
-                        let item = side_item(ui, icon, label, None, self.view == View::Client(pg));
+                        let item = side_item(ui, icon, tr(label), None, self.view == View::Client(pg));
                         if item.clicked() {
                             theme::title_fly(ui.ctx(), item.rect);
                             self.close_player();
@@ -1164,7 +1172,7 @@ impl App {
                     // Respawn countdown while dead in game (setting in Automation > Chat & status).
                     if let Some((left, total)) = crate::lcu::respawn::status() {
                         ui.ctx().request_repaint_after(Duration::from_millis(250));
-                        let label = format!("Respawn in {:.0} s", left.max(0.0));
+                        let label = trf("Respawn in {s} s", &[("s", &format!("{:.0}", left.max(0.0)))]);
                         let r = side_item(ui, ic::SKULL, &label, None, false);
                         let frac = if total > 0.0 { (1.0 - left / total).clamp(0.0, 1.0) } else { 0.0 };
                         let bar = egui::Rect::from_min_size(egui::pos2(r.rect.left() + 8.0, r.rect.bottom() - 3.0), egui::vec2((r.rect.width() - 16.0) * frac, 2.0));
@@ -1228,9 +1236,9 @@ impl App {
                     }
                 }
                 let (fold_icon, fold_label) = if self.settings.sidebar_collapsed {
-                    (ic::CARET_DOUBLE_RIGHT, "Expand sidebar")
+                    (ic::CARET_DOUBLE_RIGHT, tr("Expand sidebar"))
                 } else {
-                    (ic::CARET_DOUBLE_LEFT, "Collapse sidebar")
+                    (ic::CARET_DOUBLE_LEFT, tr("Collapse sidebar"))
                 };
                 // Hidden while the window is narrow: the sidebar is folded anyway.
                 if !narrow && side_item(ui, fold_icon, fold_label, None, false).clicked() {
@@ -1240,7 +1248,7 @@ impl App {
                     self.draft.sidebar_collapsed = self.settings.sidebar_collapsed;
                     let _ = self.db.save_settings(&self.settings);
                 }
-                let item = side_item(ui, ic::SLIDERS_HORIZONTAL, "Settings", None, self.view == View::Settings);
+                let item = side_item(ui, ic::SLIDERS_HORIZONTAL, tr("Settings"), None, self.view == View::Settings);
                 if item.clicked() {
                     theme::title_fly(ui.ctx(), item.rect);
                     self.open_settings();
@@ -1309,20 +1317,20 @@ impl App {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some((t, _)) = st.recording {
                         if theme::button(ui, Kind::Destructive, Some(icf::STOP), &util::fmt_dur(t))
-                            .on_hover_text(format!("Stop recording ({})", self.settings.hotkey_toggle_record))
+                            .on_hover_text(trf("Stop recording ({key})", &[("key", &self.settings.hotkey_toggle_record)]))
                             .clicked()
                         {
                             // Asynchronous: starting/stopping FFmpeg must not block the UI thread.
                             recorder::dispatch_async(&self.shared, Action::ToggleRecord);
                         }
-                    } else if theme::button(ui, Kind::Record, Some(icf::RECORD), "Record")
-                        .on_hover_text(format!("Start recording ({})", self.settings.hotkey_toggle_record))
+                    } else if theme::button(ui, Kind::Record, Some(icf::RECORD), tr("Record"))
+                        .on_hover_text(trf("Start recording ({key})", &[("key", &self.settings.hotkey_toggle_record)]))
                         .clicked()
                     {
                         recorder::dispatch_async(&self.shared, Action::ToggleRecord);
                     }
                     if self.coll == Coll::Trash && !rows.is_empty() {
-                        if theme::button(ui, Kind::Destructive, None, "Delete all").clicked() {
+                        if theme::button(ui, Kind::Destructive, None, tr("Delete all")).clicked() {
                             for v in &rows {
                                 let _ = self.db.delete_forever(v, false);
                                 self.thumbs.remove(&v.uuid);
@@ -1351,10 +1359,10 @@ impl App {
 
         if rows.is_empty() {
             let (icon, t, s) = match self.coll {
-                Coll::Trash => (ic::TRASH, "Nothing deleted", "Deleted videos stay here for 30 days."),
-                Coll::Favorites => (ic::STAR, "No favorites", "Add a video to your favorites from the player."),
-                _ if !self.search.is_empty() => (ic::MAGNIFYING_GLASS, "No results", "Try another name."),
-                _ => (ic::FILM_STRIP, "No videos", "Start a game or press F9 to record."),
+                Coll::Trash => (ic::TRASH, tr("Nothing deleted"), tr("Deleted videos stay here for 30 days.")),
+                Coll::Favorites => (ic::STAR, tr("No favorites"), tr("Add a video to your favorites from the player.")),
+                _ if !self.search.is_empty() => (ic::MAGNIFYING_GLASS, tr("No results"), tr("Try another name.")),
+                _ => (ic::FILM_STRIP, tr("No videos"), tr("Start a game or press F9 to record.")),
             };
             empty_state(ui, icon, t, s);
             return;
@@ -1608,9 +1616,9 @@ impl App {
         // Review completed by a coach: green chip, with a dot until the player
         // has opened the video.
         let review = if is_remote(v) {
-            self.coach.remote.as_ref().filter(|s| s.reviewed(&v.uuid)).map(|_| ("Reviewed".to_string(), true))
+            self.coach.remote.as_ref().filter(|s| s.reviewed(&v.uuid)).map(|_| (tr("Reviewed").to_string(), true))
         } else {
-            self.reviews.iter().find(|r| r.video == v.uuid).map(|r| (format!("Reviewed · {}", util::truncate(&r.coach_name, 14)), r.seen))
+            self.reviews.iter().find(|r| r.video == v.uuid).map(|r| (trf("Reviewed · {coach}", &[("coach", &util::truncate(&r.coach_name, 14))]), r.seen))
         };
         if let Some((label, seen)) = review {
             let font = FontId::new(11.5, theme::bold_family());
@@ -1687,11 +1695,11 @@ impl App {
             return;
         }
         if !is_remote(&v) && !std::path::Path::new(&v.path).exists() {
-            self.toast("File not found on disk".into(), true);
+            self.toast(tr("File not found on disk").into(), true);
             return;
         }
         let Some(ff) = self.shared.lock().unwrap().ffmpeg.clone() else {
-            self.toast("FFmpeg not found".into(), true);
+            self.toast(tr("FFmpeg not found").into(), true);
             return;
         };
         // A watch-together session is tied to one video: leave it when
@@ -1878,7 +1886,7 @@ impl App {
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    if theme::icon_button(ui, ic::SIDEBAR_SIMPLE, self.panel_open, "Notes and coaching").clicked() {
+                    if theme::icon_button(ui, ic::SIDEBAR_SIMPLE, self.panel_open, tr("Notes and coaching")).clicked() {
                         self.panel_open = !self.panel_open;
                     }
                     // Three toolbars: a followed player's video (coach side),
@@ -1887,7 +1895,7 @@ impl App {
                         theme::separator_v(ui, 32.0);
                         self.offline_toolbar(ui, &v);
                         self.coaching_toolbar(ui, &mut pl, &v);
-                        if theme::icon_button(ui, ic::PENCIL_SIMPLE_LINE, self.ann.drawing.is_some(), "Annotate: the player will see your drawings (D)").clicked() {
+                        if theme::icon_button(ui, ic::PENCIL_SIMPLE_LINE, self.ann.drawing.is_some(), tr("Annotate: the player will see your drawings (D)")).clicked() {
                             toggle_draw = true;
                         }
                         self.live_toolbar(ui, &v);
@@ -1896,7 +1904,7 @@ impl App {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         // Two-step delete: the first click arms the button, the
                         // second deletes for good.
-                        let label = if self.confirm_delete { "Confirm deletion" } else { "Delete" };
+                        let label = if self.confirm_delete { tr("Confirm deletion") } else { tr("Delete") };
                         if theme::button(ui, Kind::Destructive, None, label).clicked() {
                             if self.confirm_delete {
                                 let _ = self.db.delete_forever(&v, false);
@@ -1907,12 +1915,12 @@ impl App {
                                 self.confirm_delete = true;
                             }
                         }
-                        if theme::button(ui, Kind::Secondary, Some(ic::ARROW_COUNTER_CLOCKWISE), "Restore").clicked() {
+                        if theme::button(ui, Kind::Secondary, Some(ic::ARROW_COUNTER_CLOCKWISE), tr("Restore")).clicked() {
                             let _ = self.db.set_recycled(&v.uuid, false);
                             self.reload();
                         }
                     } else {
-                        if theme::icon_button(ui, ic::PENCIL_SIMPLE_LINE, self.ann.drawing.is_some(), "Annotate (D)").clicked() {
+                        if theme::icon_button(ui, ic::PENCIL_SIMPLE_LINE, self.ann.drawing.is_some(), tr("Annotate (D)")).clicked() {
                             toggle_draw = true;
                         }
 
@@ -1920,20 +1928,20 @@ impl App {
 
                         // Edit group: Trim, Rename, Favorite, Delete (added
                         // right to left, hence the reversed order below)
-                        if theme::icon_button(ui, ic::TRASH, false, "Move to trash").clicked() {
+                        if theme::icon_button(ui, ic::TRASH, false, tr("Move to trash")).clicked() {
                             let _ = self.db.set_recycled(&v.uuid, true);
                             self.reload();
-                            self.toast("Moved to \"Recently deleted\"".into(), false);
+                            self.toast(tr("Moved to \"Recently deleted\"").into(), false);
                             close = true;
                         }
-                        if theme::icon_button(ui, if v.favorite { icf::STAR } else { ic::STAR }, v.favorite, "Favorite").clicked() {
+                        if theme::icon_button(ui, if v.favorite { icf::STAR } else { ic::STAR }, v.favorite, tr("Favorite")).clicked() {
                             let _ = self.db.set_favorite(&v.uuid, !v.favorite);
                             self.reload();
                         }
-                        if theme::icon_button(ui, ic::PENCIL_SIMPLE, self.rename.is_some(), "Rename").clicked() {
+                        if theme::icon_button(ui, ic::PENCIL_SIMPLE, self.rename.is_some(), tr("Rename")).clicked() {
                             self.rename = if self.rename.is_some() { None } else { Some(self.title_of(&v)) };
                         }
-                        if theme::icon_button(ui, ic::SCISSORS, self.trim.is_some(), "Cut a clip").clicked() {
+                        if theme::icon_button(ui, ic::SCISSORS, self.trim.is_some(), tr("Cut a clip")).clicked() {
                             self.trim = if self.trim.is_some() {
                                 None
                             } else {
@@ -1949,7 +1957,7 @@ impl App {
                         theme::separator_v(ui, 32.0);
 
                         // Share group: YouTube, Discord, Folder
-                        if theme::icon_button(ui, ic::FOLDER_OPEN, false, "Show in File Explorer").clicked() {
+                        if theme::icon_button(ui, ic::FOLDER_OPEN, false, tr("Show in File Explorer")).clicked() {
                             util::reveal(&v.path);
                         }
                         self.export_toolbar(ui, &mut pl, &v);
@@ -1958,10 +1966,10 @@ impl App {
                             ui.add(egui::Spinner::new().size(14.0));
                             ui.label(theme::secondary(format!("YouTube {:.0}%", f * 100.0), 12.0));
                         } else if let Some(url) = self.yt_urls.get(&v.uuid).cloned() {
-                            if theme::icon_button(ui, icf::YOUTUBE_LOGO, true, "Open on YouTube (already published)").clicked() {
+                            if theme::icon_button(ui, icf::YOUTUBE_LOGO, true, tr("Open on YouTube (already published)")).clicked() {
                                 util::open_external(&url);
                             }
-                        } else if theme::icon_button(ui, ic::YOUTUBE_LOGO, false, "Publish to YouTube").clicked() {
+                        } else if theme::icon_button(ui, ic::YOUTUBE_LOGO, false, tr("Publish to YouTube")).clicked() {
                             self.open_yt_dialog(&v);
                         }
 
@@ -2223,10 +2231,10 @@ impl App {
             ui.painter().vline(x_of(pos), rect.top() - 2.0..=rect.bottom() + 2.0, Stroke::new(2.0_f32, c.text));
             self.trim = Some((a, b));
             ui.label(RichText::new(util::fmt_dur(b - a)).monospace().size(12.0).color(c.text2));
-            if theme::button(ui, Kind::Secondary, None, "Cancel").clicked() {
+            if theme::button(ui, Kind::Secondary, None, tr("Cancel")).clicked() {
                 self.trim = None;
             }
-            if theme::button(ui, Kind::Primary, None, "Create clip").clicked() {
+            if theme::button(ui, Kind::Primary, None, tr("Create clip")).clicked() {
                 self.start_trim(v, a, b);
                 self.trim = None;
             }
@@ -2322,7 +2330,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         ui.label(RichText::new(ic::PENCIL_SIMPLE_LINE).size(13.0).color(c.accent));
-                        ui.label(RichText::new(format!("Annotation · {who}")).size(12.0).color(c.text));
+                        ui.label(RichText::new(trf("Annotation · {who}", &[("who", who)])).size(12.0).color(c.text));
                         ui.label(RichText::new(util::fmt_dur(*mt)).monospace().size(11.0).color(c.text2));
                     });
                 }
@@ -2343,7 +2351,7 @@ impl App {
                     });
                 }
                 if near.len() > 6 {
-                    ui.label(RichText::new(format!("+ {} more", near.len() - 6)).size(11.0).color(c.text2));
+                    ui.label(RichText::new(trf("+ {n} more", &[("n", &(near.len() - 6))])).size(11.0).color(c.text2));
                 }
             });
         }
@@ -2377,7 +2385,7 @@ impl App {
             ui.painter().rect_filled(r, Rounding::same(8.0), hover_bg);
         }
         ui.painter().text(r.center(), Align2::CENTER_CENTER, fs_icon, FontId::proportional(16.0), fg);
-        if fresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Fullscreen (F)").clicked() {
+        if fresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Fullscreen (F)")).clicked() {
             let on = !self.fullscreen;
             self.set_fullscreen(on);
         }
@@ -2388,20 +2396,20 @@ impl App {
     /// (`recorder::finish_video`), which reports back with `VideoSaved`.
     fn start_trim(&mut self, v: &VideoRow, start: f64, end: f64) {
         let Some(job) = self.shared.lock().unwrap().job_ctx() else {
-            self.toast("FFmpeg not found".into(), true);
+            self.toast(tr("FFmpeg not found").into(), true);
             return;
         };
         let src = PathBuf::from(&v.path);
         // The clip is written next to its source video.
         let dir = src.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| self.settings.output_dir.clone());
         let (uuid, game) = (v.uuid.clone(), v.game.clone());
-        self.toast("Creating clip…".into(), false);
+        self.toast(tr("Creating clip…").into(), false);
         std::thread::spawn(move || {
             // "Clip" is the file name stem (data, not UI text).
             let out = util::unique_path(&dir, "Clip", "mp4");
             match ffmpeg::trim(&job.ffmpeg, &src, start, end, &out) {
                 Ok(()) => recorder::finish_video(&job, &out, "clip", util::now_ms(), game.as_deref(), Some((&uuid, start, end)), None, false),
-                Err(e) => job.send(AppEvent::Error(format!("Clip failed: {e}"))),
+                Err(e) => job.send(AppEvent::Error(trf("Clip failed: {e}", &[("e", &e)]))),
             }
         });
     }
@@ -2413,8 +2421,9 @@ impl App {
     /// out after them, and the draft is applied at the end if it changed.
     fn settings_view(&mut self, ui: &mut Ui) {
         let mut tab = self.settings_tab;
-        page_header(ui, ic::SLIDERS_HORIZONTAL, "Settings", |ui| {
-            theme::tabs(ui, &mut tab, &SettingsTab::ALL);
+        let tabs = SettingsTab::ALL.map(|(t, icon, label)| (t, icon, tr(label)));
+        page_header(ui, ic::SLIDERS_HORIZONTAL, tr("Settings"), |ui| {
+            theme::tabs(ui, &mut tab, &tabs);
         });
         if tab != self.settings_tab {
             self.settings_tab = tab;
@@ -2441,31 +2450,31 @@ impl App {
                 let Self { draft: d, outputs, inputs, sound_apps, capturing_hotkey, .. } = self;
 
                 if tab == SettingsTab::General {
-                    theme::group(ui, "Application", None, width, |g| {
-                        g.row("Appearance", None, |ui| {
+                    theme::group(ui, tr("Application"), None, width, |g| {
+                        g.row(tr("Appearance"), None, |ui| {
                             theme::segmented(
                                 ui,
                                 &mut d.appearance,
-                                &[(Appearance::System, "Auto"), (Appearance::Light, "Light"), (Appearance::Dark, "Dark")],
+                                &[(Appearance::System, tr("Auto")), (Appearance::Light, tr("Light")), (Appearance::Dark, tr("Dark"))],
                             );
                         });
-                        g.row("Language", None, |ui| {
+                        g.row(tr("Language"), None, |ui| {
                             use crate::i18n::Language;
                             // Each language is named in its own language.
-                            theme::segmented(ui, &mut d.language, &[(Language::System, "Auto"), (Language::English, "English"), (Language::French, "Français")]);
+                            theme::segmented(ui, &mut d.language, &[(Language::System, tr("Auto")), (Language::English, "English"), (Language::French, "Français")]);
                         });
-                        g.row("Launch when Windows starts", None, |ui| {
+                        g.row(tr("Launch when Windows starts"), None, |ui| {
                             theme::toggle(ui, &mut d.launch_at_startup);
                         });
-                        g.row("Close to the notification area", Some("Quit from the icon's menu"), |ui| {
+                        g.row(tr("Close to the notification area"), Some(tr("Quit from the icon's menu")), |ui| {
                             theme::toggle(ui, &mut d.close_to_tray);
                         });
-                        g.row("Hide during games", Some("Shown again on the video when the game ends"), |ui| {
+                        g.row(tr("Hide during games"), Some(tr("Shown again on the video when the game ends")), |ui| {
                             theme::toggle(ui, &mut d.hide_during_games);
                         });
                         let folder = util::truncate(&d.output_dir.to_string_lossy(), 34);
-                        g.row("Videos folder", Some(&folder), |ui| {
-                            if theme::button(ui, Kind::Secondary, None, "Choose…").clicked() {
+                        g.row(tr("Videos folder"), Some(&folder), |ui| {
+                            if theme::button(ui, Kind::Secondary, None, tr("Choose…")).clicked() {
                                 pick_folder = true;
                             }
                         });
@@ -2478,24 +2487,24 @@ impl App {
                     // probed from the UI thread).
                     let enc = ffmpeg::resolved_encoder_cached(ffmpeg::RECORD_ENCODER).unwrap_or_default();
                     let v = recorder::video_params(d, &enc, ffmpeg::cached_screen_size(d.monitor));
-                    // The French UI swapped the decimal point for a comma here;
-                    // English keeps the point.
-                    let mut foot = format!(
-                        "{}p · {} fps · {:.1} Mb/s — about {:.1} GB per hour",
-                        v.height,
-                        v.fps,
-                        v.kbps as f64 / 1000.0,
-                        d.estimate_gb_per_hour_at(v.kbps)
-                    ) + ".";
+                    // French writes decimals with a comma; English keeps the point.
+                    let dec = |x: f64| {
+                        let s = format!("{x:.1}");
+                        if crate::i18n::is_french() { s.replace('.', ",") } else { s }
+                    };
+                    let (mbps, gb) = (dec(v.kbps as f64 / 1000.0), dec(d.estimate_gb_per_hour_at(v.kbps)));
+                    let mut foot = trf("{height}p · {fps} fps · {mbps} Mb/s — about {gb} GB per hour.", &[("height", &v.height), ("fps", &v.fps), ("mbps", &mbps), ("gb", &gb)]);
                     if v.gpu {
-                        foot.push_str(" 100% GPU capture: native screen resolution.");
+                        foot.push(' ');
+                        foot.push_str(tr("100% GPU capture: native screen resolution."));
                     }
                     if !enc.is_empty() {
                         let label = ffmpeg::encoder_label(&ffmpeg::with_codec(&enc, ffmpeg::RECORD_CODEC));
-                        foot.push_str(&format!(" Encoded with {label}."));
+                        foot.push(' ');
+                        foot.push_str(&trf("Encoded with {encoder}.", &[("encoder", &label)]));
                     }
-                    theme::group(ui, "Video", Some(&foot), width, |g| {
-                        g.row("Quality", None, |ui| {
+                    theme::group(ui, tr("Video"), Some(&foot), width, |g| {
+                        g.row(tr("Quality"), None, |ui| {
                             egui::ComboBox::from_id_salt("preset").selected_text(d.preset.label()).show_ui(ui, |ui| {
                                 for q in QualityPreset::ALL {
                                     ui.selectable_value(&mut d.preset, q, q.label());
@@ -2503,22 +2512,22 @@ impl App {
                             });
                         });
                         if d.preset == QualityPreset::Custom {
-                            g.row("Height", None, |ui| {
+                            g.row(tr("Height"), None, |ui| {
                                 ui.add(egui::DragValue::new(&mut d.custom_height).range(360..=2160).suffix(" p"));
                             });
-                            g.row("Frames per second", None, |ui| {
+                            g.row(tr("Frames per second"), None, |ui| {
                                 ui.add(egui::DragValue::new(&mut d.custom_fps).range(15..=240));
                             });
-                            g.row("Bitrate", None, |ui| {
+                            g.row(tr("Bitrate"), None, |ui| {
                                 ui.add(egui::DragValue::new(&mut d.custom_kbps).range(1000..=100000).speed(100).suffix(" kb/s"));
                             });
                         }
-                        g.row("Capture method", None, |ui| {
-                            theme::segmented(ui, &mut d.capture, &[(CaptureMethod::Dda, "Duplication"), (CaptureMethod::Gdi, "GDI")]);
+                        g.row(tr("Capture method"), None, |ui| {
+                            theme::segmented(ui, &mut d.capture, &[(CaptureMethod::Dda, tr("Duplication")), (CaptureMethod::Gdi, "GDI")]);
                         });
                         // Only Desktop Duplication captures one chosen monitor.
                         if d.capture == CaptureMethod::Dda {
-                            g.row("Screen", None, |ui| {
+                            g.row(tr("Screen"), None, |ui| {
                                 ui.add(egui::DragValue::new(&mut d.monitor).range(0..=7));
                             });
                         }
@@ -2528,36 +2537,37 @@ impl App {
                 if tab == SettingsTab::Capture {
                     theme::group(
                         ui,
-                        "Audio",
+                        tr("Audio"),
                         None,
                         width,
                         |g| {
-                            g.row("System sound", None, |ui| {
+                            g.row(tr("System sound"), None, |ui| {
                                 theme::toggle(ui, &mut d.system_audio);
                             });
                             if d.system_audio {
-                                g.row("Output", None, |ui| {
+                                g.row(tr("Output"), None, |ui| {
                                     device_combo(ui, "out", &mut d.system_device, outputs);
                                 });
                                 // Volumes go up to 200%: recordings can be boosted.
-                                g.row("System volume", None, |ui| {
+                                g.row(tr("System volume"), None, |ui| {
                                     ui.label(theme::secondary(format!("{:.0}%", d.system_volume * 100.0), 12.0));
                                     theme::slider(ui, &mut d.system_volume, 0.0..=2.0, false);
                                 });
                             }
-                            g.row("Microphone", None, |ui| {
+                            g.row(tr("Microphone"), None, |ui| {
                                 theme::toggle(ui, &mut d.mic);
                             });
                             if d.mic {
-                                g.row("Input", None, |ui| {
+                                g.row(tr("Input"), None, |ui| {
                                     device_combo(ui, "in", &mut d.mic_device, inputs);
                                 });
-                                g.row("Microphone volume", None, |ui| {
+                                g.row(tr("Microphone volume"), None, |ui| {
                                     ui.label(theme::secondary(format!("{:.0}%", d.mic_volume * 100.0), 12.0));
                                     theme::slider(ui, &mut d.mic_volume, 0.0..=2.0, false);
                                 });
-                                g.row("Noise reduction", Some("Medium and Strong also remove keyboard clicks (built-in AI, nothing is sent online)"), |ui| {
-                                    theme::segmented(ui, &mut d.mic_denoise, &[(0, "Off"), (1, "Light"), (2, "Medium"), (3, "Strong")]);
+                                g.row(tr("Noise reduction"), Some(tr("Medium and Strong also remove keyboard clicks (built-in AI, nothing is sent online)")), |ui| {
+                                    // "Low" rather than "Light": the key "Light" is the light theme.
+                                    theme::segmented(ui, &mut d.mic_denoise, &[(0, tr("Off")), (1, tr("Low")), (2, tr("Medium||noise reduction")), (3, tr("Strong"))]);
                                 });
                             }
                         },
@@ -2576,8 +2586,8 @@ impl App {
                         }
                         theme::group(
                             ui,
-                            "Recorded apps",
-                            Some("Sound from apps that are turned off is not recorded; you still hear them. An app shows up here once it has played sound."),
+                            tr("Recorded apps"),
+                            Some(tr("Sound from apps that are turned off is not recorded; you still hear them. An app shows up here once it has played sound.")),
                             width,
                             |g| {
                                 for app in &apps {
@@ -2592,8 +2602,8 @@ impl App {
                                         }
                                     });
                                 }
-                                g.row(if apps.is_empty() { "No app is playing sound" } else { "" }, None, |ui| {
-                                    if theme::button(ui, Kind::Secondary, Some(ic::ARROW_CLOCKWISE), "Refresh").clicked() {
+                                g.row(if apps.is_empty() { tr("No app is playing sound") } else { "" }, None, |ui| {
+                                    if theme::button(ui, Kind::Secondary, Some(ic::ARROW_CLOCKWISE), tr("Refresh")).clicked() {
                                         refresh = true;
                                     }
                                 });
@@ -2608,11 +2618,11 @@ impl App {
                 if tab == SettingsTab::Capture {
                     theme::group(
                         ui,
-                        "Automatic recording",
+                        tr("Automatic recording"),
                         None,
                         width,
                         |g| {
-                            g.row("Record my games", None, |ui| {
+                            g.row(tr("Record my games"), None, |ui| {
                                 theme::toggle(ui, &mut d.auto_record);
                             });
                             if d.auto_record {
@@ -2638,8 +2648,8 @@ impl App {
                 }
 
                 if tab == SettingsTab::General {
-                    theme::group(ui, "Library", None, width, |g| {
-                        g.row("Name videos automatically", None, |ui| {
+                    theme::group(ui, tr("Library"), None, width, |g| {
+                        g.row(tr("Name videos automatically"), None, |ui| {
                             theme::toggle(ui, &mut d.auto_titles);
                         });
                     });
@@ -2648,37 +2658,37 @@ impl App {
                 if tab == SettingsTab::Lol {
                     theme::group(
                         ui,
-                        "LoL assistant",
-                        Some("The overlay only shows when the game runs in \"Borderless\" window mode. Hold Tab to see the enemy summoner spells. Click a spell's icon when the enemy uses it (or when an ally pings it in chat): the game time at which it comes back is shown, ready to type in chat (Ionian Boots included, Cosmic Insight assumed if the enemy runs Inspiration). Click again: cancel. Right-click the row: Cosmic Insight yes / no. In game, drag the panel's title to move it; S/M/L changes the size."),
+                        tr("LoL assistant"),
+                        Some(tr("The overlay only shows when the game runs in \"Borderless\" window mode. Hold Tab to see the enemy summoner spells. Click a spell's icon when the enemy uses it (or when an ally pings it in chat): the game time at which it comes back is shown, ready to type in chat (Ionian Boots included, Cosmic Insight assumed if the enemy runs Inspiration). Click again: cancel. Right-click the row: Cosmic Insight yes / no. In game, drag the panel's title to move it; S/M/L changes the size.")),
                         width,
                         |g| {
-                            g.row("Minimap beep", Some("Regular reminder to look at the map"), |ui| {
+                            g.row(tr("Minimap beep"), Some(tr("Regular reminder to look at the map")), |ui| {
                                 theme::toggle(ui, &mut d.map_beep_enabled);
                             });
                             if d.map_beep_enabled {
-                                g.row("Interval", None, |ui| {
+                                g.row(tr("Interval"), None, |ui| {
                                     ui.label(theme::secondary(format!("{} s", d.map_beep_interval_s), 12.5));
                                     theme::slider(ui, &mut d.map_beep_interval_s, 3..=60, false);
                                 });
-                                g.row("Volume", None, |ui| {
-                                    if theme::button(ui, Kind::Secondary, None, "Test").clicked() {
+                                g.row(tr("Volume"), None, |ui| {
+                                    if theme::button(ui, Kind::Secondary, None, tr("Test")).clicked() {
                                         crate::beep::play_test(d.map_beep_volume);
                                     }
                                     theme::slider(ui, &mut d.map_beep_volume, 0.0..=1.0, false);
                                 });
                             }
-                            g.row("In-game overlay", None, |ui| {
+                            g.row(tr("In-game overlay"), None, |ui| {
                                 theme::toggle(ui, &mut d.overlay_enabled);
                             });
                             if d.overlay_enabled {
-                                g.row("Inhibitor and Nexus turret timers", Some("Shown on the minimap, positioned automatically from the game's options"), |ui| {
+                                g.row(tr("Inhibitor and Nexus turret timers"), Some(tr("Shown on the minimap, positioned automatically from the game's options")), |ui| {
                                     theme::toggle(ui, &mut d.overlay_objectives);
                                 });
-                                g.row("Enemy spells panel", None, |ui| {
+                                g.row(tr("Enemy spells panel"), None, |ui| {
                                     theme::toggle(ui, &mut d.overlay_flash);
                                 });
                                 if d.overlay_flash {
-                                    g.row("Only while holding Tab", Some("The panel appears with the scoreboard"), |ui| {
+                                    g.row(tr("Only while holding Tab"), Some(tr("The panel appears with the scoreboard")), |ui| {
                                         theme::toggle(ui, &mut d.overlay_flash_tab_only);
                                     });
                                 }
@@ -2692,14 +2702,14 @@ impl App {
                                     let missing: Option<()> = None;
                                     let hint = match &missing {
                                         #[cfg(windows)]
-                                        Some(l) => format!("To read the chat, Windows must install the \"{}\" text recognition pack. Click Install: Windows will ask for confirmation.", l.wanted),
+                                        Some(l) => trf("To read the chat, Windows must install the \"{lang}\" text recognition pack. Click Install: Windows will ask for confirmation.", &[("lang", &l.wanted)]),
                                         #[allow(unreachable_patterns)]
-                                        _ => "When an ally pings an enemy spell in chat (click on the spell in the scoreboard), the timer starts by itself (the first message counts)".to_string(),
+                                        _ => tr("When an ally pings an enemy spell in chat (click on the spell in the scoreboard), the timer starts by itself (the first message counts)").to_string(),
                                     };
-                                    g.row("Spells pinged in chat", Some(&hint), |ui| {
+                                    g.row(tr("Spells pinged in chat"), Some(&hint), |ui| {
                                         #[cfg(windows)]
                                         if let Some(l) = &missing {
-                                            if theme::button(ui, Kind::Secondary, None, "Install").clicked() {
+                                            if theme::button(ui, Kind::Secondary, None, tr("Install")).clicked() {
                                                 crate::chat_ocr::install_language(&l.capability);
                                             }
                                         }
@@ -2713,20 +2723,20 @@ impl App {
                                     use crate::overlay::chat;
                                     // Process name of the game client (data, matched as is).
                                     let game_open = crate::games::pid_of("league of legends.exe").is_some();
-                                    let hint = |base: &str| if game_open { format!("{base} Close the game so Lookout can fix this setting.") } else { base.to_string() };
-                                    let fix_button = |ui: &mut Ui| ui.add_enabled_ui(!game_open, |ui| theme::button(ui, Kind::Secondary, None, "Fix")).inner.clicked();
+                                    let hint = |base: &str| if game_open { trf("{base} Close the game so Lookout can fix this setting.", &[("base", &base)]) } else { base.to_string() };
+                                    let fix_button = |ui: &mut Ui| ui.add_enabled_ui(!game_open, |ui| theme::button(ui, Kind::Secondary, None, tr("Fix"))).inner.clicked();
                                     if let Some(s) = chat::cfg_status() {
                                         if !s.borderless {
-                                            let h = hint("The overlay only shows in this mode. In LoL: Options › Video › Window mode › Borderless.");
-                                            g.row("LoL is not in Borderless mode", Some(&h), |ui| {
+                                            let h = hint(tr("The overlay only shows in this mode. In LoL: Options › Video › Window mode › Borderless."));
+                                            g.row(tr("LoL is not in Borderless mode"), Some(&h), |ui| {
                                                 if fix_button(ui) {
                                                     chat::fix(crate::lol_config::ensure_borderless);
                                                 }
                                             });
                                         }
                                         if d.overlay_flash && d.overlay_chat && !s.timestamps {
-                                            let h = hint("Without them, the time of pinged spells is less accurate.");
-                                            g.row("Timestamps are not shown in LoL's chat", Some(&h), |ui| {
+                                            let h = hint(tr("Without them, the time of pinged spells is less accurate."));
+                                            g.row(tr("Timestamps are not shown in LoL's chat"), Some(&h), |ui| {
                                                 if fix_button(ui) {
                                                     chat::fix(crate::lol_config::ensure_timestamps);
                                                 }
@@ -2734,11 +2744,11 @@ impl App {
                                         }
                                     }
                                     if let Some(msg) = chat::fix_result() {
-                                        g.row("LoL settings", Some(&msg), |_| {});
+                                        g.row(tr("LoL settings"), Some(&msg), |_| {});
                                     }
                                 }
-                                g.row("See the overlay", Some("15 s preview over the game or the screen"), |ui| {
-                                    if theme::button(ui, Kind::Secondary, None, "Preview").clicked() {
+                                g.row(tr("See the overlay"), Some(tr("15 s preview over the game or the screen")), |ui| {
+                                    if theme::button(ui, Kind::Secondary, None, tr("Preview")).clicked() {
                                         crate::overlay::preview();
                                     }
                                 });
@@ -2748,11 +2758,11 @@ impl App {
                 }
 
                 if tab == SettingsTab::General {
-                    theme::group(ui, "Hotkeys", None, width, |g| {
+                    theme::group(ui, tr("Hotkeys"), None, width, |g| {
                         // 1.6.0 capture: instant clip hotkey (F8), captured the same way as F9.
                         // The index identifies the hotkey: 0 = save replay / instant
                         // clip, 1 = toggle recording, anything else = toggle buffer.
-                        let rows: [(&str, usize); 2] = [("Start / stop recording", 1), ("Instant clip", 0)];
+                        let rows: [(&str, usize); 2] = [(tr("Start / stop recording"), 1), (tr("Instant clip"), 0)];
                         for (label, i) in rows {
                             let value = match i {
                                 0 => d.hotkey_save_replay.clone(),
@@ -2761,12 +2771,12 @@ impl App {
                             };
                             g.row(label, None, |ui| {
                                 let active = *capturing_hotkey == Some(i);
-                                let shown = if active { "Press a key…".to_string() } else if value.is_empty() { "None".into() } else { value.clone() };
+                                let shown = if active { tr("Press a key…").to_string() } else if value.is_empty() { tr("None").into() } else { value.clone() };
                                 if theme::keycap(ui, &shown, active).clicked() {
                                     *capturing_hotkey = if active { None } else { Some(i) };
                                 }
                                 if !value.is_empty() && hotkeys::parse(&value).is_err() {
-                                    ui.label(RichText::new("invalid").size(11.0).color(p().red));
+                                    ui.label(RichText::new(tr("invalid")).size(11.0).color(p().red));
                                 }
                             });
                         }
@@ -2775,13 +2785,13 @@ impl App {
 
                 if tab == SettingsTab::General {
                     let limit = d.max_storage_gb as f64 * 1e9;
-                    theme::group(ui, "Storage", None, width, |g| {
+                    theme::group(ui, tr("Storage"), None, width, |g| {
                         // Usage gauge: turns yellow above 75% and red above 90% of the limit.
                         g.custom(|ui| {
                             ui.horizontal(|ui| {
-                                ui.label(theme::text("Space used", 13.0));
+                                ui.label(theme::text(tr("Space used"), 13.0));
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(theme::secondary(format!("{} of {:.0} GB", util::fmt_size(used), d.max_storage_gb), 12.0));
+                                    ui.label(theme::secondary(trf("{used} of {max} GB", &[("used", &util::fmt_size(used)), ("max", &format!("{:.0}", d.max_storage_gb))]), 12.0));
                                 });
                             });
                             ui.add_space(6.0);
@@ -2791,19 +2801,19 @@ impl App {
                             let col = if frac > 0.9 { p().red } else if frac > 0.75 { p().yellow } else { p().accent };
                             ui.painter().rect_filled(Rect::from_min_size(rect.min, vec2((rect.width() * frac).max(4.0), 8.0)), Rounding::same(4.0), col);
                         });
-                        g.row("Automatic deletion", None, |ui| {
+                        g.row(tr("Automatic deletion"), None, |ui| {
                             theme::toggle(ui, &mut d.auto_delete);
                         });
                         if d.auto_delete {
-                            g.row("Maximum space", None, |ui| {
+                            g.row(tr("Maximum space"), None, |ui| {
                                 ui.label(theme::secondary(format!("{:.0} GB", d.max_storage_gb), 12.0));
                                 theme::slider(ui, &mut d.max_storage_gb, 5.0..=1000.0, true);
                             });
-                            g.row("Delete videos older than", None, |ui| {
+                            g.row(tr("Delete videos older than"), None, |ui| {
                                 days_combo(ui, "age", &mut d.max_age_days, &[0, 7, 14, 30, 90, 180]);
                             });
                         }
-                        g.row("Empty \"Recently deleted\" after", None, |ui| {
+                        g.row(tr("Empty \"Recently deleted\" after"), None, |ui| {
                             days_combo(ui, "trash", &mut d.purge_trash_days, &[0, 1, 7, 30]);
                         });
                     });
@@ -2814,24 +2824,24 @@ impl App {
                         // Not connected: the user supplies their own Google OAuth
                         // client, then signs in through the browser.
                         if d.yt_refresh_token.is_empty() {
-                            g.row("OAuth client ID", None, |ui| {
+                            g.row(tr("OAuth client ID"), None, |ui| {
                                 ui.add(egui::TextEdit::singleline(&mut d.yt_client_id).hint_text("xxxx.apps.googleusercontent.com").desired_width(260.0));
                             });
-                            g.row("Client secret", None, |ui| {
+                            g.row(tr("Client secret"), None, |ui| {
                                 ui.add(egui::TextEdit::singleline(&mut d.yt_client_secret).password(true).desired_width(260.0));
                             });
-                            g.row("Account", None, |ui| {
+                            g.row(tr("Account"), None, |ui| {
                                 if yt_busy {
                                     ui.add(egui::Spinner::new().size(14.0));
-                                    ui.label(theme::secondary("Finish signing in in your browser…", 12.0));
-                                } else if theme::button(ui, Kind::Primary, Some(ic::YOUTUBE_LOGO), "Sign in").clicked() {
+                                    ui.label(theme::secondary(tr("Finish signing in in your browser…"), 12.0));
+                                } else if theme::button(ui, Kind::Primary, Some(ic::YOUTUBE_LOGO), tr("Sign in")).clicked() {
                                     yt_start = true;
                                 }
                             });
                         } else {
                             let ch = d.yt_channel.clone();
-                            g.row(&ch, Some("Connected"), |ui| {
-                                if theme::button(ui, Kind::Secondary, None, "Disconnect").clicked() {
+                            g.row(&ch, Some(tr("Connected")), |ui| {
+                                if theme::button(ui, Kind::Secondary, None, tr("Disconnect")).clicked() {
                                     d.yt_refresh_token.clear();
                                     d.yt_channel.clear();
                                 }
@@ -2841,47 +2851,50 @@ impl App {
                 }
 
                 if tab == SettingsTab::General {
-                    let up_foot = format!("Installed version: {}. Updates come from github.com/{}.", updater::VERSION, updater::REPO);
-                    theme::group(ui, "Updates", Some(&up_foot), width, |g| {
-                        g.row("Automatic updates", Some("Installed outside of games"), |ui| {
+                    let up_foot = trf("Installed version: {version}. Updates come from github.com/{repo}.", &[("version", &updater::VERSION), ("repo", &updater::REPO)]);
+                    theme::group(ui, tr("Updates"), Some(&up_foot), width, |g| {
+                        g.row(tr("Automatic updates"), Some(tr("Installed outside of games")), |ui| {
                             theme::toggle(ui, &mut d.auto_update);
                         });
                         // Row label and sub-label for each updater state.
                         let (label, sub): (String, Option<String>) = match &update_state {
-                            UpdateState::Idle => ("No check done yet".into(), None),
-                            UpdateState::Checking => ("Checking…".into(), None),
-                            UpdateState::UpToDate => (format!("{} is up to date", util::APP_NAME), None),
-                            UpdateState::Available(r) => (format!("Version {} available", r.version), notes_line(&r.notes)),
-                            UpdateState::Downloading(r, p) => (format!("Downloading version {}", r.version), Some(format!("{:.0}%", p * 100.0))),
+                            UpdateState::Idle => (tr("No check done yet").into(), None),
+                            UpdateState::Checking => (tr("Checking…").into(), None),
+                            UpdateState::UpToDate => (trf("{app} is up to date", &[("app", &util::APP_NAME)]), None),
+                            UpdateState::Available(r) => (trf("Version {version} available", &[("version", &r.version)]), notes_line(&r.notes)),
+                            UpdateState::Downloading(r, p) => (
+                                trf("Downloading version {version}", &[("version", &r.version)]),
+                                Some(format!("{:.0}%", p * 100.0)),
+                            ),
                             UpdateState::Ready(r, _) if !update_ok => (
-                                format!("Version {} ready", r.version),
-                                Some("Will install when the game ends".into()),
+                                trf("Version {version} ready", &[("version", &r.version)]),
+                                Some(tr("Will install when the game ends").into()),
                             ),
                             UpdateState::Ready(r, _) => (
-                                format!("Version {} ready", r.version),
-                                Some(format!("{} closes for a few seconds, then reopens", util::APP_NAME)),
+                                trf("Version {version} ready", &[("version", &r.version)]),
+                                Some(trf("{app} closes for a few seconds, then reopens", &[("app", &util::APP_NAME)])),
                             ),
-                            UpdateState::Failed(e) => ("Update failed".into(), Some(util::truncate(e, 70))),
+                            UpdateState::Failed(e) => (tr("Update failed").into(), Some(util::truncate(e, 70))),
                         };
                         g.row(&label, sub.as_deref(), |ui| match &update_state {
                             UpdateState::Checking | UpdateState::Downloading(..) => {
                                 ui.add(egui::Spinner::new().size(14.0));
                             }
                             UpdateState::Ready(..) => {
-                                if update_ok && theme::button(ui, Kind::Primary, Some(ic::DOWNLOAD_SIMPLE), "Install now").clicked() {
+                                if update_ok && theme::button(ui, Kind::Primary, Some(ic::DOWNLOAD_SIMPLE), tr("Install now")).clicked() {
                                     updater::set_manual();
                                 }
                             }
                             UpdateState::Available(r) => {
-                                if theme::button(ui, Kind::Primary, Some(ic::DOWNLOAD_SIMPLE), "Install").clicked() {
+                                if theme::button(ui, Kind::Primary, Some(ic::DOWNLOAD_SIMPLE), tr("Install")).clicked() {
                                     update_action = Some(true);
                                 }
-                                if !r.page.is_empty() && theme::button(ui, Kind::Plain, None, "Notes").clicked() {
+                                if !r.page.is_empty() && theme::button(ui, Kind::Plain, None, tr("Notes")).clicked() {
                                     util::open_url(&r.page);
                                 }
                             }
                             _ => {
-                                if theme::button(ui, Kind::Secondary, None, "Check for updates").clicked() {
+                                if theme::button(ui, Kind::Secondary, None, tr("Check for updates")).clicked() {
                                     update_action = Some(false);
                                 }
                             }
@@ -2890,8 +2903,8 @@ impl App {
                 }
 
                 let found = match &ffmpeg_found {
-                    Some(p) => format!("In use: {}", p.to_string_lossy()),
-                    None => "FFmpeg not found".to_string(),
+                    Some(p) => trf("In use: {path}", &[("path", &p.to_string_lossy())]),
+                    None => tr("FFmpeg not found").to_string(),
                 };
                 if tab == SettingsTab::Coach {
                     coach_actions = coach::settings_group(ui, d, &coach_info, width);
@@ -2905,9 +2918,9 @@ impl App {
                 }
 
                 if tab == SettingsTab::Advanced {
-                    theme::group(ui, "Advanced", Some(&found), width, |g| {
-                        g.row("FFmpeg path", None, |ui| {
-                            ui.add(egui::TextEdit::singleline(&mut d.ffmpeg_path).hint_text("automatic").desired_width(260.0));
+                    theme::group(ui, tr("Advanced"), Some(&found), width, |g| {
+                        g.row(tr("FFmpeg path"), None, |ui| {
+                            ui.add(egui::TextEdit::singleline(&mut d.ffmpeg_path).hint_text(tr("automatic")).desired_width(260.0));
                         });
                     });
                 }
@@ -2986,7 +2999,7 @@ impl App {
                         _ => self.draft.hotkey_toggle_buffer = s,
                     }
                 } else {
-                    self.toast(format!("\"{s}\" cannot be used as a hotkey"), true);
+                    self.toast(trf("\"{key}\" cannot be used as a hotkey", &[("key", &s)]), true);
                 }
             }
             self.capturing_hotkey = None;
@@ -3000,7 +3013,7 @@ impl App {
         let new = self.draft.clone();
         let old = std::mem::replace(&mut self.settings, new.clone());
         if let Err(e) = self.db.save_settings(&new) {
-            self.toast(format!("Could not save the settings: {e}"), true);
+            self.toast(trf("Could not save the settings: {e}", &[("e", &e)]), true);
         }
         self.shared.lock().unwrap().settings = new.clone();
         if old.hotkey_save_replay != new.hotkey_save_replay
@@ -3124,19 +3137,19 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(ic::ARROW_CIRCLE_UP).size(22.0).color(c.accent));
                             ui.vertical(|ui| {
-                                ui.label(theme::bold(format!("{} update ({version})", util::APP_NAME), 14.0));
+                                ui.label(theme::bold(trf("{app} update ({version})", &[("app", &util::APP_NAME), ("version", &version)]), 14.0));
                                 // `+ 1` so the countdown ends on 1 rather than
                                 // showing 0 for a whole second.
                                 ui.label(theme::secondary(
-                                    format!("{} will close for a few seconds to install it, then reopen by itself. In {} s.", util::APP_NAME, left.as_secs() + 1),
+                                    trf("{app} will close for a few seconds to install it, then reopen by itself. In {s} s.", &[("app", &util::APP_NAME), ("s", &(left.as_secs() + 1))]),
                                     12.5,
                                 ));
                                 ui.add_space(6.0);
                                 ui.horizontal(|ui| {
-                                    if theme::button(ui, Kind::Primary, None, "Install now").clicked() {
+                                    if theme::button(ui, Kind::Primary, None, tr("Install now")).clicked() {
                                         act = Some(true);
                                     }
-                                    if theme::button(ui, Kind::Secondary, None, "Later").clicked() {
+                                    if theme::button(ui, Kind::Secondary, None, tr("Later")).clicked() {
                                         act = Some(false);
                                     }
                                 });
@@ -3333,9 +3346,9 @@ pub(crate) fn page_header(ui: &mut Ui, icon: &str, title: &str, add: impl FnOnce
 
 /// Combo box to pick an audio device. An empty `value` means the system default.
 fn device_combo(ui: &mut Ui, id: &str, value: &mut String, devices: &[String]) {
-    let shown = if value.is_empty() { "Default".to_string() } else { util::truncate(value, 30) };
+    let shown = if value.is_empty() { tr("Default").to_string() } else { util::truncate(value, 30) };
     egui::ComboBox::from_id_salt(id).selected_text(shown).width(240.0).show_ui(ui, |ui| {
-        ui.selectable_value(value, String::new(), "Default");
+        ui.selectable_value(value, String::new(), tr("Default"));
         for d in devices {
             ui.selectable_value(value, d.clone(), d);
         }
@@ -3345,9 +3358,9 @@ fn device_combo(ui: &mut Ui, id: &str, value: &mut String, devices: &[String]) {
 /// Combo box to pick a number of days among `options`; 0 means never.
 fn days_combo(ui: &mut Ui, id: &str, value: &mut u32, options: &[u32]) {
     let label = |d: u32| match d {
-        0 => "Never".to_string(),
-        1 => "1 day".to_string(),
-        d => format!("{d} days"),
+        0 => tr("Never").to_string(),
+        1 => tr("1 day").to_string(),
+        d => trf("{n} days", &[("n", &d)]),
     };
     egui::ComboBox::from_id_salt(id).selected_text(label(*value)).width(120.0).show_ui(ui, |ui| {
         for &d in options {

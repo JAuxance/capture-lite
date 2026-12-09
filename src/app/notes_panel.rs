@@ -44,7 +44,7 @@ impl Target {
     /// Singular label of one event, for the card heading ("Death 2/5").
     fn one(self) -> &'static str {
         match self {
-            Target::Deaths => "Death",
+            Target::Deaths => tr("Death"),
         }
     }
     /// Filled icon shown in the card heading.
@@ -138,13 +138,14 @@ impl App {
     /// otherwise in the database (connected coaches are then told).
     fn save_note(&mut self, v: &VideoRow, n: Note) {
         if let Err(e) = notes::validate(&n) {
-            self.toast(e.into(), true);
+            // Translated if `notes.rs` marks its messages with `trk`.
+            self.toast(tr(e).into(), true);
             return;
         }
         if is_remote(v) {
             match self.coach.remote.clone() {
                 Some(s) => s.upsert_note(n),
-                None => self.toast("Player disconnected".into(), true),
+                None => self.toast(tr("Player disconnected").into(), true),
             }
         } else {
             match self.db.upsert_note(&n) {
@@ -152,7 +153,7 @@ impl App {
                     host::library_changed();
                     host::notes_changed(&v.uuid);
                 }
-                Err(e) => self.toast(format!("Note not saved: {e}"), true),
+                Err(e) => self.toast(trf("Note not saved: {e}", &[("e", &e)]), true),
             }
         }
         self.notes.dirty = true;
@@ -184,11 +185,13 @@ impl App {
         let active = self.notes.guided.as_ref().is_some_and(|g| g.video == v.uuid && g.target == target);
         let kind = if active { Kind::Primary } else { Kind::Secondary };
         let tip = if active {
-            "Finish the review (Esc)".to_string()
+            tr("Finish the review (Esc)").to_string()
+        } else if points.len() > 1 {
+            trf("{n} deaths: rewatch each one and note the cause", &[("n", &points.len())])
         } else {
-            format!("{}: rewatch each one and note the cause", plural(points.len(), "death"))
+            trf("{n} death: rewatch it and note the cause", &[("n", &points.len())])
         };
-        if theme::button(ui, kind, Some(ic::SKULL), "Review my deaths").on_hover_text(tip).clicked() {
+        if theme::button(ui, kind, Some(ic::SKULL), tr("Review my deaths")).on_hover_text(tip).clicked() {
             if active {
                 self.end_review(v);
             } else {
@@ -276,7 +279,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     ui.label(RichText::new(kind_icon(n.kind)).font(FontId::new(13.0, theme::fill_family())).color(kind_color(n.kind)));
-                    let head = if n.tag.is_empty() { kind_label(n.kind).to_string() } else { n.tag.clone() };
+                    let head = if n.tag.is_empty() { kind_label(n.kind).to_string() } else { tr(&n.tag).to_string() };
                     ui.label(RichText::new(head).size(12.0).color(c.text));
                     ui.label(RichText::new(util::fmt_dur(n.t)).monospace().size(11.0).color(c.text2));
                 });
@@ -402,7 +405,7 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let icon_col = if points.is_empty() { c.text2 } else { c.red };
                 ui.label(RichText::new(icf::SKULL).font(FontId::new(16.0, theme::fill_family())).color(icon_col));
-                ui.label(theme::bold("Death review", 15.5));
+                ui.label(theme::bold(tr("Death review"), 15.5));
                 if !points.is_empty() {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         // Counter turns green once every death has a note.
@@ -425,11 +428,11 @@ impl App {
                         c.accent,
                     );
                     ui.add_space(10.0);
-                    ui.label(theme::bold("No deaths in this video", 13.5));
+                    ui.label(theme::bold(tr("No deaths in this video"), 13.5));
                     ui.add_space(4.0);
                     ui.add(
                         egui::Label::new(
-                            RichText::new("Deaths detected during the game show up here so you can rewatch the action and note their cause.")
+                            RichText::new(tr("Deaths detected during the game show up here so you can rewatch the action and note their cause."))
                                 .size(12.0)
                                 .color(c.text2),
                         )
@@ -441,7 +444,7 @@ impl App {
             }
 
             ui.add_space(4.0);
-            ui.label(theme::secondary("Click a death to rewatch the action.", 12.0));
+            ui.label(theme::secondary(tr("Click a death to rewatch the action."), 12.0));
             ui.add_space(12.0);
 
             for (idx, &pt) in points.iter().enumerate() {
@@ -460,12 +463,13 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             ui.label(RichText::new(util::fmt_dur(pt)).monospace().size(12.0).color(c.accent));
-                            ui.label(theme::bold(format!("Death {}", idx + 1), 13.0));
+                            ui.label(theme::bold(trf("Death {n}", &[("n", &(idx + 1))]), 13.0));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if !tag.is_empty() {
-                                    theme::pill(ui, &util::truncate(&tag, 16), c.red);
+                                    // A suggested tag is stored in English and shown translated.
+                                    theme::pill(ui, &util::truncate(tr(&tag), 16), c.red);
                                 } else {
-                                    ui.label(RichText::new("Not noted").size(11.5).color(c.text3));
+                                    ui.label(RichText::new(tr("Not noted")).size(11.5).color(c.text3));
                                 }
                             });
                         });
@@ -488,7 +492,7 @@ impl App {
             // The guided review writes notes: not on a coach's view, not in the trash.
             if !is_remote(v) && !v.recycled() {
                 ui.add_space(12.0);
-                if theme::button(ui, Kind::Primary, Some(ic::SKULL), "Review my deaths").clicked() {
+                if theme::button(ui, Kind::Primary, Some(ic::SKULL), tr("Review my deaths")).clicked() {
                     start = true;
                 }
             }
@@ -526,7 +530,7 @@ impl App {
                 ui.label(theme::bold(format!("{} {}/{}", g.target.one(), g.i + 1, n), 15.0));
                 theme::pill(ui, &util::fmt_dur(t), c.red);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if small_icon(ui, ic::X, "Finish (Esc)").clicked() {
+                    if small_icon(ui, ic::X, tr("Finish (Esc)")).clicked() {
                         finish = true;
                     }
                 });
@@ -550,7 +554,7 @@ impl App {
                 });
             }
             ui.add_space(12.0);
-            ui.label(theme::bold("Cause", 12.5).color(c.text2));
+            ui.label(theme::bold(tr("Cause"), 12.5).color(c.text2));
             ui.add_space(4.0);
             if tag_picker(ui, &mut g.tag, &mut g.custom, "guided") {
                 commit = true;
@@ -562,7 +566,7 @@ impl App {
                     .desired_width(f32::INFINITY)
                     .margin(vec2(8.0, 6.0))
                     .char_limit(notes::MAX_NOTE)
-                    .hint_text(RichText::new("Short note (optional)").color(c.text3)),
+                    .hint_text(RichText::new(tr("Short note (optional)")).color(c.text3)),
             );
             // Save as soon as the field is left, not only on navigation.
             if r.lost_focus() {
@@ -572,18 +576,19 @@ impl App {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let prev = ui.add_enabled_ui(g.i > 0, |ui| theme::button(ui, Kind::Secondary, Some(ic::CARET_LEFT), "")).inner;
-                if prev.on_hover_text("Previous").clicked() {
+                if prev.on_hover_text(tr("Previous")).clicked() {
                     go = Some(g.i.saturating_sub(1));
                 }
-                if theme::button(ui, Kind::Secondary, Some(ic::ARROW_COUNTER_CLOCKWISE), "Replay").clicked() {
+                // "Rewatch", not "Replay": that key is the kind of video.
+                if theme::button(ui, Kind::Secondary, Some(ic::ARROW_COUNTER_CLOCKWISE), tr("Rewatch")).clicked() {
                     replay = true;
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if g.i + 1 < n {
-                        if theme::button(ui, Kind::Primary, None, "Next").clicked() {
+                        if theme::button(ui, Kind::Primary, None, tr("Next")).clicked() {
                             go = Some(g.i + 1);
                         }
-                    } else if theme::button(ui, Kind::Primary, None, "Finish").clicked() {
+                    } else if theme::button(ui, Kind::Primary, None, tr("Finish")).clicked() {
                         finish = true;
                     }
                 });
@@ -598,7 +603,7 @@ impl App {
         if finish {
             let noted = self.notes.guided.as_ref().map(|g| g.points.iter().filter(|&&pt| self.review_note_at(g.target, pt).is_some()).count()).unwrap_or(0);
             self.notes.guided = None;
-            self.toast(format!("Death review finished · {noted}/{n} noted"), false);
+            self.toast(trf("Death review finished · {noted}/{n} noted", &[("noted", &noted), ("n", &n)]), false);
             return;
         }
         if replay {
@@ -644,17 +649,11 @@ fn kind_color(k: NoteKind) -> Color32 {
 /// Display name of a note kind, used when the note has no tag.
 fn kind_label(k: NoteKind) -> &'static str {
     match k {
-        NoteKind::Note => "Note",
-        NoteKind::Key => "Key point",
-        NoteKind::Ask => "Question",
-        NoteKind::Death => "Death",
+        NoteKind::Note => tr("Note"),
+        NoteKind::Key => tr("Key point"),
+        NoteKind::Ask => tr("Question"),
+        NoteKind::Death => tr("Death"),
     }
-}
-
-/// "1 death", "7 deaths": the count followed by `word`, with an "s" added
-/// above one. Only suits words with a regular plural.
-pub(super) fn plural(n: usize, word: &str) -> String {
-    if n > 1 { format!("{n} {word}s") } else { format!("{n} {word}") }
 }
 
 /// Small borderless icon button with a tooltip (card headings).
@@ -697,7 +696,8 @@ fn tag_picker(ui: &mut Ui, tag: &mut String, custom: &mut String, salt: &str) ->
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
         for t in notes::TAGS {
-            if pill(ui, t, tag.as_str() == t).clicked() {
+            // The tag is stored in English (`t`); only its display is translated.
+            if pill(ui, tr(t), tag.as_str() == t).clicked() {
                 // Clicking the selected pill again clears the tag.
                 if tag.as_str() == t {
                     tag.clear();
@@ -713,7 +713,7 @@ fn tag_picker(ui: &mut Ui, tag: &mut String, custom: &mut String, salt: &str) ->
                 .id(ui.make_persistent_id(("tag_custom", salt)))
                 .desired_width(84.0)
                 .char_limit(notes::MAX_TAG)
-                .hint_text(RichText::new("Other…").color(c.text3)),
+                .hint_text(RichText::new(tr("Other…")).color(c.text3)),
         );
         if r.changed() {
             *tag = notes::clean(custom, notes::MAX_TAG);
@@ -735,11 +735,5 @@ mod tests {
     fn points_sorted_and_deduplicated() {
         assert_eq!(review_points_of(vec![30.0, 10.0, 10.2, f64::NAN, 20.0]), vec![10.0, 20.0, 30.0]);
         assert!(review_points_of(vec![]).is_empty());
-    }
-
-    #[test]
-    fn plurals() {
-        assert_eq!(plural(1, "death"), "1 death");
-        assert_eq!(plural(7, "death"), "7 deaths");
     }
 }

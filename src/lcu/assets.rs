@@ -2,6 +2,7 @@
 //! all served by the League client itself (`/lol-game-data/assets/...`).
 
 use super::api::Lcu;
+use crate::i18n::{tr, trf};
 use super::state::{i, s};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -42,12 +43,12 @@ pub fn data() -> Arc<GameData> {
 
 /// Champion name, or `#id` when unknown.
 pub fn champion(id: i64) -> String {
-    data().champions.get(&id).map(|e| e.name.clone()).unwrap_or_else(|| if id <= 0 { "None".into() } else { format!("#{id}") })
+    data().champions.get(&id).map(|e| e.name.clone()).unwrap_or_else(|| if id <= 0 { tr("None").into() } else { format!("#{id}") })
 }
 
 /// Queue name, or `Queue id` when unknown.
 pub fn queue(id: i64) -> String {
-    data().queues.get(&id).map(|e| e.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| format!("Queue {id}"))
+    data().queues.get(&id).map(|e| e.name.clone()).filter(|n| !n.is_empty()).unwrap_or_else(|| trf("Queue {id}", &[("id", &id)]))
 }
 
 /// Icon path of a champion (square portrait).

@@ -18,6 +18,7 @@
 //! shared flags that [`Gameflow::tick`] reads.
 
 use super::state::{b, i, s};
+use crate::i18n::{trf, trk};
 use super::ws::{Event, Kind};
 use super::{Cx, Feature};
 use serde::{Deserialize, Serialize};
@@ -49,11 +50,11 @@ pub enum HonorStrategy {
 impl HonorStrategy {
     /// Every strategy with its UI label.
     pub const ALL: [(HonorStrategy, &'static str); 5] = [
-        (HonorStrategy::PreferLobbyMember, "Party first, then teammates"),
-        (HonorStrategy::OnlyLobbyMember, "Party members only"),
-        (HonorStrategy::AllMember, "Any teammate"),
-        (HonorStrategy::AllMemberIncludingOpponent, "Any player, opponents included"),
-        (HonorStrategy::OptOut, "Nobody (skip the vote)"),
+        (HonorStrategy::PreferLobbyMember, trk("Party first, then teammates")),
+        (HonorStrategy::OnlyLobbyMember, trk("Party members only")),
+        (HonorStrategy::AllMember, trk("Any teammate")),
+        (HonorStrategy::AllMemberIncludingOpponent, trk("Any player, opponents included")),
+        (HonorStrategy::OptOut, trk("Nobody (skip the vote)")),
     ];
 }
 
@@ -73,7 +74,7 @@ pub enum Rematch {
 impl Rematch {
     /// Every strategy with its UI label.
     pub const ALL: [(Rematch, &'static str); 3] =
-        [(Rematch::Never, "Never"), (Rematch::FixedDuration, "After a fixed time"), (Rematch::EstimatedDuration, "Past the estimated time")];
+        [(Rematch::Never, trk("Never")), (Rematch::FixedDuration, trk("After a fixed time")), (Rematch::EstimatedDuration, trk("Past the estimated time"))];
 }
 
 /// What to do with a lobby invitation of a given queue type.
@@ -93,23 +94,25 @@ pub enum InviteAction {
 /// entry of its own.
 pub const DEFAULT_INVITE_KEY: &str = "<DEFAULT>";
 
-/// Invitation queue types the UI offers (`gameConfig.inviteGameType`), with labels.
+/// Invitation queue types the UI offers (`gameConfig.inviteGameType`), with labels
+/// (`trk` keys: translate them with `tr` where they are drawn).
 pub const INVITE_TYPES: [(&str, &str); 12] = [
-    (DEFAULT_INVITE_KEY, "Any other queue"),
-    ("RANKED_SOLO_5x5", "Ranked Solo/Duo"),
-    ("RANKED_FLEX_SR", "Ranked Flex"),
-    ("NORMAL", "Normal (Summoner's Rift)"),
+    (DEFAULT_INVITE_KEY, trk("Any other queue")),
+    ("RANKED_SOLO_5x5", trk("Ranked Solo/Duo")),
+    ("RANKED_FLEX_SR", trk("Ranked Flex")),
+    ("NORMAL", trk("Normal (Summoner's Rift)")),
     ("ARAM_UNRANKED_5x5", "ARAM"),
-    ("KIWI", "ARAM: Mayhem"),
-    ("CHERRY", "Arena"),
+    ("KIWI", trk("ARAM: Mayhem")),
+    ("CHERRY", trk("Arena")),
     ("URF", "URF"),
     ("NORMAL_TFT", "TFT"),
-    ("RANKED_TFT", "TFT Ranked"),
-    ("RANKED_TFT_TURBO", "TFT Hyper Roll"),
-    ("RANKED_TFT_DOUBLE_UP", "TFT Double Up"),
+    ("RANKED_TFT", trk("TFT Ranked")),
+    ("RANKED_TFT_TURBO", trk("TFT Hyper Roll")),
+    ("RANKED_TFT_DOUBLE_UP", trk("TFT Double Up")),
 ];
 
-/// UI label of an invitation queue type (the raw key when unknown).
+/// UI label of an invitation queue type (the raw key when unknown); an
+/// English `trk` key, to pass to `tr`.
 pub fn invite_type_label(key: &str) -> &str {
     INVITE_TYPES.iter().find(|e| e.0 == key).map(|e| e.1).unwrap_or(key)
 }
@@ -203,16 +206,16 @@ pub enum MmStatus {
 }
 
 impl MmStatus {
-    /// Short UI description.
+    /// Short UI description (a `trk` key, to pass to `tr`).
     pub fn label(self) -> &'static str {
         match self {
-            MmStatus::Unavailable => "Not in a lobby",
-            MmStatus::NotLeader => "You are not the party leader",
-            MmStatus::Penalty => "Waiting for the queue penalty",
-            MmStatus::WaitingInvitees => "Waiting for invitees",
-            MmStatus::InsufficientMembers => "Not enough members",
-            MmStatus::CanStart => "Ready to queue",
-            MmStatus::CannotStart => "The lobby cannot queue yet",
+            MmStatus::Unavailable => trk("Not in a lobby"),
+            MmStatus::NotLeader => trk("You are not the party leader"),
+            MmStatus::Penalty => trk("Waiting for the queue penalty"),
+            MmStatus::WaitingInvitees => trk("Waiting for invitees"),
+            MmStatus::InsufficientMembers => trk("Not enough members"),
+            MmStatus::CanStart => trk("Ready to queue"),
+            MmStatus::CannotStart => trk("The lobby cannot queue yet"),
         }
     }
 }
@@ -583,7 +586,7 @@ impl Gameflow {
         if self.accept_at.is_some_and(|t| cx.now >= t) {
             self.accept_at = None;
             if let Err(e) = cx.api.post("/lol-matchmaking/v1/ready-check/accept", None) {
-                super::toast(true, format!("Auto accept failed: {e}"));
+                super::toast(true, trf("Auto accept failed: {e}", &[("e", &e)]));
             }
         }
     }
@@ -622,7 +625,7 @@ impl Gameflow {
         if self.reconnect_at.is_some_and(|t| cx.now >= t) {
             self.reconnect_at = None;
             if let Err(e) = cx.api.post("/lol-gameflow/v1/reconnect", None) {
-                super::toast(true, format!("Auto reconnect failed: {e}"));
+                super::toast(true, trf("Auto reconnect failed: {e}", &[("e", &e)]));
             }
         }
     }
@@ -650,7 +653,7 @@ impl Gameflow {
             .try_for_each(|p| cx.api.post("/lol-honor/v1/honor", Some(&json!({"honorType": "HEART", "recipientPuuid": p}))).map(|_| ()))
             .and_then(|_| cx.api.post("/lol-honor/v1/ballot", None).map(|_| ()));
         if let Err(e) = result {
-            super::toast(true, format!("Auto honor failed: {e}"));
+            super::toast(true, trf("Auto honor failed: {e}", &[("e", &e)]));
         }
     }
 
@@ -681,7 +684,7 @@ impl Gameflow {
                 self.search_at = None;
                 self.last_notice = None;
                 if let Err(e) = cx.api.post("/lol-lobby/v2/lobby/matchmaking/search", None) {
-                    super::toast(true, format!("Auto matchmaking could not start: {e}"));
+                    super::toast(true, trf("Auto matchmaking could not start: {e}", &[("e", &e)]));
                 }
             } else if self.last_notice.map_or(true, |t| cx.now.duration_since(t) >= Duration::from_secs(1)) {
                 self.mm_countdown(cx, at);
@@ -763,7 +766,12 @@ impl Gameflow {
                 InviteAction::Ignore => continue,
             };
             if let Err(e) = cx.api.post(&format!("/lol-lobby/v2/received-invitations/{}/{verb}", super::api::enc(&id)), None) {
-                super::toast(true, format!("Could not {verb} the invitation: {e}"));
+                let msg = if action == InviteAction::Accept {
+                    trf("Could not accept the invitation: {e}", &[("e", &e)])
+                } else {
+                    trf("Could not decline the invitation: {e}", &[("e", &e)])
+                };
+                super::toast(true, msg);
             }
         }
     }
@@ -788,7 +796,7 @@ impl Gameflow {
         let body = json!([{"toSummonerId": i(friend, "summonerId")}]);
         match cx.api.post("/lol-lobby/v2/lobby/invitations", Some(&body)) {
             Ok(_) => cx.notice("customGame", &format!("Invitation sent to {}#{}", s(friend, "gameName"), s(friend, "gameTag"))),
-            Err(e) => super::toast(true, format!("Could not invite {}: {e}", s(friend, "gameName"))),
+            Err(e) => super::toast(true, trf("Could not invite {name}: {e}", &[("name", &s(friend, "gameName")), ("e", &e)])),
         }
         // One attempt per friend, whatever the outcome.
         FRIENDS.lock().unwrap().retain(|p| p != puuid);

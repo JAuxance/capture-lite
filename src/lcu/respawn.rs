@@ -118,7 +118,7 @@ impl Respawn {
             self.total = left;
         }
         if !dead && self.dead && cx.cfg.respawn.notify {
-            super::toast(false, "Respawned");
+            super::toast(false, crate::i18n::tr("Respawned"));
         }
         self.dead = dead;
         *DEATH.lock().unwrap() = dead.then_some(Death { left, total: self.total.max(left), at: cx.now });

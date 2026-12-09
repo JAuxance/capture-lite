@@ -7,6 +7,7 @@
 use super::{premade_color, tone_color};
 use crate::app::league::history::{fmt_date, outcome_color, position_name};
 use crate::app::league::widgets::asset_image;
+use crate::i18n::{tr, trf};
 use crate::lcu::analysis::{self, Analysis, JungleProfile};
 use crate::lcu::history::{Game, Outcome, Ranked};
 use crate::lcu::ongoing::insight::{self, TagKind};
@@ -49,25 +50,24 @@ fn position_short(pos: &str) -> &'static str {
 /// UI name of a ranked queue type.
 fn ranked_queue_name(q: &str) -> &str {
     match q {
-        "RANKED_SOLO_5x5" => "Solo/Duo",
-        "RANKED_FLEX_SR" => "Flex",
+        "RANKED_SOLO_5x5" => tr("Solo/Duo"),
+        "RANKED_FLEX_SR" => tr("Flex"),
         "RANKED_TFT" => "TFT",
         "RANKED_TFT_DOUBLE_UP" => "TFT Double Up",
         "RANKED_TFT_TURBO" => "TFT Hyper Roll",
-        "CHERRY" => "Arena",
+        "CHERRY" => tr("Arena"),
         other => other,
     }
 }
 
-/// `1st`, `2nd`...
+/// Arena placement: `1st`, `2nd`, `3rd`, `4th`... (at most 8).
 fn ordinal(n: i64) -> String {
-    let s = match (n % 10, n % 100) {
-        (1, x) if x != 11 => "st",
-        (2, x) if x != 12 => "nd",
-        (3, x) if x != 13 => "rd",
-        _ => "th",
-    };
-    format!("{n}{s}")
+    match n {
+        1 => tr("1st").into(),
+        2 => tr("2nd").into(),
+        3 => tr("3rd").into(),
+        _ => trf("{n}th", &[("n", &n)]),
+    }
 }
 
 /// Result text of a match row (W / L / R / Abrt, `-` in the practice tool,
@@ -80,10 +80,10 @@ pub fn result_text(g: &Game, outcome: Outcome, placement: i64) -> String {
         return ordinal(placement);
     }
     match outcome {
-        Outcome::Win => "W".into(),
-        Outcome::Loss => "L".into(),
-        Outcome::Remake => "R".into(),
-        Outcome::Abort => "Abrt".into(),
+        Outcome::Win => tr("W").into(),
+        Outcome::Loss => tr("L||loss").into(),
+        Outcome::Remake => tr("R").into(),
+        Outcome::Abort => tr("Abrt").into(),
     }
 }
 
@@ -149,7 +149,11 @@ fn header(ui: &mut Ui, v: &View, pl: &Player, is_self: bool, act: &mut Option<Ac
             let gs = g.size();
             ui.painter().galley(badge.center() - gs / 2.0, g, c.text);
         }
-        let hover = if pl.champion_id > 0 { format!("{} · open match history", assets::champion(pl.champion_id)) } else { "Open match history".into() };
+        let hover = if pl.champion_id > 0 {
+            trf("{champion} · open match history", &[("champion", &assets::champion(pl.champion_id))])
+        } else {
+            tr("Open match history").into()
+        };
         if r.on_hover_text(hover).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             *act = Some(Action::History(pl.puuid.clone()));
         }
@@ -160,8 +164,8 @@ fn header(ui: &mut Ui, v: &View, pl: &Player, is_self: bool, act: &mut Option<Ac
             let premade = v.premade_of(&pl.puuid);
             let name_color = premade.map(premade_color).unwrap_or(c.text);
             let (name, tag) = match pl.summoner.get() {
-                Some(s) => (if s.game_name.is_empty() { "Unknown".into() } else { s.game_name.clone() }, s.tag_line.clone()),
-                None => (if matches!(pl.summoner, Load::Failed(_)) { "Unknown player".into() } else { "Loading…".into() }, String::new()),
+                Some(s) => (if s.game_name.is_empty() { tr("Unknown").into() } else { s.game_name.clone() }, s.tag_line.clone()),
+                None => (if matches!(pl.summoner, Load::Failed(_)) { tr("Unknown player").into() } else { tr("Loading…").into() }, String::new()),
             };
             let mut job = egui::text::LayoutJob::default();
             job.append(&name, 0.0, egui::TextFormat::simple(FontId::new(13.5, theme::bold_family()), name_color));
@@ -174,15 +178,15 @@ fn header(ui: &mut Ui, v: &View, pl: &Player, is_self: bool, act: &mut Option<Ac
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
             ui.menu_button(RichText::new(ic::DOTS_THREE_VERTICAL).size(16.0).color(c.text2), |ui| {
-                if !is_self && ui.button(format!("{}  Tag player", ic::TAG)).clicked() {
+                if !is_self && ui.button(format!("{}  {}", ic::TAG, tr("Tag player"))).clicked() {
                     *act = Some(Action::Tag(pl.puuid.clone()));
                     ui.close_menu();
                 }
-                if ui.button(format!("{}  Open match history", ic::CLOCK_COUNTER_CLOCKWISE)).clicked() {
+                if ui.button(format!("{}  {}", ic::CLOCK_COUNTER_CLOCKWISE, tr("Open match history"))).clicked() {
                     *act = Some(Action::History(pl.puuid.clone()));
                     ui.close_menu();
                 }
-                if ui.button(format!("{}  Reload", ic::ARROW_CLOCKWISE)).clicked() {
+                if ui.button(format!("{}  {}", ic::ARROW_CLOCKWISE, tr("Reload"))).clicked() {
                     *act = Some(Action::Reload(pl.puuid.clone()));
                     ui.close_menu();
                 }
@@ -196,9 +200,9 @@ fn ranks(ui: &mut Ui, r: &Load<Ranked>) {
     match r {
         Load::Ready(r) => {
             let (solo, flex) = (r.solo(), r.flex());
-            let resp = ui.label(theme::secondary(format!("Solo {}  ·  Flex {}", solo.short(), flex.short()), 11.5));
+            let resp = ui.label(theme::secondary(trf("Solo {solo}  ·  Flex {flex}", &[("solo", &solo.short()), ("flex", &flex.short())]), 11.5));
             resp.on_hover_ui(|ui| {
-                ui.label(theme::bold("Ranked", 13.0));
+                ui.label(theme::bold(tr("Ranked"), 13.0));
                 egui::Grid::new("ranked-table").num_columns(3).spacing(vec2(14.0, 3.0)).show(ui, |ui| {
                     for q in &r.queues {
                         if !q.is_ranked() && q.wins + q.losses == 0 {
@@ -206,20 +210,20 @@ fn ranks(ui: &mut Ui, r: &Load<Ranked>) {
                         }
                         ui.label(theme::secondary(ranked_queue_name(&q.queue), 12.0));
                         ui.label(theme::text(q.label(), 12.0));
-                        ui.label(theme::secondary(format!("{}W {}L · {:.0}%", q.wins, q.losses, q.win_rate() * 100.0), 12.0));
+                        ui.label(theme::secondary(trf("{w}W {l}L · {rate}%", &[("w", &q.wins), ("l", &q.losses), ("rate", &format!("{:.0}", q.win_rate() * 100.0))]), 12.0));
                         ui.end_row();
                     }
                 });
                 if r.queues.iter().all(|q| !q.is_ranked() && q.wins + q.losses == 0) {
-                    ui.label(theme::secondary("No ranked games this season", 12.0));
+                    ui.label(theme::secondary(tr("No ranked games this season"), 12.0));
                 }
             });
         }
         Load::Failed(_) => {
-            ui.label(theme::secondary("Ranks unavailable", 11.5));
+            ui.label(theme::secondary(tr("Ranks unavailable"), 11.5));
         }
         _ => {
-            ui.label(theme::secondary("Ranks: loading…", 11.5));
+            ui.label(theme::secondary(tr("Ranks: loading…"), 11.5));
         }
     }
 }
@@ -243,7 +247,7 @@ fn stats(ui: &mut Ui, v: &View, pl: &Player) {
         ui.spacing_mut().item_spacing.x = 6.0;
         let a = pl.analysis.as_deref();
         // Win rate.
-        let r = cell(ui, w, "Win rate", |ui| match a {
+        let r = cell(ui, w, tr("Win rate"), |ui| match a {
             Some(a) if a.win_loss.cherry.base.count > 0 && v.stage.is_cherry() => {
                 let ch = a.win_loss.cherry;
                 ui.label(RichText::new(format!("{:.0}%", ch.base.win_rate * 100.0)).size(14.0).color(wr_color(ch.base.win_rate)));
@@ -260,21 +264,19 @@ fn stats(ui: &mut Ui, v: &View, pl: &Player) {
         });
         if let Some(a) = a {
             let wl = a.win_loss.all;
-            let mut text = format!(
-                "In the recent {} games, this player's win rate is {:.0}%: {} wins and {} losses.",
-                wl.count,
-                wl.win_rate * 100.0,
-                wl.wins,
-                wl.losses
+            let mut text = trf("In the recent {n} games, this player's win rate is {rate}%: {wins} wins and {losses} losses.",
+                &[("n", &wl.count), ("rate", &format!("{:.0}", wl.win_rate * 100.0)), ("wins", &wl.wins), ("losses", &wl.losses)],
             );
             let ch = a.win_loss.cherry;
             if ch.base.count > 0 {
-                text.push_str(&format!(
-                    "\nArena: {} games, {:.0}% in the top half, {:.0}% first, average place {:.1}.",
-                    ch.base.count,
-                    ch.top_half_rate * 100.0,
-                    ch.top1_rate * 100.0,
-                    ch.avg_placement
+                text.push('\n');
+                text.push_str(&trf("Arena: {n} games, {half}% in the top half, {first}% first, average place {avg}.",
+                    &[
+                        ("n", &ch.base.count),
+                        ("half", &format!("{:.0}", ch.top_half_rate * 100.0)),
+                        ("first", &format!("{:.0}", ch.top1_rate * 100.0)),
+                        ("avg", &format!("{:.1}", ch.avg_placement)),
+                    ],
                 ));
             }
             r.on_hover_text(text);
@@ -295,21 +297,22 @@ fn stats(ui: &mut Ui, v: &View, pl: &Player) {
         if let Some(a) = a {
             let n = a.count.max(1) as f64;
             let s = &a.summary;
-            r.on_hover_text(format!(
-                "{:.1} / {:.1} / {:.1} per game\nKDA {:.2} · variation {:.2}\nColoured when far from the other players' KDA",
-                s.kills as f64 / n,
-                s.deaths as f64 / n,
-                s.assists as f64 / n,
-                s.avg_kda,
-                s.kda_cv
+            r.on_hover_text(trf("{k} / {d} / {a} per game\nKDA {kda} · variation {cv}\nColoured when far from the other players' KDA",
+                &[
+                    ("k", &format!("{:.1}", s.kills as f64 / n)),
+                    ("d", &format!("{:.1}", s.deaths as f64 / n)),
+                    ("a", &format!("{:.1}", s.assists as f64 / n)),
+                    ("kda", &format!("{:.2}", s.avg_kda)),
+                    ("cv", &format!("{:.2}", s.kda_cv)),
+                ],
             ));
         }
         // Position.
-        let r = cell(ui, w, "Position", |ui| {
+        let r = cell(ui, w, tr("Position"), |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 if pl.assignment.as_ref().is_some_and(|x| x.autofilled) {
-                    theme::pill(ui, "Fill", c.yellow);
+                    theme::pill(ui, tr("Fill"), c.yellow);
                 }
                 let cur = pl.position();
                 if !cur.is_empty() {
@@ -337,32 +340,36 @@ fn stats(ui: &mut Ui, v: &View, pl: &Player) {
         let mut lines: Vec<String> = Vec::new();
         if let Some(x) = &pl.assignment {
             if !pl.position().is_empty() {
-                lines.push(format!("Plays {}", position_name(pl.position())));
+                lines.push(trf("Plays {position}", &[("position", &position_name(pl.position()))]));
             }
             if let Some(role) = &x.role {
                 let reason = match role.reason.as_str() {
-                    "PRIMARY" => "first choice",
-                    "SECONDARY" => "second choice",
-                    "FILL_PRIMARY" => "fill, first choice",
-                    "FILL_SECONDARY" => "fill, second choice",
-                    "AUTOFILL" => "autofilled",
+                    "PRIMARY" => tr("first choice"),
+                    "SECONDARY" => tr("second choice"),
+                    "FILL_PRIMARY" => tr("fill, first choice"),
+                    "FILL_SECONDARY" => tr("fill, second choice"),
+                    "AUTOFILL" => tr("autofilled"),
                     _ => "",
                 };
                 if !reason.is_empty() {
-                    lines.push(format!("Assigned: {reason}"));
+                    lines.push(trf("Assigned: {reason}", &[("reason", &reason)]));
                 }
                 let (p1, p2) = (position_name(&role.primary), position_name(&role.secondary));
                 if !p1.is_empty() {
-                    lines.push(format!("Chose {p1}{}", if p2.is_empty() { String::new() } else { format!(", then {p2}") }));
+                    lines.push(if p2.is_empty() {
+                        trf("Chose {first}", &[("first", &p1)])
+                    } else {
+                        trf("Chose {first}, then {second}", &[("first", &p1), ("second", &p2)])
+                    });
                 }
             } else if x.autofilled {
-                lines.push("Autofilled".into());
+                lines.push(tr("Autofilled").into());
             }
         }
         if let Some(pos) = a.and_then(|a| a.positions.as_ref()) {
             let t = pos.ranked().iter().map(|(p, n)| format!("{} {n}", position_name(p))).collect::<Vec<_>>().join(" · ");
             if !t.is_empty() {
-                lines.push(format!("Recent games: {t}"));
+                lines.push(trf("Recent games: {positions}", &[("positions", &t)]));
             }
         }
         if !lines.is_empty() {
@@ -393,7 +400,7 @@ fn jungle(ui: &mut Ui, pl: &Player, a: &Analysis, all: bool, act: &mut Option<Ac
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 3.0;
         ui.horizontal(|ui| {
-            ui.label(theme::bold("Jungle", 12.0));
+            ui.label(theme::bold(tr("Jungle"), 12.0));
             let (pref, pct) = analysis::jungle_preference(j.top_share, j.mid_share, j.bot_share);
             let text = match pct {
                 Some(p) => format!("{} {p}%", pref.label()),
@@ -402,9 +409,9 @@ fn jungle(ui: &mut Ui, pl: &Player, a: &Analysis, all: bool, act: &mut Option<Ac
             ui.label(RichText::new(text).size(12.0).color(c.accent));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if this.is_some() {
-                    let label = if all { "All" } else { "This" };
+                    let label = if all { tr("All") } else { tr("This") };
                     let r = ui.add(egui::Label::new(RichText::new(label).size(11.0).color(c.text2)).sense(Sense::click()));
-                    if r.on_hover_text("Switch between this champion and every champion").on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    if r.on_hover_text(tr("Switch between this champion and every champion")).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         *act = Some(Action::ToggleJungle(pl.puuid.clone()));
                     }
                 }
@@ -418,18 +425,25 @@ fn jungle(ui: &mut Ui, pl: &Player, a: &Analysis, all: bool, act: &mut Option<Ac
             ui.painter().rect_filled(Rect::from_min_size(pos2(x, rect.top()), vec2(w, rect.height())), Rounding::same(2.0), color.gamma_multiply(0.8));
             x += w;
         }
-        resp.on_hover_text(format!(
-            "Time and takedowns in the first 14 minutes, over {} games\nTop {:.0}% · Mid {:.0}% · Bot {:.0}%\nGanks per game: top {:.1} · mid {:.1} · bot {:.1}",
-            j.games,
-            j.top_share * 100.0,
-            j.mid_share * 100.0,
-            j.bot_share * 100.0,
-            j.avg_top_ganks,
-            j.avg_mid_ganks,
-            j.avg_bot_ganks
+        resp.on_hover_text(trf("Time and takedowns in the first 14 minutes, over {n} games\nTop {top}% · Mid {mid}% · Bot {bot}%\nGanks per game: top {gtop} · mid {gmid} · bot {gbot}",
+            &[
+                ("n", &j.games),
+                ("top", &format!("{:.0}", j.top_share * 100.0)),
+                ("mid", &format!("{:.0}", j.mid_share * 100.0)),
+                ("bot", &format!("{:.0}", j.bot_share * 100.0)),
+                ("gtop", &format!("{:.1}", j.avg_top_ganks)),
+                ("gmid", &format!("{:.1}", j.avg_mid_ganks)),
+                ("gbot", &format!("{:.1}", j.avg_bot_ganks)),
+            ],
         ));
         ui.label(theme::secondary(
-            format!("Lvl 3 gank {:.0}% · Lvl 4 gank {:.0}% · {} games", j.early_ganks.level3_rate * 100.0, j.early_ganks.level4_rate * 100.0, j.games),
+            trf("Lvl 3 gank {l3}% · Lvl 4 gank {l4}% · {n} games",
+                &[
+                    ("l3", &format!("{:.0}", j.early_ganks.level3_rate * 100.0)),
+                    ("l4", &format!("{:.0}", j.early_ganks.level4_rate * 100.0)),
+                    ("n", &j.games),
+                ],
+            ),
             11.0,
         ));
     });
@@ -462,7 +476,7 @@ fn tags(ui: &mut Ui, v: &View, pl: &Player, cfg: &Config) {
 /// Games played with the user (the "Met" popover).
 fn met_popover(ui: &mut Ui, v: &View, pl: &Player) {
     let c = p();
-    ui.label(theme::bold(format!("Played together: {} games", pl.met.len()), 13.0));
+    ui.label(theme::bold(trf("Played together: {n} games", &[("n", &pl.met.len())]), 13.0));
     egui::Grid::new(("met", pl.puuid.as_str())).num_columns(5).spacing(vec2(10.0, 3.0)).show(ui, |ui| {
         for m in pl.met.iter().take(10) {
             ui.label(theme::secondary(super::super::history::fmt_date(m.when_ms), 11.5));
@@ -472,14 +486,18 @@ fn met_popover(ui: &mut Ui, v: &View, pl: &Player) {
                     match (me, them) {
                         (Some(me), Some(them)) => {
                             ui.label(RichText::new(result_text(g, me.outcome, me.subteam_placement)).size(12.0).color(outcome_color(me.outcome)));
-                            let side = if me.team_key == them.team_key { "Ally" } else { "Opponent" };
+                            let side = if me.team_key == them.team_key { tr("Ally") } else { tr("Opponent") };
                             ui.label(theme::text(side, 12.0));
                             ui.label(theme::secondary(
-                                format!("You {} {}/{}/{}", assets::champion(me.champion_id), me.kills, me.deaths, me.assists),
+                                trf("You {champion} {k}/{d}/{a}",
+                                    &[("champion", &assets::champion(me.champion_id)), ("k", &me.kills), ("d", &me.deaths), ("a", &me.assists)],
+                                ),
                                 11.5,
                             ));
                             ui.label(theme::secondary(
-                                format!("Them {} {}/{}/{}", assets::champion(them.champion_id), them.kills, them.deaths, them.assists),
+                                trf("Them {champion} {k}/{d}/{a}",
+                                    &[("champion", &assets::champion(them.champion_id)), ("k", &them.kills), ("d", &them.deaths), ("a", &them.assists)],
+                                ),
                                 11.5,
                             ));
                         }
@@ -492,7 +510,7 @@ fn met_popover(ui: &mut Ui, v: &View, pl: &Player) {
                     }
                 }
                 None => {
-                    ui.label(RichText::new(format!("Game {}", m.game_id)).size(11.5).color(c.text3));
+                    ui.label(RichText::new(trf("Game {id}", &[("id", &m.game_id)])).size(11.5).color(c.text3));
                     ui.label("");
                     ui.label("");
                     ui.label("");
@@ -502,7 +520,7 @@ fn met_popover(ui: &mut Ui, v: &View, pl: &Player) {
         }
     });
     if pl.met.len() > 10 {
-        ui.label(theme::secondary(format!("and {} more", pl.met.len() - 10), 11.5));
+        ui.label(theme::secondary(trf("and {n} more", &[("n", &(pl.met.len() - 10))]), 11.5));
     }
 }
 
@@ -543,7 +561,11 @@ fn champion_usage(ui: &mut Ui, pl: &Player, mode: ChampionUsage) {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for m in list.iter().take(9) {
                     let r = asset_image(ui, &assets::champion_icon(m.champion_id), size, size / 2.0);
-                    r.on_hover_text(format!("{}\nMastery level {} · {} points", assets::champion(m.champion_id), m.level, m.points));
+                    r.on_hover_text(format!(
+                        "{}\n{}",
+                        assets::champion(m.champion_id),
+                        trf("Mastery level {level} · {points} points", &[("level", &m.level), ("points", &m.points)])
+                    ));
                 }
             });
         }
@@ -554,12 +576,23 @@ fn champion_usage(ui: &mut Ui, pl: &Player, mode: ChampionUsage) {
 fn champion_popover(ui: &mut Ui, s: &ChampionStats, m: Option<&crate::lcu::history::Mastery>) {
     ui.label(theme::bold(assets::champion(s.champion_id), 13.0));
     let w = s.win_loss.all;
-    ui.label(theme::text(format!("{} games · {:.0}% win rate ({}W {}L)", s.count, w.win_rate * 100.0, w.wins, w.losses), 12.0));
     ui.label(theme::text(
-        format!("KDA {:.2} · {:.1} CS/min · {:.0} damage/min", s.summary.avg_kda, s.summary.avg_cs_per_minute, s.summary.avg_champion_damage_per_minute),
+        trf("{n} games · {rate}% win rate ({w}W {l}L)",
+            &[("n", &s.count), ("rate", &format!("{:.0}", w.win_rate * 100.0)), ("w", &w.wins), ("l", &w.losses)],
+        ),
         12.0,
     ));
-    ui.label(theme::text(format!("Score {:.1} / {:.0}", s.score.total, s.score.max), 12.0));
+    ui.label(theme::text(
+        trf("KDA {kda} · {cs} CS/min · {dmg} damage/min",
+            &[
+                ("kda", &format!("{:.2}", s.summary.avg_kda)),
+                ("cs", &format!("{:.1}", s.summary.avg_cs_per_minute)),
+                ("dmg", &format!("{:.0}", s.summary.avg_champion_damage_per_minute)),
+            ],
+        ),
+        12.0,
+    ));
+    ui.label(theme::text(trf("Score {score} / {max}", &[("score", &format!("{:.1}", s.score.total)), ("max", &format!("{:.0}", s.score.max))]), 12.0));
     if let Some(pos) = &s.positions {
         let t = pos.ranked().iter().map(|(p, n)| format!("{} {n}", position_name(p))).collect::<Vec<_>>().join(" · ");
         if !t.is_empty() {
@@ -567,10 +600,15 @@ fn champion_popover(ui: &mut Ui, s: &ChampionStats, m: Option<&crate::lcu::histo
         }
     }
     if s.win_loss.cherry.base.count > 0 {
-        ui.label(theme::secondary(format!("Arena: average place {:.1}, {:.0}% first", s.win_loss.cherry.avg_placement, s.win_loss.cherry.top1_rate * 100.0), 11.5));
+        ui.label(theme::secondary(
+            trf("Arena: average place {avg}, {first}% first",
+                &[("avg", &format!("{:.1}", s.win_loss.cherry.avg_placement)), ("first", &format!("{:.0}", s.win_loss.cherry.top1_rate * 100.0))],
+            ),
+            11.5,
+        ));
     }
     if let Some(m) = m {
-        ui.label(theme::secondary(format!("Mastery level {} · {} points", m.level, m.points), 11.5));
+        ui.label(theme::secondary(trf("Mastery level {level} · {points} points", &[("level", &m.level), ("points", &m.points)]), 11.5));
     }
 }
 
@@ -581,17 +619,17 @@ fn matches(ui: &mut Ui, pl: &Player, border: bool, act: &mut Option<Action>) {
         Load::Idle | Load::Loading => {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(theme::secondary("Loading…", 12.0));
+                ui.label(theme::secondary(tr("Loading…"), 12.0));
             });
         }
         Load::Failed(e) => {
-            ui.label(RichText::new("Unable to load").size(12.0).color(c.red)).on_hover_text(e);
-            if theme::button(ui, Kind::Secondary, Some(ic::ARROW_CLOCKWISE), "Reload").clicked() {
+            ui.label(RichText::new(tr("Unable to load")).size(12.0).color(c.red)).on_hover_text(e);
+            if theme::button(ui, Kind::Secondary, Some(ic::ARROW_CLOCKWISE), tr("Reload")).clicked() {
                 *act = Some(Action::Reload(pl.puuid.clone()));
             }
         }
         Load::Ready(games) if games.is_empty() => {
-            ui.label(theme::secondary("No matches found for this queue", 12.0));
+            ui.label(theme::secondary(tr("No matches found for this queue"), 12.0));
         }
         Load::Ready(games) => {
             let games = games.clone();
@@ -659,13 +697,14 @@ fn match_row(ui: &mut Ui, pl: &Player, g: &Arc<Game>, border: bool) -> Option<Ac
     let painter = ui.painter();
     painter.galley(pos2(x, rect.top() + 3.0), q, c.text);
     painter.text(pos2(x, rect.bottom() - 4.0), Align2::LEFT_BOTTOM, fmt_date(g.created_ms), FontId::proportional(10.5), c.text3);
-    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(format!(
-        "{} · {}/{}/{} · {:.0}% KP",
-        assets::champion(me.champion_id),
-        me.kills,
-        me.deaths,
-        me.assists,
-        me.kill_participation * 100.0
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(trf("{champion} · {k}/{d}/{a} · {kp}% KP",
+        &[
+            ("champion", &assets::champion(me.champion_id)),
+            ("k", &me.kills),
+            ("d", &me.deaths),
+            ("a", &me.assists),
+            ("kp", &format!("{:.0}", me.kill_participation * 100.0)),
+        ],
     ));
     resp.clicked().then(|| Action::Details(g.clone(), pl.puuid.clone()))
 }

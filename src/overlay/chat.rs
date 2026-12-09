@@ -13,6 +13,7 @@
 
 use super::CHAT_LINES;
 use crate::chat_ocr;
+use crate::i18n::tr;
 use crate::recorder::Shared;
 use std::hash::{Hash, Hasher};
 use std::sync::Mutex;
@@ -75,7 +76,7 @@ pub fn fix_result() -> Option<String> {
 /// string is already a user-facing message.
 pub fn fix(apply: fn() -> Result<bool, String>) {
     let msg = match apply() {
-        Ok(_) => "Setting fixed".to_string(),
+        Ok(_) => tr("Setting fixed").to_string(),
         Err(e) => e,
     };
     if let Ok(mut f) = FIX.lock() {

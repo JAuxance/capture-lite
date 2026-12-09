@@ -16,6 +16,7 @@
 //! (without the deobfuscation, the hand-off snapshot and the GSM lookup),
 //! `shared/utils/ranked.ts` (`parseSelectedRole`).
 
+use crate::i18n::tr;
 use crate::lcu::history::EMPTY_PUUID;
 use crate::lcu::state::{b, i, s, State};
 use serde_json::Value;
@@ -47,10 +48,10 @@ impl Phase {
     /// Label for the UI.
     pub fn label(self) -> &'static str {
         match self {
-            Phase::Unavailable => "No game",
-            Phase::Lobby => "Lobby",
-            Phase::ChampSelect => "Champion select",
-            Phase::InGame => "In game",
+            Phase::Unavailable => tr("No game"),
+            Phase::Lobby => tr("Lobby"),
+            Phase::ChampSelect => tr("Champion select"),
+            Phase::InGame => tr("In game"),
         }
     }
 

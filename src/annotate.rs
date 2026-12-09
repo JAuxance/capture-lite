@@ -9,6 +9,7 @@
 //! coaches over the network (`remote.rs`), so their serde names are a wire
 //! format; the player uses [`paint`] to draw them over the picture.
 
+use crate::i18n::trk;
 use eframe::egui::{self, pos2, Color32, Painter, Pos2, Rect, Shape as EShape, Stroke};
 use serde::{Deserialize, Serialize};
 
@@ -16,10 +17,10 @@ use serde::{Deserialize, Serialize};
 /// A shape stores the index into this table, so the order is data; the names
 /// are UI labels.
 pub const COLORS: [(&str, Color32); 4] = [
-    ("Red", Color32::from_rgb(0xFF, 0x45, 0x3A)),
-    ("Green", Color32::from_rgb(0x30, 0xD1, 0x58)),
-    ("Yellow", Color32::from_rgb(0xFF, 0xD6, 0x0A)),
-    ("White", Color32::WHITE),
+    (trk("Red"), Color32::from_rgb(0xFF, 0x45, 0x3A)),
+    (trk("Green"), Color32::from_rgb(0x30, 0xD1, 0x58)),
+    (trk("Yellow"), Color32::from_rgb(0xFF, 0xD6, 0x0A)),
+    (trk("White"), Color32::WHITE),
 ];
 
 /// Maximum number of points in a freehand stroke.

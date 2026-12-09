@@ -7,6 +7,7 @@
 //! regalia and token tricks).
 
 use super::{confirm_button, conn_key, note, run, Fetch};
+use crate::i18n::{tr, trf, trk};
 use crate::lcu::{self, assets, state, tools};
 use crate::theme::{self, p, Kind};
 use eframe::egui::{self, RichText, Ui};
@@ -25,7 +26,7 @@ pub struct State {
 }
 
 /// Chat availabilities offered: (client value, label).
-const AVAILABILITIES: [(&str, &str); 4] = [("chat", "Online"), ("away", "Away"), ("mobile", "Mobile"), ("offline", "Offline")];
+const AVAILABILITIES: [(&str, &str); 4] = [("chat", trk("Online")), ("away", trk("Away")), ("mobile", trk("Mobile")), ("offline", trk("Offline"))];
 
 /// Draws the tab.
 pub fn ui(ui: &mut Ui, width: f32, st: &mut State) {
@@ -40,16 +41,16 @@ fn chat_group(ui: &mut Ui, width: f32) {
     let current = snap.chat_me().map(|m| state::s(m, "availability").to_string()).unwrap_or_default();
     theme::group(
         ui,
-        "Chat",
-        Some("Mobile and offline are not offered by the client's own menu. The client may switch back to online when a game starts."),
+        tr("Chat"),
+        Some(tr("Mobile and offline are not offered by the client's own menu. The client may switch back to online when a game starts.")),
         width,
         |g| {
-            g.row("Status shown to friends", None, |ui| {
+            g.row(tr("Status shown to friends"), None, |ui| {
                 let mut idx = AVAILABILITIES.iter().position(|a| a.0 == current).unwrap_or(usize::MAX);
-                let opts: Vec<(usize, &str)> = AVAILABILITIES.iter().enumerate().map(|(k, a)| (k, a.1)).collect();
+                let opts: Vec<(usize, &str)> = AVAILABILITIES.iter().enumerate().map(|(k, a)| (k, tr(a.1))).collect();
                 if theme::segmented(ui, &mut idx, &opts) {
                     let (value, label) = AVAILABILITIES[idx];
-                    run("Chat status", format!("Status set to {}", label.to_lowercase()), move |api| {
+                    run(tr("Chat status"), trf("Status set to {status}", &[("status", &tr(label).to_lowercase())]), move |api| {
                         api.put("/lol-chat/v1/me", &json!({ "availability": value })).map(|_| ())
                     });
                 }
@@ -60,7 +61,7 @@ fn chat_group(ui: &mut Ui, width: f32) {
 
 /// Profile background: pick a champion, then one of its skins.
 fn background_group(ui: &mut Ui, width: f32, st: &mut State) {
-    theme::group(ui, "Profile background", Some("Any skin can be used as background, owned or not."), width, |g| {
+    theme::group(ui, tr("Profile background"), Some(tr("Any skin can be used as background, owned or not.")), width, |g| {
         g.custom(|ui| {
             ui.horizontal(|ui| {
                 theme::search_field(ui, &mut st.search, 260.0);
@@ -96,7 +97,7 @@ fn background_group(ui: &mut Ui, width: f32, st: &mut State) {
             }
         });
         if st.champion <= 0 {
-            g.custom(|ui| note(ui, "Search a champion to list its skins."));
+            g.custom(|ui| note(ui, tr("Search a champion to list its skins.")));
             return;
         }
         let champ = st.champion;
@@ -120,17 +121,17 @@ fn background_group(ui: &mut Ui, width: f32, st: &mut State) {
                         });
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if theme::button(ui, Kind::Secondary, None, "Use").clicked() {
+                        if theme::button(ui, Kind::Secondary, None, tr("Use")).clicked() {
                             let (id, name) = (sk.id, sk.name.clone());
-                            run("Profile background", format!("Background set: {name}"), move |api| {
+                            run(tr("Profile background"), trf("Background set: {name}", &[("name", &name)]), move |api| {
                                 api.post("/lol-summoner/v1/current-summoner/summoner-profile", Some(&tools::profile_body("backgroundSkinId", json!(id))))
                                     .map(|_| ())
                             });
                         }
                         for (k, aug) in sk.augments.iter().enumerate().rev() {
-                            if theme::button(ui, Kind::Plain, None, &format!("Augment {}", k + 1)).clicked() {
+                            if theme::button(ui, Kind::Plain, None, &trf("Augment {n}", &[("n", &(k + 1))])).clicked() {
                                 let (id, aug) = (sk.id, aug.clone());
-                                run("Profile background", "Background augment set", move |api| {
+                                run(tr("Profile background"), tr("Background augment set"), move |api| {
                                     let path = "/lol-summoner/v1/current-summoner/summoner-profile";
                                     api.post(path, Some(&tools::profile_body("backgroundSkinId", json!(id))))?;
                                     api.post(path, Some(&tools::profile_body("backgroundSkinAugments", json!(aug)))).map(|_| ())
@@ -140,44 +141,44 @@ fn background_group(ui: &mut Ui, width: f32, st: &mut State) {
                     });
                 });
             }
-            ui.label(RichText::new("Hover a skin to preview it.").size(12.0).color(p().text3));
+            ui.label(RichText::new(tr("Hover a skin to preview it.")).size(12.0).color(p().text3));
         });
     });
 }
 
 /// Profile cosmetics.
 fn cosmetics_group(ui: &mut Ui, width: f32) {
-    theme::group(ui, "Profile cosmetics", Some("Changes apply to your profile and lobby card; pick tokens, banners and emotes again in the client to restore them."), width, |g| {
-        g.row("Remove challenge tokens", Some("Shows no challenge token on your profile"), |ui| {
-            if theme::button(ui, Kind::Secondary, Some(ic::ERASER), "Remove").clicked() {
-                run("Remove challenge tokens", "Challenge tokens removed", |api| {
+    theme::group(ui, tr("Profile cosmetics"), Some(tr("Changes apply to your profile and lobby card; pick tokens, banners and emotes again in the client to restore them.")), width, |g| {
+        g.row(tr("Remove challenge tokens"), Some(tr("Shows no challenge token on your profile")), |ui| {
+            if theme::button(ui, Kind::Secondary, Some(ic::ERASER), tr("Remove")).clicked() {
+                run(tr("Remove challenge tokens"), tr("Challenge tokens removed"), |api| {
                     let me = api.get("/lol-chat/v1/me")?;
                     api.post("/lol-challenges/v1/update-player-preferences/", Some(&tools::remove_tokens_body(&me))).map(|_| ())
                 });
             }
         });
-        g.row("Hide the prestige crest", Some("Removes the level crest shown from level 525"), |ui| {
-            if theme::button(ui, Kind::Secondary, Some(ic::SHIELD_SLASH), "Hide").clicked() {
-                run("Hide the prestige crest", "Prestige crest hidden", |api| {
+        g.row(tr("Hide the prestige crest"), Some(tr("Removes the level crest shown from level 525")), |ui| {
+            if theme::button(ui, Kind::Secondary, Some(ic::SHIELD_SLASH), tr("Hide")).clicked() {
+                run(tr("Hide the prestige crest"), tr("Prestige crest hidden"), |api| {
                     let current = api.get("/lol-regalia/v2/current-summoner/regalia")?;
                     api.put("/lol-regalia/v2/current-summoner/regalia", &tools::prestige_crest_body(&current)).map(|_| ())
                 });
             }
         });
-        g.row("Show last season's banner", Some("Uses last season's ranked banner trim"), |ui| {
-            if theme::button(ui, Kind::Secondary, Some(ic::FLAG_BANNER), "Apply").clicked() {
-                run("Banner", "Last season's banner applied", |api| {
+        g.row(tr("Show last season's banner"), Some(tr("Uses last season's ranked banner trim")), |ui| {
+            if theme::button(ui, Kind::Secondary, Some(ic::FLAG_BANNER), tr("Apply")).clicked() {
+                run(tr("Banner"), tr("Last season's banner applied"), |api| {
                     api.post("/lol-challenges/v1/update-player-preferences/", Some(&json!({ "bannerAccent": tools::LAST_SEASON_BANNER }))).map(|_| ())
                 });
             }
         });
-        g.row("Clear every emote", Some("Empties the emote wheel and the start, first blood, ace and victory emotes"), |ui| {
-            if confirm_button(ui, ic::SMILEY_X_EYES, "Clear", "Confirm clear") {
-                run("Clear emotes", "Emotes cleared", |api| {
+        g.row(tr("Clear every emote"), Some(tr("Empties the emote wheel and the start, first blood, ace and victory emotes")), |ui| {
+            if confirm_button(ui, ic::SMILEY_X_EYES, tr("Clear"), tr("Confirm clear")) {
+                run(tr("Clear emotes"), tr("Emotes cleared"), |api| {
                     let loadouts = api.get("/lol-loadouts/v4/loadouts/scope/account")?;
                     let id = loadouts.get(0).and_then(|l| l.get("id")).and_then(Value::as_str).unwrap_or("").to_string();
                     if id.is_empty() {
-                        return Err(lcu::api::Error::Net("no account loadout".into()));
+                        return Err(lcu::api::Error::Net(tr("no account loadout").into()));
                     }
                     api.patch(&format!("/lol-loadouts/v4/loadouts/{}", lcu::api::enc(&id)), &tools::clear_emotes_body()).map(|_| ())
                 });

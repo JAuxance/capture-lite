@@ -226,23 +226,24 @@ pub enum ChampStatus {
 }
 
 impl ChampStatus {
-    /// Short UI text.
+    /// Short UI text (a `trk` key, to pass to `tr`).
     pub fn label(self) -> &'static str {
+        use crate::i18n::trk;
         match self {
-            ChampStatus::Pickable => "Available",
-            ChampStatus::SubsetPickable => "Available in the offered champions",
-            ChampStatus::Unknown => "Unknown",
-            ChampStatus::NotOwned => "Not owned",
-            ChampStatus::Unpickable => "Not available",
-            ChampStatus::Banned => "Banned",
-            ChampStatus::PickIntented => "Hovered by a teammate",
-            ChampStatus::Picked => "Already picked",
-            ChampStatus::Unbannable => "Cannot be banned",
-            ChampStatus::Bannable => "Available",
-            ChampStatus::Unswappable => "Not on the bench",
-            ChampStatus::SubsetSwappable => "On the bench",
-            ChampStatus::WaitingOnFinalization => "On the bench after the pick phase",
-            ChampStatus::Swappable => "On the bench",
+            ChampStatus::Pickable => trk("Available"),
+            ChampStatus::SubsetPickable => trk("Available in the offered champions"),
+            ChampStatus::Unknown => trk("Unknown"),
+            ChampStatus::NotOwned => trk("Not owned"),
+            ChampStatus::Unpickable => trk("Not available"),
+            ChampStatus::Banned => trk("Banned"),
+            ChampStatus::PickIntented => trk("Hovered by a teammate"),
+            ChampStatus::Picked => trk("Already picked"),
+            ChampStatus::Unbannable => trk("Cannot be banned"),
+            ChampStatus::Bannable => trk("Available"),
+            ChampStatus::Unswappable => trk("Not on the bench"),
+            ChampStatus::SubsetSwappable => trk("On the bench"),
+            ChampStatus::WaitingOnFinalization => trk("On the bench after the pick phase"),
+            ChampStatus::Swappable => trk("On the bench"),
         }
     }
 

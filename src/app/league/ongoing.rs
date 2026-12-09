@@ -25,6 +25,7 @@ mod card;
 #[path = "ongoing_settings.rs"]
 mod settings_ui;
 
+use crate::i18n::{tr, trf};
 use crate::lcu::analysis::{self, TeamAnalysis};
 use crate::lcu::history::{Game, QueueFilter, Source};
 use crate::lcu::ongoing::insight::{self, GroupKind};
@@ -118,11 +119,11 @@ pub(super) fn tone_color(t: insight::Tone) -> Color32 {
 /// Name of a team block.
 fn team_name(key: &str) -> &'static str {
     match key {
-        "TEAM-100" => "Blue side",
-        "TEAM-200" => "Red side",
-        "TEAM-ALL" => "All players",
-        "LOBBY" => "Lobby",
-        _ => "Team",
+        "TEAM-100" => tr("Blue side"),
+        "TEAM-200" => tr("Red side"),
+        "TEAM-ALL" => tr("All players"),
+        "LOBBY" => tr("Lobby"),
+        _ => tr("Team"),
     }
 }
 
@@ -143,8 +144,8 @@ pub fn ui(ui: &mut Ui, st: &mut State) {
         return;
     }
     if !cfg.enabled {
-        placeholder(ui, ic::PROHIBIT, "Game analysis is off", "Turn it back on to see the players of your games.", |ui| {
-            if theme::button(ui, Kind::Primary, None, "Turn on").clicked() {
+        placeholder(ui, ic::PROHIBIT, tr("Game analysis is off"), tr("Turn it back on to see the players of your games."), |ui| {
+            if theme::button(ui, Kind::Primary, None, tr("Turn on")).clicked() {
                 lcu::config::update(|c| c.ongoing.enabled = true);
             }
         });
@@ -152,24 +153,24 @@ pub fn ui(ui: &mut Ui, st: &mut State) {
     }
     if v.stage.phase == Phase::Unavailable {
         let sub = if cfg.query_in_lobby {
-            "Players appear here as soon as you join a lobby, enter champion select or start a game."
+            tr("Players appear here as soon as you join a lobby, enter champion select or start a game.")
         } else {
-            "Players appear here as soon as you enter champion select or start a game."
+            tr("Players appear here as soon as you enter champion select or start a game.")
         };
-        placeholder(ui, ic::SWORD, "No ongoing game", sub, |_| {});
+        placeholder(ui, ic::SWORD, tr("No ongoing game"), sub, |_| {});
         return;
     }
     if v.stage.spectating {
-        placeholder(ui, ic::EYE, "Waiting for the spectator delay", "The players show up once the delayed champion select catches up.", |_| {});
+        placeholder(ui, ic::EYE, tr("Waiting for the spectator delay"), tr("The players show up once the delayed champion select catches up."), |_| {});
         return;
     }
     if v.teams.iter().all(|(_, m)| m.is_empty()) {
         let sub = if v.stage.phase == Phase::ChampSelect {
-            "No player is visible yet. Names Riot hides in champion select stay hidden."
+            tr("No player is visible yet. Names Riot hides in champion select stay hidden.")
         } else {
-            "The teams appear when the game has loaded."
+            tr("The teams appear when the game has loaded.")
         };
-        placeholder(ui, ic::HOURGLASS, "Waiting for the players", sub, |_| {});
+        placeholder(ui, ic::HOURGLASS, tr("Waiting for the players"), sub, |_| {});
         return;
     }
 
@@ -203,7 +204,7 @@ fn apply(st: &mut State, v: &View, a: card::Action) {
     match a {
         card::Action::Tag(puuid) => {
             let pl = v.players.get(&puuid);
-            let name = pl.and_then(|x| x.riot_id()).unwrap_or_else(|| "this player".into());
+            let name = pl.and_then(|x| x.riot_id()).unwrap_or_else(|| tr("this player").into());
             let own = pl
                 .and_then(|x| x.saved.get())
                 .and_then(|s| s.tags.iter().find(|t| t.marked_by_self).map(|t| t.tag.clone()))
@@ -259,20 +260,20 @@ fn toolbar(ui: &mut Ui, v: &View, cfg: &ongoing::Config) {
         }
     }
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        if theme::button(ui, Kind::Secondary, Some(ic::ARROW_CLOCKWISE), "Refresh").on_hover_text("Load every player again").clicked() {
+        if theme::button(ui, Kind::Secondary, Some(ic::ARROW_CLOCKWISE), tr("Refresh")).on_hover_text(tr("Load every player again")).clicked() {
             ongoing::refresh();
         }
         if v.stage.phase == Phase::Unavailable {
             return;
         }
         if v.busy() {
-            ui.add(egui::Spinner::new().size(16.0)).on_hover_text("Loading and analysing…");
+            ui.add(egui::Spinner::new().size(16.0)).on_hover_text(tr("Loading and analysing…"));
         }
         queue_filter(ui, v, cfg);
         let mut order = cfg.order_by;
-        egui::ComboBox::from_id_salt("ongoing-order").selected_text(format!("Order: {}", order.label())).width(150.0).show_ui(ui, |ui| {
+        egui::ComboBox::from_id_salt("ongoing-order").selected_text(trf("Order: {order}", &[("order", &order.label())])).width(150.0).show_ui(ui, |ui| {
             for (o, label) in OrderBy::ALL {
-                ui.selectable_value(&mut order, o, label);
+                ui.selectable_value(&mut order, o, tr(label));
             }
         });
         if order != cfg.order_by {
@@ -284,10 +285,10 @@ fn toolbar(ui: &mut Ui, v: &View, cfg: &ongoing::Config) {
 /// Map name of a few known map ids.
 fn map_name(id: i64) -> Option<&'static str> {
     match id {
-        11 => Some("Summoner's Rift"),
-        12 => Some("Howling Abyss"),
-        30 => Some("Rings of Wrath"),
-        21 => Some("Nexus Blitz"),
+        11 => Some(tr("Summoner's Rift")),
+        12 => Some(tr("Howling Abyss")),
+        30 => Some(tr("Rings of Wrath")),
+        21 => Some(tr("Nexus Blitz")),
         _ => None,
     }
 }
@@ -295,11 +296,11 @@ fn map_name(id: i64) -> Option<&'static str> {
 /// Label of a queue filter.
 fn filter_label(f: QueueFilter) -> String {
     match f {
-        QueueFilter::All => "All queues".into(),
-        QueueFilter::Ranked => "Ranked".into(),
-        QueueFilter::Normal => "Normal".into(),
-        QueueFilter::Aram => "ARAM".into(),
-        QueueFilter::Arena => "Arena".into(),
+        QueueFilter::All => tr("All queues").into(),
+        QueueFilter::Ranked => tr("Ranked").into(),
+        QueueFilter::Normal => tr("Normal").into(),
+        QueueFilter::Aram => tr("ARAM").into(),
+        QueueFilter::Arena => tr("Arena").into(),
         QueueFilter::Queue(q) => assets::queue(q),
     }
 }
@@ -308,8 +309,8 @@ fn filter_label(f: QueueFilter) -> String {
 fn queue_filter(ui: &mut Ui, v: &View, cfg: &ongoing::Config) {
     let sgp = v.source == Some(Source::Sgp);
     let default_label = match cfg.tag_preference {
-        TagPreference::Current => "Current queue",
-        TagPreference::All => "All queues",
+        TagPreference::Current => tr("Current queue"),
+        TagPreference::All => tr("All queues"),
     };
     let mut cur = v.queue_override;
     let shown = match cur {
@@ -317,8 +318,8 @@ fn queue_filter(ui: &mut Ui, v: &View, cfg: &ongoing::Config) {
         Some(f) => filter_label(f),
     };
     let r = ui.add_enabled_ui(sgp, |ui| {
-        egui::ComboBox::from_id_salt("ongoing-queue").selected_text(format!("Games: {shown}")).width(170.0).show_ui(ui, |ui| {
-            ui.selectable_value(&mut cur, None, format!("{default_label} (setting)"));
+        egui::ComboBox::from_id_salt("ongoing-queue").selected_text(trf("Games: {queue}", &[("queue", &shown)])).width(170.0).show_ui(ui, |ui| {
+            ui.selectable_value(&mut cur, None, trf("{queue} (setting)", &[("queue", &default_label)]));
             let mut options = vec![QueueFilter::All, QueueFilter::Ranked, QueueFilter::Normal, QueueFilter::Aram, QueueFilter::Arena];
             if v.stage.queue_id > 0 {
                 options.insert(1, QueueFilter::Queue(v.stage.queue_id));
@@ -329,7 +330,7 @@ fn queue_filter(ui: &mut Ui, v: &View, cfg: &ongoing::Config) {
         });
     });
     if !sgp {
-        r.response.on_hover_text("Queue filters need the Riot servers as the match history source: the client loads every game.");
+        r.response.on_hover_text(tr("Queue filters need the Riot servers as the match history source: the client loads every game."));
     }
     if cur != v.queue_override {
         ongoing::set_queue_override(cur);
@@ -351,7 +352,7 @@ fn team_header(ui: &mut Ui, v: &View, key: &str) {
         ui.painter().rect_filled(r, Rounding::same(2.0), accent);
         ui.label(theme::bold(team_name(key), 16.0));
         if mine && v.stage.phase.is_game() {
-            ui.label(theme::secondary("Your team", 12.5));
+            ui.label(theme::secondary(tr("Your team"), 12.5));
         }
         if let Some(t) = v.team_stats.get(key) {
             team_numbers(ui, t);
@@ -359,24 +360,24 @@ fn team_header(ui: &mut Ui, v: &View, key: &str) {
         for g in insight::team_groups(v, key) {
             let color = premade_color(g.index);
             let letter = analysis::premade_letter(g.index);
-            let r = theme::pill(ui, &format!("Premade {} · {letter}", g.players.len()), color);
+            let r = theme::pill(ui, &trf("Premade {n} · {letter}", &[("n", &g.players.len()), ("letter", &letter)]), color);
             r.on_hover_ui(|ui| {
-                ui.label(theme::bold(format!("Premade team {letter}"), 13.0));
+                ui.label(theme::bold(trf("Premade team {letter}", &[("letter", &letter)]), 13.0));
                 for puuid in &g.players {
                     if let Some(pl) = v.players.get(puuid) {
-                        let champ = if pl.champion_id > 0 { assets::champion(pl.champion_id) } else { "No champion yet".into() };
-                        let name = pl.riot_id().unwrap_or_else(|| "Loading…".into());
+                        let champ = if pl.champion_id > 0 { assets::champion(pl.champion_id) } else { tr("No champion yet").into() };
+                        let name = pl.riot_id().unwrap_or_else(|| tr("Loading…").into());
                         ui.label(theme::text(format!("{champ} · {name}"), 12.5));
                     }
                 }
             });
             match g.kind {
                 Some(GroupKind::WinRateTeam) => {
-                    theme::pill(ui, "Win-rate team", c.green)
-                        .on_hover_text("A premade with a very high win-rate player and teammates on winning streaks");
+                    theme::pill(ui, tr("Win-rate team"), c.green)
+                        .on_hover_text(tr("A premade with a very high win-rate player and teammates on winning streaks"));
                 }
                 Some(GroupKind::LoseRateTeam) => {
-                    theme::pill(ui, "Lose-rate team", c.red).on_hover_text("Every member of this premade wins at most 25% of their recent games");
+                    theme::pill(ui, tr("Lose-rate team"), c.red).on_hover_text(tr("Every member of this premade wins at most 25% of their recent games"));
                 }
                 None => {}
             }
@@ -391,10 +392,12 @@ fn team_numbers(ui: &mut Ui, t: &TeamAnalysis) {
         return;
     }
     let wr_color = if t.avg_win_rate >= 0.5 { c.green } else { c.red };
-    ui.label(RichText::new(format!("{:.0}% WR", t.avg_win_rate * 100.0)).size(13.0).color(wr_color))
-        .on_hover_text(format!("Win rate {:.2}% ({} / {})", t.avg_win_rate * 100.0, t.wins, t.games));
+    ui.label(RichText::new(trf("{rate}% WR", &[("rate", &format!("{:.0}", t.avg_win_rate * 100.0))])).size(13.0).color(wr_color))
+        .on_hover_text(trf("Win rate {rate}% ({wins} / {games})", &[("rate", &format!("{:.2}", t.avg_win_rate * 100.0)), ("wins", &t.wins), ("games", &t.games)]));
     ui.label(theme::text(format!("{:.2} KDA", t.avg_kda), 13.0))
-        .on_hover_text(format!("KDA {:.4}\nKills {} · Deaths {} · Assists {}", t.avg_kda, t.kills, t.deaths, t.assists));
+        .on_hover_text(trf("KDA {kda}\nKills {k} · Deaths {d} · Assists {a}",
+            &[("kda", &format!("{:.4}", t.avg_kda)), ("k", &t.kills), ("d", &t.deaths), ("a", &t.assists)],
+        ));
 }
 
 /// Grid of player cards.
@@ -435,7 +438,7 @@ fn tag_editor(ui: &mut Ui, st: &mut State) {
     let Some(ed) = st.tag_editor.as_mut() else { return };
     let mut close = false;
     let mut save: Option<Option<String>> = None;
-    egui::Window::new("Tag player")
+    egui::Window::new(tr("Tag player"))
         .id(egui::Id::new("ongoing-tag-editor"))
         .collapsible(false)
         .resizable(false)
@@ -444,15 +447,15 @@ fn tag_editor(ui: &mut Ui, st: &mut State) {
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .fixed_size(vec2(420.0, 0.0))
         .show(ui.ctx(), |ui| {
-            ui.label(theme::bold(format!("Tag {}", ed.name), 16.0));
+            ui.label(theme::bold(trf("Tag {name}", &[("name", &ed.name)]), 16.0));
             ui.add_space(4.0);
-            ui.label(theme::secondary("A private note, kept on this computer. It is shown on the player's card in your next games.", 12.5));
+            ui.label(theme::secondary(tr("A private note, kept on this computer. It is shown on the player's card in your next games."), 12.5));
             ui.add_space(10.0);
-            ui.add(egui::TextEdit::multiline(&mut ed.text).hint_text("Note about this player").desired_rows(3).desired_width(f32::INFINITY));
+            ui.add(egui::TextEdit::multiline(&mut ed.text).hint_text(tr("Note about this player")).desired_rows(3).desired_width(f32::INFINITY));
             let mut cfg = lcu::config::get();
             if !cfg.players.tag_phrases.is_empty() {
                 ui.add_space(8.0);
-                ui.label(theme::secondary("Quick phrases", 11.5));
+                ui.label(theme::secondary(tr("Quick phrases"), 11.5));
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
                     for ph in &cfg.players.tag_phrases {
@@ -470,14 +473,14 @@ fn tag_editor(ui: &mut Ui, st: &mut State) {
             }
             ui.add_space(12.0);
             ui.horizontal(|ui| {
-                if theme::button(ui, Kind::Primary, Some(ic::FLOPPY_DISK), "Save").clicked() {
+                if theme::button(ui, Kind::Primary, Some(ic::FLOPPY_DISK), tr("Save")).clicked() {
                     save = Some(Some(ed.text.clone()));
                 }
-                if theme::button(ui, Kind::Secondary, None, "Remove tag").clicked() {
+                if theme::button(ui, Kind::Secondary, None, tr("Remove tag")).clicked() {
                     save = Some(None);
                 }
                 let can_add = !ed.text.trim().is_empty() && !cfg.players.tag_phrases.iter().any(|x| x == ed.text.trim());
-                if can_add && theme::button(ui, Kind::Plain, Some(ic::PLUS), "Add as phrase").clicked() {
+                if can_add && theme::button(ui, Kind::Plain, Some(ic::PLUS), tr("Add as phrase")).clicked() {
                     let mut list = cfg.players.tag_phrases.clone();
                     list.push(ed.text.clone());
                     cfg.players.tag_phrases = players::normalize_phrases(&list);
@@ -485,7 +488,7 @@ fn tag_editor(ui: &mut Ui, st: &mut State) {
                     lcu::config::update(|c| c.players.tag_phrases = phrases);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::button(ui, Kind::Plain, None, "Cancel").clicked() {
+                    if theme::button(ui, Kind::Plain, None, tr("Cancel")).clicked() {
                         close = true;
                     }
                 });
@@ -500,13 +503,13 @@ fn tag_editor(ui: &mut Ui, st: &mut State) {
             Some(key) => match players::with(|s| s.update_tag(&key, tag.as_deref(), players::now_ms())) {
                 Ok(()) => {
                     let saved = tag.as_deref().is_some_and(|t| !t.trim().is_empty());
-                    lcu::toast(false, if saved { "Tag saved" } else { "Tag removed" });
+                    lcu::toast(false, if saved { tr("Tag saved") } else { tr("Tag removed") });
                     ongoing::reload_saved(&puuid);
                     close = true;
                 }
-                Err(e) => lcu::toast(true, format!("Could not save the tag: {e}")),
+                Err(e) => lcu::toast(true, trf("Could not save the tag: {e}", &[("e", &e)])),
             },
-            None => lcu::toast(true, "Not connected to the League client"),
+            None => lcu::toast(true, tr("Not connected to the League client")),
         }
     }
     if close {

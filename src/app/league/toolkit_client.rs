@@ -6,6 +6,7 @@
 //! client-installation shard and `fixWindowMethodA`.
 
 use super::{confirm_button, conn_key, connected, note, post, Fetch, Slot};
+use crate::i18n::{tr, trf};
 use crate::lcu::{self, api, tools};
 use crate::theme::{self, Kind};
 use eframe::egui::{self, Ui};
@@ -70,12 +71,12 @@ fn launch_group(ui: &mut Ui, width: f32, st: &mut State, on: bool) {
     if st.installs.is_none() {
         st.installs = Some(tools::find_installs());
     }
-    let footer = if on { None } else { Some("The other tools need the connection to the League client.") };
-    theme::group(ui, "League client", footer, width, |g| {
+    let footer = if on { None } else { Some(tr("The other tools need the connection to the League client.")) };
+    theme::group(ui, tr("League client"), footer, width, |g| {
         if running {
             g.row(
-                "The League client is running",
-                Some(if on { "Lookout is connected to it." } else { "Lookout will connect to it as soon as it is ready." }),
+                tr("The League client is running"),
+                Some(if on { tr("Lookout is connected to it.") } else { tr("Lookout will connect to it as soon as it is ready.") }),
                 |ui| {
                     ui.label(egui::RichText::new(ic::CHECK_CIRCLE).size(20.0).color(theme::p().green));
                 },
@@ -84,8 +85,8 @@ fn launch_group(ui: &mut Ui, width: f32, st: &mut State, on: bool) {
         }
         let installs = st.installs.clone().unwrap_or_default();
         if installs.is_empty() {
-            g.row("No League of Legends install found", Some("Lookout looks for the Riot Client's list of installs."), |ui| {
-                if theme::button(ui, Kind::Secondary, Some(ic::ARROWS_CLOCKWISE), "Search again").clicked() {
+            g.row(tr("No League of Legends install found"), Some(tr("Lookout looks for the Riot Client's list of installs.")), |ui| {
+                if theme::button(ui, Kind::Secondary, Some(ic::ARROWS_CLOCKWISE), tr("Search again")).clicked() {
                     st.installs = None;
                 }
             });
@@ -93,14 +94,14 @@ fn launch_group(ui: &mut Ui, width: f32, st: &mut State, on: bool) {
         for inst in installs {
             let kind = match inst.kind {
                 tools::InstallKind::Riot => "Riot Client",
-                tools::InstallKind::Tencent => "Tencent launcher",
+                tools::InstallKind::Tencent => tr("Tencent launcher"),
             };
             let sub = format!("{} · {kind}", inst.dir.display());
-            g.row("Launch League of Legends", Some(&sub), |ui| {
-                if theme::button(ui, Kind::Primary, Some(ic::PLAY), "Launch").clicked() {
+            g.row(tr("Launch League of Legends"), Some(&sub), |ui| {
+                if theme::button(ui, Kind::Primary, Some(ic::PLAY), tr("Launch")).clicked() {
                     match tools::launch(&inst) {
-                        Ok(()) => lcu::toast(false, "Starting League of Legends…"),
-                        Err(e) => lcu::toast(true, format!("Launch: {e}")),
+                        Ok(()) => lcu::toast(false, tr("Starting League of Legends…")),
+                        Err(e) => lcu::toast(true, trf("Launch: {e}", &[("e", &e)])),
                     }
                 }
             });
@@ -112,39 +113,39 @@ fn launch_group(ui: &mut Ui, width: f32, st: &mut State, on: bool) {
 fn interface_group(ui: &mut Ui, width: f32, st: &mut State) {
     theme::group(
         ui,
-        "Client interface",
-        Some("Restarting the interface does not leave a lobby or a game; quitting closes the whole client."),
+        tr("Client interface"),
+        Some(tr("Restarting the interface does not leave a lobby or a game; quitting closes the whole client.")),
         width,
         |g| {
-            g.row("Restart the interface", Some("Fixes a frozen or blank client window"), |ui| {
-                if theme::button(ui, Kind::Secondary, Some(ic::ARROWS_CLOCKWISE), "Restart").clicked() {
-                    post("Restart the interface", "Restarting the client interface", "/riotclient/kill-and-restart-ux");
+            g.row(tr("Restart the interface"), Some(tr("Fixes a frozen or blank client window")), |ui| {
+                if theme::button(ui, Kind::Secondary, Some(ic::ARROWS_CLOCKWISE), tr("Restart")).clicked() {
+                    post(tr("Restart the interface"), tr("Restarting the client interface"), "/riotclient/kill-and-restart-ux");
                 }
             });
-            g.row("Close or reopen the interface", Some("The client keeps running in the background while its window is closed"), |ui| {
-                if theme::button(ui, Kind::Secondary, Some(ic::APP_WINDOW), "Reopen").clicked() {
-                    post("Reopen the interface", "Opening the client interface", "/riotclient/launch-ux");
+            g.row(tr("Close or reopen the interface"), Some(tr("The client keeps running in the background while its window is closed")), |ui| {
+                if theme::button(ui, Kind::Secondary, Some(ic::APP_WINDOW), tr("Reopen")).clicked() {
+                    post(tr("Reopen the interface"), tr("Opening the client interface"), "/riotclient/launch-ux");
                 }
-                if theme::button(ui, Kind::Secondary, Some(ic::X_SQUARE), "Close").clicked() {
-                    post("Close the interface", "Client interface closed", "/riotclient/kill-ux");
-                }
-            });
-            g.row("Quit the client", Some("Closes the League client completely"), |ui| {
-                if confirm_button(ui, ic::POWER, "Quit", "Confirm quit") {
-                    post("Quit the client", "Closing the League client", "/process-control/v1/process/quit");
+                if theme::button(ui, Kind::Secondary, Some(ic::X_SQUARE), tr("Close")).clicked() {
+                    post(tr("Close the interface"), tr("Client interface closed"), "/riotclient/kill-ux");
                 }
             });
-            let current = tools::client_window_size().map(|(w, h)| format!("Current window: {w} × {h} px. ")).unwrap_or_default();
-            let sub = format!(
-                "{current}Resizes the window to this size times the client zoom and centres it. Use it when the window is stuck at a wrong size after a resolution change; may need Lookout to run as administrator."
-            );
-            g.row("Fix the window size", Some(&sub), |ui| {
-                if confirm_button(ui, ic::FRAME_CORNERS, "Fix", "Confirm resize") {
+            g.row(tr("Quit the client"), Some(tr("Closes the League client completely")), |ui| {
+                if confirm_button(ui, ic::POWER, tr("Quit"), tr("Confirm quit")) {
+                    post(tr("Quit the client"), tr("Closing the League client"), "/process-control/v1/process/quit");
+                }
+            });
+            let sub = match tools::client_window_size() {
+                Some((w, h)) => trf("Current window: {w} × {h} px. Resizes the window to this size times the client zoom and centres it. Use it when the window is stuck at a wrong size after a resolution change; may need Lookout to run as administrator.", &[("w", &w), ("h", &h)]),
+                None => tr("Resizes the window to this size times the client zoom and centres it. Use it when the window is stuck at a wrong size after a resolution change; may need Lookout to run as administrator.").to_string(),
+            };
+            g.row(tr("Fix the window size"), Some(&sub), |ui| {
+                if confirm_button(ui, ic::FRAME_CORNERS, tr("Fix"), tr("Confirm resize")) {
                     let (w, h) = (st.base_w, st.base_h);
-                    super::run("Fix the window size", "", move |api| {
+                    super::run(tr("Fix the window size"), "", move |api| {
                         let zoom = tools::zoom_scale(api)?;
                         let (w, h) = tools::fix_window(zoom, w, h).map_err(api::Error::Net)?;
-                        lcu::toast(false, format!("Client window resized to {w} × {h}"));
+                        lcu::toast(false, trf("Client window resized to {w} × {h}", &[("w", &w), ("h", &h)]));
                         Ok(())
                     });
                 }
@@ -167,36 +168,40 @@ fn game_group(ui: &mut Ui, width: f32, st: &mut State, on: bool) {
     }
     theme::group(
         ui,
-        "Game",
-        Some("Locking makes PersistedSettings.json and game.cfg read-only, so the game cannot change your settings (useful when several accounts share a computer). Unlock before changing settings in game, or they will not be kept."),
+        tr("Game"),
+        Some(tr("Locking makes PersistedSettings.json and game.cfg read-only, so the game cannot change your settings (useful when several accounts share a computer). Unlock before changing settings in game, or they will not be kept.")),
         width,
         |g| {
-            g.row("Stop the game", Some("Ends the League of Legends game process right away (you will be disconnected from the match)"), |ui| {
-                if confirm_button(ui, ic::STOP_CIRCLE, "Stop game", "Confirm stop") {
+            g.row(tr("Stop the game"), Some(tr("Ends the League of Legends game process right away (you will be disconnected from the match)")), |ui| {
+                if confirm_button(ui, ic::STOP_CIRCLE, tr("Stop game"), tr("Confirm stop")) {
                     match tools::kill_processes(tools::GAME_EXE) {
-                        Ok(n) => lcu::toast(false, format!("Game process stopped ({n})")),
-                        Err(e) => lcu::toast(true, format!("Stop the game: {e}")),
+                        Ok(n) => lcu::toast(false, trf("Game process stopped ({n})", &[("n", &n)])),
+                        Err(e) => lcu::toast(true, trf("Stop the game: {e}", &[("e", &e)])),
                     }
                 }
             });
             let slot = if on { st.lock.get() } else { Slot::Idle };
             let (sub, state) = match &slot {
                 Slot::Ready(v) => match v.1 {
-                    Some(locked) => (format!("{} · {}", if locked { "Locked" } else { "Not locked" }, v.0.display()), Some(locked)),
-                    None => (format!("No settings file yet in {}", v.0.display()), None),
+                    Some(locked) => {
+                        let dir = v.0.display();
+                        let text = if locked { trf("Locked · {dir}", &[("dir", &dir)]) } else { trf("Not locked · {dir}", &[("dir", &dir)]) };
+                        (text, Some(locked))
+                    }
+                    None => (trf("No settings file yet in {dir}", &[("dir", &v.0.display())]), None),
                 },
-                Slot::Loading => ("Checking…".to_string(), None),
-                Slot::Failed(e) => (format!("Unavailable: {e}"), None),
-                Slot::Idle => ("Needs the connection to the League client".to_string(), None),
+                Slot::Loading => (tr("Checking…").to_string(), None),
+                Slot::Failed(e) => (trf("Unavailable: {e}", &[("e", e)]), None),
+                Slot::Idle => (tr("Needs the connection to the League client").to_string(), None),
             };
-            g.row("Lock the game settings", Some(&sub), |ui| {
+            g.row(tr("Lock the game settings"), Some(&sub), |ui| {
                 let mut locked = state.unwrap_or(false);
                 let enabled = state.is_some() && !matches!(slot, Slot::Loading);
                 if ui.add_enabled_ui(enabled, |ui| theme::toggle(ui, &mut locked)).inner.changed() {
                     st.lock.load(conn_key(), move |api| {
                         let dir = tools::config_dir(&tools::install_dir(api)?, &tools::region());
                         tools::set_settings_locked(&dir, locked).map_err(io_err)?;
-                        lcu::toast(false, if locked { "Game settings locked" } else { "Game settings unlocked" });
+                        lcu::toast(false, if locked { tr("Game settings locked") } else { tr("Game settings unlocked") });
                         Ok((dir.clone(), tools::settings_locked(&dir)))
                     });
                 }
@@ -214,25 +219,28 @@ fn item_sets_group(ui: &mut Ui, width: f32, st: &mut State) {
             Ok((dir, n))
         });
     }
-    theme::group(ui, "Item sets", Some("Only the item sets written by Lookout (or League Akari) are removed; your own sets stay."), width, |g| {
+    theme::group(ui, tr("Item sets"), Some(tr("Only the item sets written by Lookout (or League Akari) are removed; your own sets stay.")), width, |g| {
         let sub = match st.item_sets.get() {
-            Slot::Ready(v) => format!("{} set{} in {}", v.1, if v.1 == 1 { "" } else { "s" }, v.0.display()),
-            Slot::Loading => "Checking…".into(),
-            Slot::Failed(e) => format!("Unavailable: {e}"),
-            Slot::Idle => "Needs the connection to the League client".into(),
+            Slot::Ready(v) => {
+                let args: [(&str, &dyn std::fmt::Display); 2] = [("n", &v.1), ("dir", &v.0.display())];
+                if v.1 == 1 { trf("{n} set in {dir}", &args) } else { trf("{n} sets in {dir}", &args) }
+            }
+            Slot::Loading => tr("Checking…").into(),
+            Slot::Failed(e) => trf("Unavailable: {e}", &[("e", &e)]),
+            Slot::Idle => tr("Needs the connection to the League client").into(),
         };
-        g.row("Remove Lookout item sets", Some(&sub), |ui| {
+        g.row(tr("Remove Lookout item sets"), Some(&sub), |ui| {
             let any = st.item_sets.ready().is_some_and(|v| v.1 > 0);
-            let clicked = ui.add_enabled_ui(any, |ui| confirm_button(ui, ic::TRASH, "Remove", "Confirm removal")).inner;
+            let clicked = ui.add_enabled_ui(any, |ui| confirm_button(ui, ic::TRASH, tr("Remove||delete"), tr("Confirm removal"))).inner;
             if clicked {
                 st.item_sets.load(conn_key(), |api| {
                     let dir = tools::recommended_dir(&tools::install_dir(api)?, &tools::region());
                     let n = tools::clear_item_sets(&dir).map_err(io_err)?;
-                    lcu::toast(false, format!("{n} item set{} removed", if n == 1 { "" } else { "s" }));
+                    lcu::toast(false, if n == 1 { trf("{n} item set removed", &[("n", &n)]) } else { trf("{n} item sets removed", &[("n", &n)]) });
                     Ok((dir.clone(), tools::count_item_sets(&dir)))
                 });
             }
         });
-        g.custom(|ui| note(ui, "The client reads these sets when a game starts: changes apply to the next game."));
+        g.custom(|ui| note(ui, tr("The client reads these sets when a game starts: changes apply to the next game.")));
     });
 }

@@ -3,6 +3,7 @@
 
 use super::{fmt_ago, fmt_date, fmt_duration, fmt_k, outcome_color, OpenPlayer, PlayerTab};
 use crate::app::league::widgets::asset_image;
+use crate::i18n::{tr, trf, trk};
 use crate::lcu::assets;
 use crate::lcu::history::{self, Game, Participant, QueueFilter};
 use crate::theme::{self, p, Kind};
@@ -14,15 +15,16 @@ pub(super) fn ui(ui: &mut Ui, tab: &mut PlayerTab, width: f32, open: &mut Option
     let c = p();
     ui.horizontal(|ui| {
         let mut f = tab.filter;
-        if theme::segmented(ui, &mut f, &QueueFilter::MAIN) {
+        let filters: Vec<(QueueFilter, &str)> = QueueFilter::MAIN.iter().map(|&(q, l)| (q, tr(l))).collect();
+        if theme::segmented(ui, &mut f, &filters) {
             tab.filter = f;
             tab.load_page(true);
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if let Some(src) = tab.source {
-                let r = ui.label(theme::secondary(format!("Source: {}", src.label()), 12.0));
+                let r = ui.label(theme::secondary(trf("Source: {source}", &[("source", &src.label())]), 12.0));
                 if let Some(why) = &tab.fallback {
-                    r.on_hover_text(format!("Riot servers were not used: {why}"));
+                    r.on_hover_text(trf("Riot servers were not used: {why}", &[("why", why)]));
                 }
             }
         });
@@ -33,15 +35,15 @@ pub(super) fn ui(ui: &mut Ui, tab: &mut PlayerTab, width: f32, open: &mut Option
     if tab.inspect_loading() {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(theme::secondary("Loading the game…", 12.5));
+            ui.label(theme::secondary(tr("Loading the game…"), 12.5));
         });
     }
     if let Some(e) = &tab.inspect_error {
-        ui.label(RichText::new(format!("Could not load the game: {e}")).size(12.5).color(c.red));
+        ui.label(RichText::new(trf("Could not load the game: {e}", &[("e", e)])).size(12.5).color(c.red));
     }
     if let Some(g) = tab.inspected.clone() {
         ui.horizontal(|ui| {
-            ui.label(theme::bold("Game met before", 13.0));
+            ui.label(theme::bold(tr("Game met before"), 13.0));
             if ui.add(egui::Label::new(RichText::new(ic::X).size(13.0).color(c.text3)).sense(Sense::click())).clicked() {
                 tab.inspected = None;
             }
@@ -55,16 +57,16 @@ pub(super) fn ui(ui: &mut Ui, tab: &mut PlayerTab, width: f32, open: &mut Option
         if tab.page_loading() {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(theme::secondary("Loading matches…", 13.0));
+                ui.label(theme::secondary(tr("Loading matches…"), 13.0));
             });
         } else if let Some(e) = &tab.page_error {
-            ui.label(RichText::new(format!("Unable to load the match history: {e}")).size(13.0).color(c.red));
-            if theme::button(ui, Kind::Secondary, Some(ic::ARROW_CLOCKWISE), "Retry").clicked() {
+            ui.label(RichText::new(trf("Unable to load the match history: {e}", &[("e", e)])).size(13.0).color(c.red));
+            if theme::button(ui, Kind::Secondary, Some(ic::ARROW_CLOCKWISE), tr("Retry")).clicked() {
                 tab.load_page(true);
             }
         } else {
-            ui.label(theme::secondary("No matches found for this queue.", 13.0));
-            if tab.has_more && theme::button(ui, Kind::Secondary, None, "Load older games").clicked() {
+            ui.label(theme::secondary(tr("No matches found for this queue."), 13.0));
+            if tab.has_more && theme::button(ui, Kind::Secondary, None, tr("Load older games")).clicked() {
                 tab.load_page(false);
             }
         }
@@ -80,16 +82,16 @@ pub(super) fn ui(ui: &mut Ui, tab: &mut PlayerTab, width: f32, open: &mut Option
         if tab.page_loading() {
             ui.spinner();
         } else if let Some(e) = &tab.page_error {
-            ui.label(RichText::new(format!("Unable to load more: {e}")).size(12.5).color(c.red));
-            if theme::button(ui, Kind::Secondary, Some(ic::ARROW_CLOCKWISE), "Retry").clicked() {
+            ui.label(RichText::new(trf("Unable to load more: {e}", &[("e", e)])).size(12.5).color(c.red));
+            if theme::button(ui, Kind::Secondary, Some(ic::ARROW_CLOCKWISE), tr("Retry")).clicked() {
                 tab.load_page(false);
             }
         } else if tab.has_more {
-            if theme::button(ui, Kind::Secondary, Some(ic::CARET_DOWN), "Load more").clicked() {
+            if theme::button(ui, Kind::Secondary, Some(ic::CARET_DOWN), tr("Load more")).clicked() {
                 tab.load_page(false);
             }
         } else {
-            ui.label(theme::secondary("No older games.", 12.5));
+            ui.label(theme::secondary(tr("No older games."), 12.5));
         }
     });
 }
@@ -173,7 +175,7 @@ fn game_card(ui: &mut Ui, tab: &mut PlayerTab, g: &Game, width: f32, open: &mut 
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     let result = if g.is_cherry() && me.subteam_placement > 0 {
-                        format!("{} place", ordinal(me.subteam_placement))
+                        place(me.subteam_placement)
                     } else {
                         me.outcome.label().to_string()
                     };
@@ -189,7 +191,7 @@ fn game_card(ui: &mut Ui, tab: &mut PlayerTab, g: &Game, width: f32, open: &mut 
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.label(theme::bold(format!("{} / {} / {}", me.kills, me.deaths, me.assists), 14.0));
                     ui.label(theme::secondary(format!("{:.2} KDA", me.kda), 11.5));
-                    ui.label(theme::secondary(format!("{:.0}% KP", me.kill_participation * 100.0), 11.5));
+                    ui.label(theme::secondary(trf("{kp}% KP", &[("kp", &format!("{:.0}", me.kill_participation * 100.0))]), 11.5));
                 });
             });
             // CS and gold.
@@ -198,7 +200,7 @@ fn game_card(ui: &mut Ui, tab: &mut PlayerTab, g: &Game, width: f32, open: &mut 
                     ui.spacing_mut().item_spacing.y = 1.0;
                     let per_min = me.cs as f64 / (g.duration_s.max(60) as f64 / 60.0);
                     ui.label(theme::text(format!("{} CS ({per_min:.1})", me.cs), 12.5));
-                    ui.label(theme::text(format!("{} gold", fmt_k(me.gold_earned)), 12.5));
+                    ui.label(theme::text(trf("{gold} gold", &[("gold", &fmt_k(me.gold_earned))]), 12.5));
                     if let Some(pos) = me.position.as_deref() {
                         ui.label(theme::secondary(super::position_name(pos), 11.5));
                     }
@@ -229,24 +231,23 @@ fn game_card(ui: &mut Ui, tab: &mut PlayerTab, g: &Game, width: f32, open: &mut 
     }
 }
 
-/// `1st`, `2nd`, `3rd`, `4th`...
-fn ordinal(n: i64) -> String {
-    let suffix = match (n % 10, n % 100) {
-        (1, x) if x != 11 => "st",
-        (2, x) if x != 12 => "nd",
-        (3, x) if x != 13 => "rd",
-        _ => "th",
-    };
-    format!("{n}{suffix}")
+/// Arena placement: `1st place`, `2nd place`, `3rd place`, `4th place`... (at most 8).
+fn place(n: i64) -> String {
+    match n {
+        1 => tr("1st place").into(),
+        2 => tr("2nd place").into(),
+        3 => tr("3rd place").into(),
+        _ => trf("{n}th place", &[("n", &n)]),
+    }
 }
 
 /// Name of a team identifier.
 fn team_name(key: &str) -> String {
     match key {
-        "TEAM-100" => "Blue team".into(),
-        "TEAM-200" => "Red team".into(),
+        "TEAM-100" => tr("Blue team").into(),
+        "TEAM-200" => tr("Red team").into(),
         k => match k.strip_prefix("CHERRY-") {
-            Some(n) => format!("Team {n}"),
+            Some(n) => trf("Team {n}", &[("n", &n)]),
             None => k.to_string(),
         },
     }
@@ -261,11 +262,11 @@ pub(super) fn details(ui: &mut Ui, g: &Game, me: &str, width: f32, open: &mut Op
         ui.set_width(width - 28.0);
         ui.horizontal(|ui| {
             ui.label(theme::secondary(
-                format!("{} · {} · {} · Game {}", assets::queue(g.queue_id), fmt_date(g.created_ms), fmt_duration(g.duration_s), g.id),
+                format!("{} · {} · {} · {}", assets::queue(g.queue_id), fmt_date(g.created_ms), fmt_duration(g.duration_s), trf("Game {id}", &[("id", &g.id)])),
                 12.0,
             ));
             if !g.version.is_empty() {
-                ui.label(theme::secondary(format!("Patch {}", g.version.split('.').take(2).collect::<Vec<_>>().join(".")), 12.0));
+                ui.label(theme::secondary(trf("Patch {version}", &[("version", &g.version.split('.').take(2).collect::<Vec<_>>().join("."))]), 12.0));
             }
         });
         for key in g.team_keys() {
@@ -277,10 +278,12 @@ pub(super) fn details(ui: &mut Ui, g: &Game, me: &str, width: f32, open: &mut Op
             ui.horizontal(|ui| {
                 ui.label(RichText::new(first.outcome.label()).font(FontId::new(13.5, theme::bold_family())).color(outcome_color(first.outcome)));
                 ui.label(theme::bold(team_name(&key), 13.5));
-                ui.label(theme::secondary(format!("{k} / {d} / {a} · {} gold", fmt_k(gold)), 12.0));
+                ui.label(theme::secondary(trf("{k} / {d} / {a} · {gold} gold", &[("k", &k), ("d", &d), ("a", &a), ("gold", &fmt_k(gold))]), 12.0));
                 if let Some(t) = g.team(first.team_id).filter(|_| !g.is_cherry()) {
                     ui.label(theme::secondary(
-                        format!("{} towers · {} dragons · {} barons · {} grubs", t.tower.kills, t.dragon.kills, t.baron.kills, t.horde.kills),
+                        trf("{towers} towers · {dragons} dragons · {barons} barons · {grubs} grubs",
+                            &[("towers", &t.tower.kills), ("dragons", &t.dragon.kills), ("barons", &t.baron.kills), ("grubs", &t.horde.kills)],
+                        ),
                         12.0,
                     ));
                 }
@@ -288,7 +291,7 @@ pub(super) fn details(ui: &mut Ui, g: &Game, me: &str, width: f32, open: &mut Op
             if let Some(t) = g.team(first.team_id).filter(|t| !t.bans.is_empty() && !g.is_cherry()) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
-                    ui.label(theme::secondary("Bans", 11.5));
+                    ui.label(theme::secondary(tr("Bans"), 11.5));
                     for (champ, _) in &t.bans {
                         if *champ > 0 {
                             asset_image(ui, &assets::champion_icon(*champ), 18.0, 4.0).on_hover_text(assets::champion(*champ));
@@ -298,8 +301,8 @@ pub(super) fn details(ui: &mut Ui, g: &Game, me: &str, width: f32, open: &mut Op
             }
             ui.add_space(4.0);
             egui::Grid::new(("details", g.id, key.as_str())).num_columns(8).spacing(vec2(12.0, 4.0)).min_row_height(30.0).show(ui, |ui| {
-                for h in ["Player", "KDA", "Damage", "Taken", "Gold", "CS", "Vision", "Items"] {
-                    ui.label(theme::secondary(h, 11.5));
+                for h in [trk("Player"), "KDA", trk("Damage"), trk("Taken"), trk("Gold"), "CS", trk("Vision"), trk("Items")] {
+                    ui.label(theme::secondary(tr(h), 11.5));
                 }
                 ui.end_row();
                 for p in members {
@@ -325,11 +328,11 @@ fn player_row(ui: &mut Ui, p: &Participant, me: &str, max_dmg: i64, max_taken: i
         let text = RichText::new(shown).size(12.5).color(if is_me { c.accent } else { c.text });
         let clickable = !is_me && !p.puuid.is_empty() && p.puuid != history::EMPTY_PUUID;
         let r = ui.add(egui::Label::new(text).sense(if clickable { Sense::click() } else { Sense::hover() }).truncate());
-        if clickable && r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open match history").clicked() {
+        if clickable && r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Open match history")).clicked() {
             *open = Some(OpenPlayer { puuid: p.puuid.clone(), label: name });
         }
     });
-    ui.label(theme::text(format!("{}/{}/{}", p.kills, p.deaths, p.assists), 12.5)).on_hover_text(format!("{:.2} KDA · {:.0}% KP", p.kda, p.kill_participation * 100.0));
+    ui.label(theme::text(format!("{}/{}/{}", p.kills, p.deaths, p.assists), 12.5)).on_hover_text(trf("{kda} KDA · {kp}% KP", &[("kda", &format!("{:.2}", p.kda)), ("kp", &format!("{:.0}", p.kill_participation * 100.0))]));
     bar(ui, p.damage_to_champions, max_dmg, c.red);
     bar(ui, p.damage_taken, max_taken, c.teal);
     ui.label(theme::text(fmt_k(p.gold_earned), 12.5));
@@ -355,11 +358,10 @@ fn bar(ui: &mut Ui, value: i64, max: i64, color: Color32) {
 mod tests {
     #[test]
     fn ordinals_and_team_names() {
-        assert_eq!(super::ordinal(1), "1st");
-        assert_eq!(super::ordinal(2), "2nd");
-        assert_eq!(super::ordinal(3), "3rd");
-        assert_eq!(super::ordinal(4), "4th");
-        assert_eq!(super::ordinal(11), "11th");
+        assert_eq!(super::place(1), "1st place");
+        assert_eq!(super::place(2), "2nd place");
+        assert_eq!(super::place(3), "3rd place");
+        assert_eq!(super::place(4), "4th place");
         assert_eq!(super::team_name("TEAM-200"), "Red team");
         assert_eq!(super::team_name("CHERRY-3"), "Team 3");
     }
