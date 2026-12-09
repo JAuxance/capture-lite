@@ -199,16 +199,17 @@ pub fn system_dark() -> bool {
 /// Registers the fonts: UI text, semibold, monospace, icons and CJK fallbacks.
 /// Call once at start-up.
 pub fn setup_fonts(ctx: &egui::Context) {
-    // SF Pro if installed, otherwise Segoe UI; SF Mono for digits.
-    // Fonts are read from the system at run time rather than embedded.
+    // Inter Tight (embedded, SIL Open Font License, see assets/fonts) for all
+    // text, its private use area removed so the Phosphor icons there show;
+    // SF Mono for digits if installed, read from the system at run time.
     let mut fonts = FontDefinitions::default();
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
     // The regular Phosphor variant is appended to the default families by
     // the crate; the filled variant is registered by hand for `fill_family`.
     fonts.font_data.insert("phosphor-fill".into(), egui_phosphor::Variant::Fill.font_data());
 
-    let regular = read_font(&["SF-Pro-Text-Regular.otf", "SF-Pro-Display-Regular.otf", "segoeui.ttf"]);
-    let semibold = read_font(&["SF-Pro-Text-Semibold.otf", "SF-Pro-Display-Semibold.otf", "seguisb.ttf"]);
+    let regular = Some(include_bytes!("../assets/fonts/InterTight-Regular.ttf").to_vec());
+    let semibold = Some(include_bytes!("../assets/fonts/InterTight-SemiBold.ttf").to_vec());
     let mono = read_font(&["SF-Mono-Medium.otf", "SF-Mono-Regular.otf"]);
 
     // A found font is put first; egui's built-in fonts stay as fallbacks.

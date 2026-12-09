@@ -2403,7 +2403,7 @@ impl App {
     /// out after them, and the draft is applied at the end if it changed.
     fn settings_view(&mut self, ui: &mut Ui) {
         let mut tab = self.settings_tab;
-        page_header(ui, ic::GEAR_SIX, "Settings", |ui| {
+        page_header(ui, ic::SLIDERS_HORIZONTAL, "Settings", |ui| {
             theme::tabs(ui, &mut tab, &SettingsTab::ALL);
         });
         if tab != self.settings_tab {
