@@ -29,6 +29,7 @@ pub mod players;
 pub mod respawn;
 pub mod select;
 pub mod sgp;
+pub mod tools;
 
 use api::Lcu;
 use config::Config;
