@@ -79,7 +79,7 @@ fn items(v: &Value) -> Vec<&Value> {
 }
 
 fn load(api: &Lcu) -> GameData {
-    let get = |p: &str| api.get(&format!("/lol-game-data/assets/v1/{p}")).unwrap_or(Value::Null);
+    let get = |p: &str| english(api, p);
     let mut d = GameData::default();
     for c in items(&get("champion-summary.json")) {
         d.champions.insert(
@@ -146,4 +146,24 @@ pub fn texture(ctx: &eframe::egui::Context, path: &str) -> Option<eframe::egui::
         ctx.request_repaint();
     });
     None
+}
+
+/// A game-data table (`v1/<file>`) in English, whatever the client's
+/// language: Lookout's interface is English, so names follow it. The English
+/// copy comes from CommunityDragon (public mirror of the client's game data,
+/// same format and icon paths); the client's own copy is the fallback.
+pub fn english(api: &Lcu, file: &str) -> Value {
+    let url = format!("https://raw.communitydragon.org/latest/plugins/rcp-be-lol-game-data/global/en_gb/v1/{file}");
+    let mut b = ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(8));
+    if let Ok(tls) = native_tls::TlsConnector::new() {
+        b = b.tls_connector(std::sync::Arc::new(tls));
+    }
+    let remote = b
+        .build()
+        .get(&url)
+        .call()
+        .ok()
+        .and_then(|r| r.into_json::<Value>().ok())
+        .filter(|v| !v.is_null());
+    remote.unwrap_or_else(|| api.get(&format!("/lol-game-data/assets/v1/{file}")).unwrap_or(Value::Null))
 }

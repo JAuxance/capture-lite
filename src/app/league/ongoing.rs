@@ -415,7 +415,7 @@ fn cards_grid(
             ui.spacing_mut().item_spacing.x = GAP;
             for puuid in row {
                 let Some(pl) = v.players.get(puuid) else { continue };
-                ui.allocate_ui(vec2(w, CARD_H), |ui| {
+                ui.allocate_ui_with_layout(vec2(w, CARD_H), egui::Layout::top_down(egui::Align::Min), |ui| {
                     // Cards fade in when they appear (cheap: one value per card).
                     let t = theme::anim::appear(ui.ctx(), ("ongoing-card", puuid.as_str()));
                     ui.multiply_opacity(t);

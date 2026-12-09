@@ -328,12 +328,12 @@ pub fn ui(ui: &mut Ui, st: &mut State) {
                 let side_w = 310.0;
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 18.0;
-                    ui.allocate_ui(vec2(side_w, 0.0), |ui| {
+                    ui.allocate_ui_with_layout(vec2(side_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.set_width(side_w);
                         side::ui(ui, tab, side_w, &mut open);
                     });
                     let list_w = ui.available_width();
-                    ui.allocate_ui(vec2(list_w, 0.0), |ui| {
+                    ui.allocate_ui_with_layout(vec2(list_w, 0.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                         ui.set_width(list_w);
                         list::ui(ui, tab, list_w, &mut open);
                     });

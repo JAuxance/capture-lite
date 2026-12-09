@@ -169,7 +169,7 @@ fn game_card(ui: &mut Ui, tab: &mut PlayerTab, g: &Game, width: f32, open: &mut 
                 icon(ui, &perk_icon(me.perks.sub_style()), 21.0, "");
             });
             // Result, queue, date.
-            ui.allocate_ui(vec2(150.0, 50.0), |ui| {
+            ui.allocate_ui_with_layout(vec2(150.0, 50.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     let result = if g.is_cherry() && me.subteam_placement > 0 {
@@ -184,7 +184,7 @@ fn game_card(ui: &mut Ui, tab: &mut PlayerTab, g: &Game, width: f32, open: &mut 
                 });
             });
             // KDA.
-            ui.allocate_ui(vec2(96.0, 50.0), |ui| {
+            ui.allocate_ui_with_layout(vec2(96.0, 50.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     ui.label(theme::bold(format!("{} / {} / {}", me.kills, me.deaths, me.assists), 14.0));
@@ -193,7 +193,7 @@ fn game_card(ui: &mut Ui, tab: &mut PlayerTab, g: &Game, width: f32, open: &mut 
                 });
             });
             // CS and gold.
-            ui.allocate_ui(vec2(92.0, 50.0), |ui| {
+            ui.allocate_ui_with_layout(vec2(92.0, 50.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 1.0;
                     let per_min = me.cs as f64 / (g.duration_s.max(60) as f64 / 60.0);
@@ -315,6 +315,8 @@ pub(super) fn details(ui: &mut Ui, g: &Game, me: &str, width: f32, open: &mut Op
 fn player_row(ui: &mut Ui, p: &Participant, me: &str, max_dmg: i64, max_taken: i64, open: &mut Option<OpenPlayer>) {
     let c = theme::p();
     ui.horizontal(|ui| {
+        // Fixed width: a truncated label in a grid cell otherwise shrinks to "…".
+        ui.set_width(190.0);
         ui.spacing_mut().item_spacing.x = 6.0;
         champion_with_level(ui, p.champion_id, p.level, 26.0);
         let name = if p.tag_line.is_empty() { p.game_name.clone() } else { format!("{}#{}", p.game_name, p.tag_line) };
