@@ -21,7 +21,7 @@ use crate::paths;
 use iroh::endpoint::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -72,6 +72,9 @@ struct Batch {
 static NOTIFY: Mutex<Option<Notify>> = Mutex::new(None);
 /// True once the endpoint and the outbox loop have been launched.
 static RUNNING: AtomicBool = AtomicBool::new(false);
+/// Number of the current outbox loop: `restart` bumps it so the loop bound
+/// to a closed endpoint stops.
+static OUTBOX_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Signal that wakes the outbox loop before its next scheduled retry.
 fn kick_signal() -> &'static tokio::sync::Notify {
@@ -96,15 +99,31 @@ pub fn ensure_running() {
         kick();
         return;
     }
+    let gen = OUTBOX_GEN.load(Ordering::SeqCst);
     // Opening the endpoint blocks (network binding), so it gets its own thread
     // instead of stalling the caller, which is usually the UI.
-    std::thread::spawn(|| match super::endpoint() {
+    std::thread::spawn(move || match super::endpoint() {
         Ok(ep) => {
-            runtime().spawn(outbox(ep));
+            runtime().spawn(outbox(ep, gen));
         }
         // Clear the flag so a later call can try again.
         Err(_) => RUNNING.store(false, Ordering::SeqCst),
     });
+}
+
+/// The endpoint was replaced (new identity, see `remote::reset_identity`):
+/// the outbox loop bound to the old, closed one stops, and if notices were
+/// running they start again on a new endpoint, which also receives them
+/// (whether Coach mode is on or not).
+pub(super) fn restart() {
+    if !RUNNING.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    OUTBOX_GEN.fetch_add(1, Ordering::SeqCst);
+    // Wake the old loop so it sees it is outdated (without leaving a permit
+    // that the new loop would consume).
+    kick_signal().notify_waiters();
+    ensure_running();
 }
 
 /// Retries the pending notices right away.
@@ -128,10 +147,16 @@ pub fn send(db: &Db, peer: &str, notice: &Notice) -> Result<(), String> {
 }
 
 /// Sending loop: delivers everything pending, then sleeps until someone
-/// calls `kick` or the retry delay elapses.
-async fn outbox(ep: iroh::Endpoint) {
-    loop {
+/// calls `kick` or the retry delay elapses. Stops when `restart` replaces it.
+async fn outbox(ep: iroh::Endpoint, gen: u64) {
+    let current = || OUTBOX_GEN.load(Ordering::SeqCst) == gen;
+    while current() {
         deliver_all(&ep).await;
+        // Checked again before waiting, so an outdated loop never takes a kick
+        // meant for its replacement.
+        if !current() {
+            return;
+        }
         tokio::select! {
             _ = kick_signal().notified() => {}
             _ = tokio::time::sleep(RETRY) => {}

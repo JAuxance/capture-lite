@@ -253,7 +253,7 @@ fn stats(ui: &mut Ui, v: &View, pl: &Player) {
                 ui.label(RichText::new(format!("{:.0}%", ch.base.win_rate * 100.0)).size(14.0).color(wr_color(ch.base.win_rate)));
             }
             Some(a) => {
-                let wl = a.win_loss.all;
+                let wl = insight::win_loss(a, v.stage.is_cherry());
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
                     ui.label(RichText::new(format!("{:.0}%", wl.win_rate * 100.0)).font(FontId::new(14.0, theme::bold_family())).color(wr_color(wl.win_rate)));
@@ -263,7 +263,7 @@ fn stats(ui: &mut Ui, v: &View, pl: &Player) {
             None => placeholder_value(ui, pl),
         });
         if let Some(a) = a {
-            let wl = a.win_loss.all;
+            let wl = insight::win_loss(a, v.stage.is_cherry());
             let mut text = trf("In the recent {n} games, this player's win rate is {rate}%: {wins} wins and {losses} losses.",
                 &[("n", &wl.count), ("rate", &format!("{:.0}", wl.win_rate * 100.0)), ("wins", &wl.wins), ("losses", &wl.losses)],
             );

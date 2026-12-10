@@ -34,6 +34,9 @@ use crate::i18n::trk;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Sender};
+use std::sync::{Mutex, OnceLock};
 
 /// Prefix of the rune pages Lookout creates (also used to find them again).
 pub const PAGE_PREFIX: &str = "[Lookout] ";
@@ -279,10 +282,21 @@ pub fn page_to_reuse(pages: &[Value], can_add: bool, overwrite: bool) -> Option<
 }
 
 /// Creates or overwrites a rune page with `page` and makes it current.
-pub fn apply_runes(api: &Lcu, name: &str, page: &RunePage, overwrite: bool) -> api::Result<()> {
+/// Stops before the next request once `live()` turns false (a newer champion
+/// superseded this one): `Ok(false)` = stopped.
+fn apply_runes(api: &Lcu, name: &str, page: &RunePage, overwrite: bool, live: &dyn Fn() -> bool) -> api::Result<bool> {
+    if !live() {
+        return Ok(false);
+    }
     let can_add = api.get("/lol-perks/v1/inventory")?.get("canAddCustomPage").and_then(Value::as_bool).unwrap_or(false);
+    if !live() {
+        return Ok(false);
+    }
     let pages = api.get("/lol-perks/v1/pages")?;
     let pages = pages.as_array().cloned().unwrap_or_default();
+    if !live() {
+        return Ok(false);
+    }
     let id = match page_to_reuse(&pages, can_add, overwrite) {
         Some(id) => id,
         None if can_add => i(&api.post("/lol-perks/v1/pages/", Some(&create_body(name, page)))?, "id"),
@@ -292,9 +306,14 @@ pub fn apply_runes(api: &Lcu, name: &str, page: &RunePage, overwrite: bool) -> a
     if id == 0 {
         return Err(api::Error::Net("the client returned no page id".into()));
     }
+    // A page just created is filled even when superseded, so no empty page
+    // is left behind (the next apply reuses it through its name).
     api.put(&format!("/lol-perks/v1/pages/{id}"), &put_body(id, name, page))?;
+    if !live() {
+        return Ok(false);
+    }
     api.put("/lol-perks/v1/currentpage", &json!(id))?;
-    Ok(())
+    Ok(true)
 }
 
 /// Sets the summoner spells of the local player in champion select.
@@ -356,6 +375,88 @@ fn who(champion: &str, position: &str) -> String {
     }
 }
 
+/// Bumped by the connection thread at every change of the current champion
+/// (and on disconnect). A job whose generation is no longer current is
+/// dropped before its next request, so a quick reroll (X then Y) cannot
+/// leave X's runes or spells on Y.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// One apply, run by the [`worker`].
+struct Job {
+    generation: u64,
+    api: Lcu,
+    overwrite: bool,
+    /// Champion-select chat room for the notices.
+    room: Option<String>,
+    champ_name: String,
+    pos: String,
+    runes: Option<RunePage>,
+    spells: Option<Spells>,
+}
+
+impl Job {
+    fn live(&self) -> bool {
+        GENERATION.load(Ordering::SeqCst) == self.generation
+    }
+
+    fn notice(&self, text: &str) {
+        if let Some(id) = &self.room {
+            let _ = super::post_chat(&self.api, id, &format!("{}{text}", super::CHAT_PREFIX), false);
+        }
+    }
+
+    fn run(&self) {
+        let (champ, pos) = (&self.champ_name, &self.pos);
+        if let Some(page) = &self.runes {
+            match apply_runes(&self.api, &page_name(champ, pos), page, self.overwrite, &|| self.live()) {
+                Ok(true) => self.notice(&runes_message(champ, pos, page)),
+                Ok(false) => return,
+                Err(e) => {
+                    super::state::log::warn(&format!("runes: {e}"));
+                    self.notice(&format!("Failed to update rune setup for {}", who(champ, pos)));
+                }
+            }
+        }
+        if let Some(sp) = &self.spells {
+            if !self.live() {
+                return;
+            }
+            match apply_spells(&self.api, sp) {
+                Ok(()) => self.notice(&spells_message(champ, pos, sp)),
+                Err(e) => {
+                    super::state::log::warn(&format!("spells: {e}"));
+                    self.notice(&format!("Failed to update summoner spells for {}", who(champ, pos)));
+                }
+            }
+        }
+    }
+}
+
+/// Sender of the single apply worker, started on first use. One thread runs
+/// the jobs one after the other: two applies never interleave, so they
+/// cannot both see no Lookout page and each create one.
+fn worker() -> &'static Mutex<Sender<Job>> {
+    static W: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
+    W.get_or_init(|| {
+        let (tx, rx) = channel::<Job>();
+        let spawned = std::thread::Builder::new().name("champ-config".into()).spawn(move || {
+            while let Ok(mut job) = rx.recv() {
+                // Only the latest queued job can still be current.
+                while let Ok(next) = rx.try_recv() {
+                    job = next;
+                }
+                if job.live() {
+                    job.run();
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            super::state::log::warn(&format!("champ config worker: {e}"));
+        }
+        Mutex::new(tx)
+    })
+}
+
 /// Runtime of this feature on the connection thread.
 #[derive(Default)]
 pub struct ChampConfig {
@@ -369,8 +470,9 @@ pub struct ChampConfig {
 
 impl ChampConfig {
     /// Applies the presets for `champion` (logic A). The HTTP calls run on
-    /// their own thread so the connection thread keeps handling events.
-    fn apply(&self, cx: &Cx, champion: i64) {
+    /// the apply worker so the connection thread keeps handling events;
+    /// `generation` is the value of [`GENERATION`] this pick set.
+    fn apply(&self, cx: &Cx, champion: i64, generation: u64) {
         let Some((mode, queue, position)) = context(cx.st) else { return };
         let cfg = &cx.cfg.champ_config;
         let runes_key = resolve_key(&mode, &queue, &position, |k| cfg.rune(champion, k).is_some());
@@ -380,36 +482,17 @@ impl ChampConfig {
         if runes.is_none() && spells.is_none() {
             return;
         }
-        let api = cx.api.clone();
-        let overwrite = cfg.overwrite_page;
-        let room = cx.st.conversations.get("championSelect").cloned();
-        let champ_name = assets::champion(champion);
-        let pos = position_label(&position).to_string();
-        std::thread::spawn(move || {
-            let notice = |text: &str| {
-                if let Some(id) = &room {
-                    let _ = super::post_chat(&api, id, &format!("{}{text}", super::CHAT_PREFIX), false);
-                }
-            };
-            if let Some(page) = runes {
-                match apply_runes(&api, &page_name(&champ_name, &pos), &page, overwrite) {
-                    Ok(()) => notice(&runes_message(&champ_name, &pos, &page)),
-                    Err(e) => {
-                        super::state::log::warn(&format!("runes: {e}"));
-                        notice(&format!("Failed to update rune setup for {}", who(&champ_name, &pos)));
-                    }
-                }
-            }
-            if let Some(sp) = spells {
-                match apply_spells(&api, &sp) {
-                    Ok(()) => notice(&spells_message(&champ_name, &pos, &sp)),
-                    Err(e) => {
-                        super::state::log::warn(&format!("spells: {e}"));
-                        notice(&format!("Failed to update summoner spells for {}", who(&champ_name, &pos)));
-                    }
-                }
-            }
-        });
+        let job = Job {
+            generation,
+            api: cx.api.clone(),
+            overwrite: cfg.overwrite_page,
+            room: cx.st.conversations.get("championSelect").cloned(),
+            champ_name: assets::champion(champion),
+            pos: position_label(&position).to_string(),
+            runes,
+            spells,
+        };
+        let _ = worker().lock().unwrap().send(job);
     }
 
     /// Posts the entry notice listing the configured champions (logic B).
@@ -441,8 +524,11 @@ impl super::Feature for ChampConfig {
         let ready = !(enabled && pick.0 > 0) || context(cx.st).is_some();
         if pick != self.last_pick && ready {
             self.last_pick = pick;
+            // Any change supersedes the apply in progress (ARAM reroll, bench
+            // swap, feature turned off).
+            let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
             if enabled && pick.0 > 0 {
-                self.apply(cx, pick.0);
+                self.apply(cx, pick.0, generation);
             }
         }
         let entry = (cx.st.conversations.get("championSelect").cloned(), cx.st.gameflow().is_some(), cx.st.champ_select().is_some());
@@ -456,6 +542,8 @@ impl super::Feature for ChampConfig {
     }
 
     fn on_disconnect(&mut self) {
+        // The pending apply targets a client that is gone.
+        GENERATION.fetch_add(1, Ordering::SeqCst);
         *self = ChampConfig::default();
     }
 }

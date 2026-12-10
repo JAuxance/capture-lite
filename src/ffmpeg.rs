@@ -9,7 +9,7 @@
 //! string constants below are FFmpeg output fragments, not UI text.
 
 use crate::i18n::{tr, trf};
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -72,7 +72,7 @@ pub fn command(ffmpeg: &Path) -> Command {
 }
 
 /// True if `p` is an executable that answers `-version` successfully.
-fn works(p: &Path) -> bool {
+pub fn works(p: &Path) -> bool {
     let mut c = Command::new(p);
     no_window(&mut c);
     c.arg("-version")
@@ -87,6 +87,13 @@ fn works(p: &Path) -> bool {
 /// Finds a working FFmpeg. Order: the path chosen in settings, next to our
 /// executable (where the installer puts it), then PATH.
 pub fn find_ffmpeg(custom: &str) -> Option<PathBuf> {
+    let mut candidates = file_candidates(custom);
+    candidates.push(PathBuf::from("ffmpeg"));
+    candidates.into_iter().find(|p| works(p))
+}
+
+/// The path chosen in settings, then the copies next to our executable.
+fn file_candidates(custom: &str) -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if !custom.trim().is_empty() {
         candidates.push(PathBuf::from(custom.trim()));
@@ -97,8 +104,15 @@ pub fn find_ffmpeg(custom: &str) -> Option<PathBuf> {
             candidates.push(dir.join("ffmpeg").join("ffmpeg.exe"));
         }
     }
-    candidates.push(PathBuf::from("ffmpeg"));
-    candidates.into_iter().find(|p| works(p))
+    candidates
+}
+
+/// Startup version of `find_ffmpeg`: the first candidate that exists as a
+/// file, without running it, so the window opens without waiting for FFmpeg.
+/// The caller must confirm it later with `works` (off the UI thread). Only
+/// when no file is found does it fall back to the full search (PATH lookup).
+pub fn locate_ffmpeg(custom: &str) -> Option<PathBuf> {
+    file_candidates(custom).into_iter().find(|p| p.is_file()).or_else(|| find_ffmpeg(custom))
 }
 
 /// Last `lines` non-empty lines of FFmpeg's stderr: that is where the actual
@@ -475,7 +489,9 @@ pub fn concat(ffmpeg: &Path, segments: &[PathBuf], out: &Path, has_audio: bool) 
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     let mut child = c.spawn().map_err(|e| trf("Could not start FFmpeg: {e}", &[("e", &e)]))?;
-    let mut stdin = child.stdin.take().ok_or(tr("FFmpeg input unavailable"))?;
+    // 1 MiB buffer: `io::copy` fills it directly, instead of pushing a long
+    // recording through the pipe 8 KiB at a time.
+    let mut stdin = std::io::BufWriter::with_capacity(1 << 20, child.stdin.take().ok_or(tr("FFmpeg input unavailable"))?);
     let stderr = child.stderr.take();
     // Read in parallel: a full error pipe would block FFmpeg.
     let log = std::thread::spawn(move || {
@@ -490,6 +506,11 @@ pub fn concat(ffmpeg: &Path, segments: &[PathBuf], out: &Path, has_audio: bool) 
         if let Err(e) = std::fs::File::open(seg).and_then(|mut f| std::io::copy(&mut f, &mut stdin)) {
             copy_error = Some(format!("{}: {e}", seg.display()));
             break;
+        }
+    }
+    if copy_error.is_none() {
+        if let Err(e) = stdin.flush() {
+            copy_error = Some(e.to_string());
         }
     }
     drop(stdin); // end of stream: FFmpeg finalises the MP4

@@ -365,6 +365,8 @@ pub fn reset_identity() {
     let _ = std::fs::remove_file(&crate::paths::get().identity);
     KEY.lock().unwrap().take();
     let _ = load_or_create_key();
+    // The notice loop held the closed endpoint: restart it on a new one.
+    notice::restart();
 }
 
 /// Base32 alphabet of the codes (RFC 4648, lowercase).

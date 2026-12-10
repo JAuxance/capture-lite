@@ -74,6 +74,9 @@ const STALL_AFTER: Duration = Duration::from_secs(8);
 const VIDEO_LOST_MARKERS: [&str; 2] = ["AcquireNextFrame failed", "Error during demuxing"];
 /// Number of restarts within a minute beyond which the user is warned.
 const RESTART_STORM: usize = 6;
+/// How often `housekeeping` lists the whole segments folder to purge it.
+/// Purging later only keeps a few more segments around than needed.
+const FULL_SCAN_EVERY: Duration = Duration::from_secs(10);
 
 /// The recorder as shared between the UI thread, the hotkey thread and the
 /// background workers.
@@ -196,12 +199,16 @@ pub struct Recorder {
     video_lost: Arc<AtomicBool>,
     /// Last "restarting in a loop" warning (once per 5 min).
     storm_warned: Option<Instant>,
+    /// Last full listing of the segments folder (see `housekeeping`).
+    last_scan: Option<Instant>,
 }
 
 impl Recorder {
     /// Creates the engine, stopped. FFmpeg is located right away.
     pub fn new(settings: Settings, tx: Sender<AppEvent>) -> Shared {
-        let ffmpeg = ffmpeg::find_ffmpeg(&settings.ffmpeg_path);
+        // Existence check only: running FFmpeg to validate it would delay the
+        // first frame. `main` confirms it in the background (`verify_ffmpeg`).
+        let ffmpeg = ffmpeg::locate_ffmpeg(&settings.ffmpeg_path);
         Arc::new(Mutex::new(Self {
             settings,
             ffmpeg,
@@ -220,6 +227,7 @@ impl Recorder {
             stall_restarts: VecDeque::new(),
             video_lost: Arc::new(AtomicBool::new(false)),
             storm_warned: None,
+            last_scan: None,
         }))
     }
 
@@ -272,6 +280,7 @@ impl Recorder {
         self.encoder_in_use = None;
         self.audio_labels.clear();
         self.seg_progress = None;
+        self.last_scan = None;
         for a in self.audio.drain(..) {
             a.stop();
         }
@@ -323,7 +332,7 @@ impl Recorder {
             let _busy = busy;
             let write = |dir: &Path| -> Result<PathBuf, String> {
                 std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-                let out = util::unique_path(dir, &prefix, "mp4");
+                let out = util::reserve_unique_path(dir, &prefix, "mp4").map_err(|e| format!("{}: {e}", dir.display()))?;
                 ffmpeg::concat(&job.ffmpeg, &linked, &out, has_audio).map(|()| out.clone()).inspect_err(|_| {
                     // Nothing registers a failed file: do not leave it behind.
                     let _ = std::fs::remove_file(&out);
@@ -333,19 +342,42 @@ impl Recorder {
             // the default folder instead of being lost.
             let fallback = Settings::default().output_dir;
             let res = write(&job.settings.output_dir).or_else(|e| if fallback != job.settings.output_dir { write(&fallback) } else { Err(e) });
-            let _ = std::fs::remove_dir_all(&job_dir);
             // End of a game: the window hidden during the game comes back
             // minimised in the taskbar, without opening the video or taking focus.
             let reveal = reveal && window::take_hidden_for_game() && !window::quitting();
             match res {
-                Ok(out) => finish_video(&job, &out, kind, created_ms, game.as_deref(), None, Some(end_ms), false),
-                Err(e) => job.send(AppEvent::Error(trf("Could not save the video: {e}", &[("e", &e)]))),
+                Ok(out) => {
+                    let _ = std::fs::remove_dir_all(&job_dir);
+                    finish_video(&job, &out, kind, created_ms, game.as_deref(), None, Some(end_ms), false)
+                }
+                // The job folder holds the only copy of the footage (the
+                // segments are purged once the job has its links): keep it
+                // where the startup cleanup does not wipe it.
+                Err(e) => match keep_failed_job(&job_dir) {
+                    Some(kept) => job.send(AppEvent::Error(trf(
+                        "Could not save the video: {e}\nThe recorded segments were kept in {dir}",
+                        &[("e", &e), ("dir", &kept.display())],
+                    ))),
+                    None => job.send(AppEvent::Error(trf("Could not save the video: {e}", &[("e", &e)]))),
+                },
             }
             if reveal {
                 window::show_in_taskbar();
             }
         }))
     }
+}
+
+/// Moves the folder of a job that could not be saved to `failed/` (next to
+/// the jobs folder, which is wiped at startup) and returns its new path.
+/// None if the move failed: the folder then stays where it is until the next
+/// startup.
+fn keep_failed_job(job_dir: &Path) -> Option<PathBuf> {
+    let failed = paths::get().jobs.parent()?.join("failed");
+    std::fs::create_dir_all(&failed).ok()?;
+    let kept = failed.join(job_dir.file_name()?);
+    std::fs::rename(job_dir, &kept).ok()?;
+    Some(kept)
 }
 
 impl Drop for Recorder {
@@ -646,6 +678,13 @@ fn start_capture(sh: &Shared, resume: bool) -> Result<(), String> {
     if r.child.is_some() {
         return Ok(());
     }
+    // Restart after losing the picture, but the recording was stopped in the
+    // meantime (checked here, under the lock that the stop also takes): the
+    // capture must not come back with nothing to record it (the audio
+    // sources stop when dropped).
+    if resume && r.recording.is_none() {
+        return Ok(());
+    }
     let seg_dir = paths::get().segments.clone();
     let existing = list_segments(&seg_dir);
     // Fresh start: old segments are stale, wipe them and count from zero.
@@ -903,31 +942,63 @@ pub fn game_tick(sh: &Shared) {
     }
 }
 
+/// Newest segment index at or after `seen`, found by probing the next file
+/// names: much cheaper than listing a folder that holds a whole recording.
+fn probe_newest(dir: &Path, seen: u64) -> u64 {
+    let mut n = seen;
+    while dir.join(format!("seg_{:06}.ts", n + 1)).exists() {
+        n += 1;
+    }
+    n
+}
+
 /// Called every second: detects a dead FFmpeg, a frozen picture, and purges old segments.
+/// The file system work is done outside the lock: during a long recording
+/// the folder holds thousands of segments, and the UI and the hotkeys must
+/// not wait for it.
 pub fn housekeeping(sh: &Shared) {
+    let (started, seen, full_scan) = {
+        let mut guard = sh.lock().unwrap();
+        let r = &mut *guard;
+        let Some(child) = r.child.as_mut() else { return };
+        if let Ok(Some(status)) = child.try_wait() {
+            capture_exited(sh, guard, status);
+            return;
+        }
+        // The full listing (needed to purge) only runs every few seconds;
+        // in between, the newest segment is found by probing.
+        let full_scan = r.last_scan.is_none_or(|t| t.elapsed() >= FULL_SCAN_EVERY);
+        if full_scan {
+            r.last_scan = Some(Instant::now());
+        }
+        (r.buffer_started, r.seg_progress.and_then(|p| p.0), full_scan)
+    };
+    let seg_dir = &paths::get().segments;
+    let (newest, segs) = match seen {
+        Some(seen) if !full_scan => (Some(probe_newest(seg_dir, seen)), Vec::new()),
+        _ => {
+            let segs = list_segments(seg_dir);
+            (segs.last().map(|s| s.0), segs)
+        }
+    };
+    // Holding the transition lock while deleting: a fresh start (which
+    // numbers its segments from zero again) cannot slip in and have its new
+    // files deleted under old names. A transition in progress skips the purge.
+    let turn = if segs.is_empty() {
+        None
+    } else {
+        match TRANSITION.try_lock() {
+            Ok(t) => Some(t),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    };
     let mut guard = sh.lock().unwrap();
     let r = &mut *guard;
-    let Some(child) = r.child.as_mut() else { return };
-        // FFmpeg exited by itself. Dying within seconds of starting usually
-        // means the capture method does not work on this machine.
-    if let Ok(Some(status)) = child.try_wait() {
-        let early = r.buffer_started.map(|t| t.elapsed() < Duration::from_secs(6)).unwrap_or(false);
-        let tail = r.log_tail();
-        let hint = if early && r.settings.capture == CaptureMethod::Dda {
-            format!("\n{}", tr("Tip: try the \"GDI\" capture method in the settings."))
-        } else {
-            String::new()
-        };
-        r.send(AppEvent::Error(trf("The capture stopped ({status}).\n{tail}{hint}", &[("status", &status), ("tail", &tail), ("hint", &hint)])));
-        // Save what was recorded up to the crash.
-        if let Some(sess) = r.recording.take() {
-            let _ = r.start_job(segments_since(sess.start_idx), "recording", sess.created_ms, sess.game, false);
-        }
-        r.clear_capture();
+    // Stopped or restarted meanwhile: what was read belongs to another process.
+    if r.child.is_none() || r.buffer_started != started {
         return;
     }
-    let segs = list_segments(&paths::get().segments);
-    let newest = segs.last().map(|s| s.0);
     // Stalled = the newest segment index has not changed for STALL_AFTER.
     let stalled = match r.seg_progress {
         Some((seen, since)) if seen == newest => since.elapsed() > STALL_AFTER,
@@ -946,20 +1017,57 @@ pub fn housekeeping(sh: &Shared) {
         thread::spawn(move || recover_capture(&sh, why));
         return;
     }
+    let (Some(newest), Some(_turn)) = (newest, turn) else { return };
     // Purge: keep enough segments for an instant clip (plus a margin of 3),
     // and never anything belonging to the recording in progress.
-    if let Some(newest) = newest {
-        let keep = (r.settings.replay_secs as u64).div_ceil(SEG_SECS) + 3;
-        let mut min_keep = newest.saturating_sub(keep);
-        if let Some(sess) = &r.recording {
-            min_keep = min_keep.min(sess.start_idx);
-        }
-        for (i, p) in segs {
-            if i < min_keep {
-                let _ = std::fs::remove_file(p);
-            }
+    let keep = (r.settings.replay_secs as u64).div_ceil(SEG_SECS) + 3;
+    let mut min_keep = newest.saturating_sub(keep);
+    if let Some(sess) = &r.recording {
+        min_keep = min_keep.min(sess.start_idx);
+    }
+    drop(guard);
+    for (i, p) in segs {
+        if i < min_keep {
+            let _ = std::fs::remove_file(p);
         }
     }
+}
+
+/// FFmpeg exited by itself. When it lost the screen (or died in the middle
+/// of an automatic game recording), the session is kept and the capture
+/// restarted, as when the picture freezes: finalising here would end the
+/// recording for the rest of the game. Otherwise it is a crash: what was
+/// recorded so far is saved.
+fn capture_exited(sh: &Shared, mut guard: std::sync::MutexGuard<'_, Recorder>, status: std::process::ExitStatus) {
+    let r = &mut *guard;
+    let lost = r.video_lost.swap(false, Ordering::Relaxed);
+    let in_game = r.recording.as_ref().is_some_and(|s| s.auto) && r.current_game.is_some();
+    // A process that keeps dying is not restarted forever without a sign of
+    // a lost screen: past the storm threshold it is handled as a crash.
+    let now = Instant::now();
+    let storm = r.stall_restarts.iter().filter(|t| now.duration_since(**t) < Duration::from_secs(60)).count() >= RESTART_STORM;
+    if r.recording.is_some() && (lost || (in_game && !storm)) {
+        drop(guard);
+        let sh = sh.clone();
+        let why = if lost { "screen access lost, FFmpeg exited" } else { "FFmpeg exited during a game" };
+        thread::spawn(move || recover_capture(&sh, why));
+        return;
+    }
+    // Dying within seconds of starting usually means the capture method
+    // does not work on this machine.
+    let early = r.buffer_started.map(|t| t.elapsed() < Duration::from_secs(6)).unwrap_or(false);
+    let tail = r.log_tail();
+    let hint = if early && r.settings.capture == CaptureMethod::Dda {
+        format!("\n{}", tr("Tip: try the \"GDI\" capture method in the settings."))
+    } else {
+        String::new()
+    };
+    r.send(AppEvent::Error(trf("The capture stopped ({status}).\n{tail}{hint}", &[("status", &status), ("tail", &tail), ("hint", &hint)])));
+    // Save what was recorded up to the crash.
+    if let Some(sess) = r.recording.take() {
+        let _ = r.start_job(segments_since(sess.start_idx), "recording", sess.created_ms, sess.game, false);
+    }
+    r.clear_capture();
 }
 
 /// The video stopped while FFmpeg is still running (screen access lost,
@@ -1008,6 +1116,27 @@ fn recover_capture(sh: &Shared, why: &str) {
         )),
         Ok(()) => {}
     }
+}
+
+/// Confirms, off the UI thread, the FFmpeg located at startup by running it;
+/// if it does not work, falls back to the full search. Returns the FFmpeg to
+/// use from now on.
+pub fn verify_ffmpeg(sh: &Shared) -> Option<PathBuf> {
+    let (ff, custom) = {
+        let r = sh.lock().unwrap();
+        (r.ffmpeg.clone()?, r.settings.ffmpeg_path.clone())
+    };
+    if ffmpeg::works(&ff) {
+        return Some(ff);
+    }
+    let found = ffmpeg::find_ffmpeg(&custom);
+    let mut r = sh.lock().unwrap();
+    // The path may have been changed in the settings meanwhile: only replace
+    // the one that was checked.
+    if r.ffmpeg.as_ref() == Some(&ff) {
+        r.ffmpeg = found;
+    }
+    r.ffmpeg.clone()
 }
 
 /// Periodic automatic deletion (in addition to the one done after each save).

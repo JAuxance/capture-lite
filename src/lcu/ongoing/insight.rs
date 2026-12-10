@@ -18,7 +18,7 @@
 use super::roster::Phase;
 use crate::i18n::{tr, trf};
 use super::{edit_view, view, Met, OrderBy, Player, TagToggles, View};
-use crate::lcu::analysis::{self, Analysis, TeamAnalysis};
+use crate::lcu::analysis::{self, Analysis, TeamAnalysis, WinLoss};
 use crate::lcu::history::Game;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -184,6 +184,17 @@ pub fn last_met(v: &View, p: &Player) -> Option<bool> {
     Some(a.team_key == b.team_key)
 }
 
+/// Win/loss to judge a player by in the current game: Arena counts a
+/// top-half finish as a win, so outside Arena its games are left out
+/// (unless the player has played nothing else).
+pub fn win_loss(a: &Analysis, arena: bool) -> WinLoss {
+    if arena || a.win_loss.normal.count == 0 {
+        a.win_loss.all
+    } else {
+        a.win_loss.normal
+    }
+}
+
 // ---------------------------------------------------------------- Order
 
 /// Sort rank of a position (§7.2): none 0, top 1, jungle 2, mid 3, bot 4, support 5.
@@ -223,7 +234,7 @@ pub fn order(v: &View, members: &[String], by: OrderBy) -> Vec<String> {
             Some(i) => (0, std::cmp::Reverse(v.premades[i].len()), i),
             None => (1, std::cmp::Reverse(0), 0),
         }),
-        OrderBy::WinRate => desc(&|a| a.win_loss.all.win_rate, &mut list),
+        OrderBy::WinRate => desc(&|a| win_loss(a, v.stage.is_cherry()).win_rate, &mut list),
         OrderBy::Kda => desc(&|a| a.summary.avg_kda, &mut list),
         OrderBy::Score => desc(&|a| a.score.total, &mut list),
     }
@@ -342,8 +353,9 @@ pub fn player_tags(v: &View, p: &Player, t: &TagToggles) -> Vec<Tag> {
             ));
         }
     }
+    let arena = v.stage.is_cherry();
     if let Some(a) = a {
-        let w = a.win_loss.all;
+        let w = win_loss(a, arena);
         if t.win_rate_team && w.count >= 16 && w.win_rate >= 0.85 {
             out.push(tag(
                 TagKind::HighWinRate,
@@ -365,7 +377,7 @@ pub fn player_tags(v: &View, p: &Player, t: &TagToggles) -> Vec<Tag> {
         out.push(tag(TagKind::Private, tr("Private"), Tone::Neutral, vec![tr("This player's profile is private").into()]));
     }
     let Some(a) = a else { return out };
-    let w = a.win_loss.all;
+    let w = win_loss(a, arena);
     let s = &a.summary;
     if t.winning_streak && w.winning_streak >= 3 {
         out.push(tag(
@@ -538,7 +550,7 @@ pub fn team_groups(v: &View, team: &str) -> Vec<TeamGroup> {
         .filter(|(_, g)| g.iter().all(|p| members.contains(&p)))
         .map(|(i, g)| {
             let list: Option<Vec<&Analysis>> = g.iter().map(|p| v.players.get(p).and_then(|x| x.analysis.as_deref())).collect();
-            let kind = list.and_then(|list| group_kind(&list));
+            let kind = list.and_then(|list| group_kind(&list, v.stage.is_cherry()));
             TeamGroup { index: i, players: g.clone(), kind }
         })
         .collect();
@@ -547,24 +559,24 @@ pub fn team_groups(v: &View, team: &str) -> Vec<TeamGroup> {
 }
 
 /// Win-rate / lose-rate flag of a fully analysed group.
-pub fn group_kind(list: &[&Analysis]) -> Option<GroupKind> {
+pub fn group_kind(list: &[&Analysis], arena: bool) -> Option<GroupKind> {
     if list.len() < 2 {
         return None;
     }
-    let lose = list.iter().all(|a| a.win_loss.all.count >= 2 && a.win_loss.all.win_rate <= 0.25);
+    let w: Vec<WinLoss> = list.iter().map(|a| win_loss(a, arena)).collect();
+    let lose = w.iter().all(|w| w.count >= 2 && w.win_rate <= 0.25);
     if lose {
         return Some(GroupKind::LoseRateTeam);
     }
     // The first high win-rate member; the others' winning streaks count.
-    let star = list.iter().position(|a| a.win_loss.all.win_rate >= 0.9 && a.win_loss.all.count >= 13)?;
-    let streaks: usize = list.iter().enumerate().filter(|(i, _)| *i != star).map(|(_, a)| a.win_loss.all.winning_streak).sum();
+    let star = w.iter().position(|w| w.win_rate >= 0.9 && w.count >= 13)?;
+    let streaks: usize = w.iter().enumerate().filter(|(i, _)| *i != star).map(|(_, w)| w.winning_streak).sum();
     (streaks as f64 / (list.len() - 1) as f64 >= 4.0).then_some(GroupKind::WinRateTeam)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lcu::analysis::WinLoss;
     use crate::lcu::history::{Participant, Summoner};
     use crate::lcu::ongoing::roster::{Assignment, Stage};
     use crate::lcu::ongoing::Load;
@@ -633,6 +645,22 @@ mod tests {
     }
 
     #[test]
+    fn arena_games_left_out_of_other_modes() {
+        let mut a = (*analysis(0.9, 20, 5, 3.0)).clone();
+        a.win_loss.normal = WinLoss { count: 10, win_rate: 0.4, ..Default::default() };
+        assert_eq!(win_loss(&a, false).count, 10);
+        assert_eq!(win_loss(&a, true).count, 20);
+        // Only Arena games: the whole record.
+        a.win_loss.normal = WinLoss::default();
+        assert_eq!(win_loss(&a, false).count, 20);
+        // No "High W/R" or streak from the Arena games in a normal game.
+        a.win_loss.normal = WinLoss { count: 20, win_rate: 0.5, ..Default::default() };
+        let p = player("x", "TOP", Some(Arc::new(a)));
+        let v = view_of(vec![p.clone()]);
+        assert!(player_tags(&v, &p, &TagToggles::default()).is_empty());
+    }
+
+    #[test]
     fn gank_and_kill_share_tags() {
         let mut a = (*analysis(0.5, 10, 0, 3.0)).clone();
         a.avg_early_deaths_with_enemy_jungler = Some(2.5);
@@ -674,9 +702,9 @@ mod tests {
         // Lose-rate team.
         let l1 = analysis(0.2, 5, 0, 1.0);
         let l2 = analysis(0.25, 4, 0, 1.0);
-        assert_eq!(group_kind(&[&l1, &l2]), Some(GroupKind::LoseRateTeam));
+        assert_eq!(group_kind(&[&l1, &l2], false), Some(GroupKind::LoseRateTeam));
         let l3 = analysis(0.2, 1, 0, 1.0);
-        assert_eq!(group_kind(&[&l1, &l3]), None);
+        assert_eq!(group_kind(&[&l1, &l3], false), None);
         // No chips in lobby.
         v.stage.phase = Phase::Lobby;
         assert!(team_groups(&v, "TEAM-100").is_empty());

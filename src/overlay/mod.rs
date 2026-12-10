@@ -175,7 +175,7 @@ pub struct SpellCell {
 /// A row of the panel: one enemy, or an information message.
 #[derive(Clone, PartialEq, Debug)]
 pub struct PanelRow {
-    /// Enemy champion (key of the timers), empty for an info row.
+    /// Enemy key of the timers (see `enemy_key`), empty for an info row.
     pub key: String,
     /// Data Dragon id of the portrait.
     pub champ_id: String,
@@ -310,34 +310,50 @@ struct SpellState {
 /// Enemy spell timers of the current game.
 #[derive(Default)]
 struct Tracker {
-    /// One timer per (champion, spell).
+    /// One timer per (enemy key, spell), see [`enemy_key`].
     spells: HashMap<(String, Spell), SpellState>,
-    /// Cosmic Insight per champion, corrected by right-click; otherwise
+    /// Cosmic Insight per enemy key, corrected by right-click; otherwise
     /// assumed from the Inspiration rune tree.
     cosmic: HashMap<String, bool>,
 }
 
 impl Tracker {
-    /// Whether `p` is considered to have Cosmic Insight.
-    fn cosmic(&self, p: &LivePlayer) -> bool {
-        self.cosmic.get(&p.champion).copied().unwrap_or(p.inspiration)
+    /// Whether `p` (keyed `key`) is considered to have Cosmic Insight.
+    fn cosmic(&self, key: &str, p: &LivePlayer) -> bool {
+        self.cosmic.get(key).copied().unwrap_or(p.inspiration)
     }
 
     /// Cooldown of `p`'s spell if used at game time `used_at`.
-    fn cooldown(&self, p: &LivePlayer, spell: Spell, used_at: f64) -> f64 {
-        timers::spell_cooldown(spell.base_cooldown(used_at, p.level), p.ionian, self.cosmic(p))
+    fn cooldown(&self, key: &str, p: &LivePlayer, spell: Spell, used_at: f64) -> f64 {
+        timers::spell_cooldown(spell.base_cooldown(used_at, p.level), p.ionian, self.cosmic(key, p))
     }
 
     /// Whether the spell is currently on cooldown.
-    fn running(&self, champion: &str, spell: Spell, now: f64) -> bool {
-        self.spells.get(&(champion.to_string(), spell)).is_some_and(|s| s.back_at.is_some_and(|t| t > now))
+    fn running(&self, key: &str, spell: Spell, now: f64) -> bool {
+        self.spells.get(&(key.to_string(), spell)).is_some_and(|s| s.back_at.is_some_and(|t| t > now))
     }
 
     /// Starts the timer of a spell used at `used_at`.
-    fn start(&mut self, p: &LivePlayer, spell: Spell, used_at: f64) {
-        let total = self.cooldown(p, spell, used_at);
-        self.spells.insert((p.champion.clone(), spell), SpellState { back_at: Some(used_at + total), total });
+    fn start(&mut self, key: &str, p: &LivePlayer, spell: Spell, used_at: f64) {
+        let total = self.cooldown(key, p, spell, used_at);
+        self.spells.insert((key.to_string(), spell), SpellState { back_at: Some(used_at + total), total });
     }
+}
+
+/// Identity of an enemy for the timers: their Riot ID, else their champion
+/// and place in the API's list. Not the champion alone: two enemies can play
+/// the same one (One for All, custom games).
+fn enemy_key(index: usize, p: &LivePlayer) -> String {
+    if p.riot_id.is_empty() {
+        format!("{}/{index}", p.champion)
+    } else {
+        p.riot_id.clone()
+    }
+}
+
+/// Enemies with their key, in the API's order.
+fn keyed_enemies(snap: &LiveSnapshot) -> impl Iterator<Item = (String, &LivePlayer)> {
+    snap.enemies().enumerate().map(|(i, p)| (enemy_key(i, p), p))
 }
 
 /// Tracked spells of a player: (slot, spell).
@@ -382,30 +398,30 @@ fn spell_cell(spell: Spell, st: Option<&SpellState>, now: f64) -> SpellCell {
 /// Rows of the panel: one enemy per row with their two spells, or a message
 /// when there is no enemy (Practice Tool) to show that the overlay is running.
 fn spell_rows(snap: &LiveSnapshot, tr: &Tracker, now: f64) -> Vec<PanelRow> {
-    let mut enemies: Vec<&LivePlayer> = snap.enemies().collect();
-    enemies.sort_by_key(|p| role_order(p));
+    let mut enemies: Vec<(String, &LivePlayer)> = keyed_enemies(snap).collect();
+    enemies.sort_by_key(|(_, p)| role_order(p));
     if enemies.is_empty() {
         return vec![info_row(i18n::tr("No enemies in the game"))];
     }
     enemies
         .into_iter()
-        .map(|p| PanelRow {
-            key: p.champion.clone(),
+        .map(|(key, p)| PanelRow {
             champ_id: p.champ_id.clone(),
             role: timers::role_name(&p.position).unwrap_or_default().to_string(),
             name: p.champion.clone(),
             ionian: p.ionian,
-            cosmic: tr.cosmic(p),
+            cosmic: tr.cosmic(&key, p),
             spells: p
                 .spells
                 .iter()
                 .take(2)
                 .map(|s| match Spell::from_key(&s.key) {
-                    Some(sp) => spell_cell(sp, tr.spells.get(&(p.champion.clone(), sp)), now),
+                    Some(sp) => spell_cell(sp, tr.spells.get(&(key.clone(), sp)), now),
                     // Untracked spell (Smite…): show its icon, greyed out.
                     None => SpellCell { icon: format!("spell-{}", s.key), tracked: false, right: String::new(), down: false, progress: 0.0 },
                 })
                 .collect(),
+            key,
         })
         .collect()
 }
@@ -463,28 +479,28 @@ fn game_scene(layout: &Layout, game: Area, snap: &LiveSnapshot, tr: &Tracker) ->
 /// Insight, which recomputes this enemy's running timers.
 fn handle_click(snap: &LiveSnapshot, rows: &[PanelRow], tr: &mut Tracker, row: usize, slot: Option<usize>, right: bool) {
     let Some(r) = rows.get(row) else { return };
-    let Some(p) = snap.enemies().find(|p| p.champion == r.key) else { return };
+    let Some((key, p)) = keyed_enemies(snap).find(|(k, _)| *k == r.key) else { return };
     let now = snap.now();
     if right {
-        let cosmic = !tr.cosmic(p);
-        tr.cosmic.insert(p.champion.clone(), cosmic);
+        let cosmic = !tr.cosmic(&key, p);
+        tr.cosmic.insert(key.clone(), cosmic);
         // Recompute from the moment each spell was used.
         for (_, spell) in tracked_spells(p) {
-            let key = (p.champion.clone(), spell);
-            let Some(st) = tr.spells.get(&key).copied() else { continue };
+            let id = (key.clone(), spell);
+            let Some(st) = tr.spells.get(&id).copied() else { continue };
             let Some(back) = st.back_at.filter(|t| *t > now) else { continue };
             let used = back - st.total;
-            let total = tr.cooldown(p, spell, used);
-            tr.spells.insert(key, SpellState { back_at: Some(used + total), total });
+            let total = tr.cooldown(&key, p, spell, used);
+            tr.spells.insert(id, SpellState { back_at: Some(used + total), total });
         }
         return;
     }
     let Some(spell) = slot.and_then(|s| tracked_spells(p).into_iter().find(|(i, _)| *i == s)).map(|(_, sp)| sp) else { return };
-    if tr.running(&p.champion, spell, now) {
-        tr.spells.remove(&(p.champion.clone(), spell));
+    if tr.running(&key, spell, now) {
+        tr.spells.remove(&(key, spell));
         return;
     }
-    tr.start(p, spell, now);
+    tr.start(&key, p, spell, now);
 }
 
 /// Timers that have run out: reset to "available".
@@ -534,8 +550,9 @@ impl Driver {
 
     /// `game`: area of the game on screen, `None` if the game is not visible.
     /// `screen` is the fallback area for the preview; `tab` tells whether Tab
-    /// is held. Returns the scene to show, `None` to hide the panel.
-    fn step(&mut self, shared: &Shared, game: Option<Area>, screen: Area, tab: bool) -> Option<Scene> {
+    /// is held; `live` is the game's snapshot (`crate::lol::live()`, read once
+    /// per tick by the caller). Returns the scene to show, `None` to hide the panel.
+    fn step(&mut self, shared: &Shared, live: Option<&LiveSnapshot>, game: Option<Area>, screen: Area, tab: bool) -> Option<Scene> {
         // Settings: keep the last known ones if the lock is busy.
         if let Ok(r) = shared.try_lock() {
             self.cfg = Some(Cfg::from(&r.settings));
@@ -563,7 +580,7 @@ impl Driver {
         }
         // No fresh snapshot (the API stalls for a few seconds on a hitch): the
         // running timers are kept, only a new game clears them (below).
-        let Some(snap) = crate::lol::live() else { return None };
+        let snap = live?;
         // Game time going backwards: a new game started without the API
         // going silent in between.
         if snap.game_time + 5.0 < self.last_time {
@@ -571,7 +588,7 @@ impl Driver {
         }
         self.last_time = snap.game_time;
         for (row, slot, right) in clicks {
-            handle_click(&snap, &self.rows, &mut self.tracker, row, slot, right);
+            handle_click(snap, &self.rows, &mut self.tracker, row, slot, right);
         }
         take_returned(&mut self.tracker, snap.now());
         // Past this point only drawing remains: timers keep being tracked
@@ -580,7 +597,7 @@ impl Driver {
         if !cfg.enabled || (cfg.tab_only && !tab) {
             return None;
         }
-        let scene = game_scene(&self.layout, game?, &snap, &self.tracker);
+        let scene = game_scene(&self.layout, game?, snap, &self.tracker);
         self.rows = scene.panel.rows.clone();
         Some(scene)
     }
@@ -602,6 +619,9 @@ mod win {
     static PANEL: AtomicIsize = AtomicIsize::new(0);
     /// Panel being dragged: its position is no longer imposed.
     static DRAGGING: AtomicBool = AtomicBool::new(false);
+    /// A drag just ended: the panel must be presented at its (clamped)
+    /// position even if the scene did not change.
+    static REPRESENT: AtomicBool = AtomicBool::new(false);
     /// Offset between the mouse and the panel's corner during a drag.
     static GRAB: Mutex<(i32, i32)> = Mutex::new((0, 0));
 
@@ -644,7 +664,7 @@ mod win {
         // Scene currently on screen, to repaint only on change.
         let mut shown: Option<Scene> = None;
         // Last status written to `overlay.log`.
-        let mut last_status = String::new();
+        let mut last_status: Option<Status> = None;
         let mut images = Images::default();
         loop {
             unsafe {
@@ -654,27 +674,28 @@ mod win {
                     DispatchMessageW(&msg);
                 }
             }
-            let in_game = crate::lol::live().is_some() || previewing();
+            // Read once per tick: every read clones the whole snapshot.
+            let live = crate::lol::live();
+            let in_game = live.is_some() || previewing();
             let scene = if in_game {
                 // The overlay only shows while the game (or the overlay
                 // itself) is the foreground window; the preview shows anyway.
                 let gw = unsafe { game_window(panel) };
                 let visible = gw.area.filter(|_| gw.foreground || previewing());
-                let scene = driver.step(&shared, visible, unsafe { screen_area() }, tab_held());
-                // No value that changes every second in the status line:
-                // one log line per real change.
-                let status = status_line(&gw, &scene);
-                if status != last_status && !previewing() {
-                    log(&status);
-                    last_status = status;
+                let scene = driver.step(&shared, live.as_ref(), visible, unsafe { screen_area() }, tab_held());
+                // No value that changes every second in the status: one log
+                // line per real change, formatted only then.
+                let status = Status::of(&gw, live.as_ref(), &scene);
+                if last_status.as_ref() != Some(&status) && !previewing() {
+                    log(&status.line());
+                    last_status = Some(status);
                 }
                 scene
             } else {
-                if !last_status.is_empty() {
+                if last_status.take().is_some() {
                     log("game ended");
-                    last_status.clear();
                 }
-                driver.step(&shared, None, unsafe { screen_area() }, false)
+                driver.step(&shared, None, None, unsafe { screen_area() }, false)
             };
             unsafe { apply(panel, &scene, shown.as_ref(), &mut images) };
             shown = scene;
@@ -791,9 +812,7 @@ mod win {
         };
         let Some(pid) = pid else { return gw };
         gw.pid = Some(pid);
-        let mut s = Search { pid, best: std::ptr::null_mut(), area: 0 };
-        EnumWindows(Some(enum_cb), &mut s as *mut Search as LPARAM);
-        let h = s.best;
+        let h = find_game_window(pid);
         if h.is_null() {
             return gw;
         }
@@ -818,6 +837,31 @@ mod win {
         gw
     }
 
+    /// Largest visible window of process `pid`. Walking every top-level
+    /// window is costly at the loop's rate, so the last one found is reused
+    /// while it is still a visible window of that process, and searched for
+    /// again every 2 s (the game swaps its loading window for the real one).
+    unsafe fn find_game_window(pid: u32) -> HWND {
+        // (window, its process, when it was found); the handle as an integer
+        // so the static is `Sync`.
+        static CACHE: Mutex<Option<(isize, u32, Instant)>> = Mutex::new(None);
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((h, p, at)) = *cache {
+            let h = h as HWND;
+            let mut owner = 0u32;
+            if p == pid && at.elapsed() < Duration::from_secs(2) && IsWindow(h) != 0 && IsWindowVisible(h) != 0 {
+                GetWindowThreadProcessId(h, &mut owner);
+                if owner == pid {
+                    return h;
+                }
+            }
+        }
+        let mut s = Search { pid, best: std::ptr::null_mut(), area: 0 };
+        EnumWindows(Some(enum_cb), &mut s as *mut Search as LPARAM);
+        *cache = (!s.best.is_null()).then(|| (s.best as isize, pid, Instant::now()));
+        s.best
+    }
+
     /// Diagnostic log (`overlay.log`, next to the capture log): one line per
     /// state change, not per frame.
     pub fn log(line: &str) {
@@ -832,18 +876,39 @@ mod win {
         }
     }
 
-    /// One-line summary of the overlay's state, for the diagnostic log.
-    fn status_line(gw: &GameWindow, scene: &Option<Scene>) -> String {
-        let snap = crate::lol::live();
-        let api = match &snap {
-            Some(s) => format!("API ok, team {:?}, {} players, {} enemies", s.my_team, s.players.len(), s.enemies().count()),
-            None => "API silent".into(),
-        };
-        let shown = match scene {
-            Some(sc) => format!("panel shown, {} rows", sc.panel.rows.len()),
-            None => "panel hidden".into(),
-        };
-        format!("game pid {:?}, window {:?}, foreground {}, minimized {} | {api} | {shown}", gw.pid, gw.area, gw.foreground, gw.minimized)
+    /// Summary of the overlay's state for the diagnostic log, compared on
+    /// every tick and formatted only when it changed.
+    #[derive(Clone, PartialEq, Debug)]
+    struct Status {
+        game: GameWindow,
+        /// Snapshot: (team, players, enemies), `None` when the API is silent.
+        api: Option<(String, usize, usize)>,
+        /// Rows of the panel shown, `None` when it is hidden.
+        rows: Option<usize>,
+    }
+
+    impl Status {
+        fn of(gw: &GameWindow, live: Option<&LiveSnapshot>, scene: &Option<Scene>) -> Self {
+            Status {
+                game: gw.clone(),
+                api: live.map(|s| (s.my_team.clone(), s.players.len(), s.enemies().count())),
+                rows: scene.as_ref().map(|sc| sc.panel.rows.len()),
+            }
+        }
+
+        /// One-line form written to the log.
+        fn line(&self) -> String {
+            let api = match &self.api {
+                Some((team, players, enemies)) => format!("API ok, team {team:?}, {players} players, {enemies} enemies"),
+                None => "API silent".into(),
+            };
+            let shown = match self.rows {
+                Some(n) => format!("panel shown, {n} rows"),
+                None => "panel hidden".into(),
+            };
+            let gw = &self.game;
+            format!("game pid {:?}, window {:?}, foreground {}, minimized {} | {api} | {shown}", gw.pid, gw.area, gw.foreground, gw.minimized)
+        }
     }
 
     /// Decoded portraits and icons, kept for the whole session.
@@ -868,11 +933,15 @@ mod win {
     /// Brings the window in line with `scene`: repaint if it changed since
     /// `shown`, show or hide, and re-assert topmost.
     unsafe fn apply(panel: HWND, scene: &Option<Scene>, shown: Option<&Scene>, images: &mut Images) {
-        let changed = scene.as_ref() != shown;
+        // A drop clamped back to the previous position leaves the scene
+        // unchanged: present it anyway, or the window stays where it was dropped.
+        let changed = REPRESENT.swap(false, Ordering::Relaxed) || scene.as_ref() != shown;
         // Publish the scene for hit-testing in the window procedure.
         if let Ok(mut s) = SCENE.lock() {
             *s = scene.clone();
         }
+        // When topmost was last re-asserted.
+        static TOPMOST_AT: Mutex<Option<Instant>> = Mutex::new(None);
         match scene {
             Some(sc) => {
                 let p = &sc.panel;
@@ -883,12 +952,19 @@ mod win {
                         c.present(panel, x, y);
                     }
                 }
-                // Re-asserted every tick: the game regularly puts itself back on top.
-                ShowWindow(panel, SW_SHOWNOACTIVATE);
-                SetWindowPos(panel, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                // Re-asserted often: the game regularly puts itself back on
+                // top. Twice a second is enough, and at once when shown.
+                let mut at = TOPMOST_AT.lock().unwrap_or_else(|e| e.into_inner());
+                if shown.is_none() || at.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
+                    ShowWindow(panel, SW_SHOWNOACTIVATE);
+                    SetWindowPos(panel, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                    *at = Some(Instant::now());
+                }
             }
             None => {
-                ShowWindow(panel, SW_HIDE);
+                if IsWindowVisible(panel) != 0 {
+                    ShowWindow(panel, SW_HIDE);
+                }
             }
         }
     }
@@ -1010,6 +1086,7 @@ mod win {
         if DRAGGING.swap(false, Ordering::Relaxed) {
             let (x, y) = window_pos(h);
             push_input(Input::Moved(x, y));
+            REPRESENT.store(true, Ordering::Relaxed);
         }
     }
 
@@ -1172,17 +1249,19 @@ mod tests {
         }
     }
 
-    /// Come-back time of a champion's spell, if its timer is running.
+    /// Come-back time of a champion's spell, if its timer is running (the
+    /// fixture has no Riot IDs: keys are "champion/index").
     fn back(tr: &Tracker, champion: &str, spell: Spell) -> Option<f64> {
-        tr.spells.get(&(champion.to_string(), spell)).and_then(|s| s.back_at)
+        let prefix = format!("{champion}/");
+        tr.spells.iter().find(|((k, sp), _)| k.starts_with(&prefix) && *sp == spell).and_then(|(_, s)| s.back_at)
     }
 
     /// Enemies only, sorted by role, with their spells and assumed runes.
     #[test]
     fn rows_are_all_enemies_in_role_order() {
         let rows = spell_rows(&snap(), &Tracker::default(), 600.0);
-        let keys: Vec<_> = rows.iter().map(|r| r.key.as_str()).collect();
-        assert_eq!(keys, ["Garen", "Lee Sin", "Jinx"]);
+        let names: Vec<_> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["Garen", "Lee Sin", "Jinx"]);
         assert_eq!((rows[0].role.as_str(), rows[0].ionian), ("Top", true));
         assert_eq!(rows[0].spells.iter().map(|c| c.icon.as_str()).collect::<Vec<_>>(), ["spell-SummonerFlash", "spell-SummonerTeleport"]);
         // Smite: shown, not tracked. Inspiration tree: rune assumed.
@@ -1225,6 +1304,30 @@ mod tests {
         handle_click(&s, &rows, &mut tr, 1, None, false);
         handle_click(&s, &rows, &mut tr, 1, Some(0), false);
         assert!(tr.spells.is_empty());
+    }
+
+    /// Two enemies on the same champion (One for All) have their own timers
+    /// and their own level, boots and runes.
+    #[test]
+    fn same_champion_enemies_are_tracked_apart() {
+        let mut s = snap();
+        for p in s.players.iter_mut().filter(|p| p.team == "CHAOS") {
+            p.champion = "Garen".into();
+        }
+        s.players[2].riot_id = "Top#EUW".into();
+        let mut tr = Tracker::default();
+        let rows = spell_rows(&s, &tr, s.now());
+        assert_eq!(rows.iter().filter(|r| r.key == "Top#EUW").count(), 1);
+        // Garen with Ionian boots (row 0): only their Flash starts.
+        handle_click(&s, &rows, &mut tr, 0, Some(0), false);
+        let rows = spell_rows(&s, &tr, s.now());
+        assert_eq!(rows.iter().filter(|r| r.down()).count(), 1);
+        let b = tr.spells[&("Top#EUW".to_string(), Spell::Flash)].back_at.unwrap();
+        assert!((b - s.now() - timers::spell_cooldown(300.0, true, false)).abs() < 0.5);
+        // Cosmic Insight toggled on one row only.
+        handle_click(&s, &rows, &mut tr, 2, None, true);
+        let rows = spell_rows(&s, &tr, s.now());
+        assert_eq!(rows.iter().map(|r| r.cosmic).collect::<Vec<_>>(), [false, true, true]);
     }
 
     /// A timer disappears once its come-back time has passed.

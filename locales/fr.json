@@ -1478,5 +1478,7 @@
   "No recordings": "Aucun enregistrement",
   "Pick All to see your clips.": "Choisissez Tout pour voir vos clips.",
   "No clips": "Aucun clip",
-  "Pick All to see your recordings.": "Choisissez Tout pour voir vos enregistrements."
+  "Pick All to see your recordings.": "Choisissez Tout pour voir vos enregistrements.",
+  "Opening the video…": "Ouverture de la vidéo…",
+  "Could not save the video: {e}\nThe recorded segments were kept in {dir}": "Impossible d'enregistrer la vidéo : {e}\nLes segments enregistrés ont été conservés dans {dir}"
 }

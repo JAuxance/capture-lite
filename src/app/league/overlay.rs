@@ -308,7 +308,7 @@ fn line(ui: &mut Ui, v: &View, l: &Line, cols: &Cols, tags: &TagToggles) {
             ranked_cell(ui, rank, pl);
             stats_cell(ui, stats, pl);
             if let Some(r) = form {
-                form_cell(ui, r, pl);
+                form_cell(ui, r, v, pl);
             }
         }
         Line::Hidden { champion_id, position, .. } => {
@@ -626,12 +626,12 @@ fn stats_tooltip(ui: &mut Ui, s: &ChampionStats) {
 }
 
 /// Recent form: win rate and KDA, the last ten results, a streak.
-fn form_cell(ui: &mut Ui, r: Rect, pl: &Player) {
+fn form_cell(ui: &mut Ui, r: Rect, v: &View, pl: &Player) {
     let c = p();
-    let Some(a) = pl.analysis.as_deref().filter(|a| a.win_loss.all.count > 0) else {
+    // Same numbers as the ongoing game page (Arena games left out elsewhere).
+    let Some((a, wl)) = pl.analysis.as_deref().map(|a| (a, insight::win_loss(a, v.stage.is_cherry()))).filter(|(_, wl)| wl.count > 0) else {
         return if matches!(pl.history, Load::Failed(_)) || pl.analysis.is_some() { dash(ui, r) } else { spinner(ui, r) };
     };
-    let wl = &a.win_loss.all;
     in_cell(ui, r, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 5.0;

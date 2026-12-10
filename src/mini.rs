@@ -371,7 +371,12 @@ pub fn spawn_watcher() {
             // windows (like the in-game overlay, see `overlay`): re-assert.
             // The repaint request covers a window shown while the main
             // window is hidden and no longer drives the frames.
+            // Mini Lookout has no window while it is off: looking for it would
+            // walk every window of the desktop four times a second.
             for panel in [&MINI, &PLAYERS, &CARDS] {
+                if std::ptr::eq(panel, &MINI) && !mini_enabled() {
+                    continue;
+                }
                 if let Some(h) = panel.hwnd().filter(|h| win::visible(*h)) {
                     win::keep_on_top(h);
                     win::repaint(h);

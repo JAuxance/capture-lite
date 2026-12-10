@@ -264,8 +264,12 @@ fn install(st: &Shared, ctx: &Ctx, desktop: bool) -> Result<(), String> {
         }
         // Close before renaming: Windows refuses to rename an open file.
         drop(out);
-        let _ = std::fs::remove_file(&dst);
-        std::fs::rename(&tmp, &dst).map_err(|e| format!("{} is in use by another program: {e}", p.name))?;
+        // No remove first: `rename` replaces the file on Windows, so if it
+        // fails the previous version is still there and the app still starts.
+        if let Err(e) = std::fs::rename(&tmp, &dst) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("{} is in use by another program: {e}", p.name));
+        }
     }
 
     set(st, Phase::Working(0.93, "Creating shortcuts…".into()), ctx);

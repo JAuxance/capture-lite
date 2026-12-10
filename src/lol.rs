@@ -252,9 +252,40 @@ fn spell_key(raw: &str) -> Option<String> {
     (!k.is_empty()).then(|| k.to_string())
 }
 
+/// Wall-clock time (ms, a whole second) of game second 0, given the previous
+/// anchor of this game, the current time and the game time read with it.
+///
+/// Measured each poll the anchor moves by a few ms (request latency), so the
+/// timestamps of an event read again after Lookout restarted mid-game never
+/// matched the stored ones and the database's UNIQUE(ts, kind, label) let
+/// them in twice. Rounded to the second and kept while it stays within 2 s,
+/// it is the same for a given game across polls and restarts; a pause or a
+/// stall of the game clock still moves it.
+fn stable_anchor(prev: Option<f64>, now_ms: f64, game_time: f64) -> f64 {
+    let measured = ((now_ms - game_time * 1000.0) / 1000.0).round() * 1000.0;
+    match prev {
+        Some(p) if (p - measured).abs() <= 2000.0 => p,
+        _ => measured,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The anchor ignores polling jitter but follows a real shift.
+    #[test]
+    fn anchor_is_stable_across_polls_and_restarts() {
+        let start = 1_700_000_000_000.0;
+        let a = stable_anchor(None, start + 600_013.0, 600.0);
+        assert_eq!(a, start);
+        // Later poll, different latency: same anchor.
+        assert_eq!(stable_anchor(Some(a), start + 601_047.0, 601.0), a);
+        // Restart (no previous anchor), other latency: same anchor.
+        assert_eq!(stable_anchor(None, start + 900_120.0, 900.0), a);
+        // The game clock stalled 30 s: the anchor follows.
+        assert_eq!(stable_anchor(Some(a), start + 960_000.0, 930.0), start + 30_000.0);
+    }
 
     /// Full snapshot from a realistic API document. The player names "Moi" and
     /// "Eux" ("me", "them") are arbitrary fixture data.
@@ -324,6 +355,9 @@ struct Poller {
     last_id: i64,
     /// Game time at the previous tick, to detect that a new game has started.
     last_game_time: f64,
+    /// Wall-clock time of game second 0 for the current game (see
+    /// [`stable_anchor`]); `None` until the first read of a game.
+    anchor: Option<f64>,
     /// Whether the local player's champion has been stored for this game.
     champion_saved: bool,
     /// Kills, deaths and assists of the local player at the previous tick.
@@ -343,6 +377,7 @@ impl Poller {
         // having been seen closed (e.g. practice tool restart).
         if game_time + 5.0 < self.last_game_time {
             self.last_id = -1; // new game
+            self.anchor = None;
             self.champion_saved = false;
             self.scores = (0, 0, 0);
             self.credit = (0, 0, 0);
@@ -350,7 +385,8 @@ impl Poller {
         self.last_game_time = game_time;
         // Wall-clock time of game second 0: events carry a game time, the
         // database wants absolute timestamps.
-        let anchor = crate::util::now_ms() - game_time * 1000.0;
+        let anchor = stable_anchor(self.anchor, crate::util::now_ms(), game_time);
+        self.anchor = Some(anchor);
 
         let active = data.get("activePlayer")?;
         let me_names: Vec<String> = ["riotIdGameName", "summonerName", "riotId"]
@@ -435,7 +471,7 @@ impl Poller {
             }
             self.last_id = id;
             let t = e.get("EventTime").and_then(Value::as_f64).unwrap_or(0.0);
-            let ts = anchor + t * 1000.0;
+            let ts = anchor + (t * 1000.0).round();
             let killer = str_of(e, "KillerName");
             let ev = |kind: &str, label: String| GameEvent { ts, kind: kind.into(), label };
             match str_of(e, "EventName") {
@@ -509,7 +545,8 @@ impl Poller {
 pub fn spawn() {
     std::thread::spawn(|| {
         let Some(agent) = agent() else { return };
-        let mut poller = Poller { agent, last_id: -1, last_game_time: 0.0, champion_saved: false, scores: (0, 0, 0), credit: (0, 0, 0) };
+        let mut poller =
+            Poller { agent, last_id: -1, last_game_time: 0.0, anchor: None, champion_saved: false, scores: (0, 0, 0), credit: (0, 0, 0) };
         loop {
             // Process name is data (compared against the process list).
             let in_game = crate::games::running_exes().contains("league of legends.exe");

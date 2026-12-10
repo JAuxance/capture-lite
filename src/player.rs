@@ -199,10 +199,12 @@ fn input_args(c: &mut std::process::Command, path: &Path) {
 }
 
 impl Player {
-    /// Opens a video and starts decoding from the beginning.
+    /// Opens a video and starts decoding from the beginning. `info` is the
+    /// result of `ffmpeg::probe`, done by the caller: probing a coach's video
+    /// goes over the network, so it runs on a worker thread.
     /// `uuid` is only carried along for the caller.
-    pub fn open(ff: &Path, path: &Path, uuid: &str) -> Result<Self, String> {
-        let info = ffmpeg::probe(ff, path).ok_or(tr("Could not read this video"))?;
+    pub fn open_probed(ff: &Path, path: &Path, uuid: &str, info: Option<ffmpeg::Probe>) -> Result<Self, String> {
+        let info = info.ok_or(tr("Could not read this video"))?;
         if info.width == 0 {
             return Err(tr("No video track").into());
         }
@@ -820,7 +822,7 @@ mod bench {
         let ff = PathBuf::from(std::env::var("CL_FFMPEG").unwrap());
         let ctx = egui::Context::default();
         let t = Instant::now();
-        let mut p = Player::open(&ff, Path::new(src), "bench").unwrap();
+        let mut p = Player::open_probed(&ff, Path::new(src), "bench", crate::ffmpeg::probe(&ff, Path::new(src))).unwrap();
         let first = until_shown(&mut p, &ctx);
         eprintln!("open + 1st frame: {:?} ({}x{}, {:.0} fps, {:.1} s)", t.elapsed(), p.w, p.h, p.fps, p.duration());
         let _ = first;

@@ -35,6 +35,27 @@ pub fn unique_path(dir: &Path, prefix: &str, ext: &str) -> PathBuf {
     p
 }
 
+/// Same naming as `unique_path`, but the name is reserved by creating the
+/// file (empty) atomically: checking `exists()` alone races with FFmpeg,
+/// which only creates the file later, so two videos saved within the same
+/// second could get the same path. The caller lets FFmpeg overwrite the
+/// placeholder (`-y`) and must remove it if the job fails.
+pub fn reserve_unique_path(dir: &Path, prefix: &str, ext: &str) -> std::io::Result<PathBuf> {
+    let stamp = Local::now().format("%Y-%m-%d %H-%M-%S");
+    let mut p = dir.join(format!("{prefix} {stamp}.{ext}"));
+    let mut n = 2;
+    loop {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&p) {
+            Ok(_) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                p = dir.join(format!("{prefix} {stamp} ({n}).{ext}"));
+                n += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Formats a duration in seconds as `m:ss`, or `h:mm:ss` from one hour up.
 /// Negative values are clamped to zero.
 pub fn fmt_dur(secs: f64) -> String {

@@ -102,6 +102,8 @@ pub struct Session {
     reload_again: AtomicBool,
     /// Video being watched together right now (the player's drawings are accepted).
     live_uuid: Mutex<Option<String>>,
+    /// Channel to the task that sends the online writes in order (see `write`).
+    writes: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Write>>>,
 }
 
 /// Received thumbnail: 256 KiB at most, JPEG only.
@@ -175,17 +177,12 @@ pub(super) fn send_or_queue(s: &Arc<Session>, req: Request, on_err: impl FnOnce(
         }
         return;
     };
-    let me = s.clone();
-    runtime().spawn(async move {
-        if let Err(e) = request(&conn, &req, 1024).await {
-            // Dropped while sending: the write waits for the reconnection.
-            if conn.close_reason().is_some() && super::offline::queue(&me.id, &req) {
-                return;
-            }
-            on_err(&me, e);
-        }
-    });
+    s.write(conn, req, Box::new(on_err));
 }
+
+/// A write on its way to the player: connection, request, and what to do if
+/// the player refuses it.
+type Write = (Connection, Request, Box<dyn FnOnce(&Arc<Session>, String) + Send>);
 
 /// One request/reply exchange on its own stream. `limit` caps the reply size;
 /// an error frame from the player comes back as `Err` with its message.
@@ -198,6 +195,42 @@ async fn request(conn: &Connection, req: &Request, limit: usize) -> Result<Vec<u
 }
 
 impl Session {
+    /// Hands a write to the session's single sending task. Writes go out one
+    /// after the other, each after the player's answer to the previous one:
+    /// on separate streams the player could apply a drawing and its undo, or
+    /// two edits of a note, in the wrong order.
+    fn write(self: &Arc<Self>, conn: Connection, req: Request, on_err: Box<dyn FnOnce(&Arc<Self>, String) + Send>) {
+        let mut writes = self.writes.lock().unwrap();
+        let mut item = (conn, req, on_err);
+        if let Some(tx) = writes.as_ref() {
+            match tx.send(item) {
+                Ok(()) => return,
+                Err(e) => item = e.0,
+            }
+        }
+        // First write of the session (or its sending task is gone): start the task.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Write>();
+        let _ = tx.send(item);
+        *writes = Some(tx);
+        runtime().spawn(Self::send_writes(Arc::downgrade(self), rx));
+    }
+
+    /// The sending task of `write`. It holds the session weakly (the session
+    /// owns the channel): it ends when the session is dropped.
+    async fn send_writes(weak: std::sync::Weak<Self>, mut rx: tokio::sync::mpsc::UnboundedReceiver<Write>) {
+        while let Some((conn, req, on_err)) = rx.recv().await {
+            let res = request(&conn, &req, 1024).await;
+            let Some(me) = weak.upgrade() else { return };
+            if let Err(e) = res {
+                // Dropped while sending: the write waits for the reconnection.
+                if conn.close_reason().is_some() && super::offline::queue(&me.id, &req) {
+                    continue;
+                }
+                on_err(&me, e);
+            }
+        }
+    }
+
     /// Current connection status.
     pub fn status(&self) -> Status {
         self.status.lock().unwrap().clone()
@@ -616,7 +649,9 @@ impl Session {
         let me = self.clone();
         // `super::endpoint` blocks, hence the thread.
         std::thread::spawn(move || {
-            let ep = me.endpoint.lock().unwrap().clone().map(Ok).unwrap_or_else(super::endpoint);
+            // The endpoint kept is closed after "Change my code" (`reset_identity`):
+            // the app's current one is used then.
+            let ep = me.endpoint.lock().unwrap().clone().filter(|e| !e.is_closed()).map(Ok).unwrap_or_else(super::endpoint);
             match ep {
                 Ok(ep) => me.start(ep),
                 Err(e) => me.set(Status::Failed(e)),
@@ -691,12 +726,12 @@ impl Session {
                 super::offline::flush(&me).await;
                 me.reload().await;
             }
-            Ok(HelloReply::Refused) => me.set(Status::Refused),
-            Ok(HelloReply::NoAnswer) => me.set(Status::NoAnswer),
-            Err(e) => me.set(Status::Failed(trf("Connection refused: {e}", &[("e", &e)]))),
+            Ok(HelloReply::Refused) => return me.not_accepted(&conn, Status::Refused),
+            Ok(HelloReply::NoAnswer) => return me.not_accepted(&conn, Status::NoAnswer),
+            Err(e) => return me.not_accepted(&conn, Status::Failed(trf("Connection refused: {e}", &[("e", &e)]))),
         }
-        // Stay here for the whole life of the connection, whatever the outcome
-        // above, so the cleanup below runs exactly once per attempt.
+        // Stay here for the whole life of the connection, so the cleanup
+        // below runs exactly once per attempt.
         conn.closed().await;
         if me.current(gen) {
             me.conn.lock().unwrap().take();
@@ -705,6 +740,15 @@ impl Session {
                 me.set(Status::Lost);
             }
         }
+    }
+
+    /// End of an attempt the player did not accept: the connection is of no
+    /// further use. It is dropped before the status changes, so "Retry"
+    /// (`reconnect`) does not find it still open and give up.
+    fn not_accepted(&self, conn: &Connection, st: Status) {
+        conn.close(0u32.into(), b"bye");
+        self.conn.lock().unwrap().take();
+        self.set(st);
     }
 
     /// Reloads the list of the player's videos.
@@ -843,6 +887,7 @@ pub(super) fn connect_on(
         reloading: AtomicBool::new(false),
         reload_again: AtomicBool::new(false),
         live_uuid: Mutex::new(None),
+        writes: Mutex::new(None),
     });
     // 1.6.0 offline: last known library right away, and a local player that
     // serves the downloaded videos even without the player.

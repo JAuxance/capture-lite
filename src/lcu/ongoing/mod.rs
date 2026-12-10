@@ -606,6 +606,14 @@ impl Ongoing {
         if stage.gameflow_phase == "GameStart" && roster.teams.is_empty() && self.stage.phase.is_game() {
             roster = Roster { party_groups: roster.party_groups, ..self.roster.clone() };
         }
+        // A new game (e.g. "Play again" with the lobby query on never goes
+        // through `Unavailable`): what was loaded before it misses the game
+        // just played (win rate, streaks, games met, premades), so load again.
+        let left_game = self.stage.phase == Phase::InGame && matches!(stage.phase, Phase::Lobby | Phase::ChampSelect);
+        let other_game = self.stage.game_id != 0 && stage.game_id != 0 && stage.game_id != self.stage.game_id;
+        if left_game || other_game {
+            loader::reset_data();
+        }
         let source = super::history::preferred_source();
         self.last_source = Some(source);
         loader::sync(&stage, &roster, cfg, source, cx.st.my_puuid());
@@ -685,6 +693,11 @@ impl Feature for Ongoing {
             self.dirty_at = Some(due(now));
         }
         if self.last_cfg.as_ref() != Some(&cx.cfg.ongoing) {
+            // The premade threshold only feeds the analysis, which runs on a
+            // data revision change: bump it or the new value waits for data.
+            if self.last_cfg.as_ref().is_some_and(|c| c.premade_threshold() != cx.cfg.ongoing.premade_threshold()) {
+                edit_view(|v| v.rev += 1);
+            }
             self.last_cfg = Some(cx.cfg.ongoing.clone());
             self.dirty_at = Some(due(now));
         }

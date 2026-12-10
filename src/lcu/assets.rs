@@ -7,6 +7,7 @@ use super::state::{i, s};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 /// Name and image of a game object.
 #[derive(Clone, Default, Debug)]
@@ -63,6 +64,9 @@ pub fn profile_icon(id: i64) -> String {
 
 /// Loads every table on a background thread.
 pub fn load_async(api: Lcu) {
+    // A (re)connection: images that failed with the previous client are
+    // fetched again on next use.
+    images().lock().unwrap().retain(|_, img| !matches!(img, Img::Failed(_)));
     std::thread::spawn(move || {
         let d = load(&api);
         *cell().write().unwrap() = Arc::new(d);
@@ -110,8 +114,12 @@ fn load(api: &Lcu) -> GameData {
 enum Img {
     Loading,
     Ready(eframe::egui::TextureHandle),
-    Failed,
+    /// Failed at this time: retried after [`IMG_RETRY`].
+    Failed(Instant),
 }
+
+/// Delay before a failed image is fetched again.
+const IMG_RETRY: Duration = Duration::from_secs(30);
 
 fn images() -> &'static Mutex<HashMap<String, Img>> {
     static I: OnceLock<Mutex<HashMap<String, Img>>> = OnceLock::new();
@@ -120,7 +128,8 @@ fn images() -> &'static Mutex<HashMap<String, Img>> {
 
 /// Texture of a client asset (`/lol-game-data/assets/...`), fetched and
 /// decoded in the background on first use. `None` while loading or when it
-/// cannot be fetched. Images stay cached for the whole session.
+/// cannot be fetched. Images stay cached for the whole session; a failure
+/// is retried after a while (the client may have been restarting).
 pub fn texture(ctx: &eframe::egui::Context, path: &str) -> Option<eframe::egui::TextureHandle> {
     if path.is_empty() {
         return None;
@@ -128,6 +137,7 @@ pub fn texture(ctx: &eframe::egui::Context, path: &str) -> Option<eframe::egui::
     let mut map = images().lock().unwrap();
     match map.get(path) {
         Some(Img::Ready(t)) => return Some(t.clone()),
+        Some(Img::Failed(at)) if at.elapsed() >= IMG_RETRY => {}
         Some(_) => return None,
         None => {}
     }
@@ -141,7 +151,7 @@ pub fn texture(ctx: &eframe::egui::Context, path: &str) -> Option<eframe::egui::
                 let ci = eframe::egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
                 Img::Ready(ctx.load_texture(&path, ci, eframe::egui::TextureOptions::LINEAR))
             }
-            None => Img::Failed,
+            None => Img::Failed(Instant::now()),
         };
         images().lock().unwrap().insert(path, state);
         ctx.request_repaint();

@@ -117,7 +117,41 @@ fn has_config_file(dir: &Path) -> bool {
 pub fn ensure_borderless() -> Result<bool, String> {
     let dir = config_dir()
         .ok_or_else(|| tr("League of Legends config folder not found.").to_string())?;
-    ensure_borderless_in(&dir)
+    let changed = ensure_borderless_in(&dir)?;
+    // While the League client runs it keeps its own copy of the game settings
+    // and writes it back at the next game launch, undoing the file fix: set
+    // the value through the client too. Only after the file fix succeeded (a
+    // read-only file is the player's choice and is not worked around), and
+    // on its own thread: this runs on the UI thread.
+    if let Some(api) = crate::lcu::api() {
+        std::thread::spawn(move || {
+            if let Err(e) = set_window_mode_client(&api, BORDERLESS) {
+                crate::lcu::state::log::warn(&format!("borderless through the client: {e}"));
+            }
+        });
+    }
+    Ok(changed)
+}
+
+/// `WindowMode` value of borderless windowed mode (the game's own encoding,
+/// the same in `game.cfg`, `PersistedSettings.json` and the client API).
+const BORDERLESS: u8 = 2;
+
+/// Sets `General.WindowMode` in the League client's copy of the game
+/// settings and saves it (the same endpoints as the team chat fix in
+/// `lcu::mute`). The value keeps the JSON type the client uses for it.
+fn set_window_mode_client(api: &crate::lcu::api::Lcu, mode: u8) -> crate::lcu::api::Result<()> {
+    let current = api.get("/lol-game-settings/v1/game-settings")?;
+    let old = current.pointer("/General/WindowMode");
+    let new = match old {
+        Some(serde_json::Value::String(_)) => serde_json::json!(mode.to_string()),
+        _ => serde_json::json!(mode),
+    };
+    if old == Some(&new) {
+        return Ok(());
+    }
+    api.patch("/lol-game-settings/v1/game-settings", &serde_json::json!({ "General": { "WindowMode": new } }))?;
+    api.post("/lol-game-settings/v1/save", None).map(|_| ())
 }
 
 /// `Config` folder of the game currently running, derived from its
@@ -669,7 +703,7 @@ enum FileUpdate {
 
 /// [`ensure_borderless`] for a given `Config` folder.
 fn ensure_borderless_in(dir: &Path) -> Result<bool, String> {
-    ensure_in(dir, |text| set_window_mode_cfg(text, 2), |text| set_window_mode_persisted(text, 2))
+    ensure_in(dir, |text| set_window_mode_cfg(text, BORDERLESS), |text| set_window_mode_persisted(text, BORDERLESS))
 }
 
 /// Applies one change to both `game.cfg` and `PersistedSettings.json`.

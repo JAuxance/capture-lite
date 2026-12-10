@@ -213,14 +213,18 @@ fn run() {
     let mut feats = features();
     loop {
         let clients = discover::find();
+        // The process snapshot is slow: taken before locking `shared()`, which
+        // the UI locks every frame.
+        let unreadable = clients.is_empty() && crate::games::running_exes().contains("leagueclientux.exe");
+        let auto_connect = config::shared().connection.auto_connect;
         let target = {
             let mut sh = shared();
-            sh.unreadable = clients.is_empty() && crate::games::running_exes().contains("leagueclientux.exe");
+            sh.unreadable = unreadable;
             sh.clients = clients.clone();
             if sh.wanted.is_some_and(|p| !clients.iter().any(|c| c.pid == p)) {
                 sh.wanted = None;
             }
-            let auto = config::get().connection.auto_connect && !sh.manual_off;
+            let auto = auto_connect && !sh.manual_off;
             match sh.wanted {
                 Some(pid) => clients.iter().find(|c| c.pid == pid).cloned(),
                 None if auto && clients.len() == 1 => clients.first().cloned(),
@@ -271,12 +275,16 @@ fn session(creds: &Creds, feats: &mut [Box<dyn Feature>]) {
     }
     repaint();
 
-    let cfg = config::get();
+    let cfg = config::shared();
     let cx = Cx { api: &api, st: &st, cfg: &cfg, creds, now: Instant::now() };
     for f in feats.iter_mut() {
         f.on_connect(&cx);
     }
     let mut last_tick = Instant::now();
+    // The state changed since the last published snapshot. Publishing deep
+    // copies the whole state (champion grid included) and champion select
+    // sends dozens of events a second: it is done at most once per tick.
+    let mut dirty = false;
     loop {
         // Disconnect requested by the user, or another client chosen.
         let stop = {
@@ -293,10 +301,9 @@ fn session(creds: &Creds, feats: &mut [Box<dyn Feature>]) {
                     if !was_cs && st.champ_select().is_some() {
                         st.load_champ_select(&api);
                     }
-                    *snap_cell().lock().unwrap() = Arc::new(st.clone());
-                    repaint();
+                    dirty = true;
                 }
-                let cfg = config::get();
+                let cfg = config::shared();
                 let cx = Cx { api: &api, st: &st, cfg: &cfg, creds, now: Instant::now() };
                 for f in feats.iter_mut() {
                     f.on_event(&cx, &ev);
@@ -307,7 +314,11 @@ fn session(creds: &Creds, feats: &mut [Box<dyn Feature>]) {
         }
         if last_tick.elapsed() >= Duration::from_millis(100) {
             last_tick = Instant::now();
-            let cfg = config::get();
+            if std::mem::take(&mut dirty) {
+                *snap_cell().lock().unwrap() = Arc::new(st.clone());
+                repaint();
+            }
+            let cfg = config::shared();
             let cx = Cx { api: &api, st: &st, cfg: &cfg, creds, now: last_tick };
             for f in feats.iter_mut() {
                 f.tick(&cx);

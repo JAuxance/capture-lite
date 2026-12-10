@@ -239,6 +239,15 @@ impl App {
         }
     }
 
+    /// The player is closing or switching video: saves what was typed in the
+    /// review of `v`, otherwise only saved when the field loses focus, which
+    /// never happens once the player is gone.
+    pub(super) fn review_flush(&mut self, v: &VideoRow) {
+        if self.notes.guided.as_ref().is_some_and(|g| g.video == v.uuid) {
+            self.review_commit(v);
+        }
+    }
+
     /// Player shortcut: Esc leaves the death review.
     /// Returns true when Esc was consumed.
     pub(super) fn review_keys(&mut self, ui: &Ui, v: &VideoRow) -> bool {

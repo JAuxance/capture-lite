@@ -47,16 +47,25 @@ pub fn fix(apply: fn() -> Result<bool, String>) {
     refresh_cfg_status();
 }
 
-/// Thread: re-reads the game config every 5 s out of game while the overlay
-/// is on. During a game the config cannot change, so it only waits.
+/// Thread: re-reads the game config out of game. Always, not only with the
+/// spell panel on: the players overlay needs Borderless mode too. During a
+/// game the config cannot change, so it only waits.
+///
+/// Every 5 s while League runs (the setting changes from the client or the
+/// game), once a minute otherwise: reading and parsing two files every few
+/// seconds for hours, on a PC where League is not even open, is pure waste.
 pub fn spawn(shared: Shared) {
     let _ = std::thread::Builder::new().name("lookout-overlay-cfg".into()).spawn(move || {
-        // Always, not only with the spell panel on: the players overlay needs
-        // Borderless mode too.
         let _ = &shared;
+        let mut last: Option<std::time::Instant> = None;
         loop {
-            if crate::lol::live().is_none() {
+            let running = crate::games::running_exes();
+            // Process names of the League client and of the game (data, matched as is).
+            let league = ["leagueclientux.exe", "leagueclient.exe", "league of legends.exe"].iter().any(|e| running.contains(*e));
+            let due = last.is_none_or(|t| t.elapsed() >= Duration::from_secs(if league { 5 } else { 60 }));
+            if due && crate::lol::live().is_none() {
                 refresh_cfg_status();
+                last = Some(std::time::Instant::now());
             }
             std::thread::sleep(Duration::from_secs(5));
         }

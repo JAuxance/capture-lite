@@ -292,6 +292,8 @@ pub fn upload(req: &Request, file: &Path, state: &Arc<Mutex<Upload>>) -> Result<
 
     // Step 2: send the file chunk by chunk, from wherever YouTube says it is.
     let mut sent: u64 = 0;
+    // Chunks in a row that YouTube acknowledged nothing of.
+    let mut stalled = 0;
     let mut buf = vec![0u8; CHUNK];
     loop {
         // Seek every time: after a partial acknowledgement, `sent` may be
@@ -338,13 +340,20 @@ pub fn upload(req: &Request, file: &Path, state: &Arc<Mutex<Upload>>) -> Result<
                 return Ok(format!("https://youtu.be/{id}"));
             }
             308 => {
-                // "Range: bytes=0-N" = bytes received by YouTube.
+                // "Range: bytes=0-N" = bytes received by YouTube. No header
+                // means nothing of this chunk was kept: send it again.
+                let before = sent;
                 sent = resp
                     .header("Range")
                     .and_then(|r| r.rsplit('-').next())
                     .and_then(|n| n.parse::<u64>().ok())
                     .map(|n| n + 1)
-                    .unwrap_or(end);
+                    .unwrap_or(sent);
+                // Never the same chunk for ever: give up after a few tries.
+                stalled = if sent > before { 0 } else { stalled + 1 };
+                if stalled >= 5 {
+                    return Err(tr("Unexpected response from YouTube").to_string());
+                }
                 *state.lock().unwrap() = Upload::Running(sent as f32 / total.max(1) as f32);
             }
             c => return Err(trf("Unexpected status: {c}", &[("c", &c)])),

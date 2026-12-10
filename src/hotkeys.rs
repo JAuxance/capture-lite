@@ -43,8 +43,11 @@ impl Hotkeys {
                 }
                 // Copy the action out so the lock is not held during dispatch.
                 let action = m2.lock().unwrap().get(&ev.id).copied();
+                // Async: a stop can wait seconds for FFmpeg, and a press queued
+                // behind it would then start a recording nobody asked for
+                // (`dispatch` ignores presses made while a stop is running).
                 if let Some(a) = action {
-                    recorder::dispatch(&shared, a);
+                    recorder::dispatch_async(&shared, a);
                 }
             }
         });
@@ -56,11 +59,8 @@ impl Hotkeys {
     /// because another app already owns it).
     pub fn apply(&mut self, s: &Settings) -> Vec<String> {
         // Release everything first: a changed key must free the old one.
-        for hk in self.registered.drain(..) {
-            let _ = self.manager.unregister(hk);
-        }
+        self.suspend();
         let mut map = self.map.lock().unwrap();
-        map.clear();
         let mut errors = Vec::new();
         // Recording, plus the instant clip (last seconds of a recording in
         // progress) if it is enabled: otherwise its key stays free for games.
@@ -83,5 +83,15 @@ impl Hotkeys {
             }
         }
         errors
+    }
+
+    /// Unregisters every shortcut until the next `apply`. Windows never sends
+    /// a registered key to the window, so this is needed while a new shortcut
+    /// is being captured (otherwise F9 would start a recording instead).
+    pub fn suspend(&mut self) {
+        for hk in self.registered.drain(..) {
+            let _ = self.manager.unregister(hk);
+        }
+        self.map.lock().unwrap().clear();
     }
 }

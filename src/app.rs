@@ -168,6 +168,48 @@ struct VideoMeta {
 
 /// Largest thumbnail side accepted, in pixels (local ones are 640 px wide).
 const MAX_THUMB_SIDE: u32 = 2048;
+/// Width thumbnails are scaled down to on load: the largest tile is about
+/// this wide, and a followed player's thumbnails can be bigger.
+const THUMB_LOAD_W: u32 = 640;
+/// Thumbnail textures kept in memory; the ones not drawn for the longest
+/// time are freed beyond this (each is about 0.5-0.9 MB of GPU memory).
+const THUMB_CACHE: usize = 150;
+
+/// What the library page's rows depend on (see `App::lib_cache`).
+type LibKey = (u64, Coll, KindFilter, String);
+
+/// Cached thumbnail of a video (see `App::thumbs`).
+struct Thumb {
+    /// `None` = no thumbnail could be loaded.
+    tex: Option<TextureHandle>,
+    /// Frame it was last drawn, for the eviction of the oldest ones.
+    used: u64,
+    /// Generating a missing thumbnail was already considered for this entry.
+    gen_checked: bool,
+}
+
+/// Loads a thumbnail file into an image, scaled down to `THUMB_LOAD_W`.
+/// Runs on the thumbnail thread: decoding a JPEG takes a few milliseconds,
+/// too long for the UI thread while scrolling.
+fn load_thumb(path: &std::path::Path) -> Option<egui::ColorImage> {
+    // Dimensions are checked before decoding: a followed player's thumbnail
+    // comes from another PC, and a texture larger than the GPU limit panics.
+    let sane = image::ImageReader::open(path)
+        .ok()
+        .and_then(|r| r.with_guessed_format().ok())
+        .and_then(|r| r.into_dimensions().ok())
+        .is_some_and(|(w, h)| w > 0 && h > 0 && w <= MAX_THUMB_SIDE && h <= MAX_THUMB_SIDE);
+    if !sane {
+        return None;
+    }
+    let mut img = image::open(path).ok()?;
+    if img.width() > THUMB_LOAD_W {
+        img = img.resize(THUMB_LOAD_W, MAX_THUMB_SIDE, image::imageops::FilterType::Triangle);
+    }
+    let img = img.to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    Some(egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
+}
 
 /// Index of the instant clip hotkey for `App::capturing_hotkey`.
 pub(crate) const HOTKEY_CLIP: usize = 0;
@@ -293,10 +335,22 @@ pub struct App {
     kind_filter: KindFilter,
     /// Every video of the database, trash included, as last loaded.
     videos: Vec<VideoRow>,
-    /// Thumbnail textures by video UUID (`None` = no thumbnail could be loaded).
-    thumbs: HashMap<String, Option<TextureHandle>>,
-    /// UUIDs whose thumbnail has already been requested, to ask only once.
+    /// Bumped whenever `videos` or what their titles depend on changes.
+    lib_gen: u64,
+    /// Library page rows and game filter entries, kept while the generation,
+    /// collection, type filter and search are unchanged: building them clones
+    /// every matching row, too much for each frame.
+    lib_cache: Option<(LibKey, std::rc::Rc<Vec<VideoRow>>, std::rc::Rc<Vec<(String, usize)>>)>,
+    /// Thumbnail textures by video UUID.
+    thumbs: HashMap<String, Thumb>,
+    /// UUIDs whose thumbnail generation was started, to start it only once.
     thumb_requested: HashSet<String>,
+    /// Cache keys being decoded by the thumbnail thread.
+    thumb_loading: HashSet<String>,
+    /// Sends (cache key, file) to the thumbnail thread; started on first use.
+    thumb_tx: Option<std::sync::mpsc::Sender<(String, PathBuf)>>,
+    /// Images decoded by the thumbnail thread, waiting to become textures.
+    thumb_inbox: Arc<Mutex<Vec<(String, Option<egui::ColorImage>)>>>,
     /// Messages currently on screen.
     toasts: Vec<Toast>,
     /// Stats link dialog: text being typed (`None` = dialog closed).
@@ -321,8 +375,14 @@ pub struct App {
     trim_drag: Option<TrimHandle>,
     /// New title being typed (`None` = not renaming).
     rename: Option<String>,
+    /// Coach's video being opened (see `poll_opening`) and the slot its probe
+    /// result arrives in.
+    opening: Option<(VideoRow, Arc<Mutex<Option<Option<ffmpeg::Probe>>>>)>,
     /// The player is in fullscreen.
     fullscreen: bool,
+    /// Volume and mute last chosen in the player, carried to the next video
+    /// (for the session only).
+    player_audio: (f32, bool),
     /// Last mouse movement, to auto-hide the controls in fullscreen.
     last_mouse_move: Instant,
     /// The delete confirmation dialog is open.
@@ -336,6 +396,8 @@ pub struct App {
     sound_apps: Vec<crate::appsound::SoundApp>,
     /// Index of the hotkey waiting for a key press, if any.
     capturing_hotkey: Option<usize>,
+    /// The global hotkeys are unregistered for the capture (see `sync_hotkey_suspend`).
+    hotkeys_suspended: bool,
     /// When to restart the capture after a settings change (debounce).
     restart_at: Option<Instant>,
     /// The FFmpeg status must be re-checked.
@@ -438,7 +500,10 @@ impl App {
         shared.lock().unwrap().ctx = Some(cc.egui_ctx.clone());
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
-            videos: db.list(),
+            // Filled by the `reload` below (both paths call it).
+            videos: Vec::new(),
+            lib_gen: 0,
+            lib_cache: None,
             reviews: db.reviews(),
             db,
             hotkeys: None,
@@ -451,6 +516,9 @@ impl App {
             kind_filter: KindFilter::All,
             thumbs: HashMap::new(),
             thumb_requested: HashSet::new(),
+            thumb_loading: HashSet::new(),
+            thumb_tx: None,
+            thumb_inbox: Default::default(),
             toasts: Vec::new(),
             stats_edit: None,
             site_icons: HashMap::new(),
@@ -462,13 +530,16 @@ impl App {
             trim: None,
             trim_drag: None,
             rename: None,
+            opening: None,
             fullscreen: false,
+            player_audio: (1.0, false),
             last_mouse_move: Instant::now(),
             confirm_delete: false,
             outputs: Vec::new(),
             inputs: Vec::new(),
             sound_apps: Vec::new(),
             capturing_hotkey: None,
+            hotkeys_suspended: false,
             restart_at: None,
             ffmpeg_dirty: false,
             events: Vec::new(),
@@ -987,6 +1058,7 @@ impl App {
         self.videos = self.db.list();
         self.events = self.db.all_events();
         self.video_meta.borrow_mut().clear();
+        self.lib_gen += 1;
         self.reviews = self.db.reviews();
         self.yt_urls = self.db.youtube_urls();
         self.ann.annotated = self.db.annotated_videos();
@@ -1063,42 +1135,78 @@ impl App {
         // Remote videos get an `r:` prefix so a followed player's UUIDs can
         // never collide with local ones in the cache.
         let key = if remote { format!("r:{}", v.uuid) } else { v.uuid.clone() };
-        if let Some(t) = self.thumbs.get(&key) {
-            return t.as_ref().map(|t| t.id());
-        }
         // A player's video: its thumbnail comes with their library, never generated here.
         let path = match (&self.coach.remote, remote) {
             (Some(s), true) => s.thumb_dir().join(format!("{}.jpg", v.uuid)),
             _ => paths::get().thumbs.join(format!("{}.jpg", v.uuid)),
         };
-        // Dimensions are checked before decoding: a followed player's thumbnail
-        // comes from another PC, and a texture larger than the GPU limit panics.
-        let sane = image::ImageReader::open(&path)
-            .ok()
-            .and_then(|r| r.with_guessed_format().ok())
-            .and_then(|r| r.into_dimensions().ok())
-            .is_some_and(|(w, h)| w > 0 && h > 0 && w <= MAX_THUMB_SIDE && h <= MAX_THUMB_SIDE);
-        let tex = sane.then(|| image::open(&path).ok()).flatten().map(|img| {
-            let img = img.to_rgba8();
-            let size = [img.width() as usize, img.height() as usize];
-            self.ctx.load_texture(&key, egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()), egui::TextureOptions::LINEAR)
-        });
-        if tex.is_none() && !remote && self.thumb_requested.insert(v.uuid.clone()) {
-            if let Some(job) = self.shared.lock().unwrap().job_ctx() {
-                let (uuid, src, dur) = (v.uuid.clone(), PathBuf::from(&v.path), v.duration);
-                std::thread::spawn(move || {
-                    // Frame taken at 3 s, or mid-video for very short ones, to
-                    // avoid a black opening frame.
-                    if ffmpeg::thumbnail(&job.ffmpeg, &src, &path, (dur / 2.0).min(3.0)).is_ok() {
-                        job.send(AppEvent::ThumbReady(uuid));
-                    }
+        self.receive_thumbs();
+        let frame = self.ctx.cumulative_pass_nr();
+        let Some(t) = self.thumbs.get_mut(&key) else {
+            // Not loaded yet: decoded on the thumbnail thread, placeholder meanwhile.
+            if self.thumb_loading.insert(key.clone()) {
+                let (inbox, ctx) = (self.thumb_inbox.clone(), self.ctx.clone());
+                let tx = self.thumb_tx.get_or_insert_with(|| {
+                    let (tx, rx) = std::sync::mpsc::channel::<(String, PathBuf)>();
+                    std::thread::spawn(move || {
+                        for (key, path) in rx {
+                            let img = load_thumb(&path);
+                            inbox.lock().unwrap().push((key, img));
+                            ctx.request_repaint();
+                        }
+                    });
+                    tx
                 });
+                let _ = tx.send((key, path));
+            }
+            return None;
+        };
+        t.used = frame;
+        if t.tex.is_none() && !t.gen_checked && !remote {
+            // `None` is cached too, so a missing file is not re-read every
+            // frame; generating it is considered once per entry (the entry is
+            // dropped when FFmpeg is located again, see `maybe_restart`).
+            t.gen_checked = true;
+            if !self.thumb_requested.contains(&v.uuid) {
+                if let Some(job) = self.shared.lock().unwrap().job_ctx() {
+                    // Marked only once a job really starts: without FFmpeg it is
+                    // tried again when FFmpeg is found.
+                    self.thumb_requested.insert(v.uuid.clone());
+                    let (uuid, src, dur) = (v.uuid.clone(), PathBuf::from(&v.path), v.duration);
+                    std::thread::spawn(move || {
+                        // Frame taken at 3 s, or mid-video for very short ones, to
+                        // avoid a black opening frame.
+                        if ffmpeg::thumbnail(&job.ffmpeg, &src, &path, (dur / 2.0).min(3.0)).is_ok() {
+                            job.send(AppEvent::ThumbReady(uuid));
+                        }
+                    });
+                }
             }
         }
-        let id = tex.as_ref().map(|t| t.id());
-        // `None` is cached too, so a missing file is not re-read every frame.
-        self.thumbs.insert(key, tex);
-        id
+        self.thumbs.get(&key).and_then(|t| t.tex.as_ref()).map(|t| t.id())
+    }
+
+    /// Turns the images decoded by the thumbnail thread into textures, then
+    /// frees the textures not drawn for the longest time beyond `THUMB_CACHE`.
+    fn receive_thumbs(&mut self) {
+        let ready = std::mem::take(&mut *self.thumb_inbox.lock().unwrap());
+        if ready.is_empty() {
+            return;
+        }
+        let frame = self.ctx.cumulative_pass_nr();
+        for (key, img) in ready {
+            self.thumb_loading.remove(&key);
+            let tex = img.map(|img| self.ctx.load_texture(&key, img, egui::TextureOptions::LINEAR));
+            self.thumbs.insert(key, Thumb { tex, used: frame, gen_checked: false });
+        }
+        if self.thumbs.len() > THUMB_CACHE {
+            // Never the ones drawn during this frame or the previous one.
+            let mut old: Vec<(u64, String)> = self.thumbs.iter().filter(|(_, t)| t.used + 1 < frame).map(|(k, t)| (t.used, k.clone())).collect();
+            old.sort_unstable();
+            for (_, k) in old.into_iter().take(self.thumbs.len() - THUMB_CACHE) {
+                self.thumbs.remove(&k);
+            }
+        }
     }
 
     /// Paints a thumbnail in `rect`, or a placeholder with a film icon when
@@ -1214,7 +1322,9 @@ impl App {
                 // Status dot: a halo that breathes while recording.
                 let rec = theme::anim::flag(ui.ctx(), egui::Id::new("rec_card"), st.recording.is_some(), theme::anim::SLOW);
                 let pulse = if st.recording.is_some() {
-                    ui.ctx().request_repaint_after(Duration::from_millis(50));
+                    // 4 fps is enough for a slow breath: at 20 fps the whole UI
+                    // repainted all game long just for this dot.
+                    ui.ctx().request_repaint_after(Duration::from_millis(250));
                     (ui.input(|i| i.time) * 2.4).sin() as f32 * 0.5 + 0.5
                 } else {
                     0.0
@@ -1358,22 +1468,17 @@ impl App {
             .collect()
     }
 
-    /// Frame (margins) shared by the page toolbars, so titles line up across pages.
-    fn toolbar_frame() -> egui::Frame {
-        egui::Frame::none().inner_margin(Margin { left: 30.0, right: 24.0, top: 14.0, bottom: 10.0 })
-    }
-
-    /// Draws the library page: toolbar (title, stats link, search, tile size,
-    /// record button), then the grid or an empty state.
-    fn library(&mut self, ui: &mut Ui) {
-        let c = p();
-        let rows = self.filtered();
-        // A followed player's library has its own page (see `app/coach.rs`).
-        if self.coll == Coll::Remote {
-            return self.remote_library(ui, rows);
+    /// `filtered` and the game filter's entries (games of the library with
+    /// their number of videos), cached in `lib_cache`. Not for the followed
+    /// player's library, whose rows change without `lib_gen`.
+    fn library_rows(&mut self) -> (std::rc::Rc<Vec<VideoRow>>, std::rc::Rc<Vec<(String, usize)>>) {
+        let key: LibKey = (self.lib_gen, self.coll.clone(), self.kind_filter, self.search.clone());
+        if let Some((k, rows, games)) = &self.lib_cache {
+            if *k == key {
+                return (rows.clone(), games.clone());
+            }
         }
-        let st = self.status();
-        // Games of the library with their number of videos, for the filter.
+        let rows = std::rc::Rc::new(self.filtered());
         let mut games: Vec<(String, usize)> = Vec::new();
         // Counted with the type filter on: the number is what picking the game shows.
         for g in self.videos.iter().filter(|v| !v.recycled() && self.kind_filter.matches(v)).filter_map(|v| v.game.as_ref()) {
@@ -1383,6 +1488,28 @@ impl App {
             }
         }
         games.sort();
+        let games = std::rc::Rc::new(games);
+        self.lib_cache = Some((key, rows.clone(), games.clone()));
+        (rows, games)
+    }
+
+    /// Frame (margins) shared by the page toolbars, so titles line up across pages.
+    fn toolbar_frame() -> egui::Frame {
+        egui::Frame::none().inner_margin(Margin { left: 30.0, right: 24.0, top: 14.0, bottom: 10.0 })
+    }
+
+    /// Draws the library page: toolbar (title, stats link, search, tile size,
+    /// record button), then the grid or an empty state.
+    fn library(&mut self, ui: &mut Ui) {
+        let c = p();
+        // A followed player's library has its own page (see `app/coach.rs`).
+        if self.coll == Coll::Remote {
+            let rows = self.filtered();
+            return self.remote_library(ui, rows);
+        }
+        // Games of the library with their number of videos, for the filter.
+        let (rows, games) = self.library_rows();
+        let st = self.status();
         let mut pick_game: Option<Coll> = None;
         Self::toolbar_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -1408,7 +1535,7 @@ impl App {
                     }
                     if self.coll == Coll::Trash && !rows.is_empty() {
                         if theme::button(ui, Kind::Destructive, None, tr("Delete all")).clicked() {
-                            for v in &rows {
+                            for v in rows.iter() {
                                 let _ = self.db.delete_forever(v, false);
                                 self.thumbs.remove(&v.uuid);
                             }
@@ -1459,7 +1586,7 @@ impl App {
                             if ui.selectable_label(current.is_none(), tr("All games")).clicked() {
                                 pick_game = Some(Coll::All);
                             }
-                            for (g, n) in &games {
+                            for (g, n) in games.iter() {
                                 if ui.selectable_label(current.as_deref() == Some(g.as_str()), format!("{g} · {n}")).clicked() {
                                     pick_game = Some(Coll::Game(g.clone()));
                                 }
@@ -1836,8 +1963,53 @@ impl App {
         if self.live.as_ref().is_some_and(|l| l.uuid != v.uuid) {
             self.live_stop();
         }
-        match Player::open(&ff, std::path::Path::new(&v.path), &v.uuid) {
-            Ok(pl) => {
+        // A video still being opened is superseded.
+        self.opening = None;
+        if is_remote(&v) {
+            // A coach's video is probed through the proxy, over the network:
+            // on a worker thread, the window would freeze otherwise.
+            // `poll_opening` finishes the opening when the result arrives.
+            let slot: Arc<Mutex<Option<Option<ffmpeg::Probe>>>> = Default::default();
+            let (s2, ctx, ff2, path) = (slot.clone(), self.ctx.clone(), ff.clone(), PathBuf::from(&v.path));
+            std::thread::spawn(move || {
+                let info = ffmpeg::probe(&ff2, &path);
+                *s2.lock().unwrap() = Some(info);
+                ctx.request_repaint();
+            });
+            // The tile's flight to the player would start too late to look right.
+            self.hero_from = None;
+            self.opening = Some((v, slot));
+            self.toast(tr("Opening the video…").into(), false);
+            return;
+        }
+        let info = ffmpeg::probe(&ff, std::path::Path::new(&v.path));
+        self.finish_open(v, &ff, info);
+    }
+
+    /// Opens a coach's video once its probe, started by `open_player`, is done.
+    fn poll_opening(&mut self) {
+        let Some((_, slot)) = &self.opening else { return };
+        let Some(info) = slot.lock().unwrap().take() else { return };
+        let Some((v, _)) = self.opening.take() else { return };
+        // The FFmpeg path may have changed meanwhile: use the current one.
+        let Some(ff) = self.shared.lock().unwrap().ffmpeg.clone() else { return };
+        self.finish_open(v, &ff, info);
+    }
+
+    /// Second half of `open_player`: creates the player from the probe result
+    /// and switches to the player view.
+    fn finish_open(&mut self, v: VideoRow, ff: &std::path::Path, info: Option<ffmpeg::Probe>) {
+        match Player::open_probed(ff, std::path::Path::new(&v.path), &v.uuid, info) {
+            Ok(mut pl) => {
+                // Same volume as the previous video of the session.
+                pl.set_volume(self.player_audio.0);
+                if self.player_audio.1 {
+                    pl.toggle_mute();
+                }
+                // The previous video's review is saved before it is replaced.
+                if let Some(old) = self.player_video.clone() {
+                    self.review_flush(&old);
+                }
                 // Opening the video acknowledges its coach reviews (clears the
                 // "unseen" dot on the tile).
                 if !is_remote(&v) && self.reviews.iter().any(|r| r.video == v.uuid && !r.seen) {
@@ -1863,6 +2035,13 @@ impl App {
     /// Closes the player (if any) and returns to the library, starting the
     /// closing hero animation when leaving the player view.
     fn close_player(&mut self) {
+        // Back, the sidebar, the trash or a game starting: the review's text
+        // field never loses focus, save what it holds now.
+        if let Some(v) = self.player_video.clone() {
+            self.review_flush(&v);
+        }
+        // Leaving also abandons a coach's video still being opened.
+        self.opening = None;
         if self.fullscreen {
             self.fullscreen = false;
             self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
@@ -1969,6 +2148,17 @@ impl App {
         if ui.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
             self.last_mouse_move = Instant::now();
         }
+        // Before the fullscreen branch, which returns early: the death review
+        // must pause playback there too.
+        self.notes_tick(&mut pl, &v);
+        // A drag of the seek knob released while the bar was not drawn (hidden
+        // in fullscreen) never reports `drag_stopped`: finish it here so the
+        // time and the knob do not stay frozen.
+        if self.scrub.is_some() && !ui.input(|i| i.pointer.primary_down()) {
+            if let Some(t) = self.scrub.take() {
+                pl.seek(t);
+            }
+        }
 
         // Fullscreen: black background, letterboxed video and a floating
         // control bar that hides with the cursor after 2.5 s without movement.
@@ -1987,7 +2177,8 @@ impl App {
             } else if resp.clicked() {
                 pl.toggle_pause();
             }
-            let show = self.last_mouse_move.elapsed() < Duration::from_millis(2500) || pl.paused;
+            // Never hidden in the middle of a drag of the seek knob.
+            let show = self.last_mouse_move.elapsed() < Duration::from_millis(2500) || pl.paused || self.scrub.is_some();
             if show {
                 let w = (full.width() - 80.0).min(900.0);
                 let bar = Rect::from_center_size(pos2(full.center().x, full.bottom() - 48.0), vec2(w, 52.0));
@@ -2119,7 +2310,6 @@ impl App {
         }
         let r = ui.max_rect();
         theme::separator_h(ui, ui.cursor().top(), r.left()..=r.right());
-        self.notes_tick(&mut pl, &v);
 
         // Side panel made of cards on the page background (coaching, then death review).
         // The panel slides in from the right; the video narrows at the same time.
@@ -2233,8 +2423,10 @@ impl App {
                     if r.lost_focus() {
                         let name = buf.clone();
                         self.rename = None;
+                        // Esc cancels; any other loss of focus (Enter, click) commits.
+                        let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
                         // Title left unchanged: it stays automatic. Empty: it becomes automatic again.
-                        if name.trim() != self.title_of(&v) {
+                        if !cancel && name.trim() != self.title_of(&v) {
                             let _ = self.db.rename(&v.uuid, &name);
                         }
                         self.reload();
@@ -2502,12 +2694,14 @@ impl App {
         ui.painter().text(r.center(), Align2::CENTER_CENTER, vol_icon, FontId::proportional(16.0), fg);
         if vresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
             pl.toggle_mute();
+            self.player_audio = (pl.volume(), pl.muted);
         }
         let mut vol = pl.volume();
         ui.spacing_mut().slider_width = 78.0;
         ui.spacing_mut().interact_size.y = 12.0;
         if theme::slider(ui, &mut vol, 0.0..=1.0, false).changed() {
             pl.set_volume(vol);
+            self.player_audio = (pl.volume(), pl.muted);
         }
         let fs_icon = if self.fullscreen { ic::CORNERS_IN } else { ic::CORNERS_OUT };
         let (r, fresp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
@@ -2970,8 +3164,10 @@ impl App {
     /// hotkey string ("Ctrl+Alt+F9"). Esc cancels.
     fn handle_hotkey_capture(&mut self, ctx: &egui::Context) {
         let Some(i) = self.capturing_hotkey else { return };
-        // Typing in a text field cancels the capture instead of binding the key typed.
-        if ctx.wants_keyboard_input() {
+        // Typing in a text field cancels the capture instead of binding the key
+        // typed. So does leaving the window: the shortcuts are suspended during
+        // a capture and must work again in the game.
+        if ctx.wants_keyboard_input() || !ctx.input(|inp| inp.focused) {
             self.capturing_hotkey = None;
             return;
         }
@@ -3019,6 +3215,26 @@ impl App {
         }
     }
 
+    /// Unregisters the global shortcuts while a hotkey row waits for a key,
+    /// and registers the ones of the settings again once it is done. Windows
+    /// never sends a registered key to the window: F9 would start a recording
+    /// instead of being captured, and two shortcuts could not be swapped.
+    fn sync_hotkey_suspend(&mut self) {
+        let capturing = self.capturing_hotkey.is_some();
+        if capturing == self.hotkeys_suspended {
+            return;
+        }
+        self.hotkeys_suspended = capturing;
+        let Some(hk) = self.hotkeys.as_mut() else { return };
+        if capturing {
+            hk.suspend();
+        } else {
+            for e in hk.apply(&self.settings) {
+                self.toasts.push(Toast { text: e, error: true, at: Instant::now(), born: Instant::now() });
+            }
+        }
+    }
+
     /// Makes the draft the settings in effect: saves it, hands it to the
     /// recorder, and applies the side effects of whatever changed (hotkeys,
     /// autostart, theme, Coach, capture restart).
@@ -3026,6 +3242,8 @@ impl App {
         let new = self.draft.clone();
         let old = std::mem::replace(&mut self.settings, new.clone());
         self.video_meta.borrow_mut().clear();
+        // Titles may change (automatic titles, language): search again.
+        self.lib_gen += 1;
         if let Err(e) = self.db.save_settings(&new) {
             self.toast(trf("Could not save the settings: {e}", &[("e", &e)]), true);
         }
@@ -3085,6 +3303,12 @@ impl App {
         if self.ffmpeg_dirty {
             self.ffmpeg_dirty = false;
             let ff = ffmpeg::find_ffmpeg(&self.settings.ffmpeg_path);
+            if ff.is_some() {
+                // Thumbnails that could not be generated without FFmpeg get
+                // another chance.
+                self.thumb_requested.clear();
+                self.thumbs.retain(|_, t| t.tex.is_some());
+            }
             self.shared.lock().unwrap().ffmpeg = ff;
         }
         if running {
@@ -3126,8 +3350,9 @@ impl App {
                 }
             }
         }
-        // Close the player before handing over to the installer.
-        self.player = None;
+        // Close the player before handing over to the installer: fully, so a
+        // failed launch does not leave the player page without a player.
+        self.close_player();
         if let Err(e) = install_update(&self.shared, &self.update, &rel, &path) {
             self.toast(e, true);
         }
@@ -3486,9 +3711,14 @@ impl eframe::App for App {
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.close_player();
+            // Hidden, the window may not run another frame for a long time:
+            // give the shortcuts back now.
+            self.capturing_hotkey = None;
+            self.sync_hotkey_suspend();
             window::hide();
         }
         self.process_events();
+        self.poll_opening();
         // Minimized: nothing to draw. The player pauses and the UI only wakes
         // up for events (resources are left to the game).
         if ctx.input(|i| i.viewport().minimized == Some(true)) {
@@ -3503,6 +3733,8 @@ impl eframe::App for App {
         }
         self.poll_uploads();
         self.handle_hotkey_capture(ctx);
+        // Before `apply_settings`, which registers a newly captured key itself.
+        self.sync_hotkey_suspend();
         // Settings have no "Save" button: any change to the draft applies immediately.
         if self.editing_settings() {
             if self.draft != self.settings {
@@ -3579,6 +3811,8 @@ impl eframe::App for App {
         self.stats_dialog_ui(ctx);
         self.coach_dialogs_ui(ctx);
         self.toasts_ui(ctx);
+        // A hotkey row clicked during this frame: free the keys right away.
+        self.sync_hotkey_suspend();
         self.snapshot_tick(ctx);
         // Heartbeat: status (recording timer, updater, background events) stays
         // fresh even without input.

@@ -261,7 +261,8 @@ fn form_line(pl: &Player) -> String {
         _ => parts.push(tr("Loading…").to_string()),
     }
     if let Some(a) = pl.analysis.as_deref() {
-        let wl = a.win_loss.all;
+        // Arena games left out outside Arena, like on the Ongoing page.
+        let wl = crate::lcu::ongoing::insight::win_loss(a, ongoing::view().stage.is_cherry());
         if wl.count > 0 {
             parts.push(format!("{:.0}% ({})", wl.win_rate * 100.0, wl.count));
             parts.push(format!("KDA {:.1}", a.summary.avg_kda));

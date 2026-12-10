@@ -60,6 +60,8 @@ struct Host {
     /// Version of the library: it changes on every modification, which empties
     /// the paths remembered by the connections.
     library_gen: AtomicU64,
+    /// Open connections per remote identity (see `MAX_CONNS_PER_ID`).
+    per_id: Mutex<HashMap<String, usize>>,
 }
 
 /// The single `Host`, created on first use.
@@ -203,6 +205,12 @@ const MAX_CONNS: usize = 64;
 const MAX_STREAMS: usize = 16;
 /// See `MAX_CONNS`: access requests shown at once.
 const MAX_PENDING: usize = 3;
+/// See `MAX_CONNS`: open connections per remote identity, so that one coach
+/// (even a refused or revoked one, who still has the code) cannot take every slot.
+const MAX_CONNS_PER_ID: usize = 4;
+/// A connection whose coach is not accepted by then is closed: without it,
+/// QUIC keep-alive would let a silent connection hold its slot forever.
+const HELLO_DEADLINE: std::time::Duration = DECISION_TIMEOUT.saturating_add(std::time::Duration::from_secs(15));
 
 /// Accepts every incoming connection of the endpoint and routes it by ALPN
 /// (Coach protocol or notices). Runs for the life of the endpoint.
@@ -215,6 +223,19 @@ pub(super) async fn accept_loop(ep: Endpoint) {
             CONNS.fetch_sub(1, Ordering::Relaxed);
         }
     }
+    // Same for the slot of one identity (see `MAX_CONNS_PER_ID`).
+    struct IdSlot(String);
+    impl Drop for IdSlot {
+        fn drop(&mut self) {
+            let mut m = host().per_id.lock().unwrap();
+            if let Some(n) = m.get_mut(&self.0) {
+                *n -= 1;
+                if *n == 0 {
+                    m.remove(&self.0);
+                }
+            }
+        }
+    }
     while let Some(incoming) = ep.accept().await {
         if CONNS.fetch_add(1, Ordering::Relaxed) >= MAX_CONNS {
             CONNS.fetch_sub(1, Ordering::Relaxed);
@@ -225,6 +246,19 @@ pub(super) async fn accept_loop(ep: Endpoint) {
         tokio::spawn(async move {
             let _slot = slot;
             let Ok(conn) = incoming.await else { return };
+            // The identity is only known once the handshake is done.
+            let id = id_string(&conn.remote_id());
+            let _id_slot = {
+                let mut m = host().per_id.lock().unwrap();
+                let n = m.entry(id.clone()).or_insert(0);
+                if *n >= MAX_CONNS_PER_ID {
+                    drop(m);
+                    conn.close(4u32.into(), b"too many connections");
+                    return;
+                }
+                *n += 1;
+                IdSlot(id)
+            };
             // Notices: independent of Coach mode (contacts already linked).
             if conn.alpn() == super::notice::ALPN {
                 super::notice::serve(conn).await;
@@ -267,8 +301,16 @@ async fn serve(conn: Connection) {
         files: Mutex::new((0, HashMap::new())),
     });
     let streams = Arc::new(tokio::sync::Semaphore::new(MAX_STREAMS));
+    let deadline = tokio::time::Instant::now() + HELLO_DEADLINE;
     loop {
         tokio::select! {
+            // Never accepted in time (silent, refused, unanswered): the slot is given back.
+            _ = tokio::time::sleep_until(deadline), if !peer.accepted.load(Ordering::Relaxed) => {
+                if !peer.accepted.load(Ordering::Relaxed) {
+                    conn.close(5u32.into(), b"no session");
+                    break;
+                }
+            }
             s = conn.accept_bi() => {
                 let Ok((mut send, mut recv)) = s else { break };
                 let Ok(permit) = streams.clone().try_acquire_owned() else {
@@ -672,13 +714,7 @@ async fn hello(peer: &Arc<Peer>, name: String) -> HelloReply {
     let id = peer.id.clone();
     // "Always accepted" coach: the name saved when accepted, never the one
     // announced on connection (otherwise it could pass itself off as another).
-    let known = {
-        let id = id.clone();
-        tokio::task::spawn_blocking(move || Db::open(&paths::get().db).ok().and_then(|db| db.coaches_allowed().into_iter().find(|(i, _)| *i == id).map(|(_, n)| n)))
-            .await
-            .ok()
-            .flatten()
-    };
+    let known = allowed_name(&id).await;
     let name = match known {
         Some(ref n) => clean_name(n),
         None => name,
@@ -692,6 +728,7 @@ async fn hello(peer: &Arc<Peer>, name: String) -> HelloReply {
             // the same time (M2).
             let mut p = host().pending.lock().unwrap();
             if p.len() >= MAX_PENDING && !p.contains_key(&id) {
+                close_after_reply(peer, 5, b"no answer");
                 return HelloReply::NoAnswer;
             }
             p.insert(id.clone(), (peer.n, tx));
@@ -705,18 +742,15 @@ async fn hello(peer: &Arc<Peer>, name: String) -> HelloReply {
                 if remove_if(&host().pending, &id, |(n, _)| *n == peer.n) {
                     notify(CoachEvent::RequestClosed { id: id.clone() });
                 }
+                // The coach asks again on a new connection ("Retry"): this one is done.
+                close_after_reply(peer, 5, b"no answer");
                 return HelloReply::NoAnswer;
             }
         }
     };
     match decision {
         Decision::Refuse => {
-            let conn = peer.conn.clone();
-            // Leave the reply time to reach the coach before closing.
-            tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                conn.close(3u32.into(), b"refused");
-            });
+            close_after_reply(peer, 3, b"refused");
             HelloReply::Refused
         }
         d => {
@@ -728,15 +762,48 @@ async fn hello(peer: &Arc<Peer>, name: String) -> HelloReply {
             if !host().enabled.load(Ordering::Relaxed) {
                 return HelloReply::Refused;
             }
-            peer.accepted.store(true, Ordering::Relaxed);
             // A coach has one session: a newer connection replaces the older one.
-            if let Some((_, _, old)) = host().sessions.lock().unwrap().insert(id, (peer.n, name, peer.conn.clone())) {
+            if let Some((_, _, old)) = host().sessions.lock().unwrap().insert(id.clone(), (peer.n, name, peer.conn.clone())) {
                 old.close(2u32.into(), b"replaced");
             }
+            // Checked again now that the session is visible: a `Revoke`, a switch-off
+            // or the end of the connection during the awaits above would otherwise
+            // leave a revoked coach with access, or a ghost session in the list.
+            // Anything that happens from here on finds the session and removes it.
+            let revoked = match known {
+                Some(_) => allowed_name(&id).await.is_none(),
+                None => false,
+            };
+            if revoked || peer.conn.close_reason().is_some() || !host().enabled.load(Ordering::Relaxed) {
+                remove_if(&host().sessions, &id, |(n, ..)| *n == peer.n);
+                notify(CoachEvent::SessionsChanged);
+                close_after_reply(peer, 3, b"refused");
+                return HelloReply::Refused;
+            }
+            peer.accepted.store(true, Ordering::Relaxed);
             notify(CoachEvent::SessionsChanged);
             HelloReply::Accepted { name: me }
         }
     }
+}
+
+/// Name saved for an "always accepted" coach, `None` if it is not (or no longer) allowed.
+async fn allowed_name(id: &str) -> Option<String> {
+    let id = id.to_string();
+    tokio::task::spawn_blocking(move || Db::open(&paths::get().db).ok().and_then(|db| db.coaches_allowed().into_iter().find(|(i, _)| *i == id).map(|(_, n)| n)))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Closes the connection a little after a final `Hello` reply, leaving the
+/// reply time to reach the coach.
+fn close_after_reply(peer: &Peer, code: u32, reason: &'static [u8]) {
+    let conn = peer.conn.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        conn.close(code.into(), reason);
+    });
 }
 
 /// Is version `a.b.c` at least `min`?

@@ -138,7 +138,10 @@ impl Mute {
         for m in todo {
             if !is_muted(&muted, m) {
                 if let Err(e) = cx.api.post("/lol-champ-select/v1/toggle-player-muted", Some(&identity(m))) {
+                    // Not marked done: the next pass reads the list again and
+                    // retries, so a transient error does not skip the player.
                     super::state::log::warn(&format!("mute player: {e}"));
+                    continue;
                 }
             }
             self.done.insert(key(m));

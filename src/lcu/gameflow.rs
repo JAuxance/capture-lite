@@ -510,6 +510,9 @@ pub fn aram_side_text(team: i64) -> &'static str {
 
 // ---------------------------------------------------------------- Runtime
 
+/// Attempts at submitting the honor ballot before giving up on a game.
+const HONOR_TRIES: u32 = 4;
+
 /// Delay before going back to the lobby, by phase (`None`: not a play-again phase).
 fn play_again_delay(phase: &str) -> Option<Duration> {
     match phase {
@@ -532,8 +535,13 @@ pub struct Gameflow {
     accept_at: Option<Instant>,
     play_again_at: Option<Instant>,
     reconnect_at: Option<Instant>,
+    /// A reconnect attempt failed in the current Reconnect phase (the error
+    /// is shown once, retries stay silent).
+    reconnect_failed: bool,
     /// Game whose ballot was already handled ("done for gameId" guard).
     honored_game: Option<i64>,
+    /// Failed ballot submissions so far: (game id, failures, next try).
+    honor_retry: Option<(i64, u32, Instant)>,
     /// Game id of the last ballot seen, to cancel play-again once per ballot.
     last_ballot_game: Option<i64>,
     /// Last matchmaking status (`None` = feature off), to react on changes.
@@ -627,12 +635,19 @@ impl Gameflow {
         let key = (cx.st.phase().to_string(), cx.cfg.gameflow.auto_reconnect);
         if self.last_reconnect_key.as_ref() != Some(&key) {
             self.reconnect_at = (key.0 == "Reconnect" && key.1).then(|| cx.now + Duration::from_secs(10));
+            self.reconnect_failed = false;
             self.last_reconnect_key = Some(key);
         }
         if self.reconnect_at.is_some_and(|t| cx.now >= t) {
             self.reconnect_at = None;
             if let Err(e) = cx.api.post("/lol-gameflow/v1/reconnect", None) {
-                super::toast(true, trf("Auto reconnect failed: {e}", &[("e", &e)]));
+                // The game server is often not ready yet: the phase stays
+                // Reconnect (the key does not change), so try again later.
+                // Only the first failure is shown.
+                self.reconnect_at = Some(cx.now + Duration::from_secs(10));
+                if !std::mem::replace(&mut self.reconnect_failed, true) {
+                    super::toast(true, trf("Auto reconnect failed: {e}", &[("e", &e)]));
+                }
             }
         }
     }
@@ -645,22 +660,47 @@ impl Gameflow {
         if !cfg.auto_honor || game == 0 || self.honored_game == Some(game) {
             return;
         }
-        self.honored_game = Some(game);
-        let lobby: HashSet<String> = match cx.api.get("/lol-lobby/v2/party/eog-status") {
-            Ok(v) => ["eogPlayers", "leftPlayers", "readyPlayers"]
-                .iter()
-                .flat_map(|k| v.get(*k).and_then(Value::as_array).cloned().unwrap_or_default())
-                .filter_map(|p| p.as_str().map(str::to_string))
-                .collect(),
-            Err(_) => HashSet::new(),
+        let failures = match self.honor_retry {
+            Some((g, _, at)) if g == game && cx.now < at => return,
+            Some((g, n, _)) if g == game => n,
+            _ => 0,
         };
-        let picks = pick_honors(cfg.honor_strategy, ballot, &lobby, &mut Rng::from_time());
-        let result = picks
-            .iter()
-            .try_for_each(|p| cx.api.post("/lol-honor/v1/honor", Some(&json!({"honorType": "HEART", "recipientPuuid": p}))).map(|_| ()))
-            .and_then(|_| cx.api.post("/lol-honor/v1/ballot", None).map(|_| ()));
-        if let Err(e) = result {
-            super::toast(true, trf("Auto honor failed: {e}", &[("e", &e)]));
+        // Votes are cast on the first attempt only (a retry would pick other
+        // players). A failed vote must not keep the ballot from being
+        // submitted: until it is, the player stays on the honor screen and
+        // play-again waits for it.
+        if failures == 0 {
+            let lobby: HashSet<String> = match cx.api.get("/lol-lobby/v2/party/eog-status") {
+                Ok(v) => ["eogPlayers", "leftPlayers", "readyPlayers"]
+                    .iter()
+                    .flat_map(|k| v.get(*k).and_then(Value::as_array).cloned().unwrap_or_default())
+                    .filter_map(|p| p.as_str().map(str::to_string))
+                    .collect(),
+                Err(_) => HashSet::new(),
+            };
+            for p in pick_honors(cfg.honor_strategy, ballot, &lobby, &mut Rng::from_time()) {
+                if let Err(e) = cx.api.post("/lol-honor/v1/honor", Some(&json!({"honorType": "HEART", "recipientPuuid": p}))) {
+                    super::state::log::warn(&format!("honor vote: {e}"));
+                }
+            }
+        }
+        match cx.api.post("/lol-honor/v1/ballot", None) {
+            Ok(_) => {
+                self.honored_game = Some(game);
+                self.honor_retry = None;
+            }
+            Err(e) => {
+                let failures = failures + 1;
+                if failures >= HONOR_TRIES {
+                    // Give up on this game: the player submits it by hand.
+                    self.honored_game = Some(game);
+                    self.honor_retry = None;
+                    super::toast(true, trf("Auto honor failed: {e}", &[("e", &e)]));
+                } else {
+                    super::state::log::warn(&format!("honor ballot: {e}"));
+                    self.honor_retry = Some((game, failures, cx.now + Duration::from_secs(2 * failures as u64)));
+                }
+            }
         }
     }
 

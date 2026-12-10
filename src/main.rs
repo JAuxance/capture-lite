@@ -86,13 +86,28 @@ fn main() -> eframe::Result<()> {
 
     if !snap {
         // Leftovers of a previous run (crash, kill during a save): nothing reads
-        // them again and a long game leaves several GB behind.
-        for dir in [&p.jobs, &p.segments] {
-            for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-                let path = e.path();
-                let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+        // them again and a long game leaves several GB behind. Deleting them
+        // can take a while, so it happens in the background. The segments
+        // folder is first moved into the jobs folder (instant, same volume):
+        // a capture started meanwhile writes into a fresh, empty folder and
+        // none of its files can be deleted by mistake.
+        let stale_segments = p.jobs.join(format!("stale-segments-{}", uuid::Uuid::new_v4().simple()));
+        if std::fs::rename(&p.segments, &stale_segments).is_ok() {
+            let _ = std::fs::create_dir_all(&p.segments);
+        } else {
+            // Could not move it (folder open elsewhere): delete in place now,
+            // before the recorder can start writing new segments there.
+            for e in std::fs::read_dir(&p.segments).into_iter().flatten().flatten() {
+                let _ = std::fs::remove_file(e.path());
             }
         }
+        // Listed now: jobs created after this point are never in the list.
+        let leftovers: Vec<_> = std::fs::read_dir(&p.jobs).into_iter().flatten().flatten().map(|e| e.path()).collect();
+        std::thread::spawn(move || {
+            for path in leftovers {
+                let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+            }
+        });
         // Watches FFmpeg and purges old replay segments.
         {
             let sh = shared.clone();
@@ -120,10 +135,15 @@ fn main() -> eframe::Result<()> {
         lol::spawn();
         beep::spawn(shared.clone());
         overlay::spawn(shared.clone());
-        // Encoder detection runs in the background so startup is instant.
-        if let Some(ff) = shared.lock().unwrap().ffmpeg.clone() {
+        // FFmpeg check and encoder detection run in the background so
+        // startup is instant. Checked first: the encoder list is cached for
+        // the session and must come from the FFmpeg that is actually used.
+        {
+            let sh = shared.clone();
             std::thread::spawn(move || {
-                ffmpeg::detect_encoders(&ff);
+                if let Some(ff) = recorder::verify_ffmpeg(&sh) {
+                    ffmpeg::detect_encoders(&ff);
+                }
             });
         }
     }

@@ -4,7 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::{OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// Every client feature's settings.
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq, Debug)]
@@ -43,8 +43,10 @@ fn path() -> PathBuf {
     crate::paths::get().db.with_file_name("client.json")
 }
 
-fn cell() -> &'static RwLock<Config> {
-    static CFG: OnceLock<RwLock<Config>> = OnceLock::new();
+/// The settings behind an `Arc`: readers that only look ([`shared`], the
+/// connection thread ten times a second) share them without a deep copy.
+fn cell() -> &'static RwLock<Arc<Config>> {
+    static CFG: OnceLock<RwLock<Arc<Config>>> = OnceLock::new();
     CFG.get_or_init(|| {
         // A missing file gives the defaults. An invalid section only resets
         // that section; an unreadable file is kept aside before the next save
@@ -56,28 +58,35 @@ fn cell() -> &'static RwLock<Config> {
             }),
             Err(_) => Config::default(),
         };
-        RwLock::new(cfg)
+        RwLock::new(Arc::new(cfg))
     })
 }
 
 /// Copy of the current settings.
 pub fn get() -> Config {
+    Config::clone(&cell().read().unwrap())
+}
+
+/// The current settings, shared (no copy). A later [`update`] does not change
+/// them: take a new one to see it.
+pub fn shared() -> Arc<Config> {
     cell().read().unwrap().clone()
 }
 
 /// Changes the settings and saves them if anything changed.
 pub fn update(f: impl FnOnce(&mut Config)) {
     let mut g = cell().write().unwrap();
-    let before = g.clone();
-    f(&mut g);
-    if *g != before {
-        if let Ok(text) = serde_json::to_string_pretty(&*g) {
+    let mut next = Config::clone(&g);
+    f(&mut next);
+    if next != **g {
+        if let Ok(text) = serde_json::to_string_pretty(&next) {
             // Write then rename: a crash never leaves a half-written file.
             let tmp = path().with_extension("json.tmp");
             if std::fs::write(&tmp, text).is_ok() {
                 let _ = std::fs::rename(&tmp, path());
             }
         }
+        *g = Arc::new(next);
     }
 }
 

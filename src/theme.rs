@@ -169,6 +169,23 @@ fn read_font(names: &[&str]) -> Option<Vec<u8>> {
     names.iter().find_map(|n| dirs.iter().find_map(|d| std::fs::read(d.join(n)).ok()))
 }
 
+/// System fonts read once for the whole run: SF Mono, then the Chinese and
+/// Korean fallbacks. They are leaked on purpose to be `'static`: epaint copies
+/// owned font bytes for every fonts instance (one per pixels-per-point, rebuilt
+/// when the atlas fills), about 33 MB each for the CJK files, while borrowed
+/// bytes are shared. The `OnceLock` makes sure they are leaked only once.
+fn system_fonts() -> &'static [Option<&'static [u8]>; 3] {
+    static FONTS: std::sync::OnceLock<[Option<&'static [u8]>; 3]> = std::sync::OnceLock::new();
+    FONTS.get_or_init(|| {
+        let leak = |b: Vec<u8>| -> &'static [u8] { Box::leak(b.into_boxed_slice()) };
+        [
+            read_font(&["SF-Mono-Medium.otf", "SF-Mono-Regular.otf"]).map(leak),
+            read_font(&["msyh.ttc", "simsun.ttc"]).map(leak),
+            read_font(&["malgun.ttf"]).map(leak),
+        ]
+    })
+}
+
 /// Is Windows in dark mode? (AppsUseLightTheme registry value.)
 /// Defaults to dark when the value cannot be read or on other systems.
 pub fn system_dark() -> bool {
@@ -214,31 +231,26 @@ pub fn setup_fonts(ctx: &egui::Context) {
     // the crate; the filled variant is registered by hand for `fill_family`.
     fonts.font_data.insert("phosphor-fill".into(), egui_phosphor::Variant::Fill.font_data());
 
-    let regular = Some(FONT_REGULAR.to_vec());
-    let semibold = Some(FONT_SEMIBOLD.to_vec());
-    let mono = read_font(&["SF-Mono-Medium.otf", "SF-Mono-Regular.otf"]);
+    // Static bytes, borrowed by every fonts instance instead of copied.
+    let [mono, zh, ko] = *system_fonts();
 
     // A found font is put first; egui's built-in fonts stay as fallbacks.
     let mut prop = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-    if let Some(b) = regular {
-        fonts.font_data.insert("ui".into(), FontData::from_owned(b));
-        prop.insert(0, "ui".into());
-    }
+    fonts.font_data.insert("ui".into(), FontData::from_static(FONT_REGULAR));
+    prop.insert(0, "ui".into());
     let mut semi = prop.clone();
-    if let Some(b) = semibold {
-        fonts.font_data.insert("ui-semibold".into(), FontData::from_owned(b));
-        semi.insert(0, "ui-semibold".into());
-    }
+    fonts.font_data.insert("ui-semibold".into(), FontData::from_static(FONT_SEMIBOLD));
+    semi.insert(0, "ui-semibold".into());
     let mut monof = fonts.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
     if let Some(b) = mono {
-        fonts.font_data.insert("mono".into(), FontData::from_owned(b));
+        fonts.font_data.insert("mono".into(), FontData::from_static(b));
         monof.insert(0, "mono".into());
     }
     // Fallback for Chinese, Japanese and Korean (otherwise: empty squares),
     // e.g. for player names. Appended last so Latin text is unaffected.
-    for (name, files) in [("cjk-zh", &["msyh.ttc", "simsun.ttc"][..]), ("cjk-ko", &["malgun.ttf"][..])] {
-        if let Some(b) = read_font(files) {
-            fonts.font_data.insert(name.into(), FontData::from_owned(b));
+    for (name, bytes) in [("cjk-zh", zh), ("cjk-ko", ko)] {
+        if let Some(b) = bytes {
+            fonts.font_data.insert(name.into(), FontData::from_static(b));
             prop.push(name.into());
             semi.push(name.into());
         }

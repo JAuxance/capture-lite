@@ -187,7 +187,10 @@ fn parse_sha(text: &str) -> Option<String> {
 
 /// Folder where the installer is downloaded (inside the app's local data).
 fn download_dir() -> PathBuf {
-    crate::paths::migrate_dir(&dirs::data_local_dir().unwrap_or_else(std::env::temp_dir)).join("update")
+    // Derived from the paths resolved at startup: calling `migrate_dir` again
+    // here could rename the data folder while the app is using it.
+    let jobs = &crate::paths::get().jobs;
+    jobs.parent().map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir).join("update")
 }
 
 /// Downloads and verifies the installer. `progress` receives 0..1. Returns

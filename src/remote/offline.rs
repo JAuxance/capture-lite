@@ -146,6 +146,9 @@ struct Mgr {
     queues: Mutex<HashMap<String, Vec<Request>>>,
     /// Players whose queue is being sent right now (one flush at a time).
     flushing: Mutex<HashSet<String>>,
+    /// Per player, the queue entry `flush` is sending right now (always the
+    /// head of the queue). Only touched with the `queues` lock held.
+    sending: Mutex<HashMap<String, Request>>,
     /// Per-player `library.json`, loaded on first use (`None`: no file).
     libs: Mutex<HashMap<String, Option<Arc<Library>>>>,
     /// Complete videos: key → uuid → size. `None`: disk not read yet.
@@ -1038,14 +1041,17 @@ fn queueable(r: &Request) -> bool {
 
 /// Adds a write to the queue, merging what can be merged (annotation added
 /// then removed = nothing; last version of a note or of a review).
-/// `false` if it cannot wait or if the queue is full.
-pub fn push(q: &mut Vec<Request>, req: Request) -> bool {
+/// `false` if it cannot wait or if the queue is full. `in_flight`: the entry
+/// `flush` is sending right now; it may already be at the player's, so it is
+/// never cancelled.
+pub fn push(q: &mut Vec<Request>, req: Request, in_flight: Option<&Request>) -> bool {
     if !queueable(&req) {
         return false;
     }
     match &req {
         Request::Unannotate { id } => {
-            if let Some(i) = q.iter().position(|r| matches!(r, Request::Annotate { a } if a.id == *id)) {
+            // An annotation being sent is not cancelled: the removal follows it.
+            if let Some(i) = q.iter().position(|r| matches!(r, Request::Annotate { a } if a.id == *id) && Some(r) != in_flight) {
                 q.remove(i);
                 return true;
             }
@@ -1067,7 +1073,7 @@ pub fn push(q: &mut Vec<Request>, req: Request) -> bool {
 /// reported as not sent).
 pub fn queue(peer: &str, req: &Request) -> bool {
     let Some(k) = key(peer) else { return false };
-    let ok = with_queue(&k, |q| push(q, req.clone()));
+    let ok = with_queue(&k, |q| push(q, req.clone(), mgr().sending.lock().unwrap().get(&k)));
     if ok {
         save_queue(&k);
         bump();
@@ -1144,16 +1150,27 @@ pub(super) async fn flush(s: &Arc<Session>) {
     let mut refused = 0usize;
     loop {
         let Some(conn) = s.connection() else { break };
-        let Some(req) = with_queue(&k, |q| q.first().cloned()) else { break };
+        // Marked as in flight under the queue lock, so `queue` never cancels it.
+        let Some(req) = with_queue(&k, |q| {
+            let head = q.first().cloned();
+            if let Some(h) = &head {
+                mgr().sending.lock().unwrap().insert(k.clone(), h.clone());
+            }
+            head
+        }) else {
+            break;
+        };
         // The write is only removed from the queue once the player answered,
         // so a crash or a drop in between sends it again rather than losing it.
         let res = call(&conn, &req, 64 * 1024).await;
         let drop_it = matches!(res, Err(DlError::Refused(_)));
         if res.is_err() && !drop_it {
+            with_queue(&k, |_| mgr().sending.lock().unwrap().remove(&k));
             break;
         }
         refused += drop_it as usize;
         with_queue(&k, |q| {
+            mgr().sending.lock().unwrap().remove(&k);
             // `push` may have merged or replaced the head while we were waiting.
             if q.first() == Some(&req) {
                 q.remove(0);
@@ -1319,28 +1336,42 @@ mod tests {
     #[test]
     fn queue_merges_and_caps() {
         let mut q = vec![];
-        assert!(push(&mut q, Request::Annotate { a: ann("a1") }));
-        assert!(push(&mut q, Request::Annotate { a: ann("a2") }));
+        assert!(push(&mut q, Request::Annotate { a: ann("a1") }, None));
+        assert!(push(&mut q, Request::Annotate { a: ann("a2") }, None));
         // Added then removed offline: nothing to send.
-        assert!(push(&mut q, Request::Unannotate { id: "a1".into() }));
+        assert!(push(&mut q, Request::Unannotate { id: "a1".into() }, None));
         assert_eq!(q, vec![Request::Annotate { a: ann("a2") }]);
         // Removal of an annotation already at the player's: kept.
-        assert!(push(&mut q, Request::Unannotate { id: "old".into() }));
+        assert!(push(&mut q, Request::Unannotate { id: "old".into() }, None));
         // Review checked then unchecked: only the last one leaves.
-        assert!(push(&mut q, Request::Review { uuid: "v".into(), done: true, homework: "x".into() }));
-        assert!(push(&mut q, Request::Review { uuid: "v".into(), done: false, homework: String::new() }));
+        assert!(push(&mut q, Request::Review { uuid: "v".into(), done: true, homework: "x".into() }, None));
+        assert!(push(&mut q, Request::Review { uuid: "v".into(), done: false, homework: String::new() }, None));
         assert_eq!(q.len(), 3);
         assert_eq!(q[2], Request::Review { uuid: "v".into(), done: false, homework: String::new() });
         // Read, list: cannot wait.
-        assert!(!push(&mut q, Request::List));
-        assert!(!push(&mut q, Request::Read { uuid: "v".into(), offset: 0, len: 1 }));
+        assert!(!push(&mut q, Request::List, None));
+        assert!(!push(&mut q, Request::Read { uuid: "v".into(), offset: 0, len: 1 }, None));
         // Cap.
         let mut q = vec![];
         for i in 0..MAX_QUEUE {
-            assert!(push(&mut q, Request::Annotate { a: ann(&format!("x{i}")) }));
+            assert!(push(&mut q, Request::Annotate { a: ann(&format!("x{i}")) }, None));
         }
-        assert!(!push(&mut q, Request::Annotate { a: ann("extra") }));
+        assert!(!push(&mut q, Request::Annotate { a: ann("extra") }, None));
         assert_eq!(q.len(), MAX_QUEUE);
+    }
+
+    /// An annotation already being sent is not cancelled by its removal: the
+    /// removal is queued behind it.
+    #[test]
+    fn removal_of_an_annotation_in_flight_is_queued() {
+        let mut q = vec![Request::Annotate { a: ann("a1") }];
+        let head = q[0].clone();
+        assert!(push(&mut q, Request::Unannotate { id: "a1".into() }, Some(&head)));
+        assert_eq!(q, vec![Request::Annotate { a: ann("a1") }, Request::Unannotate { id: "a1".into() }]);
+        // Another annotation is not in flight: still merged away.
+        let mut q = vec![Request::Annotate { a: ann("a1") }, Request::Annotate { a: ann("a2") }];
+        assert!(push(&mut q, Request::Unannotate { id: "a2".into() }, Some(&head)));
+        assert_eq!(q, vec![Request::Annotate { a: ann("a1") }]);
     }
 
     /// Queued writes are visible in the library shown offline, without duplicates.

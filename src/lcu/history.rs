@@ -1496,11 +1496,17 @@ fn items_cell() -> &'static RwLock<Option<Arc<HashMap<i64, Item>>>> {
 /// Item table, loaded from the client on first use (`None` until loaded).
 pub fn items() -> Option<Arc<HashMap<i64, Item>>> {
     static LOADING: AtomicBool = AtomicBool::new(false);
+    // Start of the last load: called per item and per frame, a failed load
+    // (up to 8 s of timeout) must not be followed at once by another.
+    static LAST_TRY: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    const RETRY: std::time::Duration = std::time::Duration::from_secs(30);
     if let Some(t) = items_cell().read().unwrap().clone() {
         return Some(t);
     }
     if let Some(api) = super::api() {
-        if !LOADING.swap(true, Ordering::SeqCst) {
+        let mut last = LAST_TRY.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_none_or(|t| t.elapsed() >= RETRY) && !LOADING.swap(true, Ordering::SeqCst) {
+            *last = Some(std::time::Instant::now());
             std::thread::spawn(move || {
                 let table: HashMap<i64, Item> = Some(crate::lcu::assets::game_data(&api, "items.json"))
                     .and_then(|v| v.as_array().cloned())
