@@ -613,7 +613,6 @@ impl App {
         let (mut keep, mut go) = (true, false);
         super::coach::sheet(ctx, "coaching-finish", 460.0, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(ic::CHECK_CIRCLE).size(20.0).color(c.accent));
                 ui.label(theme::bold(tr("Finish review"), 16.0));
             });
             ui.add_space(4.0);
@@ -733,7 +732,6 @@ impl App {
         let (mut keep, mut go, mut withdraw) = (true, false, false);
         super::coach::sheet(ctx, "coaching-ask", 460.0, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(ic::HAND_WAVING).size(20.0).color(c.accent));
                 ui.label(theme::bold(tr("Request a review"), 16.0));
             });
             ui.add_space(4.0);
@@ -929,7 +927,6 @@ impl App {
         let (mut close, mut judge) = (false, None);
         super::coach::sheet(ctx, "coaching-profile", 520.0, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(ic::IDENTIFICATION_CARD).size(20.0).color(c.accent));
                 ui.label(theme::bold(trf("{name}'s profile", &[("name", &util::truncate(&name, 30))]), 16.0));
             });
             ui.add_space(12.0);

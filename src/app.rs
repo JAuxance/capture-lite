@@ -957,7 +957,6 @@ impl App {
                     ui.multiply_opacity(theme::anim::appear(ctx, egui::Id::new("stats-dlg")));
                     ui.set_width(420.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(ic::LINK_SIMPLE).size(20.0).color(c.accent));
                         ui.label(theme::bold(tr("Stats link"), 16.0));
                     });
                     ui.add_space(6.0);
@@ -1220,7 +1219,6 @@ impl App {
             }
             None => {
                 ui.painter().rect_filled(rect, rounding, p().thumb);
-                ui.painter().text(rect.center(), Align2::CENTER_CENTER, ic::FILM_STRIP, FontId::proportional(26.0), p().text3);
             }
         }
     }
@@ -1272,7 +1270,7 @@ impl App {
                 let folded = ui.available_width() < 120.0;
                 let coach_line = if self.coach_watched() { 24.0 } else { 0.0 };
                 let (dot, title) = match &st.recording {
-                    Some(_) => (c.accent, tr("Recording")),
+                    Some(_) => (c.red, tr("Recording")),
                     None if st.buffer => (c.green, tr("Capturing")),
                     None => (c.text3, tr("Ready to record")),
                 };
@@ -1342,8 +1340,8 @@ impl App {
                     }
                     ui.painter().circle_filled(at, 3.5, dot);
                 };
-                // No box at rest; a violet tint while recording.
-                let card_fill = theme::lerp_color(Color32::TRANSPARENT, c.accent.gamma_multiply(0.12), rec);
+                // No box at rest; a coral tint while recording.
+                let card_fill = theme::lerp_color(Color32::TRANSPARENT, c.red.gamma_multiply(0.12), rec);
                 if folded {
                     // Collapsed: only the dot, with the text as a tooltip.
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
@@ -1366,7 +1364,7 @@ impl App {
                         if !line2.is_empty() {
                             ui.horizontal(|ui| {
                                 ui.add_space(20.0);
-                                ui.label(RichText::new(&line2).size(12.0).color(if st.recording.is_some() { c.accent } else { c.text2 }));
+                                ui.label(RichText::new(&line2).size(12.0).color(if st.recording.is_some() { c.text } else { c.text2 }));
                             });
                         }
                         self.coach_status(ui);
@@ -3766,6 +3764,10 @@ impl eframe::App for App {
             if !fullscreen_player {
                 let r = ui.max_rect();
                 ui.painter().vline(r.left(), r.top()..=r.bottom(), Stroke::new(0.5_f32, c.separator));
+                // Not behind the player: nothing should sit around a video.
+                if self.view != View::Player {
+                    theme::backdrop(ui, r);
+                }
             }
             // Page entry: a short fade (200 ms).
             let key = (self.view, self.coll.clone());

@@ -631,11 +631,9 @@ impl App {
         }
         // Access requests are answered one at a time, oldest first.
         if let Some((id, name)) = self.coach.requests.first().cloned() {
-            let c = p();
             let mut decision = None;
             sheet(ctx, "coach-request", 400.0, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(ic::EYE).size(20.0).color(c.accent));
                     ui.label(theme::bold(trf("{name} wants to see your videos", &[("name", &name)]), 16.0));
                 });
                 ui.add_space(6.0);
@@ -667,11 +665,9 @@ impl App {
         }
 
         if let Some((id, mut text)) = self.coach.rename.take() {
-            let c = p();
             let (mut keep, mut save) = (true, false);
             sheet(ctx, "coach-rename", 380.0, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(ic::PENCIL_SIMPLE).size(20.0).color(c.accent));
                     ui.label(theme::bold(tr("Rename the player"), 16.0));
                 });
                 ui.add_space(6.0);
@@ -714,7 +710,6 @@ impl App {
         let (mut keep, mut go) = (true, false);
         sheet(ctx, "coach-add", 420.0, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(ic::USER_PLUS).size(20.0).color(c.accent));
                 ui.label(theme::bold(tr("Follow a player"), 16.0));
             });
             ui.add_space(6.0);
@@ -762,10 +757,10 @@ impl App {
 /// sidebar entry.
 fn request_badge(ui: &Ui, row: Rect, n: usize) {
     let c = p();
-    let g = ui.painter().layout_no_wrap(n.to_string(), FontId::new(11.0, theme::bold_family()), Color32::WHITE);
+    let g = ui.painter().layout_no_wrap(n.to_string(), FontId::new(11.0, theme::bold_family()), c.on_accent);
     // Pill at least as wide as it is tall, so a single digit gives a circle.
     let w = (g.size().x + 10.0).max(18.0);
     let chip = Rect::from_center_size(row.right_center() - vec2(10.0 + w / 2.0, 0.0), vec2(w, 18.0));
     ui.painter().rect_filled(chip, Rounding::same(9.0), c.accent);
-    ui.painter().galley(chip.center() - g.size() / 2.0, g, Color32::WHITE);
+    ui.painter().galley(chip.center() - g.size() / 2.0, g, c.on_accent);
 }

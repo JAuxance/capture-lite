@@ -1,7 +1,9 @@
-//! "Lookout" visual identity: violet night background and a single violet
-//! accent (the pupil of the icon), coral only for deaths and enemies. Dark
-//! sidebar, borderless cards, underlined tabs, settings laid out as
-//! rows of "bold title + explanation". Phosphor icons.
+//! "Lookout" visual identity: monochrome. Neutral near-black (or paper)
+//! surfaces and one bone-white (or ink) accent that only marks state: the
+//! active tab, a switch that is on, the main button. Colour is kept for
+//! meaning: coral for deaths, enemies, errors and a running recording, green
+//! and yellow for results and warnings. Rules instead of boxes, underlined
+//! tabs, settings laid out as rows of "title + explanation". Phosphor icons.
 //!
 //! This module holds the two colour palettes, the font and egui style setup,
 //! the shared animation helpers and every custom-painted widget (buttons,
@@ -48,75 +50,84 @@ pub struct Palette {
     pub text2: Color32,
     /// Tertiary text (hints, footnotes).
     pub text3: Color32,
-    /// Accent colour (violet): selection, primary buttons, focus.
+    /// Accent colour (bone white, ink in the light theme): selection,
+    /// primary buttons, focus. Neutral on purpose: it marks state, it does
+    /// not decorate.
     pub accent: Color32,
     /// Text placed on the accent colour (primary buttons).
     pub on_accent: Color32,
-    /// Deaths, enemies, destructive actions and errors (coral).
+    /// Deaths, enemies, destructive actions, errors and a running recording
+    /// (coral).
     pub red: Color32,
     /// Success.
     pub green: Color32,
     /// Warnings.
     pub yellow: Color32,
-    /// Extra category colour (event markers, tags). A pink, distinct from the
-    /// violet accent.
+    /// Extra category colour (event markers, tags): a pink.
     pub purple: Color32,
-    /// Extra category colour. Despite the name it is a sky blue, distinct
-    /// from the violet accent.
+    /// Extra category colour. Despite the name it is a sky blue.
     pub teal: Color32,
     /// Selected segment of a segmented control.
     pub segment_on: Color32,
+    /// Rail of a switch that is off.
+    pub switch_off: Color32,
+    /// Background of floating windows (dialogs, notifications, menus).
+    pub popup: Color32,
     /// Drop shadows.
     pub shadow: Color32,
 }
 
-/// Dark theme (the default).
+/// Dark theme (the default): neutral near-black, bone white accent.
 pub const DARK: Palette = Palette {
-    bg: Color32::from_rgb(0x11, 0x0E, 0x18),
-    sidebar: Color32::from_rgb(0x0C, 0x0A, 0x11),
-    group: Color32::from_rgb(0x16, 0x12, 0x1F),
-    control: Color32::from_rgb(0x1E, 0x19, 0x28),
-    control_hi: Color32::from_rgb(0x2A, 0x23, 0x36),
-    hover: Color32::from_rgb(0x1A, 0x16, 0x23),
-    selected: Color32::from_rgb(0x1E, 0x19, 0x28),
-    separator: Color32::from_rgb(0x24, 0x1F, 0x2E),
-    thumb: Color32::from_rgb(0x16, 0x12, 0x1F),
-    text: Color32::from_rgb(0xF4, 0xF1, 0xFA),
-    text2: Color32::from_rgb(0x9B, 0x94, 0xAB),
-    text3: Color32::from_rgb(0x6E, 0x67, 0x82),
-    accent: Color32::from_rgb(0xA7, 0x8B, 0xFF),
-    on_accent: Color32::from_rgb(0x16, 0x0A, 0x33),
+    bg: Color32::from_rgb(0x0F, 0x0F, 0x10),
+    sidebar: Color32::from_rgb(0x09, 0x09, 0x0A),
+    group: Color32::from_rgb(0x15, 0x15, 0x16),
+    control: Color32::from_rgb(0x1C, 0x1C, 0x1E),
+    control_hi: Color32::from_rgb(0x29, 0x29, 0x2C),
+    hover: Color32::from_rgb(0x18, 0x18, 0x1A),
+    selected: Color32::from_rgb(0x1C, 0x1C, 0x1E),
+    separator: Color32::from_rgb(0x24, 0x24, 0x27),
+    thumb: Color32::from_rgb(0x16, 0x16, 0x18),
+    text: Color32::from_rgb(0xF2, 0xF1, 0xEE),
+    text2: Color32::from_rgb(0xA3, 0xA1, 0x9B),
+    text3: Color32::from_rgb(0x84, 0x82, 0x7C),
+    accent: Color32::from_rgb(0xED, 0xEB, 0xE4),
+    on_accent: Color32::from_rgb(0x11, 0x11, 0x12),
     red: Color32::from_rgb(0xFF, 0x7A, 0x6B),
-    green: Color32::from_rgb(0x3D, 0xD6, 0x8C),
-    yellow: Color32::from_rgb(0xF5, 0xC4, 0x51),
+    green: Color32::from_rgb(0x5B, 0xD6, 0x9A),
+    yellow: Color32::from_rgb(0xF0, 0xC4, 0x52),
     purple: Color32::from_rgb(0xF2, 0x8B, 0xD0),
     teal: Color32::from_rgb(0x5C, 0xB8, 0xF5),
-    segment_on: Color32::from_rgb(0x2E, 0x27, 0x39),
+    segment_on: Color32::from_rgb(0x2C, 0x2C, 0x30),
+    switch_off: Color32::from_rgb(0x3A, 0x3A, 0x3E),
+    popup: Color32::from_rgb(0x18, 0x18, 0x1A),
     shadow: Color32::from_black_alpha(150),
 };
 
-/// Light theme.
+/// Light theme: neutral paper, ink accent.
 pub const LIGHT: Palette = Palette {
-    bg: Color32::from_rgb(0xF6, 0xF4, 0xFA),
-    sidebar: Color32::from_rgb(0xEE, 0xEA, 0xF5),
+    bg: Color32::from_rgb(0xF5, 0xF4, 0xF1),
+    sidebar: Color32::from_rgb(0xEC, 0xEA, 0xE6),
     group: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-    control: Color32::from_rgb(0xEC, 0xE8, 0xF3),
-    control_hi: Color32::from_rgb(0xDF, 0xD9, 0xEA),
-    hover: Color32::from_rgb(0xE6, 0xE1, 0xEF),
+    control: Color32::from_rgb(0xE8, 0xE6, 0xE1),
+    control_hi: Color32::from_rgb(0xDB, 0xD8, 0xD2),
+    hover: Color32::from_rgb(0xE4, 0xE2, 0xDD),
     selected: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-    separator: Color32::from_rgb(0xE2, 0xDD, 0xEB),
-    thumb: Color32::from_rgb(0xE6, 0xE1, 0xEF),
-    text: Color32::from_rgb(0x17, 0x12, 0x1F),
-    text2: Color32::from_rgb(0x5E, 0x57, 0x70),
-    text3: Color32::from_rgb(0x95, 0x8D, 0xA6),
-    accent: Color32::from_rgb(0x6D, 0x4A, 0xE8),
-    on_accent: Color32::WHITE,
-    red: Color32::from_rgb(0xD9, 0x47, 0x3A),
-    green: Color32::from_rgb(0x1F, 0xA8, 0x63),
-    yellow: Color32::from_rgb(0xD9, 0x9A, 0x06),
-    purple: Color32::from_rgb(0xC2, 0x42, 0x8F),
-    teal: Color32::from_rgb(0x1F, 0x8F, 0xD6),
+    separator: Color32::from_rgb(0xDD, 0xDA, 0xD4),
+    thumb: Color32::from_rgb(0xE3, 0xE1, 0xDC),
+    text: Color32::from_rgb(0x15, 0x15, 0x14),
+    text2: Color32::from_rgb(0x5A, 0x58, 0x53),
+    text3: Color32::from_rgb(0x6C, 0x69, 0x63),
+    accent: Color32::from_rgb(0x1C, 0x1C, 0x1A),
+    on_accent: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    red: Color32::from_rgb(0xB9, 0x32, 0x22),
+    green: Color32::from_rgb(0x17, 0x79, 0x4A),
+    yellow: Color32::from_rgb(0x8A, 0x61, 0x00),
+    purple: Color32::from_rgb(0xA8, 0x32, 0x7A),
+    teal: Color32::from_rgb(0x1A, 0x6F, 0xB0),
     segment_on: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    switch_off: Color32::from_rgb(0xCF, 0xCC, 0xC5),
+    popup: Color32::from_rgb(0xFF, 0xFF, 0xFF),
     shadow: Color32::from_black_alpha(35),
 };
 
@@ -279,7 +290,7 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     let c = p();
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
     v.panel_fill = c.bg;
-    v.window_fill = if dark { Color32::from_rgb(0x1A, 0x16, 0x23) } else { Color32::WHITE };
+    v.window_fill = c.popup;
     v.extreme_bg_color = c.control;
     v.faint_bg_color = c.group;
     v.code_bg_color = c.control;
@@ -316,7 +327,9 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     w.hovered.bg_fill = c.control_hi;
     w.hovered.weak_bg_fill = c.control_hi;
     w.hovered.fg_stroke = Stroke::new(1.0_f32, c.text);
-    w.active.bg_fill = c.accent;
+    // Neutral, not the accent: the pressed label keeps the text colour,
+    // which would vanish on the bone-white accent.
+    w.active.bg_fill = c.control_hi;
     w.active.weak_bg_fill = c.control_hi;
     w.active.fg_stroke = Stroke::new(1.0_f32, c.text);
     w.open.bg_fill = c.control;
@@ -362,7 +375,7 @@ pub enum Kind {
     Plain,
     /// Dangerous action (delete): red text on a red tint.
     Destructive,
-    /// Record button: neutral fill with a violet, filled icon.
+    /// Record button: neutral fill with a filled icon.
     Record,
 }
 
@@ -418,7 +431,7 @@ pub mod anim {
     }
 }
 
-/// Button (height 32, corner radius 8, icon + text). Primary: violet fill.
+/// Button (height 32, corner radius 8, icon + text). Primary: accent fill.
 /// Pass an empty `label` for an icon-only button.
 pub fn button(ui: &mut Ui, kind: Kind, icon: Option<&str>, label: &str) -> Response {
     let c = p();
@@ -426,7 +439,7 @@ pub fn button(ui: &mut Ui, kind: Kind, icon: Option<&str>, label: &str) -> Respo
     let (fg, icon_col) = match kind {
         Kind::Primary => (c.on_accent, c.on_accent),
         Kind::Destructive => (c.red, c.red),
-        Kind::Record => (c.text, c.accent),
+        Kind::Record => (c.text, c.text),
         _ => (c.text, c.text2),
     };
     // Laid out by hand (not egui's Button) to control the icon font, the
@@ -444,7 +457,7 @@ pub fn button(ui: &mut Ui, kind: Kind, icon: Option<&str>, label: &str) -> Respo
     let hov = anim::flag(ui.ctx(), resp.id.with("hov"), resp.hovered() && enabled, anim::FAST);
     let down = anim::flag(ui.ctx(), resp.id.with("down"), resp.is_pointer_button_down_on() && enabled, 0.07);
     let (idle, over, pressed) = match kind {
-        Kind::Primary => (c.accent, lerp_color(c.accent, Color32::WHITE, 0.14), c.accent.gamma_multiply(0.8)),
+        Kind::Primary => (c.accent, lerp_color(c.accent, c.bg, 0.12), lerp_color(c.accent, c.bg, 0.24)),
         Kind::Plain => (Color32::TRANSPARENT, c.hover, c.control_hi),
         Kind::Destructive => (c.red.gamma_multiply(0.14), c.red.gamma_multiply(0.22), c.red.gamma_multiply(0.3)),
         _ => (c.control, c.control_hi, lerp_color(c.control_hi, c.text, 0.08)),
@@ -488,7 +501,9 @@ pub fn icon_button(ui: &mut Ui, icon: &str, active: bool, tooltip: &str) -> Resp
     if tooltip.is_empty() { resp } else { resp.on_hover_text(tooltip) }
 }
 
-/// Switch: violet rail when on, white knob. Flips `on` when clicked.
+/// Switch: accent rail when on. The knob is white when off and takes the
+/// "on accent" colour when on, so it stays visible on the bone-white rail.
+/// Flips `on` when clicked.
 pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let c = p();
     let (rect, mut resp) = ui.allocate_exact_size(vec2(40.0, 22.0), Sense::click());
@@ -499,21 +514,18 @@ pub fn toggle(ui: &mut Ui, on: &mut bool) -> Response {
     let t = anim::flag(ui.ctx(), resp.id, *on, anim::BASE);
     let hov = anim::flag(ui.ctx(), resp.id.with("hov"), resp.hovered(), anim::FAST);
     let down = resp.is_pointer_button_down_on();
-    let off_bg = if is_dark() { Color32::from_rgb(0x3A, 0x33, 0x47) } else { Color32::from_rgb(0xD6, 0xD0, 0xE2) };
-    let bg = lerp_color(lerp_color(off_bg, c.accent, t), Color32::WHITE, 0.08 * hov);
+    let bg = lerp_color(lerp_color(c.switch_off, c.accent, t), c.text, 0.08 * hov * (1.0 - t));
     let painter = ui.painter();
     painter.rect_filled(rect, Rounding::same(11.0), bg);
     // The knob stretches a little while pressed, like a physical switch.
     let stretch = if down { 3.0 } else { 0.0 };
     let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
     let knob = Rect::from_center_size(pos2(x + stretch * (0.5 - t), rect.center().y), vec2(17.0 + stretch, 17.0));
-    // Soft shadow under the knob.
-    painter.rect_filled(knob.translate(vec2(0.0, 0.8)), Rounding::same(8.5), Color32::from_black_alpha(50));
-    painter.rect_filled(knob, Rounding::same(8.5), Color32::WHITE);
+    painter.rect_filled(knob, Rounding::same(8.5), lerp_color(Color32::WHITE, c.on_accent, t));
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Slider: thin rail, violet filled part, white knob.
+/// Slider: thin rail, filled part and knob in the accent colour.
 /// `log`: logarithmic scale (sizes in GB).
 pub fn slider<N: egui::emath::Numeric>(ui: &mut Ui, value: &mut N, range: std::ops::RangeInclusive<N>, log: bool) -> Response {
     let c = p();
@@ -557,9 +569,9 @@ pub fn slider<N: egui::emath::Numeric>(ui: &mut Ui, value: &mut N, range: std::o
     if grab > 0.0 {
         painter.circle_filled(pos2(kx, cy), kr + 5.0 * grab, c.accent.gamma_multiply(0.18 * grab));
     }
-    painter.circle_filled(pos2(kx, cy + 1.0), kr, Color32::from_black_alpha(60));
-    painter.circle_filled(pos2(kx, cy), kr, Color32::WHITE);
-    painter.circle_filled(pos2(kx, cy), 3.0 + grab, c.accent);
+    // A ring in the page colour detaches the knob from the rail.
+    painter.circle_filled(pos2(kx, cy), kr + 2.0, c.bg);
+    painter.circle_filled(pos2(kx, cy), kr - 1.0, c.accent);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -730,7 +742,7 @@ pub fn keycap(ui: &mut Ui, label: &str, active: bool) -> Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Rounded search field with a magnifying glass; violet outline while typing in it.
+/// Rounded search field with a magnifying glass; accent outline while typing in it.
 /// Returns the response of the text field itself.
 pub fn search_field(ui: &mut Ui, value: &mut String, width: f32) -> Response {
     let c = p();
@@ -771,13 +783,14 @@ pub fn card() -> egui::Frame {
     egui::Frame::none().fill(p().group).rounding(Rounding::same(12.0)).inner_margin(Margin::same(18.0))
 }
 
-/// Small coloured label ("New", "3", "LoL"…).
+/// Small coloured label ("Main", "Fill", "3/5"…): semibold text in `color`,
+/// no capsule behind it. The colour alone carries the meaning; a tinted
+/// lozenge around every tag only added noise.
 pub fn pill(ui: &mut Ui, text: &str, color: Color32) -> Response {
-    let g = ui.painter().layout_no_wrap(text.to_string(), FontId::new(11.5, bold_family()), color);
-    let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 14.0, 20.0), Sense::hover());
-    ui.painter().rect_filled(rect, Rounding::same(10.0), color.gamma_multiply(0.16));
+    let g = ui.painter().layout_no_wrap(text.to_string(), FontId::new(12.0, bold_family()), color);
+    let (rect, resp) = ui.allocate_exact_size(vec2(g.size().x + 4.0, 20.0), Sense::hover());
     let sz = g.size();
-    ui.painter().galley(rect.center() - sz / 2.0, g, color);
+    ui.painter().galley(pos2(rect.left(), rect.center().y - sz.y / 2.0), g, color);
     resp
 }
 
@@ -913,7 +926,7 @@ pub fn group(ui: &mut Ui, title: &str, footer: Option<&str>, width: f32, add: im
 
 /// Background of floating windows (dialogs, notifications, banners).
 pub fn popup_fill() -> Color32 {
-    if is_dark() { Color32::from_rgb(0x1A, 0x16, 0x23) } else { Color32::WHITE }
+    p().popup
 }
 
 /// Frame of floating windows: corner radius 14, subtle outline, drop shadow.
@@ -926,12 +939,39 @@ pub fn popup_frame() -> egui::Frame {
         .shadow(Shadow { offset: vec2(0.0, 14.0), blur: 44.0, spread: 0.0, color: c.shadow })
         .inner_margin(Margin::same(22.0))
 }
+/// Faint shapes behind every page, in the spirit of the icon: a large
+/// "lookout" disc with two eyes peeking from the bottom-right corner, a thick
+/// rounded stroke and a ring. They sit one small step away from the
+/// background colour so text and controls stay readable on top of them.
+pub fn backdrop(ui: &Ui, rect: Rect) {
+    let c = p();
+    let tone = lerp_color(c.bg, c.text, 0.035);
+    let eye = lerp_color(c.bg, c.text, 0.075);
+    let painter = ui.painter().with_clip_rect(rect);
+    // Sized from the window, within limits: a small window is not filled
+    // with shapes and a large one does not leave them tiny.
+    let u = (rect.width().min(rect.height()) / 800.0).clamp(0.7, 1.3);
+    // Disc cut by the corner, with its two eyes.
+    let o = pos2(rect.right() - 90.0 * u, rect.bottom() - 60.0 * u);
+    painter.circle_filled(o, 150.0 * u, tone);
+    painter.circle_filled(o + vec2(-52.0, -28.0) * u, 20.0 * u, eye);
+    painter.circle_filled(o + vec2(22.0, -45.0) * u, 20.0 * u, eye);
+    // Thick stroke with round ends, upper right.
+    let a = pos2(rect.right() - 110.0 * u, rect.top() + 270.0 * u);
+    let b = a + vec2(60.0, -100.0) * u;
+    painter.line_segment([a, b], Stroke::new(28.0 * u, tone));
+    painter.circle_filled(a, 14.0 * u, tone);
+    painter.circle_filled(b, 14.0 * u, tone);
+    // Ring cut by the bottom edge, on the left.
+    painter.circle_stroke(pos2(rect.left() + 110.0 * u, rect.bottom() - 20.0 * u), 55.0 * u, Stroke::new(18.0 * u, tone));
+}
+
 /// Horizontal divider at height `y` across the range `x`.
 pub fn separator_h(ui: &Ui, y: f32, x: std::ops::RangeInclusive<f32>) {
     ui.painter().hline(x, y, Stroke::new(1.0_f32, p().separator));
 }
 
-/// App icon: white lens ring with a violet pupil on a round violet-night disc.
+/// App icon: white lens ring with a violet pupil on a round night disc.
 pub fn app_icon() -> egui::IconData {
     let n = 64;
     egui::IconData { rgba: crate::icon_px::icon_rgba(n), width: n as u32, height: n as u32 }

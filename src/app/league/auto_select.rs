@@ -145,15 +145,12 @@ fn group_selector(ui: &mut Ui, width: f32, st: &mut State, active: Option<&str>)
                     let on = theme::anim::flag(ui.ctx(), resp.id.with("on"), selected, theme::anim::BASE);
                     let fill = theme::lerp_color(theme::lerp_color(c.control, c.control_hi, hov), c.segment_on, on);
                     ui.painter().rect_filled(rect, Rounding::same(8.0), fill);
-                    if on > 0.0 {
-                        ui.painter().rect_stroke(rect, Rounding::same(8.0), Stroke::new(1.0_f32, c.accent.gamma_multiply(0.55 * on)));
-                    }
                     let mut x = rect.left() + 12.0;
                     if live {
                         ui.painter().circle_filled(pos2(x + 3.0, rect.center().y), 3.5, c.green);
                         x += 12.0;
                     }
-                    let col = theme::lerp_color(c.text2, c.accent, on);
+                    let col = theme::lerp_color(c.text2, c.text, on);
                     ui.painter().galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, col);
                     if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                         st.group = grp.id.to_string();

@@ -320,6 +320,7 @@ impl App {
         // The other side's pointer and laser.
         let painter = ui.painter_at(vr);
         let color = p().accent;
+        let on_color = p().on_accent;
         l.trail.retain(|(_, t)| t.elapsed() < LASER_LIFE);
         let w = annotate::width_for(vr);
         for pair in l.trail.windows(2) {
@@ -333,10 +334,10 @@ impl App {
             painter.circle_filled(c, 4.0, color);
             painter.circle_stroke(c, 4.0, Stroke::new(1.0_f32, Color32::WHITE));
             // Name tag next to the pointer.
-            let g = painter.layout_no_wrap(l.with.clone(), FontId::new(11.5, theme::bold_family()), Color32::WHITE);
+            let g = painter.layout_no_wrap(l.with.clone(), FontId::new(11.5, theme::bold_family()), on_color);
             let tag = Rect::from_min_size(c + vec2(10.0, 6.0), g.size()).expand2(vec2(6.0, 2.0));
             painter.rect_filled(tag, Rounding::same(6.0), color);
-            painter.galley(tag.min + vec2(6.0, 2.0), g, Color32::WHITE);
+            painter.galley(tag.min + vec2(6.0, 2.0), g, on_color);
         }
         // Animate the fading trail at about 30 fps.
         if !l.trail.is_empty() || l.ptr.is_some() {
@@ -376,12 +377,10 @@ impl App {
     /// Player: the offer dialog. Returns true when it is displayed.
     pub(super) fn live_dialog_ui(&mut self, ctx: &egui::Context) -> bool {
         let Some((id, name, uuid)) = self.live_requests.first().cloned() else { return false };
-        let c = p();
         let title = self.videos.iter().find(|v| v.uuid == uuid).map(|v| self.title_of(v)).unwrap_or_default();
         let mut answer = None;
         coach::sheet(ctx, "live-request", 400.0, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new(ic::USERS).size(20.0).color(c.accent));
                 ui.label(theme::bold(trf("{name} wants to watch with you", &[("name", &name)]), 16.0));
             });
             ui.add_space(6.0);
