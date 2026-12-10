@@ -1433,11 +1433,8 @@ impl App {
                     if self.kind_filtered() {
                         ui.add_space(4.0);
                         let kinds = [(KindFilter::All, tr("All")), (KindFilter::Recordings, tr("Rec.")), (KindFilter::Clips, tr("Clips"))];
-                        if theme::segmented(ui, &mut self.kind_filter, &kinds) {
-                            if let Some(p) = self.page.as_mut() {
-                                p.1 = ui.input(|i| i.time); // replay the tiles' entry animation
-                            }
-                        }
+                        // The list is filtered in place: no page transition.
+                        theme::segmented(ui, &mut self.kind_filter, &kinds);
                     }
                     // Game filter: only worth showing with several games, or to
                     // leave a game picked earlier.
