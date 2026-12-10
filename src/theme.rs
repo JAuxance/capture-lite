@@ -269,6 +269,11 @@ pub fn setup_fonts(ctx: &egui::Context) {
 /// visuals and spacing. Call at start-up and whenever the theme changes.
 pub fn apply(ctx: &egui::Context, dark: bool) {
     IS_DARK.store(dark, Ordering::Relaxed);
+    // egui keeps a dark and a light style and picks one from the theme
+    // Windows reports, which can differ from ours (or arrive after this
+    // call): the styles set below would then go to the unused one and the
+    // pages fall back to egui's white panels. Our setting decides.
+    ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
     // Keep the native Windows title bar in the same tone as the app.
     crate::window::title_bar(dark);
     let c = p();

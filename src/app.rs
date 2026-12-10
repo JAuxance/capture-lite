@@ -3688,6 +3688,19 @@ impl eframe::App for App {
         if self.editing_settings() && self.draft != self.settings {
             self.apply_settings();
         }
+        // Appearance "System": follow a change of the Windows theme while the
+        // app runs (a registry read every two seconds).
+        if self.snap.is_none() && self.settings.appearance == Appearance::System {
+            static CHECKED: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+            let mut at = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+            if at.map_or(true, |t| t.elapsed() > Duration::from_secs(2)) {
+                *at = Some(Instant::now());
+                let dark = theme::system_dark();
+                if dark != theme::is_dark() {
+                    theme::apply(ctx, dark);
+                }
+            }
+        }
         // Notifications from the League client features.
         // Ongoing game: open its page when a champion select or game starts (setting).
         if crate::lcu::ongoing::take_auto_open() {
