@@ -20,7 +20,6 @@ use crate::player::Player;
 use crate::recorder::{self, Action, AppEvent, Shared};
 use crate::settings::*;
 use crate::theme::{self, ic, icf, p, Kind};
-use crate::stats_link::{self, Site};
 use crate::updater::{self, State as UpdateState};
 use crate::remote::{self, client, host};
 use crate::{audio, ffmpeg, highlight, paths, titles, util, window};
@@ -276,7 +275,7 @@ struct BandArt {
 }
 
 /// League band along the bottom of a library thumbnail. Left to right: the
-/// champion portrait framed in the result color; the champion name with a
+/// champion portrait; the champion name with a
 /// Victory/Defeat pill, and the K/D/A (deaths in red) with its ratio; the
 /// splash art fading in on the right, under the best multikill.
 /// `alpha` fades the whole band (0 = not drawn).
@@ -286,7 +285,7 @@ fn paint_game_band(painter: &egui::Painter, trect: Rect, meta: &VideoMeta, art: 
     }
     let c = p();
     let fade = |col: Color32| col.gamma_multiply(alpha);
-    let h = (trect.height() * 0.34).clamp(50.0, 72.0);
+    let h = (trect.height() * 0.24).clamp(38.0, 50.0);
     let band = Rect::from_min_max(pos2(trect.left(), trect.bottom() - h), trect.max);
     // Fixed dark strip in both themes: it sits on the video, under white text.
     painter.rect_filled(band, Rounding::ZERO, Color32::from_rgba_unmultiplied(0x11, 0x0E, 0x18, (228.0 * alpha) as u8));
@@ -319,11 +318,11 @@ fn paint_game_band(painter: &egui::Painter, trect: Rect, meta: &VideoMeta, art: 
     };
     painter.rect_filled(Rect::from_min_size(band.min, vec2(band.width(), 2.0)), Rounding::ZERO, fade(edge));
 
-    // Portrait: a rounded square framed in the result color; the initials
+    // Portrait: a rounded square, no frame; the initials
     // stand in until the image is downloaded (or when offline).
-    let side = h - 16.0;
-    let portrait = Rect::from_min_size(pos2(band.left() + 9.0, band.top() + 2.0 + (h - 2.0 - side) / 2.0), vec2(side, side));
-    let corner = Rounding::same(8.0);
+    let side = h - 10.0;
+    let portrait = Rect::from_min_size(pos2(band.left() + 7.0, band.top() + 2.0 + (h - 2.0 - side) / 2.0), vec2(side, side));
+    let corner = Rounding::same(6.0);
     match art.portrait {
         Some(tex) => {
             let mut img = egui::epaint::RectShape::filled(portrait, corner, fade(Color32::WHITE));
@@ -338,14 +337,13 @@ fn paint_game_band(painter: &egui::Painter, trect: Rect, meta: &VideoMeta, art: 
             painter.text(portrait.center(), Align2::CENTER_CENTER, initials, FontId::new(side * 0.36, theme::bold_family()), fade(c.on_accent));
         }
     }
-    painter.rect_stroke(portrait, corner, Stroke::new(2.0_f32, fade(edge)));
 
     // Text column: name and result on top, K/D/A below.
-    let x = portrait.right() + 11.0;
-    let line1 = portrait.top() + side * 0.30;
-    let line2 = portrait.top() + side * 0.74;
+    let x = portrait.right() + 9.0;
+    let line1 = portrait.center().y - 8.5;
+    let line2 = portrait.center().y + 8.5;
     let name = util::truncate(meta.champion.as_deref().unwrap_or("League of Legends"), 16);
-    let name_g = painter.layout_no_wrap(name, FontId::new(13.5, theme::bold_family()), fade(Color32::WHITE));
+    let name_g = painter.layout_no_wrap(name, FontId::new(12.5, theme::bold_family()), fade(Color32::WHITE));
     let name_w = name_g.size().x;
     painter.galley(pos2(x, line1 - name_g.size().y / 2.0), name_g, Color32::WHITE);
     if let Some(win) = meta.win {
@@ -357,8 +355,8 @@ fn paint_game_band(painter: &egui::Painter, trect: Rect, meta: &VideoMeta, art: 
     }
     if let Some((k, d, a)) = meta.kda {
         use egui::text::{LayoutJob, TextFormat};
-        let big = |col: Color32| TextFormat { font_id: FontId::new(15.0, theme::bold_family()), color: fade(col), ..Default::default() };
-        let sep = TextFormat { font_id: FontId::new(13.0, theme::bold_family()), color: fade(Color32::from_white_alpha(110)), ..Default::default() };
+        let big = |col: Color32| TextFormat { font_id: FontId::new(13.5, theme::bold_family()), color: fade(col), ..Default::default() };
+        let sep = TextFormat { font_id: FontId::new(12.0, theme::bold_family()), color: fade(Color32::from_white_alpha(110)), ..Default::default() };
         let mut job = LayoutJob::default();
         job.append(&k.to_string(), 0.0, big(Color32::WHITE));
         job.append(" / ", 0.0, sep.clone());
@@ -473,13 +471,6 @@ pub struct App {
     thumb_inbox: Arc<Mutex<Vec<(String, Option<egui::ColorImage>)>>>,
     /// Messages currently on screen.
     toasts: Vec<Toast>,
-    /// Stats link dialog: text being typed (`None` = dialog closed).
-    stats_edit: Option<String>,
-    /// Logos of the stats sites by host (`None` = missing or still loading).
-    site_icons: HashMap<String, Option<TextureHandle>>,
-    /// Logos downloaded by worker threads, waiting to be turned into textures
-    /// on the UI thread.
-    icon_inbox: Arc<Mutex<Vec<(String, Option<egui::ColorImage>)>>>,
     // Player
     /// Decoder/playback engine of the open video.
     player: Option<Player>,
@@ -643,9 +634,6 @@ impl App {
             thumb_tx: None,
             thumb_inbox: Default::default(),
             toasts: Vec::new(),
-            stats_edit: None,
-            site_icons: HashMap::new(),
-            icon_inbox: Arc::new(Mutex::new(Vec::new())),
             player: None,
             player_video: None,
             scrub: None,
@@ -973,186 +961,6 @@ impl App {
             self.start_upload(d);
         } else if keep {
             self.yt_dialog = Some(d);
-        }
-    }
-
-    // ================================================================ Stats link
-
-    /// Site logo: disk cache, otherwise a background download (only once).
-    fn site_icon(&mut self, host: &str) -> Option<TextureId> {
-        // Textures can only be created on the UI thread: turn the images the
-        // download threads dropped in the inbox into textures first.
-        let arrived = std::mem::take(&mut *self.icon_inbox.lock().unwrap());
-        for (h, img) in arrived {
-            let tex = img.map(|i| self.ctx.load_texture(format!("site-{h}"), i, egui::TextureOptions::LINEAR));
-            self.site_icons.insert(h, tex);
-        }
-        if let Some(t) = self.site_icons.get(host) {
-            return t.as_ref().map(|t| t.id());
-        }
-        if let Some(img) = stats_link::cached_icon(host) {
-            let tex = self.ctx.load_texture(format!("site-{host}"), color_image(&img), egui::TextureOptions::LINEAR);
-            let id = tex.id();
-            self.site_icons.insert(host.to_string(), Some(tex));
-            return Some(id);
-        }
-        self.site_icons.insert(host.to_string(), None); // download in progress
-        let (inbox, ctx, h) = (self.icon_inbox.clone(), self.ctx.clone(), host.to_string());
-        std::thread::spawn(move || {
-            let img = stats_link::fetch_icon(&h).map(|i| color_image(&i));
-            inbox.lock().unwrap().push((h, img));
-            ctx.request_repaint();
-        });
-        None
-    }
-
-    /// Sets (or clears, with an empty string) the stats link and saves it
-    /// right away, without going through the settings draft.
-    fn set_stats_link(&mut self, url: String) {
-        self.settings.stats_link = url.clone();
-        self.draft.stats_link = url.clone();
-        self.shared.lock().unwrap().settings.stats_link = url;
-        if let Err(e) = self.db.save_settings(&self.settings) {
-            self.toast(trf("Could not save the link: {e}", &[("e", &e)]), true);
-        }
-    }
-
-    /// Header button: logo + site name, opens the link. Without a link: "Stats link".
-    fn stats_button(&mut self, ui: &mut Ui) {
-        let url = self.settings.stats_link.clone();
-        let Some(host) = stats_link::host(&url) else {
-            if theme::button(ui, Kind::Plain, Some(ic::LINK_SIMPLE), tr("Stats link"))
-                .on_hover_text(tr("Add your U.GG, OP.GG, DPM.LOL… profile"))
-                .clicked()
-            {
-                self.stats_edit = Some(String::new());
-            }
-            return;
-        };
-        let site = stats_link::site(&host);
-        let icon = self.site_icon(&host);
-        let c = p();
-        let name = ui.painter().layout_no_wrap(site.name.clone(), FontId::proportional(13.0), c.text);
-        // Custom-painted button; width = padding + logo + gap + name + gap +
-        // "open" arrow + padding.
-        let w = 10.0 + 18.0 + 7.0 + name.size().x + 8.0 + 13.0 + 10.0;
-        let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
-        let bg = if resp.hovered() { c.control_hi } else { c.control };
-        ui.painter().rect_filled(rect, Rounding::same(7.0), bg);
-        let logo = Rect::from_min_size(pos2(rect.left() + 10.0, rect.center().y - 9.0), vec2(18.0, 18.0));
-        site_logo(ui, logo, &site, icon);
-        let ns = name.size();
-        ui.painter().galley(pos2(logo.right() + 7.0, rect.center().y - ns.y / 2.0), name, c.text);
-        ui.painter().text(pos2(rect.right() - 10.0, rect.center().y), Align2::RIGHT_CENTER, ic::ARROW_SQUARE_OUT, FontId::proportional(13.0), c.text2);
-        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(trf("Open {url}", &[("url", &url)]));
-        if resp.clicked() {
-            util::open_url(&url);
-        }
-        resp.context_menu(|ui| {
-            if ui.button(tr("Edit link")).clicked() {
-                self.stats_edit = Some(url.clone());
-                ui.close_menu();
-            }
-            if ui.button(tr("Remove link")).clicked() {
-                self.set_stats_link(String::new());
-                ui.close_menu();
-            }
-        });
-        if theme::icon_button(ui, ic::PENCIL_SIMPLE, false, tr("Edit link")).clicked() {
-            self.stats_edit = Some(url);
-        }
-    }
-
-    /// Draws the stats link dialog, if open: paste a profile URL, see which
-    /// site was recognized, save or remove.
-    fn stats_dialog_ui(&mut self, ctx: &egui::Context) {
-        let Some(mut text) = self.stats_edit.take() else { return };
-        let c = p();
-        let had_link = !self.settings.stats_link.is_empty();
-        let (mut keep, mut save, mut remove) = (true, false, false);
-        egui::Area::new(egui::Id::new("stats-veil")).order(egui::Order::Foreground).fixed_pos(pos2(0.0, 0.0)).show(ctx, |ui| {
-            let r = ctx.screen_rect();
-            ui.painter().rect_filled(r, Rounding::ZERO, Color32::from_black_alpha((110.0 * theme::anim::appear(ctx, egui::Id::new("stats-dlg"))) as u8));
-            if ui.allocate_rect(r, Sense::click()).clicked() {
-                keep = false;
-            }
-        });
-        let icons = &self.site_icons;
-        egui::Area::new(egui::Id::new("stats-sheet")).order(egui::Order::Tooltip).anchor(Align2::CENTER_CENTER, vec2(0.0, 14.0 * (1.0 - theme::anim::appear(ctx, egui::Id::new("stats-dlg"))))).show(ctx, |ui| {
-            theme::popup_frame()
-                .multiply_with_opacity(theme::anim::appear(ctx, egui::Id::new("stats-dlg")))
-                .show(ui, |ui| {
-                    ui.multiply_opacity(theme::anim::appear(ctx, egui::Id::new("stats-dlg")));
-                    ui.set_width(420.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(ic::LINK_SIMPLE).size(20.0).color(c.accent));
-                        ui.label(theme::bold(tr("Stats link"), 16.0));
-                    });
-                    ui.add_space(6.0);
-                    ui.label(theme::secondary(tr("Paste the link to your profile: U.GG, OP.GG, DPM.LOL, League of Graphs, Mobalytics…"), 12.0));
-                    ui.add_space(12.0);
-                    let edit = ui.add(
-                        egui::TextEdit::singleline(&mut text)
-                            .hint_text("https://www.op.gg/summoners/euw/…")
-                            .desired_width(f32::INFINITY)
-                            .margin(vec2(8.0, 6.0)),
-                    );
-                    // Focus the field when the dialog opens empty, so the link
-                    // can be pasted straight away.
-                    if !edit.has_focus() && text.is_empty() {
-                        edit.request_focus();
-                    }
-                    let link = stats_link::normalize(&text);
-                    let host = link.as_deref().and_then(stats_link::host);
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| match &host {
-                        Some(h) => {
-                            let site = stats_link::site(h);
-                            let icon = icons.get(h).and_then(|t| t.as_ref().map(|t| t.id()));
-                            let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
-                            site_logo(ui, r, &site, icon);
-                            ui.label(theme::bold(site.name, 13.0));
-                            ui.label(theme::secondary(tr("detected"), 12.0));
-                        }
-                        None if text.trim().is_empty() => {
-                            ui.label(theme::secondary(tr("The site is recognized automatically."), 12.0));
-                        }
-                        None => {
-                            ui.label(RichText::new(tr("This link is not valid")).size(12.0).color(c.red));
-                        }
-                    });
-                    // egui removes focus from a single-line field on Enter: that
-                    // is how "Enter pressed in the field" is detected.
-                    if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) && link.is_some() {
-                        save = true;
-                    }
-                    ui.add_space(16.0);
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_enabled_ui(link.is_some(), |ui| {
-                            if theme::button(ui, Kind::Primary, None, tr("Save")).clicked() {
-                                save = true;
-                            }
-                        });
-                        if theme::button(ui, Kind::Secondary, None, tr("Cancel")).clicked() {
-                            keep = false;
-                        }
-                        if had_link && theme::button(ui, Kind::Destructive, None, tr("Remove")).clicked() {
-                            remove = true;
-                        }
-                    });
-                });
-        });
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            keep = false;
-        }
-        if save {
-            if let Some(url) = stats_link::normalize(&text) {
-                self.set_stats_link(url);
-            }
-        } else if remove {
-            self.set_stats_link(String::new());
-        } else if keep {
-            self.stats_edit = Some(text);
         }
     }
 
@@ -1618,7 +1426,7 @@ impl App {
 
     /// A dialog is shown over the page (publish, stats link, Coach requests...).
     fn modal_open(&self) -> bool {
-        self.yt_dialog.is_some() || self.stats_edit.is_some() || !self.live_requests.is_empty() || self.coach_modal_open() || self.coaching_modal_open()
+        self.yt_dialog.is_some() || !self.live_requests.is_empty() || self.coach_modal_open() || self.coaching_modal_open()
     }
 
     /// True on the pages that edit the settings draft (applied as it changes).
@@ -1716,7 +1524,6 @@ impl App {
                 ui.set_min_height(44.0);
                 theme::page_title(ui, self.coll.icon(), &self.coll_title());
                 ui.add_space(6.0);
-                self.stats_button(ui);
                 // Right-to-left layout: widgets are added from the right edge inwards.
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if let Some((t, _)) = st.recording {
@@ -2128,12 +1935,7 @@ impl App {
             FontId::new(13.5, theme::bold_family()),
             c.text,
         );
-        let meta = format!(
-            "{} · {} · {}",
-            v.game.clone().unwrap_or_else(|| util::kind_label(&v.kind).to_string()),
-            util::fmt_time(v.created_ms),
-            util::fmt_size(v.size)
-        );
+        let meta = format!("{} · {}", v.game.clone().unwrap_or_else(|| util::kind_label(&v.kind).to_string()), util::fmt_time(v.created_ms));
         painter.text(rect.min + vec2(12.0, th + 32.0), Align2::LEFT_TOP, util::truncate(&meta, max_chars + 4), FontId::proportional(12.0), c.text2);
         // 1.6.0 offline: progress, "Not downloaded", Download menu.
         self.offline_tile(ui, &resp, trect, v);
@@ -4053,7 +3855,6 @@ impl eframe::App for App {
             });
         });
         self.yt_dialog_ui(ctx);
-        self.stats_dialog_ui(ctx);
         self.coach_dialogs_ui(ctx);
         self.toasts_ui(ctx);
         // A hotkey row clicked during this frame: free the keys right away.
@@ -4074,27 +3875,6 @@ impl eframe::App for App {
 /// Keeps the `FontFamily` import used.
 #[allow(dead_code)]
 fn _unused(_: FontFamily) {}
-
-/// Converts a decoded RGBA image into an egui image (for textures).
-fn color_image(img: &image::RgbaImage) -> egui::ColorImage {
-    egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw())
-}
-
-/// Site logo, or a badge in the site's colors if the logo could not be fetched.
-fn site_logo(ui: &Ui, rect: Rect, site: &Site, icon: Option<TextureId>) {
-    let radius = rect.width() * 0.24;
-    match icon {
-        Some(id) => {
-            egui::Image::new((id, rect.size())).rounding(Rounding::same(radius)).paint_at(ui, rect);
-        }
-        None => {
-            let [r, g, b] = site.color;
-            ui.painter().rect_filled(rect, Rounding::same(radius), Color32::from_rgb(r, g, b));
-            let size = if site.short.chars().count() > 1 { rect.height() * 0.42 } else { rect.height() * 0.58 };
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, &site.short, FontId::new(size, theme::bold_family()), Color32::WHITE);
-        }
-    }
-}
 
 /// Color of a game event, by kind (`kind` is a database value); objectives
 /// and anything unknown are neutral.
