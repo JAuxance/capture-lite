@@ -1375,7 +1375,8 @@ impl App {
         let st = self.status();
         // Games of the library with their number of videos, for the filter.
         let mut games: Vec<(String, usize)> = Vec::new();
-        for g in self.videos.iter().filter(|v| !v.recycled()).filter_map(|v| v.game.as_ref()) {
+        // Counted with the type filter on: the number is what picking the game shows.
+        for g in self.videos.iter().filter(|v| !v.recycled() && self.kind_filter.matches(v)).filter_map(|v| v.game.as_ref()) {
             match games.iter_mut().find(|(name, _)| name == g) {
                 Some(e) => e.1 += 1,
                 None => games.push((g.clone(), 1)),
@@ -1428,8 +1429,18 @@ impl App {
                     ui.add_space(4.0);
                     // The search field gives up width first when the filters on its
                     // left would run into the title.
-                    let filters = if self.kind_filtered() { 200.0 } else { 0.0 } + if games.len() > 1 { 160.0 } else { 0.0 };
-                    let search_w = (ui.available_width() - 400.0 - filters).clamp(110.0, 200.0);
+                    let current = match &self.coll {
+                        Coll::Game(g) => Some(g.clone()),
+                        _ => None,
+                    };
+                    // What is left here is the room between the title and the tile
+                    // sizes. The game filter is the first to go when it is short
+                    // (never while a game is picked: it is the way back).
+                    let room = ui.available_width() - 16.0;
+                    let kinds_w = if self.kind_filtered() { 200.0 } else { 0.0 };
+                    let games_on = matches!(self.coll, Coll::All | Coll::Game(_)) && (current.is_some() || (games.len() > 1 && room >= kinds_w + 160.0 + 110.0));
+                    let filters = kinds_w + if games_on { 160.0 } else { 0.0 };
+                    let search_w = (room - filters).clamp(110.0, 200.0);
                     theme::search_field(ui, &mut self.search, search_w);
                     // Type filter: recordings or clips, where the sidebar used to
                     // have one entry for each.
@@ -1441,11 +1452,7 @@ impl App {
                     }
                     // Game filter: only worth showing with several games, or to
                     // leave a game picked earlier.
-                    let current = match &self.coll {
-                        Coll::Game(g) => Some(g.clone()),
-                        _ => None,
-                    };
-                    if matches!(self.coll, Coll::All | Coll::Game(_)) && (games.len() > 1 || current.is_some()) {
+                    if games_on {
                         ui.add_space(4.0);
                         let shown = current.clone().unwrap_or_else(|| tr("All games").to_string());
                         egui::ComboBox::from_id_salt("library-game").selected_text(util::truncate(&shown, 22)).width(150.0).show_ui(ui, |ui| {
@@ -1474,6 +1481,9 @@ impl App {
                 Coll::Trash => (ic::TRASH, tr("Nothing deleted"), ""),
                 Coll::Favorites => (ic::STAR, tr("No favorites"), tr("Add a video to your favorites from the player.")),
                 _ if !self.search.is_empty() => (ic::MAGNIFYING_GLASS, tr("No results"), tr("Try another name.")),
+                // The type filter hides everything: say so, the library is not empty.
+                _ if self.kind_filtered() && self.kind_filter == KindFilter::Recordings => (ic::FILM_STRIP, tr("No recordings"), tr("Pick All to see your clips.")),
+                _ if self.kind_filtered() && self.kind_filter == KindFilter::Clips => (ic::FILM_STRIP, tr("No clips"), tr("Pick All to see your recordings.")),
                 _ => (ic::FILM_STRIP, tr("No videos"), ""),
             };
             // The default text names the recording shortcut actually set.

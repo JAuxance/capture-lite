@@ -447,16 +447,21 @@ impl Select {
         let cfg = &cx.cfg.select;
         let pickable = cx.st.ids("/lol-champ-select/v1/pickable-champion-ids");
         let mut bannable = cx.st.ids("/lol-champ-select/v1/bannable-champion-ids");
-        // Our ban turn: ask the client once for what can be banned now.
+        // Our ban turn (really started, not the planning before it): ask the
+        // client once for what can be banned now.
         let ban_action = {
             let current = computed::current_actions(session);
-            computed::active_action(&current).filter(|a| s(a, "type") == "ban").map(|a| super::state::i(a, "id"))
+            computed::active_action(&current).filter(|a| s(a, "type") == "ban" && super::state::b(a, "isInProgress")).map(|a| super::state::i(a, "id"))
         };
         if let Some(id) = ban_action {
             if self.ban_fresh.as_ref().map(|f| f.0) != Some(id) {
                 let ids = cx.api.get_opt("/lol-champ-select/v1/bannable-champion-ids").ok().flatten();
                 let ids = ids.as_ref().and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
-                self.ban_fresh = Some((id, ids));
+                // An empty answer is asked again on the next event.
+                let ids: Vec<i64> = ids;
+                if !ids.is_empty() {
+                    self.ban_fresh = Some((id, ids));
+                }
             }
             if let Some((_, ids)) = self.ban_fresh.as_ref().filter(|f| !f.1.is_empty()) {
                 bannable = ids.clone();
@@ -648,9 +653,8 @@ impl Select {
             match patch_action(cx.api, t.action_id, &body) {
                 Ok(()) => {
                     self.pick_sent = Some((t.champion, Instant::now()));
-                    if !t.intent {
-                        self.pick_done = Some((t.action_id, t.champion));
-                    }
+                    // Intents too: the hover the app put there is not the player's.
+                    self.pick_done = Some((t.action_id, t.champion));
                 }
                 Err(_) if t.failures < RETRIES => self.pick_task = Some(t.retry(now)),
                 Err(e) => {

@@ -304,10 +304,13 @@ pub fn ui(ui: &mut Ui, st: &mut State) {
     let me = snap.my_puuid().to_string();
     if !me.is_empty() && st.self_puuid != me {
         st.self_puuid = me.clone();
+        // The tab being looked at stays the active one (a player opened from
+        // another page before this one was ever drawn).
+        let current = st.tabs.get(st.active).map(|t| t.puuid.clone());
         st.tabs.retain(|t| t.puuid != me);
         let sm = snap.me().and_then(Summoner::parse);
         st.tabs.insert(0, PlayerTab::new(me.clone(), sm));
-        st.active = 0;
+        st.active = current.and_then(|p| st.tabs.iter().position(|t| t.puuid == p)).unwrap_or(0);
     }
     for t in &mut st.tabs {
         t.poll();

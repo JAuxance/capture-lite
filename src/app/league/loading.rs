@@ -47,45 +47,10 @@ fn window(ctx: &egui::Context) {
     egui::CentralPanel::default().frame(egui::Frame::none().fill(p().bg)).show(ctx, |ui| body(ui, &ongoing::view()));
 }
 
-/// The five cards of a team on the loading screen: by position when the
-/// queue assigns different ones, in client order otherwise. A player the
-/// client hides (not in the roster) leaves their card empty; `None` when
-/// the cards cannot be told apart (a hidden player and no positions).
-fn card_order<'a>(v: &'a View, members: &[String]) -> Option<[Option<&'a Player>; 5]> {
-    const POSITIONS: [&str; 5] = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"];
-    let players: Vec<&Player> = members.iter().filter_map(|m| v.players.get(m)).collect();
-    if players.is_empty() || players.len() > 5 {
-        return None;
-    }
-    let ranks: Vec<Option<usize>> = players.iter().map(|pl| POSITIONS.iter().position(|x| x.eq_ignore_ascii_case(pl.position()))).collect();
-    let mut out = [None; 5];
-    let distinct = ranks.iter().all(Option::is_some) && (0..5).all(|r| ranks.iter().filter(|x| **x == Some(r)).count() <= 1);
-    if distinct {
-        for (pl, r) in players.iter().zip(&ranks) {
-            out[r.expect("checked")] = Some(*pl);
-        }
-    } else if players.len() == 5 {
-        for (slot, pl) in out.iter_mut().zip(&players) {
-            *slot = Some(*pl);
-        }
-    } else {
-        return None;
-    }
-    Some(out)
-}
-
-/// The two rows of cards, blue side on top like the game draws them.
-/// `None` outside a two-team game of five (Arena, a custom game with
-/// fewer players): the loading screen is laid out differently there.
-pub fn rows(v: &View) -> Option<[[Option<&Player>; 5]; 2]> {
-    let team = |key: &str| v.teams.iter().find(|t| t.0 == key).and_then(|t| card_order(v, &t.1));
-    Some([team("TEAM-100")?, team("TEAM-200")?])
-}
-
 /// The ten panels, each at its place in a window that covers the game (also
 /// drawn by the snapshot scene `league-loading`).
 pub fn body(ui: &mut Ui, v: &View) {
-    let Some(rows) = rows(v) else { return };
+    let Some(rows) = v.loading_cards() else { return };
     let area = ui.max_rect();
     let slots = crate::mini::card_slots(area.width(), area.height());
     for (i, pl) in rows.iter().flatten().enumerate() {

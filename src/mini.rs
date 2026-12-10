@@ -79,7 +79,7 @@ impl Panel {
     }
 
     /// Shows the window over the game window, cut down to the ten card
-    /// panels. False while the game has no window yet.
+    /// panels. False while the game has no window yet or is not in front.
     fn show_over_game(&self) -> bool {
         let (Some(h), Some(area)) = (self.hwnd(), win::game_area()) else { return false };
         let slots = card_slots(area[2] as f32, area[3] as f32).map(|r| r.map(|v| v.round() as i32));
@@ -163,8 +163,7 @@ pub fn card_rects(w: f32, h: f32) -> [[f32; 4]; 10] {
 /// The game being loaded has the ten cards the stats are made for: two teams
 /// of five (not Arena, not a smaller custom game).
 fn cards_ready() -> bool {
-    let v = crate::lcu::ongoing::view();
-    ["TEAM-100", "TEAM-200"].iter().all(|key| v.teams.iter().any(|t| t.0 == *key && (1..=5).contains(&t.1.len())))
+    crate::lcu::ongoing::view().loading_cards().is_some()
 }
 
 /// Where the stats go in each card: across the lower part of the artwork,
@@ -248,22 +247,45 @@ pub fn toggle() {
     ));
 }
 
-/// Virtual key and modifiers of a shortcut such as "F7" or "Ctrl+Shift+K",
-/// for the keyboard poll. `None` for keys the poll does not know.
-fn poll_keys(hotkey: &str) -> Option<Vec<i32>> {
-    let mut keys = Vec::new();
+/// The shortcut ("F7", "Ctrl+Shift+K") is held right now, with exactly its
+/// modifiers: Shift+F7 is not F7, like for the registered hotkey. False for
+/// a key the poll does not know.
+fn shortcut_down(hotkey: &str) -> bool {
+    let (mut key, mut mods) = (None, [false; 3]);
     for part in hotkey.split('+').map(|p| p.trim().to_uppercase()) {
-        let vk = match part.as_str() {
-            "CTRL" | "CONTROL" => 0x11,
-            "SHIFT" => 0x10,
-            "ALT" => 0x12,
-            p if p.len() >= 2 && p.starts_with('F') => p[1..].parse::<i32>().ok().filter(|n| (1..=24).contains(n)).map(|n| 0x6F + n)?,
-            p if p.len() == 1 && p.as_bytes()[0].is_ascii_alphanumeric() => p.as_bytes()[0] as i32,
-            _ => return None,
-        };
-        keys.push(vk);
+        match part.as_str() {
+            "CTRL" | "CONTROL" => mods[0] = true,
+            "SHIFT" => mods[1] = true,
+            "ALT" => mods[2] = true,
+            p => key = key_code(p),
+        }
     }
-    (!keys.is_empty()).then_some(keys)
+    let Some(key) = key else { return false };
+    win::key_down(key) && [0x11, 0x10, 0x12].iter().zip(mods).all(|(&vk, wanted)| win::key_down(vk) == wanted)
+}
+
+/// Virtual key of a key name as the settings store it (egui's key names).
+fn key_code(name: &str) -> Option<i32> {
+    Some(match name {
+        "INSERT" => 0x2D,
+        "DELETE" => 0x2E,
+        "HOME" => 0x24,
+        "END" => 0x23,
+        "PAGEUP" => 0x21,
+        "PAGEDOWN" => 0x22,
+        "SPACE" => 0x20,
+        "TAB" => 0x09,
+        "ENTER" => 0x0D,
+        "BACKSPACE" => 0x08,
+        "ESCAPE" => 0x1B,
+        "UP" | "ARROWUP" => 0x26,
+        "DOWN" | "ARROWDOWN" => 0x28,
+        "LEFT" | "ARROWLEFT" => 0x25,
+        "RIGHT" | "ARROWRIGHT" => 0x27,
+        p if p.len() >= 2 && p.starts_with('F') => p[1..].parse::<i32>().ok().filter(|n| (1..=24).contains(n)).map(|n| 0x6F + n)?,
+        p if p.len() == 1 && p.as_bytes()[0].is_ascii_alphanumeric() => p.as_bytes()[0] as i32,
+        _ => return None,
+    })
 }
 
 /// Watches the gameflow phase: Mini Lookout opens when a champion select
@@ -279,13 +301,14 @@ pub fn spawn_watcher() {
         let (mut was_cs, mut was_game) = (false, false);
         // The loading screen of this game has not been handled yet.
         let mut loading_armed = false;
+        let mut loading_since: Option<Instant> = None;
         let mut key_down = false;
         let mut slow = Instant::now();
         loop {
             // Fast while a game runs (key poll), slow otherwise.
             std::thread::sleep(Duration::from_millis(if was_game { 30 } else { 250 }));
             if was_game {
-                let down = poll_keys(&hotkey()).is_some_and(|keys| keys.iter().all(|&vk| win::key_down(vk)));
+                let down = shortcut_down(&hotkey());
                 if down && !key_down {
                     toggle();
                 }
@@ -308,6 +331,7 @@ pub fn spawn_watcher() {
             let game = game_running(&phase);
             if game && !was_game {
                 loading_armed = true;
+                loading_since = None;
             }
             if was_game && !game {
                 PLAYERS.hide();
@@ -318,20 +342,29 @@ pub fn spawn_watcher() {
                 let started = crate::lol::live().is_some();
                 // Loading screen: the client is in game (both teams are known
                 // from there on) and the game's own API is not answering yet.
+                let mut loading = loading_armed && !started && phase == "InProgress" && LOADING.load(Ordering::Relaxed) && cards_ready();
+                // That API is the only sign that the game started: if it
+                // never answers, the panels must not stay over the game.
+                if loading && loading_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(240) {
+                    loading_armed = false;
+                    loading = false;
+                    log("loading screen: no answer from the game after 4 minutes, card stats hidden");
+                }
                 // Placed again on every pass: the game window appears late
-                // and changes size once while it starts.
-                if loading_armed && !started && phase == "InProgress" && LOADING.load(Ordering::Relaxed) && cards_ready() {
-                    let was = CARDS.visible();
-                    if CARDS.show_over_game() && !was {
+                // and changes size once while it starts. Not over the players
+                // table, and not over another program (`show_over_game` is
+                // false when the game is not in front).
+                let was = CARDS.visible();
+                if loading && !PLAYERS.visible() && CARDS.show_over_game() {
+                    if !was {
                         log("loading screen: card stats shown");
                     }
+                } else if was {
+                    CARDS.hide();
                 }
-                if started {
+                if started && loading_armed {
                     loading_armed = false;
-                    if CARDS.visible() {
-                        CARDS.hide();
-                        log("game started: card stats hidden");
-                    }
+                    log("game started: card stats hidden");
                 }
             }
             // The game regularly puts itself back on top of the topmost
@@ -415,6 +448,7 @@ mod win {
         }
     }
     /// Client area of the game window on screen, as `[x, y, w, h]` pixels.
+    /// `None` unless the game is the program in front.
     pub fn game_area() -> Option<[i32; 4]> {
         use windows_sys::Win32::Foundation::{POINT, RECT};
         use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
@@ -447,6 +481,11 @@ mod win {
             if s.best.is_null() {
                 return None;
             }
+            let mut front = 0;
+            GetWindowThreadProcessId(GetForegroundWindow(), &mut front);
+            if front != pid {
+                return None;
+            }
             let mut r: RECT = std::mem::zeroed();
             GetClientRect(s.best, &mut r);
             let mut o = POINT { x: 0, y: 0 };
@@ -462,7 +501,12 @@ mod win {
         use windows_sys::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_OR};
         static LAST: std::sync::Mutex<Option<(isize, [i32; 4])>> = std::sync::Mutex::new(None);
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if *last == Some((h, area)) && visible(h) {
+        // Checked against the real rectangle too: moving to a screen with
+        // another scaling makes the window resize itself afterwards.
+        let mut now: windows_sys::Win32::Foundation::RECT = unsafe { std::mem::zeroed() };
+        unsafe { GetWindowRect(h as HWND, &mut now) };
+        let in_place = [now.left, now.top, now.right - now.left, now.bottom - now.top] == area;
+        if *last == Some((h, area)) && visible(h) && in_place {
             return;
         }
         *last = Some((h, area));

@@ -80,7 +80,8 @@ pub const END_MARGIN_MS: f64 = 1_500.0;
 /// `allowed` positions count (the ones the settings page shows): a key left by
 /// an older version would ban a champion nobody can see or remove.
 pub fn ban_candidates(lists: &std::collections::BTreeMap<String, Vec<i64>>, position: &str, allowed: &[&str]) -> Vec<i64> {
-    let mut out: Vec<i64> = list_of(lists, position).to_vec();
+    // The position itself must be one the settings page shows.
+    let mut out: Vec<i64> = if allowed.contains(&position) { list_of(lists, position).to_vec() } else { Vec::new() };
     if out.contains(&NONE_CHAMPION) {
         return out;
     }
@@ -353,18 +354,18 @@ pub fn ban_blocked(session: &Value) -> Vec<Expected> {
     let me = my_cell(session);
     let mut out = Vec::new();
     for key in ["myTeamBans", "theirTeamBans"] {
-        for c in session.pointer(&format!("/bans/{key}")).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_i64) {
+        for c in session.pointer(&format!("/bans/{key}")).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_i64).filter(|c| *c > 0) {
             out.push((c, ChampStatus::Banned));
         }
     }
-    for a in action_groups(session).flatten().filter(|a| s(a, "type") == "ban" && i(a, "championId") != 0) {
+    for a in action_groups(session).flatten().filter(|a| s(a, "type") == "ban" && i(a, "championId") > 0) {
         if b(a, "completed") || (i(a, "actorCellId") != me && b(a, "isAllyAction")) {
             out.push((i(a, "championId"), ChampStatus::Banned));
         }
     }
     for m in session.get("myTeam").and_then(Value::as_array).into_iter().flatten().filter(|m| i(m, "cellId") != me) {
         for key in ["championPickIntent", "championId"] {
-            if i(m, key) != 0 {
+            if i(m, key) > 0 {
                 out.push((i(m, key), ChampStatus::PickIntented));
             }
         }
@@ -381,12 +382,14 @@ pub fn ban_blocked(session: &Value) -> Vec<Expected> {
 pub fn expected_bans(list: &[i64], grid: &HashMap<i64, Value>, bannable: &[i64], blocked: &[Expected]) -> Vec<Expected> {
     list.iter()
         .map(|&c| {
-            // The empty ban is always allowed in the list; several are fine.
-            if c == NONE_CHAMPION {
-                return (c, ChampStatus::Bannable);
-            }
+            // Blocked first, the empty ban included: the client can refuse it,
+            // and it must not be tried again for the rest of the turn.
             if let Some(found) = blocked.iter().find(|e| e.0 == c) {
                 return (c, found.1);
+            }
+            // Otherwise the empty ban is always allowed; several are fine.
+            if c == NONE_CHAMPION {
+                return (c, ChampStatus::Bannable);
             }
             if !bannable.is_empty() && !bannable.contains(&c) {
                 return (c, ChampStatus::Unbannable);
@@ -505,8 +508,8 @@ pub fn derive(inp: &Inputs, cfg: &Config) -> Derived {
     let bench_enabled = b(session, "benchEnabled");
     let champ = current_champion(session);
     let mv = get_move(&MoveInput { pick_intenting, active_action: active, allow_subset, bench_enabled, current_champion: champ, phase: ph });
-    // A position the mode has no list for (a lane in normal draft, where
-    // there is one list for everybody) uses the first list of the mode.
+    // A position the mode has no list for (a lane where there is one list for
+    // everybody, or no lane at all in a custom game) is "default".
     let position = assigned_position(session)
         .filter(|p| group.is_none_or(|g| g.positions.contains(&p.as_str())))
         .unwrap_or_else(|| "default".into());
@@ -884,6 +887,8 @@ mod tests {
         // A list the settings page does not show is never used.
         lists.insert("default".to_string(), vec![777]);
         assert_eq!(ban_candidates(&lists, "jungle", &lanes), vec![29, 86]);
+        // No lane (custom game): no own list, the shown ones in order.
+        assert_eq!(ban_candidates(&lists, "default", &lanes), vec![29, 86]);
     }
 
     #[test]
@@ -1036,6 +1041,8 @@ mod tests {
         // Refused by the client or taken by an ally: skipped, the next one is used.
         assert_eq!(expected_bans(&[1, 4], &grid, &[1, 4], &[(1, Unbannable)]), vec![(1, Unbannable), (4, Bannable)]);
         assert_eq!(expected_bans(&[NONE_CHAMPION], &grid, &[1], &[]), vec![(NONE_CHAMPION, Bannable)]);
+        // A refused empty ban is not tried again.
+        assert_eq!(expected_bans(&[NONE_CHAMPION], &grid, &[1], &[(NONE_CHAMPION, Unbannable)]), vec![(NONE_CHAMPION, Unbannable)]);
         // A banned "None" grid entry can still be used again.
         grid.insert(NONE_CHAMPION, grid_entry(true, true, false, false, false, false));
         assert_eq!(expected_bans(&[NONE_CHAMPION], &grid, &bannable, &[]), vec![(NONE_CHAMPION, Bannable)]);

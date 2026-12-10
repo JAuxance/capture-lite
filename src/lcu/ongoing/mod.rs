@@ -401,6 +401,43 @@ impl View {
 /// The published view.
 static VIEW: Mutex<Option<Arc<View>>> = Mutex::new(None);
 
+impl View {
+    /// The two rows of five champion cards of the loading screen, blue side
+    /// on top like the game draws them. `None` when the game has no such
+    /// layout or the cards cannot be told apart (Arena, a custom game with
+    /// fewer players, a hidden player in a mode without positions).
+    pub fn loading_cards(&self) -> Option<[[Option<&Player>; 5]; 2]> {
+        let team = |key: &str| self.teams.iter().find(|t| t.0 == key).and_then(|t| self.card_order(&t.1));
+        Some([team("TEAM-100")?, team("TEAM-200")?])
+    }
+
+    /// The five cards of a team: by position when the queue assigns
+    /// different ones, in client order otherwise. A player the client hides
+    /// (not in the roster) leaves their card empty.
+    fn card_order(&self, members: &[String]) -> Option<[Option<&Player>; 5]> {
+        const POSITIONS: [&str; 5] = ["TOP", "JUNGLE", "MIDDLE", "BOTTOM", "UTILITY"];
+        let players: Vec<&Player> = members.iter().filter_map(|m| self.players.get(m)).collect();
+        if players.is_empty() || players.len() > 5 {
+            return None;
+        }
+        let ranks: Vec<Option<usize>> = players.iter().map(|pl| POSITIONS.iter().position(|x| x.eq_ignore_ascii_case(pl.position()))).collect();
+        let mut out = [None; 5];
+        let distinct = ranks.iter().all(Option::is_some) && (0..5).all(|r| ranks.iter().filter(|x| **x == Some(r)).count() <= 1);
+        if distinct {
+            for (pl, r) in players.iter().zip(&ranks) {
+                out[r.expect("checked")] = Some(*pl);
+            }
+        } else if players.len() == 5 {
+            for (slot, pl) in out.iter_mut().zip(&players) {
+                *slot = Some(*pl);
+            }
+        } else {
+            return None;
+        }
+        Some(out)
+    }
+}
+
 /// Locks the published view (internal: loader and analysis write through it).
 fn view_cell() -> std::sync::MutexGuard<'static, Option<Arc<View>>> {
     VIEW.lock().unwrap_or_else(|e| e.into_inner())
