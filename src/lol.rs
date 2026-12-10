@@ -458,6 +458,10 @@ impl Poller {
             let mine = me_entry.map(champion_name).filter(|c| !c.is_empty());
             if let Some(c) = mine {
                 out.push(GameEvent { ts: crate::util::now_ms(), kind: titles::KIND_CHAMPION.into(), label: c });
+                // Skin number, for the splash art of the library thumbnail.
+                if let Some(n) = me_entry.and_then(|p| p.get("skinID")).and_then(Value::as_u64).filter(|n| *n > 0) {
+                    out.push(GameEvent { ts: crate::util::now_ms(), kind: titles::KIND_SKIN.into(), label: n.to_string() });
+                }
                 self.champion_saved = true;
             }
         }

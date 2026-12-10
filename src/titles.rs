@@ -15,6 +15,10 @@ pub const KIND_CHAMPION: &str = "meta_champion";
 /// Result of the game (the win/loss label written by the LoL module).
 /// The value is an event kind stored in the database: do not change it.
 pub const KIND_RESULT: &str = "meta_result";
+/// Skin of the champion played (its number, "0" being the base skin),
+/// recorded with the champion; used for the splash art of the thumbnail.
+/// The value is an event kind stored in the database: do not change it.
+pub const KIND_SKIN: &str = "meta_skin";
 
 /// True for the hidden metadata events (champion, result), which carry
 /// information about the whole game rather than a moment on the timeline.

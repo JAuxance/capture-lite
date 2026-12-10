@@ -167,6 +167,8 @@ struct VideoMeta {
     /// League game: champion played and outcome (`true` = win), when known.
     champion: Option<String>,
     win: Option<bool>,
+    /// Skin played (0 = base skin), for the splash art.
+    skin: u32,
     /// Best kill streak of the video, translated ("Triple kill").
     multikill: Option<String>,
 }
@@ -265,65 +267,88 @@ struct Hero {
 /// Duration of the hero animation, in seconds.
 const HERO_SECS: f32 = 0.30;
 
-/// Paints the flying thumbnail above the page, interpolated between `from` and
-/// `to` by the eased progress `e`, with opacity `alpha`.
-/// Champion images drawn by the League band (see `App::champ_texture`).
+/// Champion images drawn over a League thumbnail (see `App::champ_texture`).
 struct BandArt {
     /// Square champion portrait.
     portrait: Option<TextureId>,
-    /// Centered splash art (16:9).
-    splash: Option<TextureId>,
+    /// Centered splash art (16:9) of the skin played, with the horizontal
+    /// position of the champion in it (0 = left edge, 1 = right edge).
+    splash: Option<(TextureId, f32)>,
 }
 
-/// League band along the bottom of a library thumbnail. Left to right: the
-/// champion portrait; the champion name with a
-/// Victory/Defeat pill, and the K/D/A (deaths in red) with its ratio; the
-/// splash art fading in on the right, under the best multikill.
-/// `alpha` fades the whole band (0 = not drawn).
+/// "Cinema" overlay of a League thumbnail: the splash art of the skin played
+/// comes in from the right, the bottom darkens, and the portrait, champion
+/// name and K/D/A sit on it; the result is a pill in the top-right corner and
+/// the best multikill a yellow pill on the right. Every size follows the
+/// thumbnail width (clamped), so small and large tiles keep the same look;
+/// below 240 px the ratio and the multikill are left out.
+/// `alpha` fades the whole overlay (0 = not drawn).
 fn paint_game_band(painter: &egui::Painter, trect: Rect, meta: &VideoMeta, art: &BandArt, alpha: f32) {
     if alpha <= 0.0 {
         return;
     }
     let c = p();
     let fade = |col: Color32| col.gamma_multiply(alpha);
-    let h = (trect.height() * 0.24).clamp(38.0, 50.0);
-    let band = Rect::from_min_max(pos2(trect.left(), trect.bottom() - h), trect.max);
-    // Fixed dark strip in both themes: it sits on the video, under white text.
-    painter.rect_filled(band, Rounding::ZERO, Color32::from_rgba_unmultiplied(0x0F, 0x0F, 0x10, (228.0 * alpha) as u8));
+    let w = trect.width();
+    let sz = |frac: f32, lo: f32, hi: f32| (w * frac).clamp(lo, hi);
+    let roomy = w >= 240.0;
+    let bold = |size: f32| FontId::new(size, theme::bold_family());
 
-    // Splash art on the right half, fading into the strip from the left.
-    if let Some(tex) = art.splash {
-        let area = Rect::from_min_max(pos2(band.left() + band.width() * 0.42, band.top()), band.max);
-        // Crop around the face (upper middle of a centered splash), keeping
-        // the area's aspect ratio; the source is 16:9.
-        let uv_h = 0.5_f32;
+    // Splash art on the right 62 %, fading in over its left half.
+    if let Some((tex, focus)) = art.splash {
+        // Slight zoom centred on the champion (its place varies between
+        // skins), keeping the area's aspect ratio; the source is 16:9.
+        let area = Rect::from_min_max(pos2(trect.left() + w * 0.38, trect.top()), trect.max);
+        let uv_h = 0.82_f32;
         let uv_w = (uv_h * area.aspect_ratio() * 9.0 / 16.0).min(1.0);
-        let (u0, v0) = ((0.55 - uv_w / 2.0).clamp(0.0, 1.0 - uv_w), 0.12);
-        let uv = Rect::from_min_size(pos2(u0, v0), vec2(uv_w, uv_h));
+        let uv = Rect::from_min_size(pos2((focus - uv_w / 2.0).clamp(0.0, 1.0 - uv_w), 0.04), vec2(uv_w, uv_h));
         let mut mesh = egui::Mesh::with_texture(tex);
         let clear = Color32::from_white_alpha(0);
-        let shown = Color32::WHITE.gamma_multiply(0.85 * alpha);
-        mesh.vertices.push(egui::epaint::Vertex { pos: area.left_top(), uv: uv.left_top(), color: clear });
-        mesh.vertices.push(egui::epaint::Vertex { pos: area.right_top(), uv: uv.right_top(), color: shown });
-        mesh.vertices.push(egui::epaint::Vertex { pos: area.right_bottom(), uv: uv.right_bottom(), color: shown });
-        mesh.vertices.push(egui::epaint::Vertex { pos: area.left_bottom(), uv: uv.left_bottom(), color: clear });
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(0, 2, 3);
+        let shown = Color32::WHITE.gamma_multiply(alpha);
+        for (t, col) in [(0.0, clear), (0.5, shown), (1.0, shown)] {
+            let x = area.left() + area.width() * t;
+            let u = uv.left() + uv.width() * t;
+            mesh.vertices.push(egui::epaint::Vertex { pos: pos2(x, area.top()), uv: pos2(u, uv.top()), color: col });
+            mesh.vertices.push(egui::epaint::Vertex { pos: pos2(x, area.bottom()), uv: pos2(u, uv.bottom()), color: col });
+        }
+        for i in [0, 2] {
+            mesh.add_triangle(i, i + 1, i + 3);
+            mesh.add_triangle(i, i + 3, i + 2);
+        }
         painter.add(egui::Shape::mesh(mesh));
     }
 
-    let edge = match meta.win {
-        Some(true) => c.green,
-        Some(false) => c.red,
-        None => c.accent,
-    };
-    painter.rect_filled(Rect::from_min_size(band.min, vec2(band.width(), 2.0)), Rounding::ZERO, fade(edge));
+    // Bottom shade under the text: clear at a third, near black at the edge.
+    let mut shade = egui::Mesh::default();
+    let h = trect.height();
+    for (t, a) in [(0.30, 0.0), (0.64, 0.62), (1.0, 0.94)] {
+        let col = Color32::from_black_alpha((a * 255.0 * alpha) as u8);
+        let y = trect.top() + h * t;
+        shade.colored_vertex(pos2(trect.left(), y), col);
+        shade.colored_vertex(pos2(trect.right(), y), col);
+    }
+    for i in [0, 2] {
+        shade.add_triangle(i, i + 1, i + 3);
+        shade.add_triangle(i, i + 3, i + 2);
+    }
+    painter.add(egui::Shape::mesh(shade));
 
-    // Portrait: a rounded square, no frame; the initials
-    // stand in until the image is downloaded (or when offline).
-    let side = h - 10.0;
-    let portrait = Rect::from_min_size(pos2(band.left() + 7.0, band.top() + 2.0 + (h - 2.0 - side) / 2.0), vec2(side, side));
-    let corner = Rounding::same(6.0);
+    // Result pill, top right.
+    let pad = sz(0.034, 7.0, 20.0);
+    let edge = sz(0.026, 6.0, 14.0);
+    if let Some(win) = meta.win {
+        let (label, color) = if win { (tr("Victory"), c.green) } else { (tr("Defeat"), c.red) };
+        let g = painter.layout_no_wrap(label.to_uppercase(), bold(sz(0.026, 9.0, 13.0)), fade(Color32::from_rgb(0x0C, 0x0B, 0x10)));
+        let (px, py) = (sz(0.022, 6.0, 11.0), sz(0.009, 2.0, 5.0));
+        let pill = Rect::from_min_size(pos2(trect.right() - edge - g.size().x - 2.0 * px, trect.top() + edge), g.size() + vec2(2.0 * px, 2.0 * py));
+        painter.rect_filled(pill, Rounding::same(pill.height() / 2.0), fade(color));
+        painter.galley(pill.min + vec2(px, py), g, Color32::WHITE);
+    }
+
+    // Portrait, bottom left: a rounded square, initials until it is downloaded.
+    let side = sz(0.14, 26.0, 70.0);
+    let portrait = Rect::from_min_size(pos2(trect.left() + pad, trect.bottom() - pad - side), vec2(side, side));
+    let corner = Rounding::same(side * 0.22);
     match art.portrait {
         Some(tex) => {
             let mut img = egui::epaint::RectShape::filled(portrait, corner, fade(Color32::WHITE));
@@ -335,48 +360,55 @@ fn paint_game_band(painter: &egui::Painter, trect: Rect, meta: &VideoMeta, art: 
         None => {
             painter.rect_filled(portrait, corner, fade(c.accent));
             let initials: String = meta.champion.as_deref().unwrap_or("?").chars().filter(|ch| ch.is_alphanumeric()).take(2).collect::<String>().to_uppercase();
-            painter.text(portrait.center(), Align2::CENTER_CENTER, initials, FontId::new(side * 0.36, theme::bold_family()), fade(c.on_accent));
+            painter.text(portrait.center(), Align2::CENTER_CENTER, initials, bold(side * 0.36), fade(c.on_accent));
         }
     }
 
-    // Text column: name and result on top, K/D/A below.
-    let x = portrait.right() + 9.0;
-    let line1 = portrait.center().y - 8.5;
-    let line2 = portrait.center().y + 8.5;
-    let name = util::truncate(meta.champion.as_deref().unwrap_or("League of Legends"), 16);
-    let name_g = painter.layout_no_wrap(name, FontId::new(12.5, theme::bold_family()), fade(Color32::WHITE));
-    let name_w = name_g.size().x;
-    painter.galley(pos2(x, line1 - name_g.size().y / 2.0), name_g, Color32::WHITE);
-    if let Some(win) = meta.win {
-        let (label, color) = if win { (tr("Victory"), c.green) } else { (tr("Defeat"), c.red) };
-        let g = painter.layout_no_wrap(label.to_string(), FontId::new(11.5, theme::bold_family()), fade(color));
-        painter.galley(pos2(x + name_w + 8.0, line1 - g.size().y / 2.0), g, Color32::WHITE);
-    }
+    // Name over the K/D/A, both bottom-aligned with the portrait.
+    let x = portrait.right() + sz(0.026, 6.0, 14.0);
+    let mut bottom = portrait.bottom();
+    let mut right = x;
     if let Some((k, d, a)) = meta.kda {
         use egui::text::{LayoutJob, TextFormat};
-        let big = |col: Color32| TextFormat { font_id: FontId::new(13.5, theme::bold_family()), color: fade(col), ..Default::default() };
-        let sep = TextFormat { font_id: FontId::new(12.0, theme::bold_family()), color: fade(Color32::from_white_alpha(110)), ..Default::default() };
+        let big = |col: Color32| TextFormat { font_id: bold(sz(0.05, 11.0, 24.0)), color: fade(col), ..Default::default() };
+        let sep = TextFormat { font_id: bold(sz(0.044, 10.0, 21.0)), color: fade(Color32::from_white_alpha(115)), ..Default::default() };
         let mut job = LayoutJob::default();
         job.append(&k.to_string(), 0.0, big(Color32::WHITE));
         job.append(" / ", 0.0, sep.clone());
         job.append(&d.to_string(), 0.0, big(c.red));
         job.append(" / ", 0.0, sep);
         job.append(&a.to_string(), 0.0, big(Color32::WHITE));
-        // Ratio as League shows it: (kills + assists) / deaths, "Perfect" without deaths.
-        let ratio = if d == 0 { tr("Perfect").to_string() } else { format!("{:.2} KDA", (k + a) as f32 / d as f32) };
-        job.append(&ratio, 8.0, TextFormat { font_id: FontId::proportional(11.0), color: fade(Color32::from_white_alpha(160)), ..Default::default() });
+        if roomy {
+            // Ratio as League shows it: (kills + assists) / deaths, "Perfect" without deaths.
+            let ratio = if d == 0 { tr("Perfect").to_string() } else { format!("{:.2} KDA", (k + a) as f32 / d as f32) };
+            job.append(&ratio, sz(0.016, 4.0, 10.0), TextFormat { font_id: bold(sz(0.028, 10.0, 14.0)), color: fade(Color32::from_white_alpha(180)), ..Default::default() });
+        }
         let g = painter.layout_job(job);
-        painter.galley(pos2(x, line2 - g.size().y / 2.0), g, Color32::WHITE);
+        let top = bottom - g.size().y;
+        right = right.max(x + g.size().x);
+        painter.galley(pos2(x, top), g, Color32::WHITE);
+        bottom = top + sz(0.006, 0.0, 3.0);
     }
+    let name = util::truncate(meta.champion.as_deref().unwrap_or("League of Legends"), 14).to_uppercase();
+    let name_g = painter.layout_no_wrap(name, bold(sz(0.064, 11.0, 32.0)), fade(Color32::WHITE));
+    right = right.max(x + name_g.size().x);
+    painter.galley(pos2(x, bottom - name_g.size().y), name_g, Color32::WHITE);
 
-    // Best multikill: yellow text on the right, over the splash.
-    if let Some(m) = &meta.multikill {
-        let g = painter.layout_no_wrap(m.clone(), FontId::new(12.0, theme::bold_family()), fade(crate::theme::DARK.yellow));
-        painter.galley(pos2(band.right() - 10.0 - g.size().x, band.center().y + 1.0 - g.size().y / 2.0), g, Color32::WHITE);
+    // Best multikill: yellow pill on the right, when it does not run into the text.
+    if let (Some(m), true) = (&meta.multikill, roomy) {
+        let g = painter.layout_no_wrap(m.clone(), bold(sz(0.026, 9.0, 13.0)), fade(Color32::from_rgb(0x1A, 0x13, 0x05)));
+        let (px, py) = (sz(0.022, 6.0, 11.0), sz(0.009, 2.0, 5.0));
+        let size = g.size() + vec2(2.0 * px, 2.0 * py);
+        let pill = Rect::from_min_size(pos2(trect.right() - pad - size.x, portrait.bottom() - size.y), size);
+        if pill.left() > right + 8.0 {
+            painter.rect_filled(pill, Rounding::same(sz(0.012, 4.0, 6.0)), fade(crate::theme::DARK.yellow));
+            painter.galley(pill.min + vec2(px, py), g, Color32::WHITE);
+        }
     }
 }
 
-
+/// Paints the flying thumbnail above the page, interpolated between `from` and
+/// `to` by the eased progress `e`, with opacity `alpha`.
 fn paint_hero(ctx: &egui::Context, tex: TextureId, from: Rect, to: Rect, e: f32, alpha: f32) {
     let rect = Rect::from_min_max(from.min + (to.min - from.min) * e, from.max + (to.max - from.max) * e);
     // Foreground layer: the thumbnail must pass over both the grid and the player.
@@ -544,7 +576,7 @@ pub struct App {
     video_meta: std::cell::RefCell<HashMap<String, VideoMeta>>,
     /// Champion portraits and splash arts by icon-cache key (`champ-…`,
     /// `splash-…`); `None` = the file could not be decoded.
-    champ_tex: HashMap<String, Option<egui::TextureHandle>>,
+    champ_tex: HashMap<String, Option<(egui::TextureHandle, f32)>>,
     /// The player's side panel (notes, coaching) is open.
     panel_open: bool,
     /// Last page shown and the time it changed (entry animation).
@@ -765,6 +797,7 @@ impl App {
             kda: self.compute_kda(v),
             champion: champion.map(str::to_string),
             win: result.and_then(titles::is_win),
+            skin: self.skin_of(v),
         };
         self.video_meta.borrow_mut().insert(v.uuid.clone(), m.clone());
         m
@@ -796,6 +829,20 @@ impl App {
         let champion = events.iter().rev().find(|e| e.kind == titles::KIND_CHAMPION && e.ts <= end && e.ts >= earliest).map(|e| e.label.as_str());
         let result = events.iter().find(|e| e.kind == titles::KIND_RESULT && e.ts >= start && e.ts <= end).map(|e| e.label.as_str());
         (champion, result)
+    }
+
+    /// Skin played in a League video's game (0 = base skin or not recorded),
+    /// looked up like the champion.
+    fn skin_of(&self, v: &VideoRow) -> u32 {
+        let Some(start) = v.start_ms else { return 0 };
+        let end = start + v.duration * 1000.0;
+        let earliest = start - 2.0 * 3_600_000.0;
+        self.events_for(v)
+            .iter()
+            .rev()
+            .find(|e| e.kind == titles::KIND_SKIN && e.ts <= end && e.ts >= earliest)
+            .and_then(|e| e.label.parse().ok())
+            .unwrap_or(0)
     }
 
     /// Kills, deaths and assists counted from the video's game events; `None`
@@ -1121,11 +1168,13 @@ impl App {
     }
 
     /// Texture of a champion image from the icon cache (`key`: `champ-<name>`
-    /// or `splash-<name>`, see `icons::champion_key`). Downloaded in the
-    /// background on first use; `None` until then, with redraws while it runs.
-    fn champ_texture(&mut self, key: &str) -> Option<TextureId> {
+    /// or `splash-<name>`, see `icons::champion_key`), with the horizontal
+    /// position of its subject (see `icons::subject_x`; 0.5 for portraits).
+    /// Downloaded in the background on first use; `None` until then, with
+    /// redraws while it runs.
+    fn champ_texture(&mut self, key: &str) -> Option<(TextureId, f32)> {
         if let Some(t) = self.champ_tex.get(key) {
-            return t.as_ref().map(|t| t.id());
+            return t.as_ref().map(|(t, x)| (t.id(), *x));
         }
         let Some(path) = crate::overlay::icons::path(key) else {
             if crate::overlay::icons::pending() {
@@ -1136,13 +1185,14 @@ impl App {
         // Splash arts are 1280 px wide: scaled down, the band is far smaller.
         let tex = std::fs::read(&path).ok().and_then(|b| image::load_from_memory(&b).ok()).map(|img| {
             let img = if img.width() > 640 { img.resize(640, 640, image::imageops::FilterType::Triangle) } else { img };
+            let focus = if key.starts_with("splash-") { crate::overlay::icons::subject_x(&img, 0.34) } else { 0.5 };
             let rgba = img.to_rgba8();
             let ci = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
-            self.ctx.load_texture(key, ci, egui::TextureOptions::LINEAR)
+            (self.ctx.load_texture(key, ci, egui::TextureOptions::LINEAR), focus)
         });
-        let id = tex.as_ref().map(|t| t.id());
+        let out = tex.as_ref().map(|(t, x)| (t.id(), *x));
         self.champ_tex.insert(key.to_string(), tex);
-        id
+        out
     }
 
     /// Takes the thumbnails of `videos` again at their best game moment, one
@@ -1840,8 +1890,11 @@ impl App {
             // The band fades out while the hover preview plays, like the play button.
             let key = meta.champion.as_deref().map(crate::overlay::icons::champion_key).filter(|k| !k.is_empty());
             let art = BandArt {
-                portrait: key.as_ref().and_then(|k| self.champ_texture(&format!("champ-{k}"))),
-                splash: key.as_ref().and_then(|k| self.champ_texture(&format!("splash-{k}"))),
+                portrait: key.as_ref().and_then(|k| self.champ_texture(&format!("champ-{k}"))).map(|(t, _)| t),
+                splash: key.as_ref().and_then(|k| match meta.skin {
+                    0 => self.champ_texture(&format!("splash-{k}")),
+                    n => self.champ_texture(&format!("splash-{k}-{n}")),
+                }),
             };
             paint_game_band(painter, trect, &meta, &art, 1.0 - pv);
             // The band takes the bottom edge: icons and duration move to a

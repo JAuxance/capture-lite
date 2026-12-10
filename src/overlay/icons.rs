@@ -50,7 +50,8 @@ pub fn pending() -> bool {
 
 /// Cache key of a champion from its display name, in English or French
 /// ("Kai'Sa" → "KaiSa", "Nunu et Willump" → "NunuetWillump"). Ask for
-/// `champ-<key>` (square portrait) or `splash-<key>` (centered splash art).
+/// `champ-<key>` (square portrait), `splash-<key>` (centered splash art of the
+/// base skin) or `splash-<key>-<num>` (splash art of skin `num`).
 pub fn champion_key(display: &str) -> String {
     display.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
 }
@@ -158,6 +159,40 @@ fn is_png(b: &[u8]) -> bool {
     b.starts_with(b"\x89PNG")
 }
 
+
+/// Horizontal position (0 = left, 1 = right) of the subject of a splash art,
+/// so the thumbnail can frame it: splash arts do not all put the champion in
+/// the middle. Splash backgrounds are soft (painted depth of field) while the
+/// champion is detailed, so the subject is taken as the centre of the
+/// `window`-wide band (a fraction of the width) holding the most edge
+/// detail, measured on a small grey copy, top three quarters only (the
+/// bottom is often effects and ground).
+pub fn subject_x(img: &image::DynamicImage, window: f32) -> f32 {
+    const W: u32 = 96;
+    const H: u32 = 54;
+    let g = img.resize_exact(W, H, image::imageops::FilterType::Triangle).to_luma8();
+    let px = |x: u32, y: u32| g.get_pixel(x, y)[0] as f32;
+    let cols: Vec<f32> = (0..W)
+        .map(|x| {
+            (1..H * 3 / 4)
+                .map(|y| {
+                    let dx = if x == 0 || x == W - 1 { 0.0 } else { (px(x + 1, y) - px(x - 1, y)).abs() };
+                    dx + (px(x, y + 1) - px(x, y - 1)).abs()
+                })
+                .sum()
+        })
+        .collect();
+    let win = ((window.clamp(0.05, 1.0) * W as f32).round() as usize).clamp(1, W as usize);
+    let sums: Vec<f32> = cols.windows(win).map(|w| w.iter().sum()).collect();
+    let best = sums.iter().max_by(|a, b| a.total_cmp(b)).copied().unwrap_or(0.0);
+    // Flat image: keep the usual centre. Ties: the middle of the tied starts.
+    if best <= 0.0 {
+        return 0.5;
+    }
+    let tied: Vec<usize> = sums.iter().enumerate().filter(|(_, s)| **s >= best * 0.98).map(|(i, _)| i).collect();
+    let start = tied[tied.len() / 2];
+    (start as f32 + win as f32 / 2.0) / W as f32
+}
 /// Whether `b` starts with the JPEG signature.
 fn is_jpeg(b: &[u8]) -> bool {
     b.starts_with(&[0xFF, 0xD8, 0xFF])
@@ -169,9 +204,16 @@ fn download(name: &str) -> Option<()> {
     let bytes = if let Some(key) = name.strip_prefix("champ-") {
         let id = id_from_key(&v, key)?;
         get(&format!("{CDN}/cdn/{v}/img/champion/{id}.png"), 1 << 20).filter(|b| is_png(b))?
-    } else if let Some(key) = name.strip_prefix("splash-") {
+    } else if let Some(rest) = name.strip_prefix("splash-") {
+        // `splash-<key>` is the base skin, `splash-<key>-<num>` a skin; a
+        // skin without a splash of its own (a chroma) falls back to the base.
+        let (key, num) = match rest.rsplit_once('-') {
+            Some((k, n)) if n.parse::<u32>().is_ok() => (k, n),
+            _ => (rest, "0"),
+        };
         let id = id_from_key(&v, key)?;
-        get(&format!("{CDN}/cdn/img/champion/centered/{id}_0.jpg"), 4 << 20).filter(|b| is_jpeg(b))?
+        let splash = |n: &str| get(&format!("{CDN}/cdn/img/champion/centered/{id}_{n}.jpg"), 4 << 20).filter(|b| is_jpeg(b));
+        splash(num).or_else(|| if num == "0" { None } else { splash("0") })?
     } else if let Some(spell) = name.strip_prefix("spell-") {
         get(&format!("{CDN}/cdn/{v}/img/spell/{spell}.png"), 1 << 20).filter(|b| is_png(b))?
     } else {
@@ -194,6 +236,26 @@ fn download(name: &str) -> Option<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    /// The subject is found where the detail is, not assumed in the middle.
+    fn subject_follows_the_detail() {
+        let mut img = image::RgbImage::from_pixel(320, 180, image::Rgb([40, 40, 60]));
+        // Checkerboard (busy subject) on the left quarter.
+        for x in 10..90 {
+            for y in 20..120 {
+                if (x / 4 + y / 4) % 2 == 0 {
+                    img.put_pixel(x, y, image::Rgb([240, 230, 220]));
+                }
+            }
+        }
+        let left = super::subject_x(&image::DynamicImage::ImageRgb8(img.clone()), 0.3);
+        assert!(left < 0.3, "{left}");
+        let flipped = image::imageops::flip_horizontal(&img);
+        let right = super::subject_x(&image::DynamicImage::ImageRgb8(flipped), 0.3);
+        assert!(right > 0.7, "{right}");
+        let flat = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(320, 180, image::Rgb([9, 9, 9])));
+        assert_eq!(super::subject_x(&flat, 0.3), 0.5);
+    }
     #[test]
     /// Names that are not plain identifiers are refused before touching disk or network.
     fn rejects_odd_names() {
