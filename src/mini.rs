@@ -306,6 +306,8 @@ pub fn spawn_watcher() {
         // The loading screen of this game has not been handled yet.
         let mut loading_armed = false;
         let mut loading_since: Option<Instant> = None;
+        // First game time the game's API gave for this game (see `started`).
+        let mut first_clock: Option<f64> = None;
         let mut key_down = false;
         let mut slow = Instant::now();
         loop {
@@ -336,6 +338,7 @@ pub fn spawn_watcher() {
             if game && !was_game {
                 loading_armed = true;
                 loading_since = None;
+                first_clock = None;
             }
             if was_game && !game {
                 PLAYERS.hide();
@@ -343,7 +346,19 @@ pub fn spawn_watcher() {
                 loading_armed = false;
             }
             if game {
-                let started = crate::lol::live().is_some();
+                // The game's API already answers once this player has loaded,
+                // while the loading screen stays up for the others (its clock
+                // stays still). The game has started once its clock runs.
+                let live = crate::lol::live();
+                if let Some(s) = &live {
+                    if first_clock.is_none() && loading_armed {
+                        log(&format!("loading screen: game API answers (game time {:.1})", s.game_time));
+                    }
+                    first_clock.get_or_insert(s.game_time);
+                }
+                // As the game gave it: `now()` would move on a still clock.
+                let clock = live.as_ref().map(|s| s.game_time);
+                let started = clock.zip(first_clock).is_some_and(|(now, first)| now - first > 1.5 || now > 3.0);
                 // Loading screen: the client is in game (both teams are known
                 // from there on) and the game's own API is not answering yet.
                 let mut loading = loading_armed && !started && phase == "InProgress" && LOADING.load(Ordering::Relaxed) && cards_ready();
@@ -368,7 +383,7 @@ pub fn spawn_watcher() {
                 }
                 if started && loading_armed {
                     loading_armed = false;
-                    log("game started: card stats hidden");
+                    log(&format!("game started (game time {:.1}): card stats hidden", clock.unwrap_or(0.0)));
                 }
             }
             // The game regularly puts itself back on top of the topmost
