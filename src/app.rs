@@ -23,7 +23,7 @@ use crate::theme::{self, ic, icf, p, Kind};
 use crate::stats_link::{self, Site};
 use crate::updater::{self, State as UpdateState};
 use crate::remote::{self, client, host};
-use crate::{audio, ffmpeg, paths, titles, util, window};
+use crate::{audio, ffmpeg, highlight, paths, titles, util, window};
 use eframe::egui::{
     self, pos2, vec2, Align, Align2, Color32, FontFamily, FontId, Layout, Margin, Rect, RichText, Rounding, Sense,
     Stroke, TextureHandle, TextureId, Ui,
@@ -165,6 +165,11 @@ struct VideoMeta {
     title: String,
     #[allow(dead_code)]
     kda: Option<(usize, usize, usize)>,
+    /// League game: champion played and outcome (`true` = win), when known.
+    champion: Option<String>,
+    win: Option<bool>,
+    /// Best kill streak of the video, translated ("Triple kill").
+    multikill: Option<String>,
 }
 
 /// Largest thumbnail side accepted, in pixels (local ones are 640 px wide).
@@ -263,6 +268,117 @@ const HERO_SECS: f32 = 0.30;
 
 /// Paints the flying thumbnail above the page, interpolated between `from` and
 /// `to` by the eased progress `e`, with opacity `alpha`.
+/// Champion images drawn by the League band (see `App::champ_texture`).
+struct BandArt {
+    /// Square champion portrait.
+    portrait: Option<TextureId>,
+    /// Centered splash art (16:9).
+    splash: Option<TextureId>,
+}
+
+/// League band along the bottom of a library thumbnail. Left to right: the
+/// champion portrait framed in the result color; the champion name with a
+/// Victory/Defeat pill, and the K/D/A (deaths in red) with its ratio; the
+/// splash art fading in on the right, under the best multikill.
+/// `alpha` fades the whole band (0 = not drawn).
+fn paint_game_band(painter: &egui::Painter, trect: Rect, meta: &VideoMeta, art: &BandArt, alpha: f32) {
+    if alpha <= 0.0 {
+        return;
+    }
+    let c = p();
+    let fade = |col: Color32| col.gamma_multiply(alpha);
+    let h = (trect.height() * 0.34).clamp(50.0, 72.0);
+    let band = Rect::from_min_max(pos2(trect.left(), trect.bottom() - h), trect.max);
+    // Fixed dark strip in both themes: it sits on the video, under white text.
+    painter.rect_filled(band, Rounding::ZERO, Color32::from_rgba_unmultiplied(0x0F, 0x0F, 0x10, (228.0 * alpha) as u8));
+
+    // Splash art on the right half, fading into the strip from the left.
+    if let Some(tex) = art.splash {
+        let area = Rect::from_min_max(pos2(band.left() + band.width() * 0.42, band.top()), band.max);
+        // Crop around the face (upper middle of a centered splash), keeping
+        // the area's aspect ratio; the source is 16:9.
+        let uv_h = 0.5_f32;
+        let uv_w = (uv_h * area.aspect_ratio() * 9.0 / 16.0).min(1.0);
+        let (u0, v0) = ((0.55 - uv_w / 2.0).clamp(0.0, 1.0 - uv_w), 0.12);
+        let uv = Rect::from_min_size(pos2(u0, v0), vec2(uv_w, uv_h));
+        let mut mesh = egui::Mesh::with_texture(tex);
+        let clear = Color32::from_white_alpha(0);
+        let shown = Color32::WHITE.gamma_multiply(0.85 * alpha);
+        mesh.vertices.push(egui::epaint::Vertex { pos: area.left_top(), uv: uv.left_top(), color: clear });
+        mesh.vertices.push(egui::epaint::Vertex { pos: area.right_top(), uv: uv.right_top(), color: shown });
+        mesh.vertices.push(egui::epaint::Vertex { pos: area.right_bottom(), uv: uv.right_bottom(), color: shown });
+        mesh.vertices.push(egui::epaint::Vertex { pos: area.left_bottom(), uv: uv.left_bottom(), color: clear });
+        mesh.add_triangle(0, 1, 2);
+        mesh.add_triangle(0, 2, 3);
+        painter.add(egui::Shape::mesh(mesh));
+    }
+
+    let edge = match meta.win {
+        Some(true) => c.green,
+        Some(false) => c.red,
+        None => c.accent,
+    };
+    painter.rect_filled(Rect::from_min_size(band.min, vec2(band.width(), 2.0)), Rounding::ZERO, fade(edge));
+
+    // Portrait: a rounded square framed in the result color; the initials
+    // stand in until the image is downloaded (or when offline).
+    let side = h - 16.0;
+    let portrait = Rect::from_min_size(pos2(band.left() + 9.0, band.top() + 2.0 + (h - 2.0 - side) / 2.0), vec2(side, side));
+    let corner = Rounding::same(8.0);
+    match art.portrait {
+        Some(tex) => {
+            let mut img = egui::epaint::RectShape::filled(portrait, corner, fade(Color32::WHITE));
+            img.fill_texture_id = tex;
+            // The Data Dragon squares have a thin dark border: trimmed.
+            img.uv = Rect::from_min_max(pos2(0.06, 0.06), pos2(0.94, 0.94));
+            painter.add(img);
+        }
+        None => {
+            painter.rect_filled(portrait, corner, fade(c.accent));
+            let initials: String = meta.champion.as_deref().unwrap_or("?").chars().filter(|ch| ch.is_alphanumeric()).take(2).collect::<String>().to_uppercase();
+            painter.text(portrait.center(), Align2::CENTER_CENTER, initials, FontId::new(side * 0.36, theme::bold_family()), fade(c.on_accent));
+        }
+    }
+    painter.rect_stroke(portrait, corner, Stroke::new(2.0_f32, fade(edge)));
+
+    // Text column: name and result on top, K/D/A below.
+    let x = portrait.right() + 11.0;
+    let line1 = portrait.top() + side * 0.30;
+    let line2 = portrait.top() + side * 0.74;
+    let name = util::truncate(meta.champion.as_deref().unwrap_or("League of Legends"), 16);
+    let name_g = painter.layout_no_wrap(name, FontId::new(13.5, theme::bold_family()), fade(Color32::WHITE));
+    let name_w = name_g.size().x;
+    painter.galley(pos2(x, line1 - name_g.size().y / 2.0), name_g, Color32::WHITE);
+    if let Some(win) = meta.win {
+        let (label, color) = if win { (tr("Victory"), c.green) } else { (tr("Defeat"), c.red) };
+        let g = painter.layout_no_wrap(label.to_string(), FontId::new(11.5, theme::bold_family()), fade(color));
+        painter.galley(pos2(x + name_w + 8.0, line1 - g.size().y / 2.0), g, Color32::WHITE);
+    }
+    if let Some((k, d, a)) = meta.kda {
+        use egui::text::{LayoutJob, TextFormat};
+        let big = |col: Color32| TextFormat { font_id: FontId::new(15.0, theme::bold_family()), color: fade(col), ..Default::default() };
+        let sep = TextFormat { font_id: FontId::new(13.0, theme::bold_family()), color: fade(Color32::from_white_alpha(110)), ..Default::default() };
+        let mut job = LayoutJob::default();
+        job.append(&k.to_string(), 0.0, big(Color32::WHITE));
+        job.append(" / ", 0.0, sep.clone());
+        job.append(&d.to_string(), 0.0, big(c.red));
+        job.append(" / ", 0.0, sep);
+        job.append(&a.to_string(), 0.0, big(Color32::WHITE));
+        // Ratio as League shows it: (kills + assists) / deaths, "Perfect" without deaths.
+        let ratio = if d == 0 { tr("Perfect").to_string() } else { format!("{:.2} KDA", (k + a) as f32 / d as f32) };
+        job.append(&ratio, 8.0, TextFormat { font_id: FontId::proportional(11.0), color: fade(Color32::from_white_alpha(160)), ..Default::default() });
+        let g = painter.layout_job(job);
+        painter.galley(pos2(x, line2 - g.size().y / 2.0), g, Color32::WHITE);
+    }
+
+    // Best multikill: yellow text on the right, over the splash.
+    if let Some(m) = &meta.multikill {
+        let g = painter.layout_no_wrap(m.clone(), FontId::new(12.0, theme::bold_family()), fade(crate::theme::DARK.yellow));
+        painter.galley(pos2(band.right() - 10.0 - g.size().x, band.center().y + 1.0 - g.size().y / 2.0), g, Color32::WHITE);
+    }
+}
+
+
 fn paint_hero(ctx: &egui::Context, tex: TextureId, from: Rect, to: Rect, e: f32, alpha: f32) {
     let rect = Rect::from_min_max(from.min + (to.min - from.min) * e, from.max + (to.max - from.max) * e);
     // Foreground layer: the thumbnail must pass over both the grid and the player.
@@ -435,6 +551,9 @@ pub struct App {
     /// event, too much for each card on each frame. Emptied when the events,
     /// the settings or the language change.
     video_meta: std::cell::RefCell<HashMap<String, VideoMeta>>,
+    /// Champion portraits and splash arts by icon-cache key (`champ-…`,
+    /// `splash-…`); `None` = the file could not be decoded.
+    champ_tex: HashMap<String, Option<egui::TextureHandle>>,
     /// The player's side panel (notes, coaching) is open.
     panel_open: bool,
     /// Last page shown and the time it changed (entry animation).
@@ -556,6 +675,7 @@ impl App {
             live: None,
             live_requests: Vec::new(),
             video_meta: Default::default(),
+            champ_tex: HashMap::new(),
             panel_open: false,
             page: None,
             hero_from: None,
@@ -637,12 +757,7 @@ impl App {
     /// Game events that fall inside the video, in seconds from its start.
     fn video_events(&self, v: &VideoRow) -> Vec<(f64, GameEvent)> {
         let Some(start) = v.start_ms else { return vec![] };
-        let end = start + v.duration * 1000.0;
-        self.events_for(v)
-            .iter()
-            .filter(|e| !titles::is_meta(&e.kind) && e.ts >= start && e.ts <= end)
-            .map(|e| (((e.ts - start) / 1000.0).max(0.0), e.clone()))
-            .collect()
+        highlight::video_events(self.events_for(v), start, v.duration)
     }
 
     /// Title and KDA of a video, computed once (see `video_meta`).
@@ -652,7 +767,17 @@ impl App {
                 return m.clone();
             }
         }
-        let m = VideoMeta { name: v.name.clone(), duration: v.duration, title: self.compute_title(v), kda: self.compute_kda(v) };
+        let (champion, result) = self.champion_and_result(v);
+        let events: Vec<GameEvent> = self.video_events(v).into_iter().map(|(_, e)| e).collect();
+        let m = VideoMeta {
+            multikill: titles::best_multikill(&events).map(|m| tr(m).to_string()),
+            name: v.name.clone(),
+            duration: v.duration,
+            title: self.compute_title(v),
+            kda: self.compute_kda(v),
+            champion: champion.map(str::to_string),
+            win: result.and_then(titles::is_win),
+        };
         self.video_meta.borrow_mut().insert(v.uuid.clone(), m.clone());
         m
     }
@@ -662,31 +787,31 @@ impl App {
         self.meta_of(v).title
     }
 
-    /// Kills, deaths and assists counted from the video's game events; `None`
-    /// when the video has no events at all.
-    #[allow(dead_code)]
-    fn kda(&self, v: &VideoRow) -> Option<(usize, usize, usize)> {
-        self.meta_of(v).kda
-    }
-
     fn compute_title(&self, v: &VideoRow) -> String {
         let has_custom_name = v.name.as_ref().is_some_and(|n| !n.trim().is_empty());
         if has_custom_name || !self.settings.auto_titles {
             return v.display_name();
         }
-        let (mut champion, mut result) = (None, None);
-        if let (Some(start), Some("League of Legends")) = (v.start_ms, v.game.as_deref()) {
-            let end = start + v.duration * 1000.0;
-            // A clip can start after the champion was announced: look back into the
-            // game (up to two hours before the video).
-            let earliest = start - 2.0 * 3_600_000.0;
-            champion = self.events_for(v).iter().rev().find(|e| e.kind == titles::KIND_CHAMPION && e.ts <= end && e.ts >= earliest).map(|e| e.label.as_str());
-            result = self.events_for(v).iter().find(|e| e.kind == titles::KIND_RESULT && e.ts >= start && e.ts <= end).map(|e| e.label.as_str());
-        }
+        let (champion, result) = self.champion_and_result(v);
         let events: Vec<GameEvent> = self.video_events(v).into_iter().map(|(_, e)| e).collect();
         titles::auto_title(util::kind_label(&v.kind), v.kind == "recording", v.game.as_deref(), champion, result, &events, &util::fmt_date_long(v.created_ms))
     }
 
+    /// Champion played and stored result label of a League video, when recorded.
+    fn champion_and_result(&self, v: &VideoRow) -> (Option<&str>, Option<&str>) {
+        let (Some(start), Some("League of Legends")) = (v.start_ms, v.game.as_deref()) else { return (None, None) };
+        let end = start + v.duration * 1000.0;
+        // A clip can start after the champion was announced: look back into the
+        // game (up to two hours before the video).
+        let earliest = start - 2.0 * 3_600_000.0;
+        let events = self.events_for(v);
+        let champion = events.iter().rev().find(|e| e.kind == titles::KIND_CHAMPION && e.ts <= end && e.ts >= earliest).map(|e| e.label.as_str());
+        let result = events.iter().find(|e| e.kind == titles::KIND_RESULT && e.ts >= start && e.ts <= end).map(|e| e.label.as_str());
+        (champion, result)
+    }
+
+    /// Kills, deaths and assists counted from the video's game events; `None`
+    /// when the video has no events at all.
     fn compute_kda(&self, v: &VideoRow) -> Option<(usize, usize, usize)> {
         let evs = self.video_events(v);
         if evs.is_empty() {
@@ -1173,11 +1298,10 @@ impl App {
                     // Marked only once a job really starts: without FFmpeg it is
                     // tried again when FFmpeg is found.
                     self.thumb_requested.insert(v.uuid.clone());
-                    let (uuid, src, dur) = (v.uuid.clone(), PathBuf::from(&v.path), v.duration);
+                    let (uuid, src) = (v.uuid.clone(), PathBuf::from(&v.path));
+                    let at = highlight::thumb_time(v.duration, &self.video_events(v));
                     std::thread::spawn(move || {
-                        // Frame taken at 3 s, or mid-video for very short ones, to
-                        // avoid a black opening frame.
-                        if ffmpeg::thumbnail(&job.ffmpeg, &src, &path, (dur / 2.0).min(3.0)).is_ok() {
+                        if ffmpeg::thumbnail(&job.ffmpeg, &src, &path, at).is_ok() {
                             job.send(AppEvent::ThumbReady(uuid));
                         }
                     });
@@ -1185,6 +1309,67 @@ impl App {
             }
         }
         self.thumbs.get(&key).and_then(|t| t.tex.as_ref()).map(|t| t.id())
+    }
+
+    /// Texture of a champion image from the icon cache (`key`: `champ-<name>`
+    /// or `splash-<name>`, see `icons::champion_key`). Downloaded in the
+    /// background on first use; `None` until then, with redraws while it runs.
+    fn champ_texture(&mut self, key: &str) -> Option<TextureId> {
+        if let Some(t) = self.champ_tex.get(key) {
+            return t.as_ref().map(|t| t.id());
+        }
+        let Some(path) = crate::overlay::icons::path(key) else {
+            if crate::overlay::icons::pending() {
+                self.ctx.request_repaint_after(Duration::from_millis(300));
+            }
+            return None;
+        };
+        // Splash arts are 1280 px wide: scaled down, the band is far smaller.
+        let tex = std::fs::read(&path).ok().and_then(|b| image::load_from_memory(&b).ok()).map(|img| {
+            let img = if img.width() > 640 { img.resize(640, 640, image::imageops::FilterType::Triangle) } else { img };
+            let rgba = img.to_rgba8();
+            let ci = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
+            self.ctx.load_texture(key, ci, egui::TextureOptions::LINEAR)
+        });
+        let id = tex.as_ref().map(|t| t.id());
+        self.champ_tex.insert(key.to_string(), tex);
+        id
+    }
+
+    /// Takes the thumbnails of `videos` again at their best game moment, one
+    /// after the other on a background thread. Each file is overwritten in
+    /// place, so a failure keeps the old thumbnail. With `only_highlights`,
+    /// videos without a game moment are skipped: their frame would not change.
+    /// Returns how many were queued (0 without FFmpeg).
+    fn regenerate_thumbs(&mut self, videos: &[VideoRow], only_highlights: bool) -> usize {
+        let Some(job) = self.shared.lock().unwrap().job_ctx() else {
+            self.toast(tr("FFmpeg not found").into(), true);
+            return 0;
+        };
+        let dir = paths::get().thumbs.clone();
+        let jobs: Vec<(String, PathBuf, PathBuf, f64)> = videos
+            .iter()
+            .filter(|v| !is_remote(v) && std::path::Path::new(&v.path).exists())
+            .filter_map(|v| {
+                let events = self.video_events(v);
+                if only_highlights && highlight::best_moment(&events).is_none() {
+                    return None;
+                }
+                let at = highlight::thumb_time(v.duration, &events);
+                Some((v.uuid.clone(), PathBuf::from(&v.path), dir.join(format!("{}.jpg", v.uuid)), at))
+            })
+            .collect();
+        let n = jobs.len();
+        if n > 0 {
+            std::thread::spawn(move || {
+                for (uuid, src, out, at) in jobs {
+                    if ffmpeg::thumbnail(&job.ffmpeg, &src, &out, at).is_ok() {
+                        job.send(AppEvent::ThumbReady(uuid));
+                    }
+                }
+            });
+        }
+        n
     }
 
     /// Turns the images decoded by the thumbnail thread into textures, then
@@ -1807,46 +1992,65 @@ impl App {
             ui.painter().rect_stroke(trect, rr, Stroke::new(1.0_f32, c.text.gamma_multiply(0.7 * lift)));
         }
         let painter = ui.painter();
-        // Bottom gradient so the white badges stay readable.
-        let band = Rect::from_min_max(pos2(trect.left(), trect.bottom() - 34.0), trect.max);
-        let mut mesh = egui::Mesh::default();
-        let clear = Color32::from_black_alpha(0);
-        let dark = Color32::from_black_alpha(150);
-        mesh.colored_vertex(band.left_top(), clear);
-        mesh.colored_vertex(band.right_top(), clear);
-        mesh.colored_vertex(band.right_bottom(), dark);
-        mesh.colored_vertex(band.left_bottom(), dark);
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(0, 2, 3);
-        painter.add(egui::Shape::mesh(mesh));
+        let meta = self.meta_of(v);
+        // A game with stats gets the League band along the bottom edge.
+        let has_band = meta.kda.is_some() || meta.champion.is_some();
+        if !has_band {
+            // Bottom gradient so the white badges stay readable.
+            let band = Rect::from_min_max(pos2(trect.left(), trect.bottom() - 34.0), trect.max);
+            let mut mesh = egui::Mesh::default();
+            let clear = Color32::from_black_alpha(0);
+            let dark = Color32::from_black_alpha(150);
+            mesh.colored_vertex(band.left_top(), clear);
+            mesh.colored_vertex(band.right_top(), clear);
+            mesh.colored_vertex(band.right_bottom(), dark);
+            mesh.colored_vertex(band.left_bottom(), dark);
+            mesh.add_triangle(0, 1, 2);
+            mesh.add_triangle(0, 2, 3);
+            painter.add(egui::Shape::mesh(mesh));
+        }
         let kind_icon = match v.kind.as_str() {
             "replay" => ic::ARROW_COUNTER_CLOCKWISE,
             "recording" => ic::VIDEO_CAMERA,
             _ => ic::SCISSORS,
         };
-        painter.text(trect.left_bottom() + vec2(9.0, -8.0), Align2::LEFT_BOTTOM, kind_icon, FontId::proportional(14.0), Color32::WHITE);
         let annotated = if is_remote(v) {
             self.coach.remote.as_ref().is_some_and(|s| !s.annotations(&v.uuid).is_empty())
         } else {
             self.ann.annotated.contains(&v.uuid)
         };
-        let mut badge_x = 30.0;
+        let mut icons = vec![kind_icon];
         if annotated {
-            painter.text(trect.left_bottom() + vec2(badge_x, -8.0), Align2::LEFT_BOTTOM, ic::PENCIL_SIMPLE_LINE, FontId::proportional(14.0), Color32::WHITE);
-            badge_x += 21.0;
+            icons.push(ic::PENCIL_SIMPLE_LINE);
         }
         // Icons from the modules (review request, downloaded video…).
-        for icon in self.coaching_badges(v).into_iter().chain(self.offline_badges(v)) {
-            painter.text(trect.left_bottom() + vec2(badge_x, -8.0), Align2::LEFT_BOTTOM, icon, FontId::proportional(14.0), Color32::WHITE);
-            badge_x += 21.0;
+        icons.extend(self.coaching_badges(v));
+        icons.extend(self.offline_badges(v));
+        let dur = painter.layout_no_wrap(util::fmt_dur(v.duration), FontId::new(12.0, theme::bold_family()), Color32::WHITE);
+        const ICON_STEP: f32 = 21.0;
+        if has_band {
+            // The band fades out while the hover preview plays, like the play button.
+            let key = meta.champion.as_deref().map(crate::overlay::icons::champion_key).filter(|k| !k.is_empty());
+            let art = BandArt {
+                portrait: key.as_ref().and_then(|k| self.champ_texture(&format!("champ-{k}"))),
+                splash: key.as_ref().and_then(|k| self.champ_texture(&format!("splash-{k}"))),
+            };
+            paint_game_band(painter, trect, &meta, &art, 1.0 - pv);
+            // The band takes the bottom edge: icons and duration move to a
+            // chip in the top-left corner.
+            let w = icons.len() as f32 * ICON_STEP + dur.size().x;
+            let chip = Rect::from_min_size(trect.left_top() + vec2(8.0, 8.0), vec2(w + 14.0, dur.size().y + 6.0));
+            painter.rect_filled(chip, Rounding::same(chip.height() / 2.0), Color32::from_black_alpha(150));
+            for (i, icon) in icons.iter().enumerate() {
+                painter.text(pos2(chip.left() + 7.0 + i as f32 * ICON_STEP, chip.center().y), Align2::LEFT_CENTER, *icon, FontId::proportional(14.0), Color32::WHITE);
+            }
+            painter.galley(pos2(chip.right() - 7.0 - dur.size().x, chip.top() + 3.0), dur, Color32::WHITE);
+        } else {
+            for (i, icon) in icons.iter().enumerate() {
+                painter.text(trect.left_bottom() + vec2(9.0 + i as f32 * ICON_STEP, -8.0), Align2::LEFT_BOTTOM, *icon, FontId::proportional(14.0), Color32::WHITE);
+            }
+            painter.galley(trect.right_bottom() - vec2(9.0, 8.0) - dur.size(), dur, Color32::WHITE);
         }
-        painter.text(
-            trect.right_bottom() + vec2(-9.0, -8.0),
-            Align2::RIGHT_BOTTOM,
-            util::fmt_dur(v.duration),
-            FontId::new(12.0, theme::bold_family()),
-            Color32::WHITE,
-        );
         if v.favorite {
             painter.text(trect.right_top() + vec2(-8.0, 7.0), Align2::RIGHT_TOP, icf::STAR, FontId::new(15.0, theme::fill_family()), Color32::WHITE);
         }
@@ -1900,6 +2104,9 @@ impl App {
             let rest: Vec<&str> = parts.iter().enumerate().filter(|(i, _)| *i != head_at && Some(*i) != at).map(|(_, part)| *part).collect();
             (parts.get(head_at).copied().unwrap_or(title.as_str()).to_string(), at.map(|i| parts[i].replace('/', " / ")), rest.join(", "))
         };
+        // The band on the thumbnail already gives the score and the best
+        // streak: they are not repeated under it.
+        let (score, detail) = if has_band { (None, String::new()) } else { (score, detail) };
         let detail = if detail.is_empty() { v.game.clone().unwrap_or(date) } else { detail };
         let f1 = FontId::new(13.5, theme::bold_family());
         let f2 = FontId::proportional(12.0);
@@ -1911,6 +2118,14 @@ impl App {
         painter.text(pos2(rect.left(), y2), Align2::LEFT_TOP, fit_text(ui, &detail, &f2, w - when_w), f2, c.text2);
         // 1.6.0 offline: progress, "Not downloaded", Download menu.
         self.offline_tile(ui, &resp, trect, v);
+        if !is_remote(v) {
+            resp.context_menu(|ui| {
+                if ui.button(format!("{}  {}", ic::IMAGE, tr("Regenerate thumbnail"))).clicked() {
+                    self.regenerate_thumbs(std::slice::from_ref(v), false);
+                    ui.close_menu();
+                }
+            });
+        }
         // Remember where the click happened: `open_player` starts the hero
         // animation from this rectangle.
         if resp.clicked() {
@@ -2740,6 +2955,7 @@ impl App {
         let ffmpeg_found = self.shared.lock().unwrap().ffmpeg.clone();
         let used: i64 = self.videos.iter().map(|v| v.size).sum();
         let mut pick_folder = false;
+        let mut regen_thumbs = false;
         let mut yt_start = false;
         let yt_busy = self.yt_connect.is_some();
         let update_state = self.update.lock().unwrap().clone();
@@ -2998,6 +3214,11 @@ impl App {
                             g.row(tr("Empty \"Recently deleted\" after"), None, |ui| {
                                 days_combo(ui, "trash", &mut d.purge_trash_days, &[0, 1, 7, 30]);
                             });
+                            g.row(tr("Thumbnails"), Some(tr("Takes them again at each game's best moment.")), |ui| {
+                                if theme::button(ui, Kind::Secondary, Some(ic::IMAGE), tr("Regenerate")).clicked() {
+                                    regen_thumbs = true;
+                                }
+                            });
                         });
                     }
 
@@ -3138,6 +3359,13 @@ impl App {
         if pick_folder {
             if let Some(dir) = rfd::FileDialog::new().set_directory(&self.draft.output_dir).pick_folder() {
                 self.draft.output_dir = dir;
+            }
+        }
+        if regen_thumbs {
+            let videos = self.videos.clone();
+            match self.regenerate_thumbs(&videos, true) {
+                0 => self.toast(tr("No thumbnail to regenerate").into(), false),
+                n => self.toast(trf("Regenerating {n} thumbnail(s)…", &[("n", &n)]), false),
             }
         }
     }

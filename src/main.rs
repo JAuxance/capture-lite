@@ -15,6 +15,7 @@ mod beep;
 mod db;
 mod ffmpeg;
 mod games;
+mod highlight;
 mod hotkeys;
 mod i18n;
 mod icon_px;

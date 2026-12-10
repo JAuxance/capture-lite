@@ -391,6 +391,14 @@ impl Db {
         stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.filter_map(Result::ok).collect()).unwrap_or_default()
     }
 
+    /// Game events between two wall-clock times (ms, inclusive), in order.
+    pub fn events_between(&self, from_ms: f64, to_ms: f64) -> Vec<GameEvent> {
+        let Ok(mut stmt) = self.conn.prepare("SELECT ts, kind, label FROM game_event WHERE ts BETWEEN ?1 AND ?2 ORDER BY ts") else { return vec![] };
+        stmt.query_map(params![from_ms, to_ms], |r| Ok(GameEvent { ts: r.get(0)?, kind: r.get(1)?, label: r.get(2)? }))
+            .map(|it| it.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    }
+
     /// Every game event, in chronological order.
     pub fn all_events(&self) -> Vec<GameEvent> {
         let Ok(mut stmt) = self.conn.prepare("SELECT ts, kind, label FROM game_event ORDER BY ts") else { return vec![] };

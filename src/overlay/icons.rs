@@ -33,9 +33,26 @@ fn dir() -> PathBuf {
     crate::paths::get().capture_log.with_file_name("ddragon")
 }
 
-/// Cache file for the image called `name`.
+/// Cache file for the image called `name` (splash arts are JPEG).
 fn cache_path(name: &str) -> PathBuf {
-    dir().join(format!("{name}.png"))
+    let ext = if name.starts_with("splash-") { "jpg" } else { "png" };
+    dir().join(format!("{name}.{ext}"))
+}
+
+/// Downloads in flight, so a caller waiting for an image knows whether to
+/// keep redrawing.
+static IN_FLIGHT: AtomicU32 = AtomicU32::new(0);
+
+/// Whether an image is still downloading.
+pub fn pending() -> bool {
+    IN_FLIGHT.load(Ordering::Relaxed) > 0
+}
+
+/// Cache key of a champion from its display name, in English or French
+/// ("Kai'Sa" → "KaiSa", "Nunu et Willump" → "NunuetWillump"). Ask for
+/// `champ-<key>` (square portrait) or `splash-<key>` (centered splash art).
+pub fn champion_key(display: &str) -> String {
+    display.chars().filter(|c| c.is_ascii_alphanumeric()).collect()
 }
 
 /// Cached image (`name`: a champion id such as "MonkeyKing", or a spell such as
@@ -56,10 +73,12 @@ pub fn path(name: &str) -> Option<PathBuf> {
     let first = ASKED.lock().map(|mut a| a.get_or_insert_with(HashSet::new).insert(name.to_string())).unwrap_or(false);
     if first {
         let name = name.to_string();
+        IN_FLIGHT.fetch_add(1, Ordering::Relaxed);
         std::thread::spawn(move || {
             if download(&name).is_some() {
                 GENERATION.fetch_add(1, Ordering::Relaxed);
             }
+            IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
         });
     }
     None
@@ -107,16 +126,53 @@ fn ddragon_id(v: &str, id: &str) -> Option<String> {
     json.get("data")?.as_object()?.keys().find(|k| k.eq_ignore_ascii_case(id)).cloned()
 }
 
+/// Data Dragon id of a champion from a [`champion_key`], matched against the
+/// English and French names and the ids. The two champion lists are fetched
+/// once per run.
+fn id_from_key(v: &str, key: &str) -> Option<String> {
+    static TABLE: Mutex<Option<Vec<(String, String)>>> = Mutex::new(None);
+    let mut table = TABLE.lock().ok()?;
+    if table.is_none() {
+        let mut rows = Vec::new();
+        for locale in ["en_US", "fr_FR"] {
+            let Some(json) = get(&format!("{CDN}/cdn/{v}/data/{locale}/champion.json"), 8 << 20).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok()) else { continue };
+            for (id, c) in json.get("data").and_then(|d| d.as_object()).into_iter().flatten() {
+                let name = c.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                rows.push((champion_key(name).to_lowercase(), id.clone()));
+                rows.push((id.to_lowercase(), id.clone()));
+            }
+        }
+        // A failed fetch leaves the table empty, so the next call tries again.
+        if rows.is_empty() {
+            return None;
+        }
+        *table = Some(rows);
+    }
+    let key = key.to_lowercase();
+    table.as_ref()?.iter().find(|(k, _)| *k == key).map(|(_, id)| id.clone())
+}
+
 /// Whether `b` starts with the PNG signature (the CDN answers missing files
 /// with an HTML/XML error page, which must not be cached as an image).
 fn is_png(b: &[u8]) -> bool {
     b.starts_with(b"\x89PNG")
 }
 
+/// Whether `b` starts with the JPEG signature.
+fn is_jpeg(b: &[u8]) -> bool {
+    b.starts_with(&[0xFF, 0xD8, 0xFF])
+}
+
 /// Downloads the image `name` into the cache. Runs on a background thread.
 fn download(name: &str) -> Option<()> {
     let v = version()?;
-    let bytes = if let Some(spell) = name.strip_prefix("spell-") {
+    let bytes = if let Some(key) = name.strip_prefix("champ-") {
+        let id = id_from_key(&v, key)?;
+        get(&format!("{CDN}/cdn/{v}/img/champion/{id}.png"), 1 << 20).filter(|b| is_png(b))?
+    } else if let Some(key) = name.strip_prefix("splash-") {
+        let id = id_from_key(&v, key)?;
+        get(&format!("{CDN}/cdn/img/champion/centered/{id}_0.jpg"), 4 << 20).filter(|b| is_jpeg(b))?
+    } else if let Some(spell) = name.strip_prefix("spell-") {
         get(&format!("{CDN}/cdn/{v}/img/spell/{spell}.png"), 1 << 20).filter(|b| is_png(b))?
     } else {
         // Try the internal name first; fall back to a case-insensitive lookup.
@@ -143,6 +199,22 @@ mod tests {
     fn rejects_odd_names() {
         assert!(super::path("../x").is_none());
         assert!(super::path("").is_none());
+    }
+
+    #[test]
+    fn champion_keys_are_plain() {
+        assert_eq!(super::champion_key("Kai'Sa"), "KaiSa");
+        assert_eq!(super::champion_key("Nunu & Willump"), "NunuWillump");
+    }
+
+    /// Real (network) test: portraits and splash looked up by display name.
+    #[test]
+    #[ignore]
+    fn downloads_by_display_name() {
+        for n in ["champ-KaiSa", "champ-Wukong", "splash-NunuetWillump"] {
+            super::download(n).unwrap();
+            assert!(super::cache_path(n).is_file());
+        }
     }
 
     /// Real (network) test: downloads a portrait and two spell icons.

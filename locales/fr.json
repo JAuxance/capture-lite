@@ -1480,5 +1480,12 @@
   "No clips": "Aucun clip",
   "Pick All to see your recordings.": "Choisissez Tout pour voir vos enregistrements.",
   "Opening the video…": "Ouverture de la vidéo…",
-  "Could not save the video: {e}\nThe recorded segments were kept in {dir}": "Impossible d'enregistrer la vidéo : {e}\nLes segments enregistrés ont été conservés dans {dir}"
+  "Could not save the video: {e}\nThe recorded segments were kept in {dir}": "Impossible d'enregistrer la vidéo : {e}\nLes segments enregistrés ont été conservés dans {dir}",
+  "Perfect": "Parfait",
+  "Regenerate thumbnail": "Régénérer la miniature",
+  "Thumbnails": "Miniatures",
+  "Takes them again at each game's best moment.": "Les reprend au meilleur moment de chaque partie.",
+  "Regenerate": "Régénérer",
+  "No thumbnail to regenerate": "Aucune miniature à régénérer",
+  "Regenerating {n} thumbnail(s)…": "Régénération de {n} miniature(s)…"
 }
