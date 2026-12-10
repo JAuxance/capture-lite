@@ -1062,7 +1062,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lookout-setup"
-version = "2.10.2"
+version = "2.10.3"
 dependencies = [
  "dirs",
  "eframe",
