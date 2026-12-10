@@ -444,7 +444,12 @@ impl Session {
             // network round trip so their own timeout fires first.
             let reply = tokio::time::timeout(DECISION_TIMEOUT + Duration::from_secs(15), request(&conn, &req, 1024)).await;
             let m = match reply {
-                Ok(Ok(b)) => decode::<LiveMsg>(&b).unwrap_or(LiveMsg::Refused { why: tr("Unreadable reply").into() }),
+                Ok(Ok(b)) => match decode::<LiveMsg>(&b) {
+                    // The reason is the player's free text: cleaned like an error.
+                    Ok(LiveMsg::Refused { why }) => LiveMsg::Refused { why: super::clean_peer_error(&why) },
+                    Ok(m) => m,
+                    Err(_) => LiveMsg::Refused { why: tr("Unreadable reply").into() },
+                },
                 Ok(Err(e)) if e.starts_with("Message illisible") => {
                     LiveMsg::Refused { why: trf("The player must update {app} (1.5.0) to watch together", &[("app", &crate::util::APP_NAME)]) }
                 }

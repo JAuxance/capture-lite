@@ -435,6 +435,16 @@ pub(crate) fn err_frame(msg: &str) -> Vec<u8> {
     v
 }
 
+/// Longest error message accepted from the other PC.
+const MAX_PEER_ERROR: usize = 300;
+
+/// Error text written by the other PC, made safe to show: it reaches toasts
+/// and status lines, so a hostile peer must not be able to fill the screen,
+/// break lines or reorder text with direction overrides to fake an app message.
+pub(crate) fn clean_peer_error(s: &str) -> String {
+    crate::notes::clean(&s.replace(['\n', '\r'], " "), MAX_PEER_ERROR)
+}
+
 /// Splits a reply into its payload, or the error message the peer sent.
 pub(crate) fn split_frame(mut v: Vec<u8>) -> Result<Vec<u8>, String> {
     match v.first() {
@@ -442,7 +452,7 @@ pub(crate) fn split_frame(mut v: Vec<u8>) -> Result<Vec<u8>, String> {
             v.remove(0);
             Ok(v)
         }
-        Some(1) => Err(String::from_utf8_lossy(&v[1..]).into_owned()),
+        Some(1) => Err(clean_peer_error(&String::from_utf8_lossy(&v[1..]))),
         _ => Err(tr("Empty reply").into()),
     }
 }
@@ -546,6 +556,18 @@ mod tests {
         assert_eq!(split_frame(ok_frame(b"abc")).unwrap(), b"abc");
         assert_eq!(split_frame(err_frame("no")).unwrap_err(), "no");
         assert!(split_frame(vec![]).is_err());
+    }
+
+    /// Error text from the other PC is one clean, bounded line, and the texts
+    /// matched by string still match after cleaning.
+    #[test]
+    fn peer_errors_are_cleaned() {
+        let e = split_frame(err_frame("Update\u{202e}gnorw\nnow")).unwrap_err();
+        assert_eq!(e, "Updategnorw now");
+        assert_eq!(split_frame(err_frame(&"x".repeat(5000))).unwrap_err().chars().count(), MAX_PEER_ERROR);
+        assert_eq!(split_frame(err_frame(host::IN_GAME)).unwrap_err(), host::IN_GAME);
+        let unreadable = decode::<Request>(b"{}").unwrap_err();
+        assert!(split_frame(err_frame(&unreadable)).unwrap_err().starts_with("Message illisible"));
     }
 
     /// Ids that could escape the cache folder are dropped; paths are blanked.
