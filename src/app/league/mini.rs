@@ -8,7 +8,7 @@
 
 use super::ongoing::premade_color;
 use crate::i18n::{tr, trf};
-use crate::lcu::ongoing::roster::Phase;
+use crate::lcu::ongoing::roster::{self, Phase};
 use crate::lcu::ongoing::{self, Player, View};
 use crate::lcu::{self, assets, select, Conn};
 use crate::theme::{self, p};
@@ -66,14 +66,15 @@ fn window(ctx: &egui::Context) {
     });
 }
 
-/// Text of a gameflow phase.
+/// Text of a gameflow phase. The window is narrow, so it uses shorter
+/// wordings and folds the loading and end screens into one state each; the
+/// phases it shows as is take their wording from [`roster::phase_label`].
 fn phase_label(phase: &str) -> &'static str {
     match phase {
         "Lobby" => tr("In lobby"),
         "Matchmaking" => tr("In queue"),
-        "ReadyCheck" => tr("Match found"),
-        "ChampSelect" => tr("Champion select"),
-        "GameStart" | "InProgress" | "Reconnect" => tr("In game"),
+        "ReadyCheck" | "ChampSelect" => tr(roster::phase_label(phase)),
+        "GameStart" | "InProgress" | "Reconnect" => tr(roster::phase_label("InProgress")),
         "WaitingForStats" | "PreEndOfGame" | "EndOfGame" => tr("End of game"),
         _ => tr("Waiting for a game"),
     }

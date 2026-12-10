@@ -422,58 +422,12 @@ impl App {
 
     // ---------------------------------------------------------------- Sidebar
 
-    /// "My coaches": who follows your videos (accepted for good, or connected
-    /// right now), with a green dot while they are watching.
-    fn my_coaches_sidebar(&mut self, ui: &mut Ui) {
-        if !self.settings.coach_enabled {
-            return;
-        }
-        // (id, name, connected now, accepted for good), connected ones first.
-        let mut list: Vec<(String, String, bool, bool)> = self.coach.sessions.iter().map(|(id, n)| (id.clone(), n.clone(), true, false)).collect();
-        for (id, name) in &self.coach.allowed {
-            match list.iter_mut().find(|(i, ..)| i == id) {
-                Some(e) => e.3 = true,
-                None => list.push((id.clone(), name.clone(), false, true)),
-            }
-        }
-        if list.is_empty() {
-            return;
-        }
-        let c = p();
-        let mut actions = vec![];
-        let mut settings = false;
-        for (id, name, online, allowed) in list {
-            let resp = side_item(ui, ic::CHALKBOARD_TEACHER, &name, None, false);
-            let dot = if online { c.green } else { c.text3 };
-            ui.painter().circle_filled(resp.rect.right_center() - vec2(14.0, 0.0), 3.5, dot);
-            let tip = if online { tr("Watching your videos right now") } else { tr("Always accepted · not connected") };
-            let resp = resp.on_hover_text(tip);
-            if resp.clicked() {
-                settings = true;
-            }
-            resp.context_menu(|ui| {
-                if online && ui.button(tr("Disconnect")).clicked() {
-                    actions.push(Action::Disconnect(id.clone()));
-                    ui.close_menu();
-                }
-                if allowed && ui.button(tr("Remove this coach")).clicked() {
-                    actions.push(Action::Revoke(id.clone()));
-                    ui.close_menu();
-                }
-            });
-        }
-        self.coach_apply(actions);
-        if settings {
-            self.open_settings_at(SettingsTab::Coach);
-        }
-    }
-
-    /// Sidebar section of Coach mode: my coaches (teacher icon), then the
-    /// followed players, under one header.
+    /// Sidebar section of Coach mode: the followed players. The coaches who
+    /// follow the user are managed in Settings › Coaching only (the status card
+    /// says when one is watching).
     pub(super) fn coach_sidebar(&mut self, ui: &mut Ui) {
         ui.add_space(12.0);
         side_header(ui, tr("Coaching"));
-        self.my_coaches_sidebar(ui);
         let current = self.coach.remote.as_ref().map(|s| s.id.clone());
         // Menu choices are collected and applied after the loop, which iterates
         // over a clone of the peers.

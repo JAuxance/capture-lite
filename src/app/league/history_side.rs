@@ -3,10 +3,11 @@
 //! and the tag editor.
 
 use super::{fmt_ago, fmt_date, position_name, OpenPlayer, PlayerTab};
+use crate::app::league::tag_editor;
 use crate::app::league::widgets::asset_image;
 use crate::i18n::{tr, trf};
-use crate::lcu::{self, analysis, assets, players};
-use crate::theme::{self, p, Kind};
+use crate::lcu::{analysis, assets};
+use crate::theme::{self, p};
 use eframe::egui::{self, vec2, Margin, RichText, Rounding, Sense, Ui};
 use egui_phosphor::regular as ic;
 
@@ -279,58 +280,22 @@ fn tag_editor(ui: &mut Ui, tab: &mut PlayerTab, width: f32) {
             }
         }
         let name = tab.summoner.as_ref().map(|s| s.riot_id()).unwrap_or_default();
-        ui.add(
-            egui::TextEdit::multiline(text)
-                .hint_text(trf("Note about {name}", &[("name", &name)]))
-                .desired_rows(2)
-                .desired_width(f32::INFINITY),
-        );
-        let mut cfg = lcu::config::get();
-        if !cfg.players.tag_phrases.is_empty() {
-            ui.label(theme::secondary(tr("Quick phrases"), 11.5));
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
-                for ph in &cfg.players.tag_phrases {
-                    let r = egui::Frame::none().fill(c.control).rounding(Rounding::same(6.0)).inner_margin(Margin::symmetric(8.0, 3.0)).show(ui, |ui| {
-                        ui.label(theme::text(ph, 12.0));
-                    });
-                    if r.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                        if !text.trim().is_empty() {
-                            text.push(' ');
-                        }
-                        text.push_str(ph);
-                    }
-                }
-            });
-        }
-        ui.horizontal(|ui| {
-            if theme::button(ui, Kind::Primary, Some(ic::FLOPPY_DISK), tr("Save")).clicked() {
-                save = Some(Some(text.clone()));
-            }
-            if theme::button(ui, Kind::Secondary, None, tr("Clear")).clicked() {
-                text.clear();
-                save = Some(None);
-            }
-            let can_add = !text.trim().is_empty() && !cfg.players.tag_phrases.iter().any(|x| x == text.trim());
-            if can_add && theme::button(ui, Kind::Plain, Some(ic::PLUS), tr("Add as phrase")).clicked() {
-                let mut v = cfg.players.tag_phrases.clone();
-                v.push(text.clone());
-                cfg.players.tag_phrases = players::normalize_phrases(&v);
-                let phrases = cfg.players.tag_phrases.clone();
-                lcu::config::update(|c| c.players.tag_phrases = phrases);
-            }
-        });
+        let hint = trf("Note about {name}", &[("name", &name)]);
+        let opts = tag_editor::Options {
+            hint: &hint,
+            rows: 2,
+            // The card's item spacing already separates the rows.
+            gap_phrases: 0.0,
+            gap_buttons: 0.0,
+            remove_label: tr("Clear"),
+            // The card stays on screen: an emptied field shows the tag is gone.
+            clear_on_remove: true,
+        };
+        save = tag_editor::ui(ui, text, &opts, |_| {});
     });
     if let Some(tag) = save {
-        match players::key_for(&tab.puuid) {
-            Some(key) => match players::with(|s| s.update_tag(&key, tag.as_deref(), players::now_ms())) {
-                Ok(()) => {
-                    lcu::toast(false, if tag.as_deref().is_some_and(|t| !t.trim().is_empty()) { tr("Tag saved") } else { tr("Tag cleared") });
-                    tab.reload_saved();
-                }
-                Err(e) => lcu::toast(true, trf("Could not save the tag: {e}", &[("e", &e)])),
-            },
-            None => lcu::toast(true, tr("Not connected to the League client")),
+        if tag_editor::store(&tab.puuid, tag.as_deref(), tr("Tag cleared")) {
+            tab.reload_saved();
         }
     }
 }

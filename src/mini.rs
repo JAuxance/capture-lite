@@ -16,7 +16,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A window controlled through Win32.
 pub struct Panel {
@@ -89,6 +89,8 @@ impl Panel {
 static MINI_ENABLED: AtomicBool = AtomicBool::new(false);
 /// Show Mini Lookout by itself in champion select.
 static AUTO_SHOW: AtomicBool = AtomicBool::new(false);
+/// Show the players overlay by itself during the loading screen.
+static LOADING: AtomicBool = AtomicBool::new(true);
 /// Last outer position of Mini Lookout, waiting to be saved.
 static MOVED: Mutex<Option<[f32; 2]>> = Mutex::new(None);
 
@@ -96,7 +98,8 @@ static MOVED: Mutex<Option<[f32; 2]>> = Mutex::new(None);
 static HOTKEY: Mutex<String> = Mutex::new(String::new());
 
 /// Settings in effect (called by the main window every frame).
-pub fn configure(mini_enabled: bool, auto_show: bool, hotkey: &str) {
+pub fn configure(mini_enabled: bool, auto_show: bool, loading: bool, hotkey: &str) {
+    LOADING.store(loading, Ordering::Relaxed);
     MINI_ENABLED.store(mini_enabled, Ordering::Relaxed);
     AUTO_SHOW.store(auto_show, Ordering::Relaxed);
     let mut k = HOTKEY.lock().unwrap_or_else(|e| e.into_inner());
@@ -130,31 +133,123 @@ fn in_game(phase: &str) -> bool {
     matches!(phase, "GameStart" | "InProgress" | "Reconnect")
 }
 
-/// The shortcut: the players overlay during a game, Mini Lookout otherwise.
-pub fn toggle() {
-    if in_game(crate::lcu::snapshot().phase()) {
-        if PLAYERS.visible() {
-            PLAYERS.hide();
-        } else {
-            PLAYERS.show_centered(PLAYERS_SIZE);
-        }
-    } else if mini_enabled() {
-        if MINI.visible() {
-            MINI.hide();
-        } else {
-            MINI.show();
+/// The game process exists. Looked up at most every two seconds: it walks
+/// the whole process list.
+fn game_process() -> bool {
+    static LAST: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    match *last {
+        Some((at, on)) if at.elapsed() < Duration::from_secs(2) => on,
+        _ => {
+            // Process name of the game client (data, matched as is).
+            let on = crate::games::pid_of("league of legends.exe").is_some();
+            *last = Some((Instant::now(), on));
+            on
         }
     }
 }
 
+/// A game is running, whoever says so: the client's phase, the game's own
+/// API or its process. The client alone is not enough: it can be closed
+/// during the game ("close client during game") or lose its connection, and
+/// the shortcut then did nothing.
+fn game_running(phase: &str) -> bool {
+    in_game(phase) || crate::lol::live().is_some() || game_process()
+}
+
+/// Line in `overlay.log`, next to the spell panel's: the windows are hidden
+/// behind a fullscreen game, a log is the only way to see what happened.
+fn log(line: &str) {
+    use std::io::Write;
+    let path = crate::paths::get().capture_log.with_file_name("overlay.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{} {line}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+    }
+}
+
+/// The shortcut: the players overlay during a game, Mini Lookout otherwise.
+pub fn toggle() {
+    // The key reaches us twice in a game (registered hotkey and keyboard
+    // poll, see `spawn_watcher`): one press toggles once.
+    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_some_and(|t| t.elapsed() < Duration::from_millis(300)) {
+            return;
+        }
+        *last = Some(Instant::now());
+    }
+    let phase = crate::lcu::snapshot().phase().to_string();
+    let game = game_running(&phase);
+    let panel = if game { &PLAYERS } else { &MINI };
+    if !game && !mini_enabled() {
+        log(&format!("shortcut: no game (phase {phase}) and Mini Lookout is off, nothing to show"));
+        return;
+    }
+    let found = panel.hwnd().is_some();
+    let was = panel.visible();
+    if was {
+        panel.hide();
+    } else if game {
+        PLAYERS.show_centered(PLAYERS_SIZE);
+    } else {
+        MINI.show();
+    }
+    log(&format!(
+        "shortcut: {} phase={phase} game_api={} window_found={found} {}",
+        panel.title,
+        crate::lol::live().is_some(),
+        if was { "hidden" } else { "shown" }
+    ));
+}
+
+/// Virtual key and modifiers of a shortcut such as "F7" or "Ctrl+Shift+K",
+/// for the keyboard poll. `None` for keys the poll does not know.
+fn poll_keys(hotkey: &str) -> Option<Vec<i32>> {
+    let mut keys = Vec::new();
+    for part in hotkey.split('+').map(|p| p.trim().to_uppercase()) {
+        let vk = match part.as_str() {
+            "CTRL" | "CONTROL" => 0x11,
+            "SHIFT" => 0x10,
+            "ALT" => 0x12,
+            p if p.len() >= 2 && p.starts_with('F') => p[1..].parse::<i32>().ok().filter(|n| (1..=24).contains(n)).map(|n| 0x6F + n)?,
+            p if p.len() == 1 && p.as_bytes()[0].is_ascii_alphanumeric() => p.as_bytes()[0] as i32,
+            _ => return None,
+        };
+        keys.push(vk);
+    }
+    (!keys.is_empty()).then_some(keys)
+}
+
 /// Watches the gameflow phase: Mini Lookout opens when a champion select
 /// starts (setting) and closes after it if it opened that way; the players
-/// overlay closes when the game ends.
+/// overlay opens during the loading screen (setting) and closes when the
+/// game starts, or when it ends.
+///
+/// During a game it also reads the shortcut's key state itself (a plain read,
+/// like the spell panel does for Tab; nothing is sent to the game): a
+/// registered hotkey does not always reach us while the game is in front.
 pub fn spawn_watcher() {
     std::thread::spawn(|| {
         let (mut was_cs, mut was_game) = (false, false);
+        // The loading screen of this game has not been handled yet.
+        let mut loading_armed = false;
+        let mut key_down = false;
+        let mut slow = Instant::now();
         loop {
-            std::thread::sleep(Duration::from_millis(250));
+            // Fast while a game runs (key poll), slow otherwise.
+            std::thread::sleep(Duration::from_millis(if was_game { 30 } else { 250 }));
+            if was_game {
+                let down = poll_keys(&hotkey()).is_some_and(|keys| keys.iter().all(|&vk| win::key_down(vk)));
+                if down && !key_down {
+                    toggle();
+                }
+                key_down = down;
+                if slow.elapsed() < Duration::from_millis(250) {
+                    continue;
+                }
+            }
+            slow = Instant::now();
             let phase = crate::lcu::snapshot().phase().to_string();
             let in_cs = phase == "ChampSelect";
             if in_cs != was_cs && mini_enabled() {
@@ -165,15 +260,40 @@ pub fn spawn_watcher() {
                     MINI.hide();
                 }
             }
-            let game = in_game(&phase);
+            let game = game_running(&phase);
+            if game && !was_game {
+                loading_armed = true;
+            }
             if was_game && !game {
                 PLAYERS.hide();
+                loading_armed = false;
+            }
+            if game {
+                let started = crate::lol::live().is_some();
+                // Loading screen: the client is in game (both teams are known
+                // from there on) and the game's own API is not answering yet.
+                if loading_armed && !started && phase == "InProgress" && LOADING.load(Ordering::Relaxed) && !PLAYERS.visible() {
+                    PLAYERS.show_centered(PLAYERS_SIZE);
+                    PLAYERS.auto_shown.store(true, Ordering::Relaxed);
+                    loading_armed = false;
+                    log("loading screen: players overlay shown");
+                }
+                if started {
+                    loading_armed = false;
+                    if PLAYERS.auto_shown.load(Ordering::Relaxed) {
+                        PLAYERS.hide();
+                        log("game started: players overlay hidden");
+                    }
+                }
             }
             // The game regularly puts itself back on top of the topmost
             // windows (like the in-game overlay, see `overlay`): re-assert.
+            // The repaint request covers a window shown while the main
+            // window is hidden and no longer drives the frames.
             for panel in [&MINI, &PLAYERS] {
                 if let Some(h) = panel.hwnd().filter(|h| win::visible(*h)) {
                     win::keep_on_top(h);
+                    win::repaint(h);
                 }
             }
             was_cs = in_cs;
@@ -246,6 +366,16 @@ mod win {
             SetWindowPos(h as HWND, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         }
     }
+    /// Asks the window to paint itself.
+    pub fn repaint(h: isize) {
+        unsafe {
+            windows_sys::Win32::Graphics::Gdi::InvalidateRect(h as HWND, std::ptr::null(), 0);
+        }
+    }
+    /// Key held right now (a read of the keyboard state).
+    pub fn key_down(vk: i32) -> bool {
+        unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk) < 0 }
+    }
     /// Sizes the window to `size` points (at most 94 % of the screen) and
     /// centers it on the monitor of the foreground window.
     pub fn fit_on_foreground_screen(h: isize, size: [f32; 2]) {
@@ -283,5 +413,9 @@ mod win {
     pub fn show(_: isize) {}
     pub fn hide(_: isize) {}
     pub fn keep_on_top(_: isize) {}
+    pub fn repaint(_: isize) {}
+    pub fn key_down(_: i32) -> bool {
+        false
+    }
     pub fn fit_on_foreground_screen(_: isize, _: [f32; 2]) {}
 }

@@ -14,6 +14,7 @@ pub mod history;
 pub mod mini;
 pub mod ongoing;
 pub mod overlay;
+mod tag_editor;
 pub mod toolkit;
 pub mod widgets;
 
@@ -41,19 +42,26 @@ pub enum Page {
 impl Page {
     /// Sidebar entries: page, icon, label (English: the code that draws it
     /// passes it to `tr`).
-    pub const ALL: [(Page, &'static str, &'static str); 5] = [
+    /// Match history is not listed: it opens from the account header (own
+    /// history) and from the player cards.
+    pub const ALL: [(Page, &'static str, &'static str); 4] = [
         (Page::Ongoing, ic::BROADCAST, trk("Ongoing game")),
-        (Page::History, ic::CLOCK_COUNTER_CLOCKWISE, trk("Match history")),
         (Page::Assistant, ic::CROSSHAIR, trk("Assistant")),
         (Page::Automation, ic::LIGHTNING, trk("Automation")),
         (Page::Toolkit, ic::TOOLBOX, trk("Toolkit")),
     ];
 
     pub fn icon(self) -> &'static str {
+        if self == Page::History {
+            return ic::CLOCK_COUNTER_CLOCKWISE;
+        }
         Self::ALL.iter().find(|e| e.0 == self).map(|e| e.1).unwrap_or(ic::SWORD)
     }
 
     pub fn label(self) -> &'static str {
+        if self == Page::History {
+            return trk("Match history");
+        }
         Self::ALL.iter().find(|e| e.0 == self).map(|e| e.2).unwrap_or("")
     }
 }

@@ -69,8 +69,9 @@ pub fn ui(ui: &mut Ui, st: &mut State, d: &mut Settings, capturing: &mut Option<
                 ui.set_width(width);
                 match st.tab {
                     Tab::Overlays => {
+                        shortcut(ui, width, d, capturing);
+                        players_overlay(ui, width, d);
                         spells_panel(ui, width, d, &mut st.tab);
-                        players_overlay(ui, width, d, capturing);
                         mini_lookout(ui, width, d);
                     }
                     Tab::Alerts => {
@@ -138,15 +139,25 @@ fn spells_panel(ui: &mut Ui, width: f32, d: &mut Settings, tab: &mut Tab) {
     );
 }
 
+/// The one shortcut of the page: it drives both windows below, so it has a
+/// group of its own instead of sitting in one of them.
+fn shortcut(ui: &mut Ui, width: f32, d: &mut Settings, capturing: &mut Option<usize>) {
+    theme::group(ui, tr("Shortcut"), None, width, |g| {
+        hotkey_row(g, tr("Show or hide"), Some(tr("During a game: the players overlay. In the client: Mini Lookout.")), HOTKEY_MINI, &d.hotkey_mini, capturing);
+    });
+}
+
 /// Players overlay: both teams over the game, on a shortcut.
-fn players_overlay(ui: &mut Ui, width: f32, d: &mut Settings, capturing: &mut Option<usize>) {
+fn players_overlay(ui: &mut Ui, width: f32, d: &mut Settings) {
     theme::group(
         ui,
         tr("Players overlay"),
         Some(tr("During a game, the shortcut shows both teams over the game: champions, spells, runes, ranks and recent form (borderless mode only). The players are analysed with the settings of the Ongoing game page.")),
         width,
         |g| {
-            hotkey_row(g, tr("Shortcut"), Some(tr("During a game: the players overlay. In the client: Mini Lookout.")), HOTKEY_MINI, &d.hotkey_mini, capturing);
+            g.row(tr("Show during the loading screen"), Some(tr("Opens by itself when the game loads, with every player's rank and stats, and closes when the game starts")), |ui| {
+                theme::toggle(ui, &mut d.overlay_loading);
+            });
         },
     );
 }
@@ -159,7 +170,7 @@ fn mini_lookout(ui: &mut Ui, width: f32, d: &mut Settings) {
         Some(tr("A small window that stays on top, for the client and the champion select: quick switches, planned picks and bans, players.")),
         width,
         |g| {
-            g.row(tr("Enable"), Some(tr("Shown and hidden with the shortcut above")), |ui| {
+            g.row(tr("Enable"), Some(tr("Shown and hidden with the shortcut at the top of the page")), |ui| {
                 theme::toggle(ui, &mut d.mini_enabled);
             });
             if d.mini_enabled {
@@ -268,7 +279,7 @@ fn window_mode(ui: &mut Ui, width: f32) {
                         });
                     }
                     None => {
-                        g.row(tr("Borderless mode"), Some(tr("Not checked yet: the game's settings are read while the enemy spells panel is on.")), |_| {});
+                        g.row(tr("Borderless mode"), Some(tr("Not checked yet: the game's settings file was not found.")), |_| {});
                     }
                 }
                 if let Some(msg) = setup::fix_result() {

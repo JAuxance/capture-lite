@@ -38,12 +38,6 @@ use std::time::{Duration, Instant};
 enum Coll {
     /// Every video that is not in the trash.
     All,
-    /// Instant replays saved from the rolling buffer.
-    Replays,
-    /// Manual (start/stop) recordings.
-    Recordings,
-    /// Clips cut out of another video.
-    Clips,
     /// Videos starred by the user.
     Favorites,
     /// Recently deleted videos, kept until they are purged.
@@ -59,9 +53,6 @@ impl Coll {
     fn icon(&self) -> &'static str {
         match self {
             Coll::All => icf::MONITOR_PLAY,
-            Coll::Replays => icf::ARROW_COUNTER_CLOCKWISE,
-            Coll::Recordings => icf::RECORD,
-            Coll::Clips => icf::SCISSORS,
             Coll::Favorites => icf::STAR,
             Coll::Trash => icf::TRASH,
             Coll::Game(_) => icf::GAME_CONTROLLER,
@@ -73,9 +64,6 @@ impl Coll {
     fn title(&self) -> String {
         match self {
             Coll::All => tr("All videos").into(),
-            Coll::Replays => tr("Replays").into(),
-            Coll::Recordings => tr("Recordings").into(),
-            Coll::Clips => tr("Clips").into(),
             Coll::Favorites => tr("Favorites").into(),
             Coll::Trash => tr("Recently deleted").into(),
             Coll::Game(g) => g.clone(),
@@ -90,12 +78,31 @@ impl Coll {
             Coll::Trash => v.recycled(),
             _ if v.recycled() => false,
             Coll::All => true,
-            Coll::Replays => v.kind == "replay",
-            Coll::Recordings => v.kind == "recording",
-            Coll::Clips => v.kind == "clip",
             Coll::Favorites => v.favorite,
             Coll::Game(g) => v.game.as_deref() == Some(g.as_str()),
             Coll::Remote => true,
+        }
+    }
+}
+
+/// Type filter of the library toolbar, on top of the collection.
+#[derive(Clone, Copy, PartialEq, Default, Hash)]
+enum KindFilter {
+    #[default]
+    All,
+    Recordings,
+    /// Excerpts cut in the player and instant clips.
+    Clips,
+}
+
+impl KindFilter {
+    /// The `kind` strings are database values: an instant clip is stored
+    /// as "replay", an excerpt as "clip".
+    fn matches(self, v: &VideoRow) -> bool {
+        match self {
+            KindFilter::All => true,
+            KindFilter::Recordings => v.kind == "recording",
+            KindFilter::Clips => v.kind == "clip" || v.kind == "replay",
         }
     }
 }
@@ -134,7 +141,7 @@ impl SettingsTab {
         (SettingsTab::General, ic::SLIDERS_HORIZONTAL, trk("General")),
         (SettingsTab::Recording, ic::VIDEO_CAMERA, trk("Recording")),
         (SettingsTab::Library, ic::FILM_STRIP, trk("Library & storage")),
-        (SettingsTab::Coach, ic::CHALKBOARD_TEACHER, trk("Coach")),
+        (SettingsTab::Coach, ic::CHALKBOARD_TEACHER, trk("Coaching")),
     ];
 
     /// Short name used by snapshot mode (`settings-<name>`). Unknown names fall
@@ -280,6 +287,8 @@ pub struct App {
     coll: Coll,
     /// Library search text.
     search: String,
+    /// Type filter of "All videos" (and of a game picked there).
+    kind_filter: KindFilter,
     /// Every video of the database, trash included, as last loaded.
     videos: Vec<VideoRow>,
     /// Thumbnail textures by video UUID (`None` = no thumbnail could be loaded).
@@ -437,6 +446,7 @@ impl App {
             view: View::Library,
             coll: Coll::All,
             search: String::new(),
+            kind_filter: KindFilter::All,
             thumbs: HashMap::new(),
             thumb_requested: HashSet::new(),
             toasts: Vec::new(),
@@ -1116,9 +1126,6 @@ impl App {
         let count = |f: &dyn Fn(&VideoRow) -> bool| live.iter().filter(|v| f(v)).count();
         let counts = [
             count(&|_| true),
-            count(&|v| v.kind == "replay"),
-            count(&|v| v.kind == "recording"),
-            count(&|v| v.kind == "clip"),
             count(&|v| v.favorite),
             self.videos.iter().filter(|v| v.recycled()).count(),
         ];
@@ -1171,19 +1178,13 @@ impl App {
                 let bottom_h = card_h + 8.0 + if update_label.is_some() { 40.0 } else { 0.0 } + if expand_row { 80.0 } else { 40.0 };
                 let list_h = (ui.available_height() - bottom_h - 8.0).max(48.0);
                 egui::ScrollArea::vertical().id_salt("side_list").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
-                    let items: [(Coll, &str, &str, usize); 6] = [
+                    let items: [(Coll, &str, &str, usize); 3] = [
                         (Coll::All, ic::MONITOR_PLAY, tr("All videos"), counts[0]),
-                        (Coll::Replays, ic::ARROW_COUNTER_CLOCKWISE, tr("Replays"), counts[1]),
-                        (Coll::Recordings, ic::RECORD, tr("Recordings"), counts[2]),
-                        (Coll::Clips, ic::SCISSORS, tr("Clips"), counts[3]),
-                        (Coll::Favorites, ic::STAR, tr("Favorites"), counts[4]),
-                        (Coll::Trash, ic::TRASH, tr("Recently deleted"), counts[5]),
+                        (Coll::Favorites, ic::STAR, tr("Favorites"), counts[1]),
+                        (Coll::Trash, ic::TRASH, tr("Recently deleted"), counts[2]),
                     ];
                     side_header(ui, tr("Library"));
                     for (coll, icon, label, n) in items {
-                        if coll == Coll::Replays && n == 0 {
-                            continue; // only shown for replays from older versions
-                        }
                         // Stays highlighted in the player too: the video was opened from it.
                         // "All videos" also stands for a game picked with the library's filter.
                         let shown = self.coll == coll || (coll == Coll::All && matches!(self.coll, Coll::Game(_)));
@@ -1331,6 +1332,11 @@ impl App {
 
     // ================================================================ Library
 
+    /// The type filter only applies where its control is shown.
+    fn kind_filtered(&self) -> bool {
+        matches!(self.coll, Coll::All | Coll::Game(_))
+    }
+
     /// Videos of the current collection that match the search (on the
     /// displayed title or the game name, case-insensitive).
     fn filtered(&self) -> Vec<VideoRow> {
@@ -1339,6 +1345,7 @@ impl App {
         source
             .iter()
             .filter(|v| self.coll.matches(v))
+            .filter(|v| !self.kind_filtered() || self.kind_filter.matches(v))
             .filter(|v| {
                 q.is_empty()
                     || self.title_of(v).to_lowercase().contains(&q)
@@ -1416,7 +1423,22 @@ impl App {
                         }
                     }
                     ui.add_space(4.0);
-                    theme::search_field(ui, &mut self.search, 200.0);
+                    // The search field gives up width first when the filters on its
+                    // left would run into the title.
+                    let filters = if self.kind_filtered() { 200.0 } else { 0.0 } + if games.len() > 1 { 160.0 } else { 0.0 };
+                    let search_w = (ui.available_width() - 400.0 - filters).clamp(110.0, 200.0);
+                    theme::search_field(ui, &mut self.search, search_w);
+                    // Type filter: recordings or clips, where the sidebar used to
+                    // have one entry for each.
+                    if self.kind_filtered() {
+                        ui.add_space(4.0);
+                        let kinds = [(KindFilter::All, tr("All")), (KindFilter::Recordings, tr("Rec.")), (KindFilter::Clips, tr("Clips"))];
+                        if theme::segmented(ui, &mut self.kind_filter, &kinds) {
+                            if let Some(p) = self.page.as_mut() {
+                                p.1 = ui.input(|i| i.time); // replay the tiles' entry animation
+                            }
+                        }
+                    }
                     // Game filter: only worth showing with several games, or to
                     // leave a game picked earlier.
                     let current = match &self.coll {
@@ -1449,14 +1471,18 @@ impl App {
 
         if rows.is_empty() {
             let (icon, t, s) = match self.coll {
-                Coll::Trash => (ic::TRASH, tr("Nothing deleted"), tr("Deleted videos stay here for 30 days.")),
+                Coll::Trash => (ic::TRASH, tr("Nothing deleted"), ""),
                 Coll::Favorites => (ic::STAR, tr("No favorites"), tr("Add a video to your favorites from the player.")),
                 _ if !self.search.is_empty() => (ic::MAGNIFYING_GLASS, tr("No results"), tr("Try another name.")),
                 _ => (ic::FILM_STRIP, tr("No videos"), ""),
             };
             // The default text names the recording shortcut actually set.
             let key = self.settings.hotkey_toggle_record.trim();
-            let hint = if key.is_empty() { tr("Start a game or click Record.").to_string() } else { trf("Start a game or press {key} to record.", &[("key", &key)]) };
+            let days = self.settings.purge_trash_days;
+            let hint = if self.coll == Coll::Trash {
+                // The delay is a setting: never a fixed number of days.
+                if days == 0 { tr("Deleted videos stay here until you delete them for good.").to_string() } else { trf("Deleted videos stay here for {n} days.", &[("n", &days)]) }
+            } else if key.is_empty() { tr("Start a game or click Record.").to_string() } else { trf("Start a game or press {key} to record.", &[("key", &key)]) };
             empty_state(ui, icon, t, if s.is_empty() { &hint } else { s });
             return;
         }
@@ -3425,7 +3451,7 @@ impl eframe::App for App {
         }
         // Mini Lookout: the viewport must be kept alive on every frame,
         // minimized ones included (it lives on while this window is hidden).
-        crate::mini::configure(self.settings.mini_enabled && self.snap.is_none(), self.settings.mini_auto_show, &self.settings.hotkey_mini);
+        crate::mini::configure(self.settings.mini_enabled && self.snap.is_none(), self.settings.mini_auto_show, self.settings.overlay_loading, &self.settings.hotkey_mini);
         if self.snap.is_none() {
             league::overlay::keep(ctx);
         }

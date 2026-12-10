@@ -16,7 +16,7 @@
 //! (without the deobfuscation, the hand-off snapshot and the GSM lookup),
 //! `shared/utils/ranked.ts` (`parseSelectedRole`).
 
-use crate::i18n::tr;
+use crate::i18n::{tr, trk};
 use crate::lcu::history::EMPTY_PUUID;
 use crate::lcu::state::{b, i, s, State};
 use serde_json::Value;
@@ -44,14 +44,37 @@ pub enum Phase {
     InGame,
 }
 
+/// Human-readable gameflow phase (the client's raw `/lol-gameflow` phase),
+/// in English: pass it to `tr` to draw it. The single table of phase
+/// wordings; screens with less room fold some phases together but take the
+/// shared wording from here wherever it matches.
+pub fn phase_label(phase: &str) -> &'static str {
+    match phase {
+        "Lobby" => trk("In a lobby"),
+        "Matchmaking" => trk("Looking for a match"),
+        "CheckedIntoTournament" => trk("Checked into a tournament"),
+        "ReadyCheck" => trk("Match found"),
+        "ChampSelect" => trk("Champion select"),
+        "GameStart" => trk("Game starting"),
+        "FailedToLaunch" => trk("Game failed to launch"),
+        "InProgress" => trk("In game"),
+        "Reconnect" => trk("Reconnect needed"),
+        "WaitingForStats" => trk("Waiting for stats"),
+        "PreEndOfGame" | "EndOfGame" => trk("Post-game"),
+        "TerminatedInError" => trk("Game ended with an error"),
+        _ => trk("Idle"),
+    }
+}
+
 impl Phase {
     /// Label for the UI.
     pub fn label(self) -> &'static str {
         match self {
+            // The page's own states, with no gameflow phase of the same name.
             Phase::Unavailable => tr("No game"),
             Phase::Lobby => tr("Lobby"),
-            Phase::ChampSelect => tr("Champion select"),
-            Phase::InGame => tr("In game"),
+            Phase::ChampSelect => tr(phase_label("ChampSelect")),
+            Phase::InGame => tr(phase_label("InProgress")),
         }
     }
 
