@@ -69,7 +69,6 @@ impl App {
         self.close_player();
         self.search.clear();
         self.coach.add = None;
-        self.stats_edit = None;
         self.settings.sidebar_collapsed = name == "sidebar-collapsed";
         self.settings.tile_size = match name { "tiles-small" => 0, "tiles-large" => 2, _ => 1 };
         self.coll = Coll::All;
@@ -86,7 +85,6 @@ impl App {
                 }
             }
             "dialog-follow" => self.coach.add = Some((String::new(), None)),
-            "dialog-stats" => self.stats_edit = Some(self.settings.stats_link.clone()),
             "toast" => {
                 // Sample messages: one regular toast and one error toast.
                 self.toasts.clear();

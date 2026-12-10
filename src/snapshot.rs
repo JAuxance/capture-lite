@@ -87,7 +87,6 @@ pub const DEFAULT: &[&str] = &[
     "light-library",
     "light-settings-general",
     "dialog-follow",
-    "dialog-stats",
     "toast",
 ];
 

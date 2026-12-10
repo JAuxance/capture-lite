@@ -34,7 +34,6 @@ mod remote;
 mod settings;
 mod signing;
 mod single;
-mod stats_link;
 mod theme;
 mod titles;
 mod updater;

@@ -143,8 +143,6 @@ pub struct Settings {
     pub auto_games: Vec<String>,
     /// Show automatic titles built from the game data.
     pub auto_titles: bool,
-    /// Link to a stats page (U.GG, OP.GG, DPM.LOL…), empty if none.
-    pub stats_link: String,
     // Shortcuts
     /// Global hotkey that saves the last seconds as a clip.
     pub hotkey_save_replay: String,
@@ -271,7 +269,6 @@ impl Default for Settings {
             auto_record: true,
             auto_games: vec!["League of Legends".into()],
             auto_titles: true,
-            stats_link: String::new(),
             hotkey_save_replay: "F8".into(),
             hotkey_toggle_record: "F9".into(),
             hotkey_toggle_buffer: "F10".into(),
