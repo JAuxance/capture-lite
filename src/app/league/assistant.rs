@@ -155,7 +155,7 @@ fn players_overlay(ui: &mut Ui, width: f32, d: &mut Settings) {
         Some(tr("During a game, the shortcut shows both teams over the game: champions, spells, runes, ranks and recent form (borderless mode only). The players are analysed with the settings of the Ongoing game page.")),
         width,
         |g| {
-            g.row(tr("Show during the loading screen"), Some(tr("Opens by itself when the game loads, with every player's rank and stats, and closes when the game starts")), |ui| {
+            g.row(tr("Show during the loading screen"), Some(tr("Each player's rank, win rate and stats on their champion appear inside their card while the game loads")), |ui| {
                 theme::toggle(ui, &mut d.overlay_loading);
             });
         },

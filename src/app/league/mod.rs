@@ -14,6 +14,7 @@ pub mod history;
 pub mod mini;
 pub mod ongoing;
 pub mod overlay;
+pub mod loading;
 mod tag_editor;
 pub mod toolkit;
 pub mod widgets;

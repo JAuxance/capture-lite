@@ -1470,9 +1470,9 @@
   "Deleted videos stay here for {n} days.": "Les vidéos supprimées restent ici {n} jours.",
   "Deleted videos stay here until you delete them for good.": "Les vidéos supprimées restent ici jusqu'à leur suppression définitive.",
   "Not checked yet: the game's settings file was not found.": "Pas encore vérifié : le fichier de paramètres du jeu est introuvable.",
-  "Opens by itself when the game loads, with every player's rank and stats, and closes when the game starts": "S'ouvre tout seul pendant le chargement de la partie, avec le rang et les stats de chaque joueur, et se ferme quand la partie commence",
   "Show during the loading screen": "Afficher pendant l'écran de chargement",
   "Show or hide": "Afficher ou masquer",
   "Shown and hidden with the shortcut at the top of the page": "S'affiche et se masque avec le raccourci en haut de la page",
-  "Rec.": "Enreg."
+  "Rec.": "Enreg.",
+  "Each player's rank, win rate and stats on their champion appear inside their card while the game loads": "Le rang, le taux de victoire et les stats sur le champion de chaque joueur s'affichent dans sa carte pendant le chargement"
 }

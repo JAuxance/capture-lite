@@ -263,6 +263,8 @@ pub struct App {
     snap: Option<crate::snapshot::State>,
     /// Snapshot scene `league-overlay`: a sample game drawn in place of the app.
     overlay_demo: Option<(crate::lcu::ongoing::View, crate::lol::LiveSnapshot)>,
+    /// Snapshot scene `league-loading`: the sample game as loading screen cards.
+    loading_demo: bool,
     /// Settings tab currently shown.
     settings_tab: SettingsTab,
     /// UI state of the League client pages.
@@ -497,6 +499,7 @@ impl App {
             shared,
             snap: crate::snapshot::active().then(Default::default),
             overlay_demo: None,
+            loading_demo: false,
             settings_tab: SettingsTab::General,
             league: Default::default(),
         };
@@ -3451,6 +3454,7 @@ impl eframe::App for App {
         crate::mini::configure(self.settings.mini_enabled && self.snap.is_none(), self.settings.mini_auto_show, self.settings.overlay_loading, &self.settings.hotkey_mini);
         if self.snap.is_none() {
             league::overlay::keep(ctx);
+            league::loading::keep(ctx);
         }
         if crate::mini::mini_enabled() {
             league::mini::keep(ctx, self.settings.mini_pos);
@@ -3504,6 +3508,14 @@ impl eframe::App for App {
         self.inbox_tick();
 
         if let Some((v, live)) = &self.overlay_demo {
+            if self.loading_demo {
+                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+                    league::loading::demo_backdrop(ui);
+                    league::loading::body(ui, v);
+                });
+                self.snapshot_tick(ctx);
+                return;
+            }
             let frame = egui::Frame::none().fill(p().bg).inner_margin(egui::Margin::same(18.0));
             egui::CentralPanel::default().frame(frame).show(ctx, |ui| league::overlay::body(ui, v, Some(live), "F7"));
             self.snapshot_tick(ctx);

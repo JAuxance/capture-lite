@@ -32,6 +32,8 @@ pub struct Panel {
 pub static MINI: Panel = Panel::new("Lookout mini");
 /// Players overlay of the game.
 pub static PLAYERS: Panel = Panel::new("Lookout players");
+/// Stats inside the champion cards of the loading screen.
+pub static CARDS: Panel = Panel::new("Lookout loading");
 /// Size of the players overlay, in points, before it is fitted to the screen.
 pub const PLAYERS_SIZE: [f32; 2] = [1440.0, 652.0];
 
@@ -74,6 +76,18 @@ impl Panel {
             win::fit_on_foreground_screen(h, size);
             win::show(h);
         }
+    }
+
+    /// Shows the window over the game window, cut down to the ten card
+    /// panels. False while the game has no window yet.
+    fn show_over_game(&self) -> bool {
+        let (Some(h), Some(area)) = (self.hwnd(), win::game_area()) else { return false };
+        let slots = card_slots(area[2] as f32, area[3] as f32).map(|r| r.map(|v| v.round() as i32));
+        win::place_cut(h, area, &slots);
+        if !win::visible(h) {
+            win::show(h);
+        }
+        true
     }
 
     /// Hides the window.
@@ -126,6 +140,37 @@ pub fn moved(pos: [f32; 2]) {
 /// Position to save, once.
 pub fn take_moved() -> Option<[f32; 2]> {
     MOVED.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+/// The ten champion cards of the loading screen in a game window of `w` by
+/// `h`, as `[x, y, width, height]`: five on top, then five below. The game
+/// lays them out on a 1024 by 768 canvas scaled to the window's height and
+/// centered, whatever the window's width.
+pub fn card_rects(w: f32, h: f32) -> [[f32; 4]; 10] {
+    const LEFT: f32 = 12.0;
+    const PITCH: f32 = 203.5;
+    const CARD: [f32; 2] = [186.0, 333.0];
+    const ROWS: [f32; 2] = [28.0, 406.0];
+    let s = h / 768.0;
+    let x0 = (w - 1024.0 * s) / 2.0;
+    let mut out = [[0.0; 4]; 10];
+    for (i, r) in out.iter_mut().enumerate() {
+        *r = [x0 + (LEFT + PITCH * (i % 5) as f32) * s, ROWS[i / 5] * s, CARD[0] * s, CARD[1] * s];
+    }
+    out
+}
+
+/// The game being loaded has the ten cards the stats are made for: two teams
+/// of five (not Arena, not a smaller custom game).
+fn cards_ready() -> bool {
+    let v = crate::lcu::ongoing::view();
+    ["TEAM-100", "TEAM-200"].iter().all(|key| v.teams.iter().any(|t| t.0 == *key && (1..=5).contains(&t.1.len())))
+}
+
+/// Where the stats go in each card: across the lower part of the artwork,
+/// above the champion's name, the runes and the player's name.
+pub fn card_slots(w: f32, h: f32) -> [[f32; 4]; 10] {
+    card_rects(w, h).map(|[x, y, cw, ch]| [x + cw * 0.07, y + ch * 0.43, cw * 0.86, ch * 0.35])
 }
 
 /// A game is running (according to the client).
@@ -266,23 +311,26 @@ pub fn spawn_watcher() {
             }
             if was_game && !game {
                 PLAYERS.hide();
+                CARDS.hide();
                 loading_armed = false;
             }
             if game {
                 let started = crate::lol::live().is_some();
                 // Loading screen: the client is in game (both teams are known
                 // from there on) and the game's own API is not answering yet.
-                if loading_armed && !started && phase == "InProgress" && LOADING.load(Ordering::Relaxed) && !PLAYERS.visible() {
-                    PLAYERS.show_centered(PLAYERS_SIZE);
-                    PLAYERS.auto_shown.store(true, Ordering::Relaxed);
-                    loading_armed = false;
-                    log("loading screen: players overlay shown");
+                // Placed again on every pass: the game window appears late
+                // and changes size once while it starts.
+                if loading_armed && !started && phase == "InProgress" && LOADING.load(Ordering::Relaxed) && cards_ready() {
+                    let was = CARDS.visible();
+                    if CARDS.show_over_game() && !was {
+                        log("loading screen: card stats shown");
+                    }
                 }
                 if started {
                     loading_armed = false;
-                    if PLAYERS.auto_shown.load(Ordering::Relaxed) {
-                        PLAYERS.hide();
-                        log("game started: players overlay hidden");
+                    if CARDS.visible() {
+                        CARDS.hide();
+                        log("game started: card stats hidden");
                     }
                 }
             }
@@ -290,7 +338,7 @@ pub fn spawn_watcher() {
             // windows (like the in-game overlay, see `overlay`): re-assert.
             // The repaint request covers a window shown while the main
             // window is hidden and no longer drives the frames.
-            for panel in [&MINI, &PLAYERS] {
+            for panel in [&MINI, &PLAYERS, &CARDS] {
                 if let Some(h) = panel.hwnd().filter(|h| win::visible(*h)) {
                     win::keep_on_top(h);
                     win::repaint(h);
@@ -366,6 +414,70 @@ mod win {
             SetWindowPos(h as HWND, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
         }
     }
+    /// Client area of the game window on screen, as `[x, y, w, h]` pixels.
+    pub fn game_area() -> Option<[i32; 4]> {
+        use windows_sys::Win32::Foundation::{POINT, RECT};
+        use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+        struct Search {
+            pid: u32,
+            best: HWND,
+            size: i32,
+        }
+        unsafe extern "system" fn each(h: HWND, lp: isize) -> i32 {
+            let s = &mut *(lp as *mut Search);
+            let mut pid = 0;
+            GetWindowThreadProcessId(h, &mut pid);
+            if pid != s.pid || IsWindowVisible(h) == 0 || IsIconic(h) != 0 {
+                return 1;
+            }
+            let mut r: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut r);
+            // The game also owns small helper windows: keep the biggest.
+            if r.right * r.bottom > s.size {
+                s.size = r.right * r.bottom;
+                s.best = h;
+            }
+            1
+        }
+        // Process name of the game client (data, matched as is).
+        let pid = crate::games::pid_of("league of legends.exe")?;
+        let mut s = Search { pid, best: std::ptr::null_mut(), size: 0 };
+        unsafe {
+            EnumWindows(Some(each), &mut s as *mut Search as isize);
+            if s.best.is_null() {
+                return None;
+            }
+            let mut r: RECT = std::mem::zeroed();
+            GetClientRect(s.best, &mut r);
+            let mut o = POINT { x: 0, y: 0 };
+            ClientToScreen(s.best, &mut o);
+            // A window still being created is tiny: wait for the real one.
+            (r.right >= 640 && r.bottom >= 480).then_some([o.x, o.y, r.right, r.bottom])
+        }
+    }
+    /// Puts the window on `area` and keeps only `slots` of it (a window
+    /// region): everything else of the window is neither drawn nor clickable.
+    /// Does nothing when the window is already placed that way.
+    pub fn place_cut(h: isize, area: [i32; 4], slots: &[[i32; 4]]) {
+        use windows_sys::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_OR};
+        static LAST: std::sync::Mutex<Option<(isize, [i32; 4])>> = std::sync::Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if *last == Some((h, area)) && visible(h) {
+            return;
+        }
+        *last = Some((h, area));
+        unsafe {
+            SetWindowPos(h as HWND, HWND_TOPMOST, area[0], area[1], area[2], area[3], SWP_NOACTIVATE);
+            let all = CreateRectRgn(0, 0, 0, 0);
+            for s in slots {
+                let one = CreateRectRgn(s[0], s[1], s[0] + s[2], s[1] + s[3]);
+                CombineRgn(all, all, one, RGN_OR);
+                DeleteObject(one);
+            }
+            // The window owns the region from here on.
+            SetWindowRgn(h as HWND, all, 1);
+        }
+    }
     /// Asks the window to paint itself.
     pub fn repaint(h: isize) {
         unsafe {
@@ -414,6 +526,10 @@ mod win {
     pub fn hide(_: isize) {}
     pub fn keep_on_top(_: isize) {}
     pub fn repaint(_: isize) {}
+    pub fn game_area() -> Option<[i32; 4]> {
+        None
+    }
+    pub fn place_cut(_: isize, _: [i32; 4], _: &[[i32; 4]]) {}
     pub fn key_down(_: i32) -> bool {
         false
     }

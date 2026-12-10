@@ -82,6 +82,7 @@ pub const DEFAULT: &[&str] = &[
     "league-toolkit-profile",
     "league-toolkit-friends",
     "league-overlay",
+    "league-loading",
     "light-league-overlay",
     "light-library",
     "light-settings-general",

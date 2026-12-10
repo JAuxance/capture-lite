@@ -75,6 +75,7 @@ impl App {
         self.coll = Coll::All;
         self.view = View::Library;
         self.overlay_demo = None;
+        self.loading_demo = false;
         match name {
             // A search that matches nothing shows the empty-library state
             // without touching the data.
@@ -94,6 +95,11 @@ impl App {
             }
             // The players overlay of the game, with a sample game.
             "league-overlay" => self.overlay_demo = Some(super::league::overlay::demo()),
+            // The same game as stats inside the loading screen cards.
+            "league-loading" => {
+                self.overlay_demo = Some(super::league::overlay::demo());
+                self.loading_demo = true;
+            }
             // `league-<page>[-<tab>]`: a page of the League section, on one of its tabs.
             n if n.starts_with("league-") => {
                 use super::league::{assistant, automation, ongoing, toolkit, Page};

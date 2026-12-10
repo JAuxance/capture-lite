@@ -458,7 +458,7 @@ fn player_cell(ui: &mut Ui, r: Rect, v: &View, pl: &Player, tags: &TagToggles) {
 
 /// Tags the overlay adds: "Main" (the champion is most of the recent
 /// games) and "First time" (never played recently, almost no mastery).
-fn own_tags(pl: &Player) -> Vec<(String, Color32)> {
+pub(super) fn own_tags(pl: &Player) -> Vec<(String, Color32)> {
     let c = p();
     let mut out = Vec::new();
     let Some(a) = pl.analysis.as_deref().filter(|_| pl.champion_id > 0) else { return out };
@@ -543,7 +543,7 @@ fn rank_tooltip(ui: &mut Ui, ranked: &Ranked) {
 }
 
 /// `Diamond II`, `Master` (apex tiers have no division).
-fn division_label(q: &RankedQueue) -> String {
+pub(super) fn division_label(q: &RankedQueue) -> String {
     match q.division.as_str() {
         "" | "NA" => q.tier_name(),
         d => format!("{} {d}", q.tier_name()),
@@ -551,7 +551,7 @@ fn division_label(q: &RankedQueue) -> String {
 }
 
 /// Square badge of a tier: its initial on a tinted square of its color.
-fn tier_badge(ui: &mut Ui, r: Rect, tier: &str) {
+pub(super) fn tier_badge(ui: &mut Ui, r: Rect, tier: &str) {
     let col = tier_color(tier);
     let rank = TIERS.iter().position(|t| *t == tier);
     let painter = ui.painter();
@@ -699,7 +699,7 @@ fn tier_color(tier: &str) -> Color32 {
 }
 
 /// Win rate: grey under 50 %, green to 59 %, accent from 60 %.
-fn rate_color(rate: f64) -> Color32 {
+pub(super) fn rate_color(rate: f64) -> Color32 {
     let c = p();
     match rate {
         r if r >= 0.60 => c.accent,
@@ -709,7 +709,7 @@ fn rate_color(rate: f64) -> Color32 {
 }
 
 /// KDA: grey under 3, green to 3.99, accent to 4.99, gold from 5.
-fn kda_color(kda: f64) -> Color32 {
+pub(super) fn kda_color(kda: f64) -> Color32 {
     let c = p();
     match kda {
         k if k >= 5.0 => c.yellow,
@@ -720,7 +720,7 @@ fn kda_color(kda: f64) -> Color32 {
 }
 
 /// `230k`, `1.2M`.
-fn points(n: i64) -> String {
+pub(super) fn points(n: i64) -> String {
     match n {
         n if n >= 1_000_000 => format!("{:.1}M", n as f64 / 1e6),
         n if n >= 1_000 => format!("{}k", n / 1000),
