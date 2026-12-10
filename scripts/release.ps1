@@ -45,6 +45,16 @@ New-Item -ItemType Directory -Force -Path $env:CARGO_TARGET_DIR | Out-Null
 & icacls $env:CARGO_TARGET_DIR /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Could not restrict the permissions of $env:CARGO_TARGET_DIR" }
 $target = Join-Path $env:CARGO_TARGET_DIR 'release'
+# Panic messages embed the source paths of every crate, so the published exe
+# would carry C:\Users\<name>\.cargo\... thousands of times. The prefixes are
+# rewritten at compile time. CARGO_ENCODED_RUSTFLAGS (0x1F-separated) keeps
+# paths with spaces in one argument.
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+$env:CARGO_ENCODED_RUSTFLAGS = @(
+    "--remap-path-prefix=$cargoHome=cargo",
+    "--remap-path-prefix=$root=lookout",
+    "--remap-path-prefix=$env:CARGO_TARGET_DIR=target"
+) -join [char]0x1F
 
 if (-not $SkipPublish) {
     Step 'Checks'
