@@ -225,6 +225,8 @@ pub struct Settings {
     pub mini_enabled: bool,
     /// Show the mini window by itself in champion select.
     pub mini_auto_show: bool,
+    /// Show the players overlay by itself during the loading screen.
+    pub overlay_loading: bool,
     /// Global hotkey that shows / hides the mini window.
     pub hotkey_mini: String,
     /// Last position of the mini window (screen points), once moved.
@@ -305,6 +307,7 @@ impl Default for Settings {
             sidebar_collapsed: false,
             mini_enabled: true,
             mini_auto_show: true,
+            overlay_loading: true,
             hotkey_mini: "F7".into(),
             mini_pos: None,
             tile_size: 1,

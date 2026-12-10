@@ -51,13 +51,11 @@ pub fn fix(apply: fn() -> Result<bool, String>) {
 /// is on. During a game the config cannot change, so it only waits.
 pub fn spawn(shared: Shared) {
     let _ = std::thread::Builder::new().name("lookout-overlay-cfg".into()).spawn(move || {
-        let mut overlay = false;
+        // Always, not only with the spell panel on: the players overlay needs
+        // Borderless mode too.
+        let _ = &shared;
         loop {
-            // `try_lock`: never block behind the recorder.
-            if let Ok(r) = shared.try_lock() {
-                overlay = r.settings.overlay_enabled;
-            }
-            if overlay && crate::lol::live().is_none() {
+            if crate::lol::live().is_none() {
                 refresh_cfg_status();
             }
             std::thread::sleep(Duration::from_secs(5));

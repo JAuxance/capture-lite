@@ -5,31 +5,13 @@
 //! and the status stack of the secondary window's "Activity" view.
 
 use super::{post, run};
-use crate::i18n::{tr, trf, trk};
+use crate::i18n::{tr, trf};
+use crate::lcu::ongoing::roster::phase_label;
 use crate::lcu::{self, state};
 use crate::theme::{self, Kind};
 use eframe::egui::Ui;
 use egui_phosphor::regular as ic;
 use serde_json::Value;
-
-/// Human-readable gameflow phase, in English (pass it to `tr` to draw it).
-pub fn phase_label(phase: &str) -> &'static str {
-    match phase {
-        "Lobby" => trk("In a lobby"),
-        "Matchmaking" => trk("Looking for a match"),
-        "CheckedIntoTournament" => trk("Checked into a tournament"),
-        "ReadyCheck" => trk("Match found"),
-        "ChampSelect" => trk("Champion select"),
-        "GameStart" => trk("Game starting"),
-        "FailedToLaunch" => trk("Game failed to launch"),
-        "InProgress" => trk("In game"),
-        "Reconnect" => trk("Reconnect needed"),
-        "WaitingForStats" => trk("Waiting for stats"),
-        "PreEndOfGame" | "EndOfGame" => trk("Post-game"),
-        "TerminatedInError" => trk("Game ended with an error"),
-        _ => trk("Idle"),
-    }
-}
 
 /// `m:ss` of a number of seconds.
 pub fn clock(secs: f64) -> String {

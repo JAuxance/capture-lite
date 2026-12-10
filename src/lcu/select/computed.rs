@@ -74,10 +74,18 @@ pub const END_MARGIN_MS: f64 = 1_500.0;
 ///
 /// Why: with only one position filled in, every other position banned
 /// nothing, and a champion hovered by a teammate left no fallback.
-pub fn ban_candidates(lists: &std::collections::BTreeMap<String, Vec<i64>>, position: &str) -> Vec<i64> {
+///
+/// "None" in the position's own list ends it: the player asked for no ban
+/// past that point, so the other lists are not used. Only the lists of
+/// `allowed` positions count (the ones the settings page shows): a key left by
+/// an older version would ban a champion nobody can see or remove.
+pub fn ban_candidates(lists: &std::collections::BTreeMap<String, Vec<i64>>, position: &str, allowed: &[&str]) -> Vec<i64> {
     let mut out: Vec<i64> = list_of(lists, position).to_vec();
+    if out.contains(&NONE_CHAMPION) {
+        return out;
+    }
     for (pos, list) in lists {
-        if pos == position {
+        if pos == position || !allowed.contains(&pos.as_str()) {
             continue;
         }
         for &c in list {
@@ -337,29 +345,59 @@ pub fn expected_picks(list: &[i64], p: &PickInput) -> Vec<Expected> {
         .collect()
 }
 
-/// Status of each champion of a ban list. `bannable` may contain `-1`,
-/// which allows an empty ban.
-pub fn expected_bans(list: &[i64], grid: &HashMap<i64, Value>, bannable: &[i64]) -> Vec<Expected> {
-    let empty = Value::Null;
+/// Champions the session itself says not to ban: already banned by either
+/// team, being banned by an ally right now, or wanted or picked by an ally.
+/// Read from the session because the champion grid is only loaded when the
+/// champion select starts and can be late or missing.
+pub fn ban_blocked(session: &Value) -> Vec<Expected> {
+    let me = my_cell(session);
+    let mut out = Vec::new();
+    for key in ["myTeamBans", "theirTeamBans"] {
+        for c in session.pointer(&format!("/bans/{key}")).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_i64) {
+            out.push((c, ChampStatus::Banned));
+        }
+    }
+    for a in action_groups(session).flatten().filter(|a| s(a, "type") == "ban" && i(a, "championId") != 0) {
+        if b(a, "completed") || (i(a, "actorCellId") != me && b(a, "isAllyAction")) {
+            out.push((i(a, "championId"), ChampStatus::Banned));
+        }
+    }
+    for m in session.get("myTeam").and_then(Value::as_array).into_iter().flatten().filter(|m| i(m, "cellId") != me) {
+        for key in ["championPickIntent", "championId"] {
+            if i(m, key) != 0 {
+                out.push((i(m, key), ChampStatus::PickIntented));
+            }
+        }
+    }
+    out
+}
+
+/// Status of each champion of a ban list. `blocked` comes from
+/// [`ban_blocked`] plus the champions the client refused for this turn.
+///
+/// A champion is bannable unless something says otherwise: an empty
+/// `bannable` list or a champion missing from the grid means the data has not
+/// arrived, and treating that as "cannot ban" left the turn without any ban.
+pub fn expected_bans(list: &[i64], grid: &HashMap<i64, Value>, bannable: &[i64], blocked: &[Expected]) -> Vec<Expected> {
     list.iter()
         .map(|&c| {
-            // Fix: the grid has no entry for "None", which made the empty ban
-            // permanently "unknown" in the original; it only depends on the
-            // bannable list.
-            let g = match grid.get(&c) {
-                Some(g) => g,
-                None if c == NONE_CHAMPION => &empty,
-                None => return (c, ChampStatus::Unknown),
-            };
-            if !bannable.contains(&c) {
+            // The empty ban is always allowed in the list; several are fine.
+            if c == NONE_CHAMPION {
+                return (c, ChampStatus::Bannable);
+            }
+            if let Some(found) = blocked.iter().find(|e| e.0 == c) {
+                return (c, found.1);
+            }
+            if !bannable.is_empty() && !bannable.contains(&c) {
                 return (c, ChampStatus::Unbannable);
             }
-            // Several empty bans are allowed.
-            if sel(g, "isBanned") && c != NONE_CHAMPION {
-                return (c, ChampStatus::Banned);
-            }
-            if sel(g, "pickIntented") && !sel(g, "pickIntentedByMe") {
-                return (c, ChampStatus::PickIntented);
+            if let Some(g) = grid.get(&c) {
+                if sel(g, "isBanned") {
+                    return (c, ChampStatus::Banned);
+                }
+                if sel(g, "pickIntented") && !sel(g, "pickIntentedByMe") {
+                    return (c, ChampStatus::PickIntented);
+                }
             }
             (c, ChampStatus::Bannable)
         })
@@ -401,6 +439,8 @@ pub struct Inputs<'a> {
     pub bannable: &'a [i64],
     /// `subset-champion-list`.
     pub subset: &'a [i64],
+    /// Champions the client refused to ban during this turn.
+    pub ban_refused: &'a [i64],
     /// Wall clock, Unix ms.
     pub now_ms: f64,
 }
@@ -465,7 +505,11 @@ pub fn derive(inp: &Inputs, cfg: &Config) -> Derived {
     let bench_enabled = b(session, "benchEnabled");
     let champ = current_champion(session);
     let mv = get_move(&MoveInput { pick_intenting, active_action: active, allow_subset, bench_enabled, current_champion: champ, phase: ph });
-    let position = assigned_position(session).unwrap_or_else(|| "default".into());
+    // A position the mode has no list for (a lane in normal draft, where
+    // there is one list for everybody) uses the first list of the mode.
+    let position = assigned_position(session)
+        .filter(|p| group.is_none_or(|g| g.positions.contains(&p.as_str())))
+        .unwrap_or_else(|| "default".into());
     let scoped = scoped_bench(inp.subset, session);
     let (mut picks, mut bans, mut swaps) = (None, None, None);
     if let Some(g) = group {
@@ -481,7 +525,9 @@ pub fn derive(inp: &Inputs, cfg: &Config) -> Derived {
             subset: inp.subset,
         };
         picks = Some(expected_picks(pick_list, &pi));
-        bans = Some(expected_bans(&ban_candidates(&ban.champions, &position), inp.grid, inp.bannable));
+        let mut blocked = ban_blocked(session);
+        blocked.extend(inp.ban_refused.iter().map(|&c| (c, ChampStatus::Unbannable)));
+        bans = Some(expected_bans(&ban_candidates(&ban.champions, &position, g.positions), inp.grid, inp.bannable, &blocked));
         swaps = expected_swaps(pick_list, bench_enabled, &scoped, inp.pickable, allow_subset, ph == "BAN_PICK", inp.subset);
     }
     Derived {
@@ -795,7 +841,7 @@ mod tests {
     }
 
     fn derive_with(session: &Value, gameflow: &Value, grid: &HashMap<i64, Value>, pickable: &[i64], bannable: &[i64], subset: &[i64], cfg: &Config) -> Derived {
-        derive(&Inputs { session, gameflow: Some(gameflow), grid, pickable, bannable, subset, now_ms: 1000.0 }, cfg)
+        derive(&Inputs { session, gameflow: Some(gameflow), grid, pickable, bannable, subset, ban_refused: &[], now_ms: 1000.0 }, cfg)
     }
 
     // ---- Phase-calibrated delay (Akari's computed-state.test.ts)
@@ -830,9 +876,14 @@ mod tests {
         let mut lists = std::collections::BTreeMap::new();
         lists.insert("bottom".to_string(), vec![29, NONE_CHAMPION]);
         lists.insert("top".to_string(), vec![86, 29]);
-        assert_eq!(ban_candidates(&lists, "jungle"), vec![29, 86]);
-        assert_eq!(ban_candidates(&lists, "top"), vec![86, 29]);
-        assert_eq!(ban_candidates(&lists, "bottom"), vec![29, NONE_CHAMPION, 86]);
+        let lanes = ["top", "jungle", "middle", "bottom", "utility"];
+        assert_eq!(ban_candidates(&lists, "jungle", &lanes), vec![29, 86]);
+        assert_eq!(ban_candidates(&lists, "top", &lanes), vec![86, 29]);
+        // "None" ends the list: no fallback on the other positions.
+        assert_eq!(ban_candidates(&lists, "bottom", &lanes), vec![29, NONE_CHAMPION]);
+        // A list the settings page does not show is never used.
+        lists.insert("default".to_string(), vec![777]);
+        assert_eq!(ban_candidates(&lists, "jungle", &lanes), vec![29, 86]);
     }
 
     #[test]
@@ -976,14 +1027,18 @@ mod tests {
         grid.insert(4, free());
         let bannable = [1, 2, 3, NONE_CHAMPION];
         assert_eq!(
-            expected_bans(&[1, 2, 3, 4, 9, NONE_CHAMPION], &grid, &bannable),
-            vec![(1, Bannable), (2, Banned), (3, PickIntented), (4, Unbannable), (9, Unknown), (NONE_CHAMPION, Bannable)]
+            expected_bans(&[1, 2, 3, 4, 9, NONE_CHAMPION], &grid, &bannable, &[]),
+            vec![(1, Bannable), (2, Banned), (3, PickIntented), (4, Unbannable), (9, Unbannable), (NONE_CHAMPION, Bannable)]
         );
-        // Empty ban not allowed by the queue.
-        assert_eq!(expected_bans(&[NONE_CHAMPION], &grid, &[1]), vec![(NONE_CHAMPION, Unbannable)]);
+        // Nothing received yet (empty grid, empty bannable list): still bannable,
+        // the turn must not pass without a ban.
+        assert_eq!(expected_bans(&[1, 9], &HashMap::new(), &[], &[]), vec![(1, Bannable), (9, Bannable)]);
+        // Refused by the client or taken by an ally: skipped, the next one is used.
+        assert_eq!(expected_bans(&[1, 4], &grid, &[1, 4], &[(1, Unbannable)]), vec![(1, Unbannable), (4, Bannable)]);
+        assert_eq!(expected_bans(&[NONE_CHAMPION], &grid, &[1], &[]), vec![(NONE_CHAMPION, Bannable)]);
         // A banned "None" grid entry can still be used again.
         grid.insert(NONE_CHAMPION, grid_entry(true, true, false, false, false, false));
-        assert_eq!(expected_bans(&[NONE_CHAMPION], &grid, &bannable), vec![(NONE_CHAMPION, Bannable)]);
+        assert_eq!(expected_bans(&[NONE_CHAMPION], &grid, &bannable, &[]), vec![(NONE_CHAMPION, Bannable)]);
     }
 
     #[test]
@@ -1047,7 +1102,7 @@ mod tests {
         assert_eq!(ban_reaction(Some(&ctx), None, None), Reaction::Schedule { completed: false, intent: false, action_id: 7, notify: true });
         // Shown: show-and-lock-in locks at twice the delay from the phase start.
         let s2 = session(json!([[act(7, 2, "ban", 2, false)]]), "BAN_PICK");
-        let d2 = derive(&Inputs { session: &s2, gameflow: Some(&ranked()), grid: &grid, pickable: &[], bannable: &[1, 2], subset: &[], now_ms: 3_000.0 }, &cfg);
+        let d2 = derive(&Inputs { session: &s2, gameflow: Some(&ranked()), grid: &grid, pickable: &[], bannable: &[1, 2], subset: &[], ban_refused: &[], now_ms: 3_000.0 }, &cfg);
         let ctx2 = ban_context(&d2, &ban, false).unwrap();
         assert_eq!((ctx2.mv, ctx2.delay_ms), (Move::CompleteBan, 2_000.0));
         assert_eq!(
@@ -1067,7 +1122,7 @@ mod tests {
         cfg.ban.get_mut("ranked").unwrap().delay_seconds = 2.0;
         let s = session(json!([[act(7, 2, "ban", 0, false)]]), "BAN_PICK");
         // 1.5 s after the reference: 0.5 s left to reach the 2 s mark.
-        let d = derive(&Inputs { session: &s, gameflow: Some(&ranked()), grid: &grid, pickable: &[], bannable: &[2], subset: &[], now_ms: 2_500.0 }, &cfg);
+        let d = derive(&Inputs { session: &s, gameflow: Some(&ranked()), grid: &grid, pickable: &[], bannable: &[2], subset: &[], ban_refused: &[], now_ms: 2_500.0 }, &cfg);
         assert_eq!(ban_context(&d, &cfg.ban_of("ranked"), false).unwrap().delay_ms, 500.0);
     }
 
@@ -1226,7 +1281,7 @@ mod tests {
         assert_eq!(bench_target(&d, &cfg.pick_of("aram"), false, |_| Some(0.0)).map(|t| t.0), Some(1));
         // Capped by the remaining time of the phase (28.5 s here).
         cfg.pick.get_mut("aram").unwrap().bench_swap_delay_seconds = 100.0;
-        let d = derive(&Inputs { session: &s, gameflow: Some(&aram()), grid: &HashMap::new(), pickable: &[1, 2], bannable: &[], subset: &[], now_ms: 2_500.0 }, &cfg);
+        let d = derive(&Inputs { session: &s, gameflow: Some(&aram()), grid: &HashMap::new(), pickable: &[1, 2], bannable: &[], subset: &[], ban_refused: &[], now_ms: 2_500.0 }, &cfg);
         assert_eq!(bench_target(&d, &cfg.pick_of("aram"), false, |_| Some(0.0)).map(|t| t.1), Some(28_500.0));
     }
 
@@ -1256,5 +1311,26 @@ mod tests {
         assert!(!trade_decision(&d, &pick, false, Some(&higher), Some(0.0)).unwrap().accept);
         let eager = PickConfig { bench_select_first_available: true, ..pick };
         assert!(trade_decision(&d, &eager, false, Some(&higher), Some(0.0)).unwrap().accept);
+    }
+
+    #[test]
+    fn session_blocks_bans_and_ally_picks() {
+        use ChampStatus::*;
+        let session = serde_json::json!({
+            "localPlayerCellId": 0,
+            "bans": { "myTeamBans": [5], "theirTeamBans": [] },
+            "actions": [[
+                { "id": 1, "type": "ban", "championId": 6, "completed": true, "actorCellId": 7, "isAllyAction": false },
+                { "id": 2, "type": "ban", "championId": 7, "completed": false, "actorCellId": 2, "isAllyAction": true },
+                // Our own hover is not a reason to skip the champion.
+                { "id": 3, "type": "ban", "championId": 9, "completed": false, "actorCellId": 0, "isAllyAction": true }
+            ]],
+            "myTeam": [{ "cellId": 0, "championPickIntent": 10 }, { "cellId": 2, "championPickIntent": 8 }]
+        });
+        let blocked = ban_blocked(&session);
+        assert_eq!(
+            expected_bans(&[5, 6, 7, 8, 9, 10], &HashMap::new(), &[], &blocked),
+            vec![(5, Banned), (6, Banned), (7, Banned), (8, PickIntented), (9, Bannable), (10, Bannable)]
+        );
     }
 }

@@ -105,7 +105,11 @@ impl App {
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 46.0), Sense::click());
         let hov = theme::anim::flag(ui.ctx(), resp.id.with("hov"), resp.hovered(), theme::anim::FAST);
         let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-        if hov > 0.0 {
+        // The header is the entry of the match history page: shown selected on it.
+        let selected = self.view == View::Client(league::Page::History);
+        if selected {
+            painter.rect_filled(rect, Rounding::same(6.0), c.control);
+        } else if hov > 0.0 {
             painter.rect_filled(rect, Rounding::same(6.0), theme::lerp_color(Color32::TRANSPARENT, c.hover, hov));
         }
         // Avatar, centred when the sidebar is collapsed.
@@ -163,6 +167,8 @@ impl App {
         let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(trf("{tip}\nClick to open your match history", &[("tip", &tip)]));
         if resp.clicked() {
             self.close_player();
+            // Always the user's own history, whichever player was looked at last.
+            self.league.history.show_self();
             self.view = View::Client(league::Page::History);
         }
     }

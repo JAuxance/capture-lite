@@ -240,6 +240,11 @@ pub struct State {
 
 impl State {
     /// Opens (or focuses) a player's tab.
+    /// Shows the user's own tab (the first one once the account is known).
+    pub fn show_self(&mut self) {
+        self.active = self.tabs.iter().position(|t| t.puuid == self.self_puuid).unwrap_or(0);
+    }
+
     pub fn open(&mut self, puuid: &str, summoner: Option<Summoner>) {
         if puuid.is_empty() {
             return;

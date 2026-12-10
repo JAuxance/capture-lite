@@ -31,7 +31,7 @@ use crate::lcu::history::{Game, QueueFilter, Source};
 use crate::lcu::ongoing::insight::{self, GroupKind};
 use crate::lcu::ongoing::roster::Phase;
 use crate::lcu::ongoing::{self, OrderBy, TagPreference, View};
-use crate::lcu::{self, assets, players};
+use crate::lcu::{self, assets};
 use crate::theme::{self, p, Kind};
 use eframe::egui::{self, vec2, Color32, Margin, RichText, Rounding, Sense, Ui};
 use egui_phosphor::regular as ic;
@@ -462,7 +462,6 @@ fn cards_grid(
 
 /// Tag editor dialog (saved in the local players database).
 fn tag_editor(ui: &mut Ui, st: &mut State) {
-    let c = p();
     let Some(ed) = st.tag_editor.as_mut() else { return };
     let mut close = false;
     let mut save: Option<Option<String>> = None;
@@ -479,42 +478,16 @@ fn tag_editor(ui: &mut Ui, st: &mut State) {
             ui.add_space(4.0);
             ui.label(theme::secondary(tr("A private note, kept on this computer. It is shown on the player's card in your next games."), 12.5));
             ui.add_space(10.0);
-            ui.add(egui::TextEdit::multiline(&mut ed.text).hint_text(tr("Note about this player")).desired_rows(3).desired_width(f32::INFINITY));
-            let mut cfg = lcu::config::get();
-            if !cfg.players.tag_phrases.is_empty() {
-                ui.add_space(8.0);
-                ui.label(theme::secondary(tr("Quick phrases"), 11.5));
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = vec2(5.0, 5.0);
-                    for ph in &cfg.players.tag_phrases {
-                        let r = egui::Frame::none().fill(c.control).rounding(Rounding::same(6.0)).inner_margin(Margin::symmetric(8.0, 3.0)).show(ui, |ui| {
-                            ui.label(theme::text(ph, 12.0));
-                        });
-                        if r.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                            if !ed.text.trim().is_empty() {
-                                ed.text.push(' ');
-                            }
-                            ed.text.push_str(ph);
-                        }
-                    }
-                });
-            }
-            ui.add_space(12.0);
-            ui.horizontal(|ui| {
-                if theme::button(ui, Kind::Primary, Some(ic::FLOPPY_DISK), tr("Save")).clicked() {
-                    save = Some(Some(ed.text.clone()));
-                }
-                if theme::button(ui, Kind::Secondary, None, tr("Remove tag")).clicked() {
-                    save = Some(None);
-                }
-                let can_add = !ed.text.trim().is_empty() && !cfg.players.tag_phrases.iter().any(|x| x == ed.text.trim());
-                if can_add && theme::button(ui, Kind::Plain, Some(ic::PLUS), tr("Add as phrase")).clicked() {
-                    let mut list = cfg.players.tag_phrases.clone();
-                    list.push(ed.text.clone());
-                    cfg.players.tag_phrases = players::normalize_phrases(&list);
-                    let phrases = cfg.players.tag_phrases.clone();
-                    lcu::config::update(|c| c.players.tag_phrases = phrases);
-                }
+            let opts = super::tag_editor::Options {
+                hint: tr("Note about this player"),
+                rows: 3,
+                gap_phrases: 8.0,
+                gap_buttons: 12.0,
+                remove_label: tr("Remove tag"),
+                // The dialog closes once the tag is removed.
+                clear_on_remove: false,
+            };
+            save = super::tag_editor::ui(ui, &mut ed.text, &opts, |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if theme::button(ui, Kind::Plain, None, tr("Cancel")).clicked() {
                         close = true;
@@ -526,18 +499,9 @@ fn tag_editor(ui: &mut Ui, st: &mut State) {
         close = true;
     }
     if let Some(tag) = save {
-        let puuid = ed.puuid.clone();
-        match players::key_for(&puuid) {
-            Some(key) => match players::with(|s| s.update_tag(&key, tag.as_deref(), players::now_ms())) {
-                Ok(()) => {
-                    let saved = tag.as_deref().is_some_and(|t| !t.trim().is_empty());
-                    lcu::toast(false, if saved { tr("Tag saved") } else { tr("Tag removed") });
-                    ongoing::reload_saved(&puuid);
-                    close = true;
-                }
-                Err(e) => lcu::toast(true, trf("Could not save the tag: {e}", &[("e", &e)])),
-            },
-            None => lcu::toast(true, tr("Not connected to the League client")),
+        if super::tag_editor::store(&ed.puuid, tag.as_deref(), tr("Tag removed")) {
+            ongoing::reload_saved(&ed.puuid);
+            close = true;
         }
     }
     if close {
