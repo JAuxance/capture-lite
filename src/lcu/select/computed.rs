@@ -376,10 +376,12 @@ pub fn ban_blocked(session: &Value) -> Vec<Expected> {
 /// Status of each champion of a ban list. `blocked` comes from
 /// [`ban_blocked`] plus the champions the client refused for this turn.
 ///
-/// A champion is bannable unless something says otherwise: an empty
-/// `bannable` list or a champion missing from the grid means the data has not
-/// arrived, and treating that as "cannot ban" left the turn without any ban.
-pub fn expected_bans(list: &[i64], grid: &HashMap<i64, Value>, bannable: &[i64], blocked: &[Expected]) -> Vec<Expected> {
+/// A champion is bannable unless the session or the grid says otherwise. The
+/// client's `bannable-champion-ids` is not used: read before the ban phase
+/// really starts it is incomplete, and every champion of the list was then
+/// seen as "cannot be banned" (no ban at all in ranked). A champion the
+/// client refuses comes back in `blocked` and the next one is tried.
+pub fn expected_bans(list: &[i64], grid: &HashMap<i64, Value>, blocked: &[Expected]) -> Vec<Expected> {
     list.iter()
         .map(|&c| {
             // Blocked first, the empty ban included: the client can refuse it,
@@ -390,9 +392,6 @@ pub fn expected_bans(list: &[i64], grid: &HashMap<i64, Value>, bannable: &[i64],
             // Otherwise the empty ban is always allowed; several are fine.
             if c == NONE_CHAMPION {
                 return (c, ChampStatus::Bannable);
-            }
-            if !bannable.is_empty() && !bannable.contains(&c) {
-                return (c, ChampStatus::Unbannable);
             }
             if let Some(g) = grid.get(&c) {
                 if sel(g, "isBanned") {
@@ -438,8 +437,6 @@ pub struct Inputs<'a> {
     pub grid: &'a HashMap<i64, Value>,
     /// `pickable-champion-ids`.
     pub pickable: &'a [i64],
-    /// `bannable-champion-ids`.
-    pub bannable: &'a [i64],
     /// `subset-champion-list`.
     pub subset: &'a [i64],
     /// Champions the client refused to ban during this turn.
@@ -530,7 +527,7 @@ pub fn derive(inp: &Inputs, cfg: &Config) -> Derived {
         picks = Some(expected_picks(pick_list, &pi));
         let mut blocked = ban_blocked(session);
         blocked.extend(inp.ban_refused.iter().map(|&c| (c, ChampStatus::Unbannable)));
-        bans = Some(expected_bans(&ban_candidates(&ban.champions, &position, g.positions), inp.grid, inp.bannable, &blocked));
+        bans = Some(expected_bans(&ban_candidates(&ban.champions, &position, g.positions), inp.grid, &blocked));
         swaps = expected_swaps(pick_list, bench_enabled, &scoped, inp.pickable, allow_subset, ph == "BAN_PICK", inp.subset);
     }
     Derived {
@@ -843,8 +840,8 @@ mod tests {
         c
     }
 
-    fn derive_with(session: &Value, gameflow: &Value, grid: &HashMap<i64, Value>, pickable: &[i64], bannable: &[i64], subset: &[i64], cfg: &Config) -> Derived {
-        derive(&Inputs { session, gameflow: Some(gameflow), grid, pickable, bannable, subset, ban_refused: &[], now_ms: 1000.0 }, cfg)
+    fn derive_with(session: &Value, gameflow: &Value, grid: &HashMap<i64, Value>, pickable: &[i64], _bannable: &[i64], subset: &[i64], cfg: &Config) -> Derived {
+        derive(&Inputs { session, gameflow: Some(gameflow), grid, pickable, subset, ban_refused: &[], now_ms: 1000.0 }, cfg)
     }
 
     // ---- Phase-calibrated delay (Akari's computed-state.test.ts)
@@ -1030,22 +1027,21 @@ mod tests {
         grid.insert(2, grid_entry(true, true, false, false, true, false));
         grid.insert(3, grid_entry(true, false, true, false, false, false));
         grid.insert(4, free());
-        let bannable = [1, 2, 3, NONE_CHAMPION];
         assert_eq!(
-            expected_bans(&[1, 2, 3, 4, 9, NONE_CHAMPION], &grid, &bannable, &[]),
-            vec![(1, Bannable), (2, Banned), (3, PickIntented), (4, Unbannable), (9, Unbannable), (NONE_CHAMPION, Bannable)]
+            expected_bans(&[1, 2, 3, 4, 9, NONE_CHAMPION], &grid, &[]),
+            vec![(1, Bannable), (2, Banned), (3, PickIntented), (4, Bannable), (9, Bannable), (NONE_CHAMPION, Bannable)]
         );
-        // Nothing received yet (empty grid, empty bannable list): still bannable,
+        // Nothing received yet (empty grid): still bannable,
         // the turn must not pass without a ban.
-        assert_eq!(expected_bans(&[1, 9], &HashMap::new(), &[], &[]), vec![(1, Bannable), (9, Bannable)]);
+        assert_eq!(expected_bans(&[1, 9], &HashMap::new(), &[]), vec![(1, Bannable), (9, Bannable)]);
         // Refused by the client or taken by an ally: skipped, the next one is used.
-        assert_eq!(expected_bans(&[1, 4], &grid, &[1, 4], &[(1, Unbannable)]), vec![(1, Unbannable), (4, Bannable)]);
-        assert_eq!(expected_bans(&[NONE_CHAMPION], &grid, &[1], &[]), vec![(NONE_CHAMPION, Bannable)]);
+        assert_eq!(expected_bans(&[1, 4], &grid, &[(1, Unbannable)]), vec![(1, Unbannable), (4, Bannable)]);
+        assert_eq!(expected_bans(&[NONE_CHAMPION], &grid, &[]), vec![(NONE_CHAMPION, Bannable)]);
         // A refused empty ban is not tried again.
-        assert_eq!(expected_bans(&[NONE_CHAMPION], &grid, &[1], &[(NONE_CHAMPION, Unbannable)]), vec![(NONE_CHAMPION, Unbannable)]);
+        assert_eq!(expected_bans(&[NONE_CHAMPION], &grid, &[(NONE_CHAMPION, Unbannable)]), vec![(NONE_CHAMPION, Unbannable)]);
         // A banned "None" grid entry can still be used again.
         grid.insert(NONE_CHAMPION, grid_entry(true, true, false, false, false, false));
-        assert_eq!(expected_bans(&[NONE_CHAMPION], &grid, &bannable, &[]), vec![(NONE_CHAMPION, Bannable)]);
+        assert_eq!(expected_bans(&[NONE_CHAMPION], &grid, &[]), vec![(NONE_CHAMPION, Bannable)]);
     }
 
     #[test]
@@ -1109,7 +1105,7 @@ mod tests {
         assert_eq!(ban_reaction(Some(&ctx), None, None), Reaction::Schedule { completed: false, intent: false, action_id: 7, notify: true });
         // Shown: show-and-lock-in locks at twice the delay from the phase start.
         let s2 = session(json!([[act(7, 2, "ban", 2, false)]]), "BAN_PICK");
-        let d2 = derive(&Inputs { session: &s2, gameflow: Some(&ranked()), grid: &grid, pickable: &[], bannable: &[1, 2], subset: &[], ban_refused: &[], now_ms: 3_000.0 }, &cfg);
+        let d2 = derive(&Inputs { session: &s2, gameflow: Some(&ranked()), grid: &grid, pickable: &[], subset: &[], ban_refused: &[], now_ms: 3_000.0 }, &cfg);
         let ctx2 = ban_context(&d2, &ban, false).unwrap();
         assert_eq!((ctx2.mv, ctx2.delay_ms), (Move::CompleteBan, 2_000.0));
         assert_eq!(
@@ -1129,7 +1125,7 @@ mod tests {
         cfg.ban.get_mut("ranked").unwrap().delay_seconds = 2.0;
         let s = session(json!([[act(7, 2, "ban", 0, false)]]), "BAN_PICK");
         // 1.5 s after the reference: 0.5 s left to reach the 2 s mark.
-        let d = derive(&Inputs { session: &s, gameflow: Some(&ranked()), grid: &grid, pickable: &[], bannable: &[2], subset: &[], ban_refused: &[], now_ms: 2_500.0 }, &cfg);
+        let d = derive(&Inputs { session: &s, gameflow: Some(&ranked()), grid: &grid, pickable: &[], subset: &[], ban_refused: &[], now_ms: 2_500.0 }, &cfg);
         assert_eq!(ban_context(&d, &cfg.ban_of("ranked"), false).unwrap().delay_ms, 500.0);
     }
 
@@ -1288,7 +1284,7 @@ mod tests {
         assert_eq!(bench_target(&d, &cfg.pick_of("aram"), false, |_| Some(0.0)).map(|t| t.0), Some(1));
         // Capped by the remaining time of the phase (28.5 s here).
         cfg.pick.get_mut("aram").unwrap().bench_swap_delay_seconds = 100.0;
-        let d = derive(&Inputs { session: &s, gameflow: Some(&aram()), grid: &HashMap::new(), pickable: &[1, 2], bannable: &[], subset: &[], ban_refused: &[], now_ms: 2_500.0 }, &cfg);
+        let d = derive(&Inputs { session: &s, gameflow: Some(&aram()), grid: &HashMap::new(), pickable: &[1, 2], subset: &[], ban_refused: &[], now_ms: 2_500.0 }, &cfg);
         assert_eq!(bench_target(&d, &cfg.pick_of("aram"), false, |_| Some(0.0)).map(|t| t.1), Some(28_500.0));
     }
 
@@ -1336,7 +1332,7 @@ mod tests {
         });
         let blocked = ban_blocked(&session);
         assert_eq!(
-            expected_bans(&[5, 6, 7, 8, 9, 10], &HashMap::new(), &[], &blocked),
+            expected_bans(&[5, 6, 7, 8, 9, 10], &HashMap::new(), &blocked),
             vec![(5, Banned), (6, Banned), (7, Banned), (8, PickIntented), (9, Bannable), (10, Bannable)]
         );
     }

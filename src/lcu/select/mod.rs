@@ -343,13 +343,26 @@ pub struct Select {
     ban_refused: Vec<(i64, i64)>,
     /// Failed attempts of the ban being tried: (action, champion, count).
     ban_fail: Option<(i64, i64, u8)>,
-    /// Bannable champions read when our ban turn started: (action, ids). The
-    /// list loaded with the champion select is empty before the ban phase.
-    ban_fresh: Option<(i64, Vec<i64>)>,
     /// Ban turn already explained in the log (action id).
     ban_logged: Option<i64>,
     /// Decide again on the next tick (a ban was refused).
     force: bool,
+}
+
+/// Line in `select.log`, next to the capture log: what the ban automation
+/// saw and did, the only trace left once the champion select is over.
+fn trace(line: &str) {
+    use std::io::Write;
+    if cfg!(test) {
+        return;
+    }
+    let path = crate::paths::get().capture_log.with_file_name("select.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "{} {line}", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"));
+    }
 }
 
 /// Wall clock in Unix ms (reference of the session timer).
@@ -446,27 +459,11 @@ impl Select {
         let disabled = DISABLED.load(Ordering::Relaxed);
         let cfg = &cx.cfg.select;
         let pickable = cx.st.ids("/lol-champ-select/v1/pickable-champion-ids");
-        let mut bannable = cx.st.ids("/lol-champ-select/v1/bannable-champion-ids");
-        // Our ban turn (really started, not the planning before it): ask the
-        // client once for what can be banned now.
+        // Our ban action, to forget the refusals of another turn.
         let ban_action = {
             let current = computed::current_actions(session);
             computed::active_action(&current).filter(|a| s(a, "type") == "ban" && super::state::b(a, "isInProgress")).map(|a| super::state::i(a, "id"))
         };
-        if let Some(id) = ban_action {
-            if self.ban_fresh.as_ref().map(|f| f.0) != Some(id) {
-                let ids = cx.api.get_opt("/lol-champ-select/v1/bannable-champion-ids").ok().flatten();
-                let ids = ids.as_ref().and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_i64()).collect()).unwrap_or_default();
-                // An empty answer is asked again on the next event.
-                let ids: Vec<i64> = ids;
-                if !ids.is_empty() {
-                    self.ban_fresh = Some((id, ids));
-                }
-            }
-            if let Some((_, ids)) = self.ban_fresh.as_ref().filter(|f| !f.1.is_empty()) {
-                bannable = ids.clone();
-            }
-        }
         let refused: Vec<i64> = self.ban_refused.iter().filter(|r| Some(r.0) == ban_action).map(|r| r.1).collect();
         let subset = cx.st.ids("/lol-lobby-team-builder/champ-select/v1/subset-champion-list");
         let d = computed::derive(
@@ -475,7 +472,6 @@ impl Select {
                 gameflow: cx.st.gameflow(),
                 grid: &cx.st.grid,
                 pickable: &pickable,
-                bannable: &bannable,
                 subset: &subset,
                 ban_refused: &refused,
                 now_ms: now_ms(),
@@ -495,12 +491,13 @@ impl Select {
     fn react_ban(&mut self, cx: &Cx, d: &Derived, ban: &BanConfig, disabled: bool) {
         let ctx = computed::ban_context(d, ban, disabled);
         let turn = d.active_action.as_ref().filter(|_| matches!(d.mv, Some(computed::Move::ShowBan | computed::Move::CompleteBan))).map(|a| super::state::i(a, "id"));
-        // Our turn, the automation is on and nothing will be banned: say why
-        // once in the log, with the status of every candidate.
-        if let (None, Some(id), true) = (&ctx, turn, ban.enabled && !disabled) {
+        // Our turn with the automation on: one line in `select.log` with the
+        // status of every candidate and what was decided.
+        if let (Some(id), true) = (turn, ban.enabled && !disabled) {
             if self.ban_logged != Some(id) {
                 self.ban_logged = Some(id);
-                super::state::log::warn(&format!("auto ban: no champion to ban (position {}, candidates {:?})", d.position, d.expected_bans));
+                let target = ctx.as_ref().map(|c| (c.champion, c.delay_ms.round()));
+                trace(&format!("ban turn: action {id}, position {}, candidates {:?}, target (champion, delay ms) {target:?}", d.position, d.expected_bans));
             }
         }
         // Same context as last time: nothing to do (Akari's shallow compare).
@@ -619,11 +616,13 @@ impl Select {
             let body = serde_json::json!({"type": "ban", "championId": t.champion, "completed": t.completed});
             match patch_action(cx.api, t.action_id, &body) {
                 Ok(()) => {
+                    trace(&format!("ban sent: action {}, champion {}, locked {}", t.action_id, t.champion, t.completed));
                     self.ban_sent = Some((t.champion, Instant::now()));
                     self.ban_done = Some((t.action_id, t.champion, t.completed, Instant::now()));
                     self.ban_fail = None;
                 }
                 Err(e) => {
+                    trace(&format!("ban refused: action {}, champion {}: {e}", t.action_id, t.champion));
                     // Counted per action and champion: a task re-armed by an
                     // unrelated event must not restart the count.
                     let n = self.ban_fail.filter(|f| f.0 == t.action_id && f.1 == t.champion).map_or(1, |f| f.2 + 1);
