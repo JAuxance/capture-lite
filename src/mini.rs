@@ -82,7 +82,7 @@ impl Panel {
     /// panels. False while the game has no window yet or is not in front.
     fn show_over_game(&self) -> bool {
         let (Some(h), Some(area)) = (self.hwnd(), win::game_area()) else { return false };
-        let slots = card_slots(area[2] as f32, area[3] as f32).map(|r| r.map(|v| v.round() as i32));
+        let slots = CUTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
         win::place_cut(h, area, &slots);
         if !win::visible(h) {
             win::show(h);
@@ -147,10 +147,11 @@ pub fn take_moved() -> Option<[f32; 2]> {
 /// lays them out on a 1024 by 768 canvas scaled to the window's height and
 /// centered, whatever the window's width.
 pub fn card_rects(w: f32, h: f32) -> [[f32; 4]; 10] {
-    const LEFT: f32 = 12.0;
-    const PITCH: f32 = 203.5;
-    const CARD: [f32; 2] = [186.0, 333.0];
-    const ROWS: [f32; 2] = [28.0, 406.0];
+    // Measured on a 2560 by 1440 recording of the loading screen.
+    const LEFT: f32 = -3.0;
+    const PITCH: f32 = 210.5;
+    const CARD: [f32; 2] = [186.0, 331.0];
+    const ROWS: [f32; 2] = [45.0, 419.0];
     let s = h / 768.0;
     let x0 = (w - 1024.0 * s) / 2.0;
     let mut out = [[0.0; 4]; 10];
@@ -166,10 +167,13 @@ fn cards_ready() -> bool {
     crate::lcu::ongoing::view().loading_cards().is_some()
 }
 
-/// Where the stats go in each card: across the lower part of the artwork,
-/// above the champion's name, the runes and the player's name.
-pub fn card_slots(w: f32, h: f32) -> [[f32; 4]; 10] {
-    card_rects(w, h).map(|[x, y, cw, ch]| [x + cw * 0.07, y + ch * 0.43, cw * 0.86, ch * 0.35])
+/// The pills drawn over the cards, in pixels of the window: the only parts
+/// of it that are kept. Set by the page on every frame it draws.
+static CUTS: Mutex<Vec<[i32; 4]>> = Mutex::new(Vec::new());
+
+/// Tells the window which rectangles it draws in (see [`CUTS`]).
+pub fn set_card_cuts(cuts: Vec<[i32; 4]>) {
+    *CUTS.lock().unwrap_or_else(|e| e.into_inner()) = cuts;
 }
 
 /// A game is running (according to the client).
@@ -503,23 +507,24 @@ mod win {
     /// region): everything else of the window is neither drawn nor clickable.
     /// Does nothing when the window is already placed that way.
     pub fn place_cut(h: isize, area: [i32; 4], slots: &[[i32; 4]]) {
-        use windows_sys::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_OR};
-        static LAST: std::sync::Mutex<Option<(isize, [i32; 4])>> = std::sync::Mutex::new(None);
+        use windows_sys::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_OR};
+        static LAST: std::sync::Mutex<Option<(isize, [i32; 4], Vec<[i32; 4]>)>> = std::sync::Mutex::new(None);
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         // Checked against the real rectangle too: moving to a screen with
         // another scaling makes the window resize itself afterwards.
         let mut now: windows_sys::Win32::Foundation::RECT = unsafe { std::mem::zeroed() };
         unsafe { GetWindowRect(h as HWND, &mut now) };
         let in_place = [now.left, now.top, now.right - now.left, now.bottom - now.top] == area;
-        if *last == Some((h, area)) && visible(h) && in_place {
+        if last.as_ref().is_some_and(|l| l.0 == h && l.1 == area && l.2 == slots) && visible(h) && in_place {
             return;
         }
-        *last = Some((h, area));
+        *last = Some((h, area, slots.to_vec()));
         unsafe {
             SetWindowPos(h as HWND, HWND_TOPMOST, area[0], area[1], area[2], area[3], SWP_NOACTIVATE);
             let all = CreateRectRgn(0, 0, 0, 0);
             for s in slots {
-                let one = CreateRectRgn(s[0], s[1], s[0] + s[2], s[1] + s[3]);
+                // Pills: fully rounded ends.
+                let one = CreateRoundRectRgn(s[0], s[1], s[0] + s[2] + 1, s[1] + s[3] + 1, s[3], s[3]);
                 CombineRgn(all, all, one, RGN_OR);
                 DeleteObject(one);
             }
