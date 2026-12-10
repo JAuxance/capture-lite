@@ -1287,6 +1287,10 @@ impl App {
                 // Collapsed by choice: "Expand sidebar" takes a row of its own.
                 let expand_row = self.settings.sidebar_collapsed && !narrow;
                 let bottom_h = card_h + 8.0 + if update_label.is_some() { 40.0 } else { 0.0 } + if expand_row { 80.0 } else { 40.0 };
+                // That is an estimate (the coach line, the fonts): the height really
+                // used last frame wins, or Settings ends up below the window edge.
+                let bottom_id = egui::Id::new("side_bottom_h");
+                let bottom_h = ui.ctx().data(|d| d.get_temp::<f32>(bottom_id)).unwrap_or(bottom_h);
                 let list_h = (ui.available_height() - bottom_h - 8.0).max(48.0);
                 egui::ScrollArea::vertical().id_salt("side_list").max_height(list_h).auto_shrink([false, true]).show(ui, |ui| {
                     let items: [(Coll, &str, &str, usize); 3] = [
@@ -1319,6 +1323,7 @@ impl App {
                 });
 
                 ui.add_space((ui.available_height() - bottom_h).max(8.0));
+                let bottom_top = ui.cursor().top();
                 // Status dot: a halo that breathes while recording.
                 let rec = theme::anim::flag(ui.ctx(), egui::Id::new("rec_card"), st.recording.is_some(), theme::anim::SLOW);
                 let pulse = if st.recording.is_some() {
@@ -1387,6 +1392,11 @@ impl App {
                     ui.painter().text(r.center(), Align2::CENTER_CENTER, ic::CARET_DOUBLE_LEFT, FontId::proportional(15.0), theme::lerp_color(c.text3, c.text, hov));
                     on_fold = resp.hovered();
                     toggle_fold |= resp.clicked();
+                }
+                let used = item.rect.bottom() - bottom_top;
+                if (used - bottom_h).abs() > 0.5 {
+                    ui.ctx().data_mut(|d| d.insert_temp(bottom_id, used));
+                    ui.ctx().request_repaint();
                 }
                 if toggle_fold {
                     // Saved immediately, and mirrored in the draft so the
