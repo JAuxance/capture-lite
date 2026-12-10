@@ -22,8 +22,26 @@ pub fn is_meta(kind: &str) -> bool {
     kind.starts_with("meta_")
 }
 
+/// Outcome of a game from its stored result label: `Some(true)` for a win.
+/// The label is in whichever language was active when the game ended, so
+/// the English and French spellings are both recognised.
+pub fn is_win(label: &str) -> Option<bool> {
+    match label {
+        "Victory" | "Victoire" => Some(true),
+        "Defeat" | "Défaite" => Some(false),
+        _ => None,
+    }
+}
+
+/// Strength of a "multikill" event, from 1 (first blood, ace) to 5 (penta);
+/// the label is matched in English and in the language of the moment.
+pub fn multikill_rank(label: &str) -> u8 {
+    let ladder = [trk("Double kill"), trk("Triple kill"), trk("Quadra kill"), trk("Penta kill")];
+    ladder.iter().position(|name| label == *name || label == tr(name)).map_or(1, |i| i as u8 + 2)
+}
+
 /// Best kill streak of the video, as its English label (translate it for display).
-fn best_multikill(events: &[GameEvent]) -> Option<&'static str> {
+pub fn best_multikill(events: &[GameEvent]) -> Option<&'static str> {
     // Ordered from best to worst so `find` returns the most impressive one.
     // These labels are the ones stored with "multikill" events (data): in
     // English for older videos, in the interface language of the moment

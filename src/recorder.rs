@@ -14,7 +14,7 @@
 use crate::audio::{self, AudioSource};
 use crate::db::{Db, NewVideo};
 use crate::i18n::{tr, trf};
-use crate::{ffmpeg, games, paths, settings::*, util, window};
+use crate::{ffmpeg, games, highlight, paths, settings::*, util, window};
 use eframe::egui;
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Write};
@@ -407,7 +407,6 @@ pub fn finish_video(
     let size = std::fs::metadata(out).map(|m| m.len() as i64).unwrap_or(0);
     let uuid = uuid::Uuid::new_v4().to_string();
     let thumb = paths::get().thumbs.join(format!("{uuid}.jpg"));
-    let _ = ffmpeg::thumbnail(&job.ffmpeg, out, &thumb, (duration / 2.0).min(3.0));
     let path = out.to_string_lossy().into_owned();
     let res = Db::open(&paths::get().db).and_then(|db| {
         // Real start time of the video, to place game events on it.
@@ -415,6 +414,9 @@ pub fn finish_video(
             Some((src, start, _)) => db.start_of(src).map(|s| s + start * 1000.0),
             None => end_ms.map(|e| e - duration * 1000.0),
         };
+        // Thumbnail taken at the video's best game moment, if it has one.
+        let events = start_ms.map(|s| highlight::video_events(&db.events_between(s, s + duration * 1000.0), s, duration)).unwrap_or_default();
+        let _ = ffmpeg::thumbnail(&job.ffmpeg, out, &thumb, highlight::thumb_time(duration, &events));
         db.insert_video(&NewVideo { uuid: &uuid, kind, created_ms, duration, path: &path, size, game, clip_of, start_ms })?;
         Ok(db.auto_delete(&job.settings))
     });
