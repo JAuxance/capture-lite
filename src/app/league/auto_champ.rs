@@ -146,7 +146,7 @@ pub fn ui(ui: &mut Ui, width: f32, cfg: &mut Config, st: &mut State) {
 
     let data = assets::data();
     if data.champions.is_empty() {
-        if super::require_connection(ui) {
+        if super::require_connection_in(ui, 0.0) {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(theme::text(tr("Loading game data…"), 13.5));

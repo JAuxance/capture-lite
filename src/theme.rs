@@ -288,8 +288,8 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     v.selection.bg_fill = c.accent.gamma_multiply(0.45);
     v.selection.stroke = Stroke::new(1.0_f32, c.accent);
     v.hyperlink_color = c.accent;
-    v.window_rounding = Rounding::same(12.0);
-    v.menu_rounding = Rounding::same(10.0);
+    v.window_rounding = Rounding::same(10.0);
+    v.menu_rounding = Rounding::same(8.0);
     v.window_stroke = Stroke::new(1.0_f32, c.separator);
     v.window_shadow = Shadow { offset: vec2(0.0, 12.0), blur: 36.0, spread: 0.0, color: c.shadow };
     v.popup_shadow = Shadow { offset: vec2(0.0, 8.0), blur: 24.0, spread: 0.0, color: c.shadow };
@@ -579,7 +579,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
         options.iter().map(|(_, l)| ui.painter().layout_no_wrap(l.to_string(), font.clone(), c.text).size().x + 26.0).collect();
     let total: f32 = widths.iter().sum::<f32>() + 6.0;
     let (rect, _) = ui.allocate_exact_size(vec2(total, 32.0), Sense::hover());
-    ui.painter().rect_filled(rect, Rounding::same(8.0), c.control);
+    ui.painter().rect_filled(rect, Rounding::same(7.0), c.control);
     // Id derived from all the labels so two controls in the same Ui do not
     // share their animation state.
     let base = ui.id().with(("seg", options.iter().map(|o| o.1).collect::<Vec<_>>()));
@@ -590,8 +590,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
             let x = anim::value(ui.ctx(), base.with("x"), off, anim::BASE);
             let pw = anim::value(ui.ctx(), base.with("w"), *w, anim::BASE);
             let r = Rect::from_min_size(pos2(rect.left() + x, rect.top() + 3.0), vec2(pw, 26.0));
-            ui.painter().rect_filled(r, Rounding::same(6.0), c.segment_on);
-            ui.painter().rect_stroke(r, Rounding::same(6.0), Stroke::new(1.0_f32, c.accent.gamma_multiply(0.55)));
+            ui.painter().rect_filled(r, Rounding::same(5.0), c.segment_on);
         }
         off += w;
     }
@@ -603,16 +602,13 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
         let resp = ui.interact(r, base.with(label), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         let selected = *value == *v;
         let hov = anim::flag(ui.ctx(), resp.id.with("hov"), resp.hovered() && !selected, anim::FAST);
-        if hov > 0.0 {
-            ui.painter().rect_filled(r, Rounding::same(6.0), lerp_color(Color32::TRANSPARENT, c.hover, hov));
-        }
         let on = anim::flag(ui.ctx(), resp.id.with("on"), selected, anim::BASE);
         ui.painter().text(
             r.center(),
             Align2::CENTER_CENTER,
             *label,
-            if selected { FontId::new(13.0, bold_family()) } else { font.clone() },
-            lerp_color(lerp_color(c.text2, c.text, hov), c.accent, on),
+            font.clone(),
+            lerp_color(c.text2, c.text, hov.max(on)),
         );
         if resp.clicked() && !selected {
             *value = *v;
@@ -623,7 +619,7 @@ pub fn segmented<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T,
     changed
 }
 
-/// Tab bar (icon + text); the underline slides to the chosen tab.
+/// Tab bar (text only; icons when the labels do not fit); the underline slides to the chosen tab.
 /// `options`: (value, icon, label). Returns true if the value changed.
 pub fn tabs<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str, &str)]) -> bool {
     let c = p();
@@ -635,7 +631,8 @@ pub fn tabs<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str
     let full: f32 = options.iter().map(|(_, i, l)| {
         let iw = ui.painter().layout_no_wrap(i.to_string(), FontId::new(16.0, FontFamily::Proportional), c.text2).size().x;
         let lw = ui.painter().layout_no_wrap(l.to_string(), font.clone(), c.text2).size().x;
-        12.0 + iw + 7.0 + lw + 12.0 + 4.0
+        let _ = iw;
+        lw + 28.0
     }).sum();
     let avail = ui.available_width();
     let icon_w = 16.0 + 24.0 + 4.0;
@@ -643,32 +640,32 @@ pub fn tabs<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str
     let compact = full > avail;
     let all_icons = compact && icon_w * options.len() as f32 + sel_w > avail;
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = 26.0;
         let mut bar: Option<Rect> = None;
         for (v, icon, label) in options {
             let selected = *value == *v;
             let show_label = !compact || (selected && !all_icons);
             let ig = ui.painter().layout_no_wrap(icon.to_string(), FontId::new(16.0, if selected { fill_family() } else { FontFamily::Proportional }), c.text2);
             let tg = ui.painter().layout_no_wrap(if show_label { label.to_string() } else { String::new() }, font.clone(), c.text2);
-            let w = if show_label { 12.0 + ig.size().x + 7.0 + tg.size().x + 12.0 } else { 12.0 + ig.size().x + 12.0 };
+            let w = if show_label { tg.size().x } else { ig.size().x + 12.0 };
             let (rect, resp) = ui.allocate_exact_size(vec2(w, 40.0), Sense::click());
             let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
             let resp = if show_label { resp } else { resp.on_hover_text(*label) };
             let hov = anim::flag(ui.ctx(), resp.id.with("hov"), resp.hovered() && !selected, anim::FAST);
             let on = anim::flag(ui.ctx(), resp.id.with("on"), selected, anim::BASE);
-            if hov > 0.0 {
-                ui.painter().rect_filled(rect.shrink2(vec2(0.0, 4.0)), Rounding::same(8.0), lerp_color(Color32::TRANSPARENT, c.hover, hov));
-            }
-            let col = lerp_color(lerp_color(c.text2, c.text, hov), c.accent, on);
+            // The label alone says which tab is on: full-strength text and
+            // the accent rule under it. Icons only stand in when labels do not fit.
+            let col = lerp_color(c.text2, c.text, hov.max(on));
             let cy = rect.center().y - 1.0;
-            let mut x = rect.left() + 12.0;
-            let isz = ig.size();
-            ui.painter().galley_with_override_text_color(pos2(x, cy - isz.y / 2.0), ig, col);
-            x += isz.x + 7.0;
-            let tsz = tg.size();
-            ui.painter().galley_with_override_text_color(pos2(x, cy - tsz.y / 2.0), tg, col);
+            if show_label {
+                let tsz = tg.size();
+                ui.painter().galley_with_override_text_color(pos2(rect.left(), cy - tsz.y / 2.0), tg, col);
+            } else {
+                let isz = ig.size();
+                ui.painter().galley_with_override_text_color(pos2(rect.center().x - isz.x / 2.0, cy - isz.y / 2.0), ig, col);
+            }
             if selected {
-                bar = Some(Rect::from_min_max(pos2(rect.left() + 10.0, rect.bottom() - 3.0), pos2(rect.right() - 10.0, rect.bottom())));
+                bar = Some(Rect::from_min_max(pos2(rect.left(), rect.bottom() - 2.0), pos2(rect.right(), rect.bottom())));
             }
             if resp.clicked() && !selected {
                 // Start of the content fade (see `tab_content`).
@@ -682,7 +679,7 @@ pub fn tabs<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(T, &str
         if let Some(b) = bar {
             let l = anim::value(ui.ctx(), base.with("l"), b.left(), anim::BASE);
             let r = anim::value(ui.ctx(), base.with("r"), b.right(), anim::BASE);
-            ui.painter().rect_filled(Rect::from_min_max(pos2(l, b.top()), pos2(r, b.bottom())), Rounding::same(1.5), c.accent);
+            ui.painter().rect_filled(Rect::from_min_max(pos2(l, b.top()), pos2(r, b.bottom())), Rounding::ZERO, c.accent);
         }
     });
     changed
@@ -762,14 +759,10 @@ pub fn search_field(ui: &mut Ui, value: &mut String, width: f32) -> Response {
     out.inner
 }
 
-/// Page title (large, bold) with an accent icon.
-pub fn page_title(ui: &mut Ui, icon: &str, title: &str) {
-    let c = p();
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
-        ui.label(RichText::new(icon).family(fill_family()).size(22.0).color(c.accent));
-        ui.label(bold(title, 22.0));
-    });
+/// Page title (large, bold). `_icon` is the page's sidebar icon, no longer
+/// repeated here: the sidebar already shows which page is open.
+pub fn page_title(ui: &mut Ui, _icon: &str, title: &str) {
+    ui.label(bold(title, 22.0));
 }
 
 /// Card: slightly raised background, corner radius 12, no border.
@@ -788,116 +781,131 @@ pub fn pill(ui: &mut Ui, text: &str, color: Color32) -> Response {
     resp
 }
 
-// ---------------------------------------------------------------- Settings as cards
+// ---------------------------------------------------------------- Settings sections
 
-/// A settings card being filled in: handed to the closure of `group`.
+/// A settings section being filled in: handed to the closure of `group`.
 pub struct Group<'a> {
-    /// The card's Ui, for anything that is not a standard row.
+    /// The section's Ui, for anything that is not a standard row.
     pub ui: &'a mut Ui,
-    /// Rows added so far (a divider is drawn before every row but the first).
+    /// Rows added so far (a faint divider is drawn before every row but the first).
     rows: usize,
-    /// Inner width of the card.
+    /// Width of the rows.
     width: f32,
 }
 
-/// Horizontal padding inside a settings card.
-const ROW_PAD_X: f32 = 18.0;
+/// Space above the text of a settings row; the section title in the rail
+/// uses the same value so both sit on one line.
+const ROW_PAD_Y: f32 = 15.0;
+
+/// Width of the rail holding the section titles, left of the rows. Zero in a
+/// narrow column: the title then goes above its rows.
+fn rail_width(width: f32) -> f32 {
+    if width >= 620.0 { 196.0 } else { 0.0 }
+}
 
 impl Group<'_> {
-    /// Row: bold title and explanation (on several lines if needed) on the
-    /// left, control on the right. `add` builds the control, right-aligned.
-    pub fn row(&mut self, label: &str, sub: Option<&str>, add: impl FnOnce(&mut Ui)) {
-        let c = p();
+    /// Faint line between two rows of a section.
+    fn divider(&mut self) {
         if self.rows > 0 {
             let y = self.ui.cursor().top();
-            let x0 = self.ui.min_rect().left() + ROW_PAD_X;
-            self.ui.painter().hline(x0..=x0 + self.width - ROW_PAD_X * 2.0, y, Stroke::new(1.0_f32, c.separator));
+            let x0 = self.ui.min_rect().left();
+            self.ui.painter().hline(x0..=x0 + self.width, y, Stroke::new(1.0_f32, p().separator.gamma_multiply(0.55)));
         }
         self.rows += 1;
-        // Text on the left over ~60 % of the width; control on the right.
-        let text_w = (self.width * 0.6 - ROW_PAD_X).max(160.0);
+    }
+
+    /// Row: title and explanation (on several lines if needed) on the left,
+    /// control on the right. `add` builds the control, right-aligned.
+    pub fn row(&mut self, label: &str, sub: Option<&str>, add: impl FnOnce(&mut Ui)) {
+        let c = p();
+        self.divider();
+        // Text on the left over ~58 % of the width; control on the right.
+        let text_w = (self.width * 0.58).max(160.0);
         let title = (!label.is_empty()).then(|| {
-            self.ui.painter().layout(label.to_string(), FontId::new(14.0, bold_family()), c.text, text_w)
+            self.ui.painter().layout(label.to_string(), FontId::proportional(14.0), c.text, text_w)
         });
         let desc = sub.filter(|s| !s.is_empty()).map(|s| {
             self.ui.painter().layout(s.to_string(), FontId::proportional(12.5), c.text2, text_w)
         });
         // The row height depends on the wrapped text, so the text is laid
-        // out first and painted by hand, vertically centred.
+        // out first and painted by hand from the top of the row.
         let text_h = title.as_ref().map_or(0.0, |g| g.size().y)
-            + desc.as_ref().map_or(0.0, |g| g.size().y + 3.0);
-        let h = (text_h + 26.0).max(56.0);
+            + desc.as_ref().map_or(0.0, |g| g.size().y + 2.0);
+        let h = (text_h + ROW_PAD_Y * 2.0).max(48.0);
         let (rect, _) = self.ui.allocate_exact_size(vec2(self.width, h), egui::Sense::hover());
         let painter = self.ui.painter();
-        let left = rect.left() + ROW_PAD_X;
-        let mut y = rect.center().y - text_h / 2.0;
+        let mut y = rect.top() + ROW_PAD_Y;
         if let Some(g) = title {
             let gh = g.size().y;
-            painter.galley(pos2(left, y), g, c.text);
-            y += gh + 3.0;
+            painter.galley(pos2(rect.left(), y), g, c.text);
+            y += gh + 2.0;
         }
         if let Some(g) = desc {
-            painter.galley(pos2(left, y), g, c.text2);
+            painter.galley(pos2(rect.left(), y), g, c.text2);
         }
-        let ctrl = egui::Rect::from_min_max(egui::pos2(left + text_w + 12.0, rect.top()), egui::pos2(rect.right() - ROW_PAD_X, rect.bottom()));
+        // The control is centred on the first line pair, not on a tall wrapped row.
+        let band = h.min(text_h.min(40.0) + ROW_PAD_Y * 2.0).max(48.0);
+        let ctrl = egui::Rect::from_min_max(egui::pos2(rect.left() + text_w + 12.0, rect.top()), egui::pos2(rect.right(), rect.top() + band));
         let mut child = self.ui.new_child(egui::UiBuilder::new().max_rect(ctrl).layout(egui::Layout::right_to_left(egui::Align::Center)));
         add(&mut child);
     }
 
     /// Free-form full-width row.
     pub fn custom(&mut self, add: impl FnOnce(&mut Ui)) {
-        let c = p();
-        if self.rows > 0 {
-            let y = self.ui.cursor().top();
-            let x0 = self.ui.min_rect().left() + ROW_PAD_X;
-            self.ui.painter().hline(x0..=x0 + self.width - ROW_PAD_X * 2.0, y, Stroke::new(1.0_f32, c.separator));
-        }
-        self.rows += 1;
-        egui::Frame::none().inner_margin(Margin::symmetric(ROW_PAD_X, 14.0)).show(self.ui, |ui| {
-            ui.set_width(self.width - ROW_PAD_X * 2.0);
+        self.divider();
+        egui::Frame::none().inner_margin(Margin::symmetric(0.0, 12.0)).show(self.ui, |ui| {
+            ui.set_width(self.width);
             add(ui);
         });
     }
 }
 
-/// Width and side margin of a centered content column at most `max` wide,
-/// with margins of at least 28 px: in a narrow window the column shrinks
-/// instead of overflowing.
+/// Width and side margin of the content column, at most `max` wide. The
+/// column starts under the page title (same left margin) instead of floating
+/// in the middle of the window.
 pub fn column(available: f32, max: f32) -> (f32, f32) {
-    let pad = ((available - max) / 2.0).max(28.0);
-    ((available - 2.0 * pad).max(120.0), pad)
+    let pad = 30.0;
+    ((available - 2.0 * pad).clamp(120.0, max + 120.0), pad)
 }
 
-/// Settings card: section title above, optional note below.
+/// Settings section: a rule across the column, the title in a rail on the
+/// left and the rows on the right; optional note under the rows. No box: the
+/// rule and the rail are what separate one section from the next.
 pub fn group(ui: &mut Ui, title: &str, footer: Option<&str>, width: f32, add: impl FnOnce(&mut Group)) {
     let c = p();
-    if !title.is_empty() {
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.add_space(2.0);
-            ui.label(bold(title, 16.0).color(c.text));
-        });
-        ui.add_space(6.0);
+    let rail = if title.is_empty() { 0.0 } else { rail_width(width) };
+    let top = ui.cursor().top();
+    let left = ui.cursor().left();
+    // The first section of a page sits right under the header's own rule.
+    if top - ui.min_rect().top() > 1.0 {
+        ui.painter().hline(left..=left + width, top, Stroke::new(1.0_f32, c.separator));
     }
-    egui::Frame::none()
-        .fill(c.group)
-        .rounding(Rounding::same(12.0))
-        .inner_margin(Margin::symmetric(0.0, 4.0))
-        .show(ui, |ui| {
-            ui.set_width(width);
+    if rail == 0.0 && !title.is_empty() {
+        ui.add_space(ROW_PAD_Y);
+        ui.label(bold(title, 14.0));
+        ui.add_space(-6.0);
+    }
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        if rail > 0.0 {
+            let (r, _) = ui.allocate_exact_size(vec2(rail, 48.0), Sense::hover());
+            let g = ui.painter().layout(title.to_string(), FontId::new(14.0, bold_family()), c.text, rail - 24.0);
+            ui.painter().galley(pos2(r.left(), r.top() + ROW_PAD_Y), g, c.text);
+        }
+        ui.vertical(|ui| {
+            let w = width - rail;
+            ui.set_width(w);
             ui.spacing_mut().item_spacing.y = 0.0;
-            let mut g = Group { ui, rows: 0, width };
+            let mut g = Group { ui, rows: 0, width: w };
             add(&mut g);
+            if let Some(f) = footer {
+                g.ui.add_space(4.0);
+                g.ui.add(egui::Label::new(RichText::new(f).size(12.0).color(c.text3)).wrap());
+                g.ui.add_space(10.0);
+            }
         });
-    if let Some(f) = footer {
-        ui.add_space(6.0);
-        ui.horizontal(|ui| {
-            ui.add_space(4.0);
-            ui.set_max_width(width - 8.0);
-            ui.add(egui::Label::new(RichText::new(f).size(12.0).color(c.text3)).wrap());
-        });
-    }
-    ui.add_space(24.0);
+    });
+    ui.add_space(22.0);
 }
 
 // ---------------------------------------------------------------- Misc
@@ -913,7 +921,7 @@ pub fn popup_frame() -> egui::Frame {
     let c = p();
     egui::Frame::none()
         .fill(popup_fill())
-        .rounding(Rounding::same(14.0))
+        .rounding(Rounding::same(10.0))
         .stroke(Stroke::new(1.0_f32, c.separator))
         .shadow(Shadow { offset: vec2(0.0, 14.0), blur: 44.0, spread: 0.0, color: c.shadow })
         .inner_margin(Margin::same(22.0))

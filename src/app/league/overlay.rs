@@ -286,8 +286,12 @@ fn line(ui: &mut Ui, v: &View, l: &Line, cols: &Cols, tags: &TagToggles) {
         Line::Hidden { runes, .. } => (None, *runes),
     };
     let is_self = pl.is_some_and(|pl| pl.puuid == v.self_puuid);
-    let fill = if is_self { c.accent.gamma_multiply(0.10) } else { c.group };
-    ui.painter().rect_filled(rect, Rounding::same(9.0), fill);
+    // A table, not a stack of cards: rows are told apart by a rule; only
+    // the player's own row carries a tint.
+    if is_self {
+        ui.painter().rect_filled(rect, Rounding::same(4.0), c.accent.gamma_multiply(0.10));
+    }
+    ui.painter().hline(rect.x_range(), rect.bottom() + ROW_GAP / 2.0, Stroke::new(1.0_f32, c.separator));
     // Premade group: a colored bar on the left.
     if let Some(i) = pl.and_then(|pl| v.premade_of(&pl.puuid)) {
         let bar = Rect::from_min_size(rect.left_top() + vec2(0.0, 10.0), vec2(3.0, rect.height() - 20.0));

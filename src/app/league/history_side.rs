@@ -8,7 +8,7 @@ use crate::app::league::widgets::asset_image;
 use crate::i18n::{tr, trf};
 use crate::lcu::{analysis, assets};
 use crate::theme::{self, p};
-use eframe::egui::{self, vec2, Margin, RichText, Rounding, Sense, Ui};
+use eframe::egui::{self, vec2, Margin, RichText, Sense, Ui};
 use egui_phosphor::regular as ic;
 
 /// Draws the column.
@@ -25,7 +25,10 @@ pub(super) fn ui(ui: &mut Ui, tab: &mut PlayerTab, width: f32, open: &mut Option
 
 /// Card with a title.
 fn card(ui: &mut Ui, title: &str, width: f32, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::none().fill(p().group).rounding(Rounding::same(12.0)).inner_margin(Margin::same(14.0)).show(ui, |ui| {
+    // A titled block under a rule, not a box.
+    let top = ui.cursor().left_top();
+    ui.painter().hline(top.x..=top.x + width, top.y, eframe::egui::Stroke::new(1.0_f32, p().separator));
+    egui::Frame::none().inner_margin(Margin::same(14.0)).show(ui, |ui| {
         ui.set_width(width - 28.0);
         ui.spacing_mut().item_spacing.y = 6.0;
         ui.label(theme::bold(title, 14.0));

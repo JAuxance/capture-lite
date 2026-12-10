@@ -166,10 +166,7 @@ pub fn status_block(ui: &mut Ui) {
             } else {
                 tr("League client found.")
             };
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(ic::PLUGS).size(16.0).color(c.text3));
-                ui.label(theme::text(msg, 13.5));
-            });
+            ui.add(eframe::egui::Label::new(theme::secondary(msg, 13.5)).wrap());
             for cl in clients {
                 ui.horizontal(|ui| {
                     ui.add_space(24.0);
@@ -191,17 +188,38 @@ pub fn status_block(ui: &mut Ui) {
 /// Placeholder shown by a page that needs the client while it is not connected.
 /// Returns true when connected.
 pub fn require_connection(ui: &mut Ui) -> bool {
+    require_connection_in(ui, 30.0)
+}
+
+/// `require_connection` for a caller already inside the padded content
+/// column: `pad` is the left margin still to add (0 there).
+pub fn require_connection_in(ui: &mut Ui, pad: f32) -> bool {
     if lcu::shared().conn == Conn::Connected {
         return true;
     }
-    ui.add_space(60.0);
-    ui.vertical_centered(|ui| {
+    // Same place and shape as the other empty pages: two plain lines under
+    // the page title.
+    eframe::egui::Frame::none().inner_margin(eframe::egui::Margin { left: pad, right: pad, top: 26.0, bottom: 0.0 }).show(ui, |ui| {
         ui.set_max_width(520.0);
-        ui.label(RichText::new(ic::PLUGS).size(40.0).color(p().text3));
-        ui.add_space(10.0);
-        ui.label(theme::bold(tr("Not connected to the League client"), 17.0));
-        ui.add_space(10.0);
+        ui.label(theme::bold(tr("Not connected to the League client"), 16.0));
+        ui.add_space(2.0);
         status_block(ui);
+        // Nothing running: the way out of this page is to start the game.
+        // The install list is read once (it scans the Riot Client's files).
+        static INSTALLS: std::sync::OnceLock<Vec<lcu::tools::Install>> = std::sync::OnceLock::new();
+        let waiting = {
+            let sh = lcu::shared();
+            sh.conn == Conn::Disconnected && sh.clients.is_empty() && !sh.unreadable
+        };
+        if let Some(inst) = waiting.then(|| INSTALLS.get_or_init(lcu::tools::find_installs).first()).flatten() {
+            ui.add_space(12.0);
+            if theme::button(ui, Kind::Secondary, None, tr("Launch League of Legends")).clicked() {
+                match lcu::tools::launch(inst) {
+                    Ok(()) => lcu::toast(false, tr("Starting League of Legends…")),
+                    Err(e) => lcu::toast(true, trf("Launch: {e}", &[("e", &e)])),
+                }
+            }
+        }
     });
     false
 }

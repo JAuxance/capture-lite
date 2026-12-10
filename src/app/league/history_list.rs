@@ -149,8 +149,9 @@ fn game_card(ui: &mut Ui, tab: &mut PlayerTab, g: &Game, width: f32, open: &mut 
     let expanded = tab.expanded == Some(g.id);
     let color = outcome_color(me.outcome);
     let frame = egui::Frame::none()
-        .fill(if expanded { c.selected } else { c.group })
-        .rounding(Rounding::same(10.0))
+        // A list of games: rows under a rule; only the open one is filled.
+        .fill(if expanded { c.selected } else { eframe::egui::Color32::TRANSPARENT })
+        .rounding(Rounding::same(6.0))
         .inner_margin(Margin { left: 16.0, right: 12.0, top: 10.0, bottom: 10.0 });
     let resp = frame.show(ui, |ui| {
         ui.set_width(width - 28.0);
@@ -217,10 +218,13 @@ fn game_card(ui: &mut Ui, tab: &mut PlayerTab, g: &Game, width: f32, open: &mut 
     // Result colour strip on the left edge.
     let r = resp.response.rect;
     ui.painter().rect_filled(
-        Rect::from_min_size(r.min, vec2(5.0, r.height())),
-        Rounding { nw: 10.0, sw: 10.0, ne: 0.0, se: 0.0 },
+        Rect::from_min_size(r.min + vec2(0.0, 8.0), vec2(3.0, r.height() - 16.0)),
+        Rounding::ZERO,
         color.gamma_multiply(0.85),
     );
+    if !expanded {
+        ui.painter().hline(r.x_range(), r.bottom() + ui.spacing().item_spacing.y / 2.0, eframe::egui::Stroke::new(1.0_f32, c.separator));
+    }
     let click = resp.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     if click.clicked() {
         tab.expanded = if expanded { None } else { Some(g.id) };
@@ -258,7 +262,7 @@ pub(super) fn details(ui: &mut Ui, g: &Game, me: &str, width: f32, open: &mut Op
     let c = p();
     let max_dmg = g.participants.iter().map(|p| p.damage_to_champions).max().unwrap_or(1).max(1);
     let max_taken = g.participants.iter().map(|p| p.damage_taken).max().unwrap_or(1).max(1);
-    egui::Frame::none().fill(c.group).rounding(Rounding::same(10.0)).inner_margin(Margin::same(14.0)).show(ui, |ui| {
+    egui::Frame::none().fill(c.group).rounding(Rounding::same(6.0)).inner_margin(Margin::same(14.0)).show(ui, |ui| {
         ui.set_width(width - 28.0);
         ui.horizontal(|ui| {
             ui.label(theme::secondary(

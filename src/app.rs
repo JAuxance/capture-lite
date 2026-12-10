@@ -163,6 +163,7 @@ struct VideoMeta {
     name: Option<String>,
     duration: f64,
     title: String,
+    #[allow(dead_code)]
     kda: Option<(usize, usize, usize)>,
 }
 
@@ -663,6 +664,7 @@ impl App {
 
     /// Kills, deaths and assists counted from the video's game events; `None`
     /// when the video has no events at all.
+    #[allow(dead_code)]
     fn kda(&self, v: &VideoRow) -> Option<(usize, usize, usize)> {
         self.meta_of(v).kda
     }
@@ -1340,19 +1342,19 @@ impl App {
                     }
                     ui.painter().circle_filled(at, 3.5, dot);
                 };
-                // The card takes a violet tint while recording.
-                let card_fill = theme::lerp_color(c.group, theme::lerp_color(c.group, c.accent, 0.12), rec);
+                // No box at rest; a violet tint while recording.
+                let card_fill = theme::lerp_color(Color32::TRANSPARENT, c.accent.gamma_multiply(0.12), rec);
                 if folded {
                     // Collapsed: only the dot, with the text as a tooltip.
                     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), Sense::hover());
-                    ui.painter().rect_filled(r, Rounding::same(10.0), card_fill);
+                    ui.painter().rect_filled(r, Rounding::same(6.0), card_fill);
                     status_dot(ui, r.center());
                     resp.on_hover_text(format!("{title}\n{line2}"));
                 } else {
                 egui::Frame::none()
                     .fill(card_fill)
-                    .rounding(Rounding::same(10.0))
-                    .inner_margin(Margin { left: 12.0, right: 10.0, top: 10.0, bottom: 10.0 })
+                    .rounding(Rounding::same(6.0))
+                    .inner_margin(Margin { left: 19.0, right: 10.0, top: 10.0, bottom: 10.0 })
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
@@ -1364,7 +1366,7 @@ impl App {
                         if !line2.is_empty() {
                             ui.horizontal(|ui| {
                                 ui.add_space(20.0);
-                                ui.label(RichText::new(&line2).size(11.5).color(if st.recording.is_some() { c.accent } else { c.text2 }));
+                                ui.label(RichText::new(&line2).size(12.0).color(if st.recording.is_some() { c.accent } else { c.text2 }));
                             });
                         }
                         self.coach_status(ui);
@@ -1553,9 +1555,10 @@ impl App {
                         }
                     }
                     ui.add_space(4.0);
-                    // Tile size: small, medium, large.
+                    // Tile size: small, medium, large. The first control to go in
+                    // a narrow window, where the filters would run into the title.
                     let mut size = self.settings.tile_size.min(2);
-                    if theme::segmented(ui, &mut size, &[(0u8, ic::DOTS_NINE), (1u8, ic::GRID_FOUR), (2u8, ic::SQUARE)]) {
+                    if ui.available_width() >= 470.0 && theme::segmented(ui, &mut size, &[(0u8, ic::DOTS_NINE), (1u8, ic::GRID_FOUR), (2u8, ic::SQUARE)]) {
                         self.settings.tile_size = size;
                         self.draft.tile_size = size;
                         let _ = self.db.save_settings(&self.settings);
@@ -1670,12 +1673,13 @@ impl App {
                     }
                     let head = ui
                         .horizontal(|ui| {
-                            ui.label(theme::bold(util::day_label(rows[i].created_ms), 16.0));
-                            theme::pill(ui, &(j - i).to_string(), c.text2);
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.label(theme::bold(util::day_label(rows[i].created_ms), 14.0));
+                            ui.label(RichText::new((j - i).to_string()).size(13.0).color(c.text3));
                         })
                         .response
                         .rect;
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
                     for chunk in rows[i..j].chunks(cols) {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = gap;
@@ -1700,9 +1704,9 @@ impl App {
                                 }
                             }
                         });
-                        ui.add_space(gap);
+                        ui.add_space(14.0);
                     }
-                    ui.add_space(8.0);
+                    ui.add_space(14.0);
                     // The day being read stays displayed at the top of the list.
                     if head.top() < clip.top() && ui.cursor().top() > clip.top() + 44.0 {
                         sticky = Some((util::day_label(rows[i].created_ms), j - i));
@@ -1770,9 +1774,9 @@ impl App {
     /// A video's tile. `dy`: vertical offset of the entry animation.
     fn tile(&mut self, ui: &mut Ui, v: &VideoRow, w: f32, dy: f32) -> egui::Response {
         let c = p();
-        // 16:9 thumbnail plus a 60 px text area.
+        // 16:9 thumbnail plus a 50 px text area.
         let th = w * 9.0 / 16.0;
-        let (slot, resp) = ui.allocate_exact_size(vec2(w, th + 60.0), Sense::click());
+        let (slot, resp) = ui.allocate_exact_size(vec2(w, th + 50.0), Sense::click());
         // Off-screen tiles only reserve their space: no thumbnail load, no painting.
         if !ui.is_rect_visible(slot) {
             return resp;
@@ -1783,29 +1787,12 @@ impl App {
         let id = egui::Id::new(("tile", &v.uuid));
         let lift = theme::anim::flag(ui.ctx(), id.with("lift"), hovered, theme::anim::BASE);
         let down = theme::anim::flag(ui.ctx(), id.with("down"), resp.is_pointer_button_down_on(), 0.08);
-        // The tile lifts on hover and sinks on click.
-        let rect = slot.translate(vec2(0.0, dy - 3.0 * lift + 1.5 * down)).shrink(1.5 * down);
-        let card_r = Rounding::same(12.0);
-        if lift > 0.0 {
-            let shadow = egui::epaint::Shadow { offset: vec2(0.0, 8.0 * lift), blur: 22.0, spread: 0.0, color: c.shadow.gamma_multiply(lift) };
-            ui.painter().add(shadow.as_shape(rect, card_r));
-        }
-        ui.painter().rect_filled(rect, card_r, theme::lerp_color(c.group, c.selected, lift));
+        // No card around the tile: the picture is the object, its two lines
+        // of text sit directly on the page. It only sinks a little on click.
+        let rect = slot.translate(vec2(0.0, dy + down));
         let trect = Rect::from_min_size(rect.min, vec2(rect.width(), rect.width() * 9.0 / 16.0));
-        let rr = Rounding { nw: 12.0, ne: 12.0, sw: 0.0, se: 0.0 };
-        match tex {
-            Some(tid) => {
-                // Slight zoom of the thumbnail inside its frame (done by
-                // narrowing the UVs).
-                let z = 0.5 / (1.0 + 0.06 * lift);
-                let uv = Rect::from_min_max(pos2(0.5 - z, 0.5 - z), pos2(0.5 + z, 0.5 + z));
-                let mut img = egui::epaint::RectShape::filled(trect, rr, Color32::WHITE);
-                img.fill_texture_id = tid;
-                img.uv = uv;
-                ui.painter().add(img);
-            }
-            None => Self::paint_image(ui, trect, None, rr),
-        }
+        let rr = Rounding::same(6.0);
+        Self::paint_image(ui, trect, tex, rr);
         // Video preview: fades in over the thumbnail, with a thin progress bar.
         let live = if hovered { self.hover_preview(ui.ctx(), v) } else { None };
         let pv = theme::anim::flag(ui.ctx(), id.with("pv"), live.is_some(), theme::anim::SLOW);
@@ -1817,11 +1804,10 @@ impl App {
             let bar = Rect::from_min_max(pos2(trect.left(), trect.bottom() - 2.5), pos2(trect.left() + trect.width() * progress, trect.bottom()));
             ui.painter().rect_filled(bar, Rounding::ZERO, c.accent.gamma_multiply(pv));
         }
+        // Hover: a thin light outline on the picture, nothing that moves.
         if lift > 0.0 {
-            ui.painter().rect_stroke(rect, card_r, Stroke::new(1.0_f32, c.accent.gamma_multiply(0.7 * lift)));
+            ui.painter().rect_stroke(trect, rr, Stroke::new(1.0_f32, c.text.gamma_multiply(0.7 * lift)));
         }
-        // The play button fades out once the preview is running.
-        let lift_play = lift * (1.0 - pv);
         let painter = ui.painter();
         // Bottom gradient so the white badges stay readable.
         let band = Rect::from_min_max(pos2(trect.left(), trect.bottom() - 34.0), trect.max);
@@ -1835,19 +1821,6 @@ impl App {
         mesh.add_triangle(0, 1, 2);
         mesh.add_triangle(0, 2, 3);
         painter.add(egui::Shape::mesh(mesh));
-        if lift_play > 0.0 {
-            let lift = lift_play;
-            painter.rect_filled(trect, rr, Color32::from_black_alpha((50.0 * lift) as u8));
-            let pop = 0.8 + 0.2 * lift;
-            painter.circle_filled(trect.center(), 23.0 * pop, c.accent.gamma_multiply(lift));
-            painter.text(
-                trect.center() + vec2(2.0, 0.0),
-                Align2::CENTER_CENTER,
-                icf::PLAY,
-                FontId::new(18.0 * pop, theme::fill_family()),
-                c.on_accent.gamma_multiply(lift),
-            );
-        }
         let kind_icon = match v.kind.as_str() {
             "replay" => ic::ARROW_COUNTER_CLOCKWISE,
             "recording" => ic::VIDEO_CAMERA,
@@ -1903,37 +1876,41 @@ impl App {
                 painter.circle_filled(pos2(chip.right() - 10.0, chip.center().y), 3.5, Color32::WHITE);
             }
         }
-        // K/D/A of the game
-        if let Some((k, d, a)) = self.kda(v) {
-            let txt = format!("{k} / {d} / {a}");
-            let galley = painter.layout_no_wrap(txt, FontId::new(11.5, theme::bold_family()), Color32::WHITE);
-            let chip = Rect::from_min_size(trect.left_top() + vec2(8.0, 8.0), galley.size() + vec2(14.0, 6.0));
-            painter.rect_filled(chip, Rounding::same(chip.height() / 2.0), Color32::from_black_alpha(150));
-            painter.galley(chip.min + vec2(7.0, 3.0), galley, Color32::WHITE);
-        }
         // Already published: YouTube logo in the top-right corner, next to the
         // favorite star if there is one.
         if self.yt_urls.contains_key(&v.uuid) {
             let x = if v.favorite { -28.0 } else { -8.0 };
             painter.text(trect.right_top() + vec2(x, 6.0), Align2::RIGHT_TOP, icf::YOUTUBE_LOGO, FontId::new(16.0, theme::fill_family()), Color32::WHITE);
         }
-        // Rough character budget from the tile width (about 6.9 px per glyph):
-        // cheaper than measuring the text every frame.
-        let max_chars = ((w - 24.0) / 6.9) as usize;
-        painter.text(
-            rect.min + vec2(12.0, th + 11.0),
-            Align2::LEFT_TOP,
-            util::truncate(&self.title_of(v), max_chars),
-            FontId::new(13.5, theme::bold_family()),
-            c.text,
-        );
-        let meta = format!(
-            "{} · {} · {}",
-            v.game.clone().unwrap_or_else(|| util::kind_label(&v.kind).to_string()),
-            util::fmt_time(v.created_ms),
-            util::fmt_size(v.size)
-        );
-        painter.text(rect.min + vec2(12.0, th + 32.0), Align2::LEFT_TOP, util::truncate(&meta, max_chars + 4), FontId::proportional(12.0), c.text2);
+        // Two lines set as a small table: what it is on the left, the figures
+        // on the right. A League game shows champion and score; anything else
+        // its title and game.
+        let title = self.title_of(v);
+        let custom = v.name.as_ref().is_some_and(|n| !n.trim().is_empty());
+        let date = util::fmt_date_long(v.created_ms);
+        let (head, score, detail) = if custom || !self.settings.auto_titles {
+            (title, None, String::new())
+        } else {
+            // The automatic title is a list of facts ("Jinx · 13/7/4 · Triple
+            // kill"): the score goes to the right, the name before it stays
+            // on the left, and the rest (clip kind, multikill, result) moves
+            // to the second line. The date is dropped, the time is shown anyway.
+            let parts: Vec<&str> = title.split(" · ").filter(|part| *part != date).collect();
+            let is_score = |part: &str| part.split('/').count() == 3 && part.split('/').all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            let at = parts.iter().position(|part| is_score(part));
+            let head_at = at.map_or(0, |i| i.saturating_sub(1));
+            let rest: Vec<&str> = parts.iter().enumerate().filter(|(i, _)| *i != head_at && Some(*i) != at).map(|(_, part)| *part).collect();
+            (parts.get(head_at).copied().unwrap_or(title.as_str()).to_string(), at.map(|i| parts[i].replace('/', " / ")), rest.join(", "))
+        };
+        let detail = if detail.is_empty() { v.game.clone().unwrap_or(date) } else { detail };
+        let f1 = FontId::new(13.5, theme::bold_family());
+        let f2 = FontId::proportional(12.0);
+        let (y1, y2) = (rect.top() + th + 9.0, rect.top() + th + 29.0);
+        let score_w = score.map_or(0.0, |s| painter.text(pos2(rect.right(), y1), Align2::RIGHT_TOP, s, f1.clone(), c.text).width() + 12.0);
+        painter.text(pos2(rect.left(), y1), Align2::LEFT_TOP, fit_text(ui, &head, &f1, w - score_w), f1, c.text);
+        let when = format!("{}   {}", util::fmt_time(v.created_ms), util::fmt_size(v.size));
+        let when_w = painter.text(pos2(rect.right(), y2), Align2::RIGHT_TOP, when, f2.clone(), c.text3).width() + 12.0;
+        painter.text(pos2(rect.left(), y2), Align2::LEFT_TOP, fit_text(ui, &detail, &f2, w - when_w), f2, c.text2);
         // 1.6.0 offline: progress, "Not downloaded", Download menu.
         self.offline_tile(ui, &resp, trect, v);
         // Remember where the click happened: `open_player` starts the hero
@@ -2410,8 +2387,8 @@ impl App {
             // Control bar in a borderless card with 12 px corners
             ui.add_space(12.0);
             let card_rect = Rect::from_min_size(pos2(col_x, ui.cursor().top()), vec2(col_w, controls_h));
-            ui.painter().rect_filled(card_rect, Rounding::same(12.0), c.group);
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(card_rect.shrink2(vec2(12.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
+            // The controls sit directly under the picture, on the page.
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(card_rect).layout(Layout::left_to_right(Align::Center)));
             self.controls(&mut child, &mut pl, &v, false);
             ui.advance_cursor_after_rect(card_rect);
             ui.add_space(14.0);
@@ -2447,19 +2424,16 @@ impl App {
             });
             iu.add_space(5.0);
             iu.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                theme::pill(ui, util::kind_label(&v.kind), c.accent);
-                if let Some(g) = &v.game {
-                    theme::pill(ui, g, c.teal);
+                // Plain facts in a row, set apart by space alone.
+                ui.spacing_mut().item_spacing.x = 18.0;
+                let mut facts = vec![util::kind_label(&v.kind).to_string()];
+                facts.extend(v.game.clone());
+                facts.push(util::fmt_date_long(v.created_ms));
+                facts.push(format!("{}×{}", pl.info.width, pl.info.height));
+                facts.push(util::fmt_size(v.size));
+                for f in facts {
+                    ui.label(theme::secondary(f, 12.5));
                 }
-                let details = format!(
-                    "{}  ·  {}×{}  ·  {}",
-                    util::fmt_date_long(v.created_ms),
-                    pl.info.width,
-                    pl.info.height,
-                    util::fmt_size(v.size)
-                );
-                ui.label(theme::secondary(details, 12.5));
             });
             ui.advance_cursor_after_rect(info);
 
@@ -2825,7 +2799,7 @@ impl App {
                             if crate::i18n::is_french() { s.replace('.', ",") } else { s }
                         };
                         let (mbps, gb) = (dec(v.kbps as f64 / 1000.0), dec(d.estimate_gb_per_hour_at(v.kbps)));
-                        let mut foot = trf("{height}p · {fps} fps · {mbps} Mb/s — about {gb} GB per hour.", &[("height", &v.height), ("fps", &v.fps), ("mbps", &mbps), ("gb", &gb)]);
+                        let mut foot = trf("{height}p, {fps} fps, {mbps} Mb/s: about {gb} GB per hour.", &[("height", &v.height), ("fps", &v.fps), ("mbps", &mbps), ("gb", &gb)]);
                         if v.gpu {
                             foot.push(' ');
                             foot.push_str(tr("100% GPU capture: native screen resolution."));
@@ -3440,7 +3414,7 @@ impl App {
                         egui::Frame::none()
                             .fill(theme::popup_fill())
                             .stroke(Stroke::new(1.0_f32, c.separator))
-                            .rounding(Rounding::same(12.0))
+                            .rounding(Rounding::same(8.0))
                             .shadow(egui::epaint::Shadow { offset: vec2(0.0, 6.0), blur: 20.0, spread: 0.0, color: c.shadow })
                             .inner_margin(Margin::symmetric(12.0, 10.0))
                             .multiply_with_opacity(alpha)
@@ -3663,18 +3637,15 @@ fn install_watch(sh: recorder::Shared, update: updater::Handle) {
     });
 }
 
-/// Centered placeholder for an empty page: large icon, title and a hint.
-fn empty_state(ui: &mut Ui, icon: &str, title: &str, sub: &str) {
-    let c = p();
-    ui.add_space((ui.available_height() / 2.0 - 90.0).max(30.0));
-    ui.vertical_centered(|ui| {
-        let (r, _) = ui.allocate_exact_size(vec2(84.0, 84.0), Sense::hover());
-        ui.painter().circle_filled(r.center(), 42.0, c.accent.gamma_multiply(0.12));
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, icon, FontId::new(38.0, theme::fill_family()), c.accent);
-        ui.add_space(14.0);
-        ui.label(theme::bold(title, 18.0));
+/// Placeholder for an empty page: what is missing and what to do about it,
+/// where the content would start (under the page title). `_icon` is unused:
+/// two plain lines read faster than an illustration.
+fn empty_state(ui: &mut Ui, _icon: &str, title: &str, sub: &str) {
+    egui::Frame::none().inner_margin(Margin { left: 30.0, right: 30.0, top: 26.0, bottom: 0.0 }).show(ui, |ui| {
+        ui.set_max_width(520.0);
+        ui.label(theme::bold(title, 16.0));
         ui.add_space(2.0);
-        ui.label(theme::secondary(sub, 13.5));
+        ui.add(egui::Label::new(theme::secondary(sub, 13.5)).wrap());
     });
 }
 
