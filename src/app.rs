@@ -612,6 +612,9 @@ pub struct App {
     hero: Option<Hero>,
     /// Last rectangle of the video in the player.
     player_rect: Rect,
+    /// Left and right x of the windowed seek bar's track, so the event lanes
+    /// under it use the same time scale.
+    seek_span: Option<(f32, f32)>,
     /// Video preview of the hovered tile.
     preview: Option<crate::preview::Preview>,
     /// Hovered tile and since when (the preview starts after a short delay).
@@ -725,6 +728,7 @@ impl App {
             hero_from: None,
             hero: None,
             player_rect: Rect::NOTHING,
+            seek_span: None,
             preview: None,
             hover_since: None,
             hover_seen: false,
@@ -2260,7 +2264,8 @@ impl App {
             return;
         }
 
-        // Player page header (back on the left, grouped actions on the right)
+        // Player page header: back and the video's title on the left, grouped
+        // actions on the right.
         let c = p();
         // Keeps `event_chip` referenced so it does not trigger a dead-code warning.
         let _ = event_chip as fn(&mut Ui, &GameEvent, f64) -> egui::Response;
@@ -2268,9 +2273,11 @@ impl App {
         Self::toolbar_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.set_min_height(40.0);
-                if theme::button(ui, Kind::Secondary, Some(ic::ARROW_LEFT), &self.coll_title()).clicked() {
+                let back = trf("Back to {collection}", &[("collection", &self.coll_title())]);
+                if theme::icon_button(ui, ic::ARROW_LEFT, false, &back).clicked() {
                     close = true;
                 }
+                ui.add_space(8.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     if theme::icon_button(ui, ic::SIDEBAR_SIMPLE, self.panel_open, tr("Notes and coaching")).clicked() {
@@ -2366,6 +2373,11 @@ impl App {
                         self.coaching_toolbar(ui, &mut pl, &v);
                         self.live_toolbar(ui, &v);
                     }
+                    // What is left between the back button and the actions.
+                    ui.add_space(16.0);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        self.player_title(ui, &v, &pl, &evs);
+                    });
                 });
             });
         });
@@ -2400,14 +2412,16 @@ impl App {
         }
 
         let right_margin = egui::lerp(30.0..=16.0, slide);
-        egui::Frame::none().inner_margin(Margin { left: 30.0, right: right_margin, top: 20.0, bottom: 20.0 }).show(ui, |ui| {
+        // 32 px under the card, so it never touches the bottom of the window.
+        egui::Frame::none().inner_margin(Margin { left: 30.0, right: right_margin, top: 20.0, bottom: 32.0 }).show(ui, |ui| {
             let avail = ui.available_rect_before_wrap();
-            let controls_h = 48.0;
-            let info_h = 56.0;
-            let events_h = if evs.is_empty() { 0.0 } else { 38.0 };
+            let controls_h = 44.0;
+            let lane_count = event_lanes_of(&evs).len();
+            let lanes_h = if lane_count == 0 { 0.0 } else { 10.0 + lane_count as f32 * LANE_H + LANE_AXIS_H };
+            let card_h = CARD_PAD_TOP + controls_h + lanes_h + CARD_PAD_BOTTOM;
             // Height of everything under the video; the video gets what is left
             // (at least 160 px) and keeps its aspect ratio.
-            let chrome_h = 12.0 + controls_h + 14.0 + info_h + events_h;
+            let chrome_h = 12.0 + card_h;
             let max_video_h = (avail.height() - chrome_h).max(160.0);
             let fitted = fit(Rect::from_min_size(avail.min, vec2(avail.width(), max_video_h)), pl.aspect());
             let v_size = fitted.size();
@@ -2458,82 +2472,22 @@ impl App {
                 pl.toggle_pause();
             }
 
-            // Controls and info form a column aligned with the video (but at
-            // least 360 px wide).
+            // Controls and event lanes share a card aligned with the video (but
+            // at least 360 px wide). The title lives in the page header.
             let col_w = vr.width().max(360.0).min(avail.width());
             let col_x = (vr.center().x - col_w / 2.0).max(avail.left());
-
-            // Control bar in a borderless card with 12 px corners
             ui.add_space(12.0);
-            let card_rect = Rect::from_min_size(pos2(col_x, ui.cursor().top()), vec2(col_w, controls_h));
-            // The controls sit directly under the picture, on the page.
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(card_rect).layout(Layout::left_to_right(Align::Center)));
+            let card = Rect::from_min_size(pos2(col_x, ui.cursor().top()), vec2(col_w, card_h));
+            ui.painter().rect_filled(card, Rounding::same(12.0), c.group);
+            let inner = card.shrink2(vec2(16.0, 0.0));
+            let controls_rect = Rect::from_min_size(pos2(inner.left(), card.top() + CARD_PAD_TOP), vec2(inner.width(), controls_h));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(controls_rect).layout(Layout::left_to_right(Align::Center)));
             self.controls(&mut child, &mut pl, &v, false);
-            ui.advance_cursor_after_rect(card_rect);
-            ui.add_space(14.0);
-
-            // Info: title in bold 20, kind/game pills and metadata in text2
-            let info = Rect::from_min_size(pos2(col_x, ui.cursor().top()), vec2(col_w, info_h));
-            let mut iu = ui.new_child(egui::UiBuilder::new().max_rect(info).layout(Layout::top_down(Align::Min)));
-            iu.horizontal(|ui| {
-                if let Some(buf) = self.rename.as_mut() {
-                    let r = ui.add(
-                        egui::TextEdit::singleline(buf)
-                            .font(FontId::new(20.0, theme::bold_family()))
-                            .desired_width((col_w * 0.65).max(200.0))
-                            .margin(vec2(8.0, 4.0)),
-                    );
-                    // Focus is forced every frame; the edit ends when focus is
-                    // lost anyway (Enter, or a click elsewhere).
-                    r.request_focus();
-                    if r.lost_focus() {
-                        let name = buf.clone();
-                        self.rename = None;
-                        // Esc cancels; any other loss of focus (Enter, click) commits.
-                        let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                        // Title left unchanged: it stays automatic. Empty: it becomes automatic again.
-                        if !cancel && name.trim() != self.title_of(&v) {
-                            let _ = self.db.rename(&v.uuid, &name);
-                        }
-                        self.reload();
-                    }
-                } else {
-                    ui.label(theme::bold(self.title_of(&v), 20.0));
-                }
-            });
-            iu.add_space(5.0);
-            iu.horizontal(|ui| {
-                // Plain facts in a row, set apart by space alone.
-                ui.spacing_mut().item_spacing.x = 18.0;
-                let mut facts = vec![util::kind_label(&v.kind).to_string()];
-                facts.extend(v.game.clone());
-                facts.push(util::fmt_date_long(v.created_ms));
-                facts.push(format!("{}×{}", pl.info.width, pl.info.height));
-                facts.push(util::fmt_size(v.size));
-                for f in facts {
-                    ui.label(theme::secondary(f, 12.5));
-                }
-            });
-            ui.advance_cursor_after_rect(info);
-
-            // Highlights (kills, deaths, objectives): click = jump to 3 s before
-            if !evs.is_empty() {
-                ui.add_space(8.0);
-                let row = Rect::from_min_size(pos2(col_x, ui.cursor().top()), vec2(col_w, 30.0));
-                let mut eu = ui.new_child(egui::UiBuilder::new().max_rect(row).layout(Layout::left_to_right(Align::Center)));
-                egui::ScrollArea::horizontal().id_salt("events").show(&mut eu, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        for (t, e) in &evs {
-                            if theme::event_pill(ui, event_icon(&e.kind), &e.label, &util::fmt_dur(*t), event_color(&e.kind)).clicked() {
-                                pl.seek((t - 3.0).max(0.0));
-                                pl.set_paused(false);
-                            }
-                        }
-                    });
-                });
-                ui.advance_cursor_after_rect(row);
+            if lane_count > 0 {
+                let lanes = Rect::from_min_max(pos2(inner.left(), controls_rect.bottom() + 10.0), pos2(inner.right(), card.bottom() - CARD_PAD_BOTTOM));
+                self.event_lanes(ui, lanes, &mut pl, &evs);
             }
+            ui.advance_cursor_after_rect(card);
         });
 
         // Closing drops `pl` (and stops its decoder); otherwise hand it back.
@@ -2636,8 +2590,12 @@ impl App {
         if frac > 0.0 {
             painter.rect_filled(Rect::from_min_size(track.min, vec2((track.width() * frac).max(4.0), 5.0)), Rounding::same(2.5), c.accent);
         }
-        // Game event markers on the timeline
-        let mut evs = self.video_events(v);
+        // Game event markers on the timeline: fullscreen only, as the windowed
+        // player shows them in the lanes under this bar.
+        if !overlay {
+            self.seek_span = Some((track.left(), track.right()));
+        }
+        let mut evs = if overlay { self.video_events(v) } else { Vec::new() };
         evs.sort_by(|a, b| a.0.total_cmp(&b.0));
         let event_x = |t: f64| track.left() + track.width() * (t / dur.max(0.001)).clamp(0.0, 1.0) as f32;
         let is_near = |t: f64| resp.hover_pos().is_some_and(|h| (event_x(t) - h.x).abs() <= 7.0);
@@ -3882,4 +3840,196 @@ fn event_chip(ui: &mut Ui, e: &GameEvent, t: f64) -> egui::Response {
     let tw = time.size();
     ui.painter().galley(pos2(x, cy - tw.y / 2.0), time, c.text2);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Space above the control bar inside the player card.
+const CARD_PAD_TOP: f32 = 6.0;
+/// Space under the last element of the player card.
+const CARD_PAD_BOTTOM: f32 = 12.0;
+/// Height of one event lane under the control bar.
+const LANE_H: f32 = 24.0;
+/// Height of the time axis under the lanes.
+const LANE_AXIS_H: f32 = 18.0;
+/// Width of the lane names, left of the lanes.
+const LANE_LABEL_W: f32 = 112.0;
+
+/// Events of a video split into lanes: (event kind, lane name, events), in
+/// the order kills, deaths, assists, objectives. Multikills are not a lane:
+/// they show as badges next to the title. Empty lanes are left out.
+fn event_lanes_of(evs: &[(f64, GameEvent)]) -> Vec<(&'static str, &'static str, Vec<&(f64, GameEvent)>)> {
+    let lane = |e: &GameEvent| match e.kind.as_str() {
+        "kill" => Some(0),
+        "death" => Some(1),
+        "assist" => Some(2),
+        "multikill" => None,
+        _ => Some(3),
+    };
+    let mut lanes = [("kill", trk("Kills"), vec![]), ("death", trk("Deaths"), vec![]), ("assist", trk("Assists"), vec![]), ("objective", trk("Objectives"), vec![])];
+    for e in evs {
+        if let Some(i) = lane(&e.1) {
+            lanes[i].2.push(e);
+        }
+    }
+    lanes.into_iter().filter(|l| !l.2.is_empty()).collect()
+}
+
+/// Multikill labels of a video, each with how many times it happened, in
+/// the order they first happened ("Double kill" ×2, "Penta kill" ×1).
+fn multikill_badges(evs: &[(f64, GameEvent)]) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for (_, e) in evs.iter().filter(|(_, e)| e.kind == "multikill") {
+        match out.iter_mut().find(|(l, _)| *l == e.label) {
+            Some((_, n)) => *n += 1,
+            None => out.push((e.label.clone(), 1)),
+        }
+    }
+    out
+}
+
+/// Seconds between two labels of the lanes' time axis: the smallest round
+/// step that keeps at most 7 labels.
+fn axis_step(duration: f64) -> f64 {
+    [60.0, 120.0, 300.0, 600.0, 900.0, 1800.0].into_iter().find(|s| duration / s <= 7.0).unwrap_or(3600.0)
+}
+
+/// Small yellow capsule in capitals, for a multikill next to the title.
+/// Returns false, drawing nothing, when it would not fit in the row.
+fn title_badge(ui: &mut Ui, text: &str) -> bool {
+    let c = p();
+    let g = ui.painter().layout_no_wrap(text.to_uppercase(), FontId::new(10.5, theme::bold_family()), c.yellow);
+    let size = g.size() + vec2(14.0, 8.0);
+    if size.x > ui.available_width() {
+        return false;
+    }
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(rect, Rounding::same(5.0), c.yellow.gamma_multiply(0.14));
+    ui.painter().galley(rect.min + vec2(7.0, 4.0), g, c.yellow);
+    true
+}
+
+impl App {
+    /// Title of the open video, in the player header: the rename field while
+    /// renaming, else the title (details on hover) and its multikill badges.
+    fn player_title(&mut self, ui: &mut Ui, v: &VideoRow, pl: &Player, evs: &[(f64, GameEvent)]) {
+        if let Some(buf) = self.rename.as_mut() {
+            let r = ui.add(
+                egui::TextEdit::singleline(buf)
+                    .font(FontId::new(17.0, theme::bold_family()))
+                    .desired_width((ui.available_width() * 0.8).clamp(200.0, 520.0))
+                    .margin(vec2(8.0, 4.0)),
+            );
+            // Focus is forced every frame; the edit ends when focus is
+            // lost anyway (Enter, or a click elsewhere).
+            r.request_focus();
+            if r.lost_focus() {
+                let name = buf.clone();
+                self.rename = None;
+                // Esc cancels; any other loss of focus (Enter, click) commits.
+                let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                // Title left unchanged: it stays automatic. Empty: it becomes automatic again.
+                if !cancel && name.trim() != self.title_of(v) {
+                    let _ = self.db.rename(&v.uuid, &name);
+                }
+                self.reload();
+            }
+            return;
+        }
+        let title = self.title_of(v);
+        let mut facts = vec![util::kind_label(&v.kind).to_string()];
+        facts.extend(v.game.clone());
+        facts.push(util::fmt_date_long(v.created_ms));
+        facts.push(format!("{}×{}", pl.info.width, pl.info.height));
+        facts.push(util::fmt_size(v.size));
+        ui.add(egui::Label::new(theme::bold(&title, 17.0)).truncate()).on_hover_text(facts.join("  ·  "));
+        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.add_space(4.0);
+        for (label, n) in multikill_badges(evs) {
+            // A single multikill already named by the title adds nothing.
+            if n == 1 && title.contains(&label) {
+                continue;
+            }
+            let text = if n > 1 { format!("{label} ×{n}") } else { label };
+            // Out of room before the actions: the remaining badges are dropped.
+            if !title_badge(ui, &text) {
+                break;
+            }
+        }
+    }
+
+    /// Event lanes under the control bar: one row per kind of event laid
+    /// along the video, with the playhead across them and a time axis below.
+    /// Click a dot to jump 3 s before it, anywhere else on a lane to seek there.
+    fn event_lanes(&self, ui: &mut Ui, rect: Rect, pl: &mut Player, evs: &[(f64, GameEvent)]) {
+        let c = p();
+        let lanes = event_lanes_of(evs);
+        let dur = pl.duration().max(0.001);
+        let painter = ui.painter().clone();
+        // Lane names (dot, name, count), laid out first: the lanes start
+        // after the widest one.
+        let names: Vec<_> = lanes
+            .iter()
+            .map(|(_, name, items)| {
+                let name = painter.layout_no_wrap(tr(name).to_string(), FontId::new(12.0, theme::bold_family()), c.text);
+                let count = painter.layout_no_wrap(items.len().to_string(), FontId::proportional(12.0), c.text3);
+                (name, count)
+            })
+            .collect();
+        let names_w = names.iter().map(|(n, k)| 14.0 + n.size().x + 6.0 + k.size().x + 12.0).fold(0.0, f32::max);
+        // Same time scale as the seek bar above, when it has been drawn.
+        let (left, right) = self.seek_span.unwrap_or((rect.left() + LANE_LABEL_W, rect.right()));
+        let track = Rect::from_min_max(
+            pos2(left.max(rect.left() + names_w), rect.top()),
+            pos2(right.min(rect.right()), rect.top() + lanes.len() as f32 * LANE_H),
+        );
+        let x_of = |t: f64| track.left() + (t / dur).clamp(0.0, 1.0) as f32 * track.width();
+
+        // Registered before the dots, so a dot wins where both overlap.
+        let seek = ui.interact(track, ui.id().with("event_lanes"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        if seek.clicked() {
+            if let Some(at) = seek.interact_pointer_pos() {
+                pl.seek(((at.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64 * dur);
+            }
+        }
+
+        // Played part, as on the seek bar.
+        let px = x_of(self.scrub.unwrap_or_else(|| pl.position()));
+        let played = Rect::from_min_max(track.min, pos2(px, track.bottom()));
+        painter.rect_filled(played, Rounding { nw: 6.0, sw: 6.0, ne: 0.0, se: 0.0 }, c.control);
+
+        for (i, ((kind, _, items), (name, count))) in lanes.iter().zip(names).enumerate() {
+            let col = event_color(kind);
+            let cy = track.top() + (i as f32 + 0.5) * LANE_H;
+            painter.circle_filled(pos2(rect.left() + 4.0, cy), 3.5, col);
+            let count_x = rect.left() + 20.0 + name.size().x;
+            painter.galley(pos2(rect.left() + 14.0, cy - name.size().y / 2.0), name, c.text);
+            painter.galley(pos2(count_x, cy - count.size().y / 2.0), count, c.text3);
+            painter.hline(track.left()..=track.right(), track.top() + (i as f32 + 1.0) * LANE_H - 0.5, Stroke::new(1.0_f32, c.separator));
+            for (t, e) in items.iter().map(|x| (x.0, &x.1)) {
+                let at = pos2(x_of(t), cy);
+                let dot = ui
+                    .interact(Rect::from_center_size(at, vec2(16.0, 16.0)), ui.id().with(("event_dot", i, (t * 1000.0) as i64)), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(format!("{}  {}", e.label, util::fmt_dur(t)));
+                let radius = if dot.hovered() { 7.0 } else { 6.0 };
+                painter.circle(at, radius, col, Stroke::new(2.0_f32, c.group));
+                if dot.clicked() {
+                    pl.seek((t - 3.0).max(0.0));
+                    pl.set_paused(false);
+                }
+            }
+        }
+
+        // Playhead across the lanes.
+        painter.vline(px, (track.top() - 4.0)..=track.bottom(), Stroke::new(2.0_f32, c.accent));
+        painter.circle_filled(pos2(px, track.top() - 4.0), 4.0, c.accent);
+
+        // Time axis; the end labels are kept inside the track.
+        let step = axis_step(dur);
+        let mut t = 0.0;
+        while t <= dur {
+            let x = x_of(t).clamp(track.left() + 14.0, track.right() - 14.0);
+            painter.text(pos2(x, track.bottom() + 5.0), Align2::CENTER_TOP, util::fmt_dur(t), FontId::monospace(11.0), c.text3);
+            t += step;
+        }
+    }
 }
