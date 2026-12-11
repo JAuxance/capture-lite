@@ -22,9 +22,18 @@ fn viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of("lookout-mini")
 }
 
+/// Position the window was created at, `None` until it is. eframe compares
+/// the builder with the last frame's and moves the window when the position
+/// changed: given the saved position, which follows the window, a drag kept
+/// sending it back to where it was a few frames before and it shook in every
+/// direction. The builder keeps the first one.
+static START: Mutex<Option<Option<[f32; 2]>>> = Mutex::new(None);
+
 /// Keeps the window alive for this frame of the main window (to be called
-/// every frame while the feature is on). `pos`: saved position.
+/// every frame while the feature is on). `pos`: saved position, used when
+/// the window is created.
 pub fn keep(ctx: &egui::Context, pos: Option<[f32; 2]>) {
+    let pos = *START.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(pos);
     let mut b = egui::ViewportBuilder::default()
         .with_title(crate::mini::MINI.title)
         .with_inner_size([340.0, 560.0])
@@ -39,6 +48,13 @@ pub fn keep(ctx: &egui::Context, pos: Option<[f32; 2]>) {
         b = b.with_position(p);
     }
     ctx.show_viewport_deferred(viewport_id(), b, |ctx, _| window(ctx));
+}
+
+/// The window is gone (feature off): the next one opens at the saved
+/// position.
+pub fn forget() {
+    *START.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *LAST_POS.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Last position seen, to report moves only.
@@ -245,7 +261,7 @@ fn player_row(ui: &mut Ui, v: &View, pl: &Player, icon_size: f32) {
                         ui.label(theme::secondary(tr("You"), 11.5));
                     }
                 });
-                ui.label(theme::secondary(form_line(pl), 11.5));
+                ui.label(theme::secondary(form_line(v, pl), 11.5));
             });
         });
     });
@@ -253,7 +269,7 @@ fn player_row(ui: &mut Ui, v: &View, pl: &Player, icon_size: f32) {
 }
 
 /// "Solo Gold II · 54% (20) · KDA 3.1", with whatever is loaded.
-fn form_line(pl: &Player) -> String {
+fn form_line(v: &View, pl: &Player) -> String {
     let mut parts: Vec<String> = Vec::new();
     match &pl.ranked {
         ongoing::Load::Ready(r) => parts.push(trf("Solo {rank}", &[("rank", &r.solo().short())])),
@@ -262,7 +278,7 @@ fn form_line(pl: &Player) -> String {
     }
     if let Some(a) = pl.analysis.as_deref() {
         // Arena games left out outside Arena, like on the Ongoing page.
-        let wl = crate::lcu::ongoing::insight::win_loss(a, ongoing::view().stage.is_cherry());
+        let wl = crate::lcu::ongoing::insight::win_loss(a, v.stage.is_cherry());
         if wl.count > 0 {
             parts.push(format!("{:.0}% ({})", wl.win_rate * 100.0, wl.count));
             parts.push(format!("KDA {:.1}", a.summary.avg_kda));

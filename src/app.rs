@@ -3769,11 +3769,18 @@ impl eframe::App for App {
         }
         if crate::mini::mini_enabled() {
             league::mini::keep(ctx, self.settings.mini_pos);
-            if let Some(pos) = crate::mini::take_moved() {
-                self.settings.mini_pos = Some(pos);
-                self.draft.mini_pos = Some(pos);
-                let _ = self.db.save_settings(&self.settings);
+            match crate::mini::take_moved() {
+                Some(Ok(pos)) => {
+                    self.settings.mini_pos = Some(pos);
+                    self.draft.mini_pos = Some(pos);
+                    let _ = self.db.save_settings(&self.settings);
+                }
+                // Still moving: saved once it stops.
+                Some(Err(wait)) => ctx.request_repaint_after(wait),
+                None => {}
             }
+        } else {
+            league::mini::forget();
         }
         let lcu_toasts = std::mem::take(&mut crate::lcu::shared().toasts);
         for (error, msg) in lcu_toasts {

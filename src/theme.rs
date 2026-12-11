@@ -287,6 +287,7 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
     // Keep the native Windows title bar in the same tone as the app.
     crate::window::title_bar(dark);
+    crate::mini::title_bars(dark);
     let c = p();
     let mut v = if dark { egui::Visuals::dark() } else { egui::Visuals::light() };
     v.panel_fill = c.bg;

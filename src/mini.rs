@@ -64,6 +64,8 @@ impl Panel {
     pub fn show(&self) {
         self.auto_shown.store(false, Ordering::Relaxed);
         if let Some(h) = self.hwnd() {
+            // Its saved place may be on a screen that is no longer there.
+            win::bring_on_screen(h);
             win::show(h);
         }
     }
@@ -105,8 +107,12 @@ static MINI_ENABLED: AtomicBool = AtomicBool::new(false);
 static AUTO_SHOW: AtomicBool = AtomicBool::new(false);
 /// Show the players overlay by itself during the loading screen.
 static LOADING: AtomicBool = AtomicBool::new(true);
-/// Last outer position of Mini Lookout, waiting to be saved.
-static MOVED: Mutex<Option<[f32; 2]>> = Mutex::new(None);
+/// Last outer position of Mini Lookout and when it was reached, waiting to
+/// be saved.
+static MOVED: Mutex<Option<([f32; 2], Instant)>> = Mutex::new(None);
+/// How long Mini Lookout must stay in place before its position is saved: a
+/// drag moves it on every frame, and each save writes the settings.
+const SETTLE: Duration = Duration::from_millis(500);
 
 /// The shortcut, as shown to the user.
 static HOTKEY: Mutex<String> = Mutex::new(String::new());
@@ -134,12 +140,29 @@ pub fn mini_enabled() -> bool {
 
 /// Called by Mini Lookout when its position changed.
 pub fn moved(pos: [f32; 2]) {
-    *MOVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(pos);
+    *MOVED.lock().unwrap_or_else(|e| e.into_inner()) = Some((pos, Instant::now()));
 }
 
-/// Position to save, once.
-pub fn take_moved() -> Option<[f32; 2]> {
-    MOVED.lock().unwrap_or_else(|e| e.into_inner()).take()
+/// Position to save, once it has settled (`Ok`, given once), or how long to
+/// wait before asking again while it is still moving (`Err`).
+pub fn take_moved() -> Option<Result<[f32; 2], Duration>> {
+    let mut m = MOVED.lock().unwrap_or_else(|e| e.into_inner());
+    let (pos, at) = (*m)?;
+    let since = at.elapsed();
+    if since < SETTLE {
+        return Some(Err(SETTLE - since));
+    }
+    *m = None;
+    Some(Ok(pos))
+}
+
+/// Colors the title bar of Mini Lookout for the theme (the others have
+/// none). Its window is only looked up if it was already found.
+pub fn title_bars(dark: bool) {
+    let h = MINI.hwnd.load(Ordering::Relaxed);
+    if h != 0 && win::exists(h) {
+        crate::window::color_title_bar(h, dark);
+    }
 }
 
 /// The ten champion cards of the loading screen in a game window of `w` by
@@ -536,6 +559,34 @@ mod win {
             ShowWindowAsync(h as HWND, SW_HIDE);
         }
     }
+    /// Moves the window to the middle of the main screen when none of its
+    /// title bar is on a screen (one unplugged since it was placed there).
+    pub fn bring_on_screen(h: isize) {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONULL};
+        unsafe {
+            let mut r: RECT = std::mem::zeroed();
+            if GetWindowRect(h as HWND, &mut r) == 0 {
+                return;
+            }
+            // The strip that can be grabbed to move it.
+            let bar = RECT { left: r.left, top: r.top, right: r.right, bottom: r.top + 30 };
+            if !MonitorFromRect(&bar, MONITOR_DEFAULTTONULL).is_null() {
+                return;
+            }
+            let mon = MonitorFromRect(&bar, MONITOR_DEFAULTTOPRIMARY);
+            let mut mi: MONITORINFO = std::mem::zeroed();
+            mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(mon, &mut mi) == 0 {
+                return;
+            }
+            let w = mi.rcWork;
+            let (ww, wh) = (r.right - r.left, r.bottom - r.top);
+            let x = w.left + ((w.right - w.left) - ww).max(0) / 2;
+            let y = w.top + ((w.bottom - w.top) - wh).max(0) / 2;
+            SetWindowPos(h as HWND, std::ptr::null_mut(), x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
     /// Puts the window back above the others (still without the focus).
     pub fn keep_on_top(h: isize) {
         unsafe {
@@ -665,6 +716,7 @@ mod win {
     pub fn show(_: isize) {}
     pub fn hide(_: isize) {}
     pub fn keep_on_top(_: isize) {}
+    pub fn bring_on_screen(_: isize) {}
     pub fn repaint(_: isize) {}
     pub fn game_area() -> Option<[i32; 4]> {
         None
