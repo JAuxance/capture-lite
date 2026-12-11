@@ -126,10 +126,15 @@ impl App {
                 painter.text(avatar.center(), Align2::CENTER_CENTER, initial, FontId::new(15.0, theme::bold_family()), c.accent);
             }
             (None, None) => {
-                // No account yet: the lens of the app icon.
-                painter.circle_filled(avatar.center(), 16.0, c.control);
-                painter.circle_stroke(avatar.center(), 9.0, Stroke::new(3.0_f32, c.text));
-                painter.circle_filled(avatar.center(), 3.5, c.accent);
+                // No account yet: the app icon, uploaded once and kept in memory.
+                let id = egui::Id::new("lookout_app_icon");
+                let tex = ui.ctx().data_mut(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
+                    let img = egui::ColorImage::from_rgba_unmultiplied([64, 64], &crate::icon_px::icon_rgba(64));
+                    let t = ui.ctx().load_texture("lookout_app_icon", img, egui::TextureOptions::LINEAR);
+                    ui.ctx().data_mut(|d| d.insert_temp(id, t.clone()));
+                    t
+                });
+                egui::Image::new((tex.id(), avatar.size())).paint_at(ui, avatar);
             }
         }
         if wide > 0.0 {

@@ -971,7 +971,7 @@ pub fn separator_h(ui: &Ui, y: f32, x: std::ops::RangeInclusive<f32>) {
     ui.painter().hline(x, y, Stroke::new(1.0_f32, p().separator));
 }
 
-/// App icon: white lens ring with a violet pupil on a round night disc.
+/// App icon: the Lookout mark on a night rounded tile.
 pub fn app_icon() -> egui::IconData {
     let n = 64;
     egui::IconData { rgba: crate::icon_px::icon_rgba(n), width: n as u32, height: n as u32 }

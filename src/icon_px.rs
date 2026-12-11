@@ -1,44 +1,73 @@
-//! App icon: a lens (white ring, violet pupil) on a round violet-night disc,
-//! with no square tile behind it. Rendered in pure Rust.
+//! App icon: the Lookout mark (a disc with a ring cut out, crossed by a wave)
+//! in off-white on a night rounded tile. Rendered in pure Rust from the brand
+//! SVG `lookout-app-icon-dark.svg` (512×512 frame).
 //! Shared by the app, its build.rs (icon of the .exe) and the installer, so
 //! no image file or image crate is needed at build time.
 
-/// Background (violet night), as RGB.
-const NIGHT: [u8; 3] = [0x11, 0x0E, 0x18];
-/// Hairline around the disc, so the icon holds on a dark taskbar.
-const EDGE: [u8; 3] = [0x3A, 0x33, 0x47];
-/// Lens ring (off-white).
-const RING: [u8; 3] = [0xF4, 0xF1, 0xFA];
-/// Pupil (violet accent).
-const PUPIL: [u8; 3] = [0xA7, 0x8B, 0xFF];
+/// Tile (night), as RGB.
+const NIGHT: [u8; 3] = [0x0E, 0x0E, 0x10];
+/// Mark (off-white).
+const MARK: [u8; 3] = [0xF5, 0xF5, 0xF3];
 
-/// Radius of the disc (256×256 frame), with a small margin for anti-aliasing.
-const R: f32 = 125.0;
+/// Corner radius of the tile (512×512 frame).
+const TILE_R: f32 = 114.0;
 
-/// Distance from the point to the edge of the disc, negative inside
-/// (256×256 frame).
-fn disc_sd(x: f32, y: f32) -> f32 {
-    (x - 128.0).hypot(y - 128.0) - R
+/// The wave: two cubic Béziers, in mark coordinates (512×512 frame).
+const WAVE: [[(f32, f32); 4]; 2] = [
+    [(-20.0, 326.0), (85.0, 284.0), (172.0, 284.0), (256.0, 312.0)],
+    [(256.0, 312.0), (340.0, 340.0), (420.0, 338.0), (532.0, 298.0)],
+];
+
+/// The wave flattened into a polyline, ordered by x (the curve is monotonic in x).
+fn wave_points() -> Vec<(f32, f32)> {
+    const STEPS: usize = 48;
+    let mut pts = vec![WAVE[0][0]];
+    for c in WAVE {
+        for i in 1..=STEPS {
+            let t = i as f32 / STEPS as f32;
+            let u = 1.0 - t;
+            let w = [u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t];
+            let x = (0..4).map(|k| w[k] * c[k].0).sum();
+            let y = (0..4).map(|k| w[k] * c[k].1).sum();
+            pts.push((x, y));
+        }
+    }
+    pts
 }
 
-/// Colour of one subsample inside the disc. Small sizes get a thicker ring
-/// and a larger pupil so the shape survives the taskbar.
-fn color_at(x: f32, y: f32, n: usize) -> [u8; 3] {
-    let small = n <= 20;
-    // Hairline only where it is at least about a pixel wide.
-    let edge_w = 256.0 / n as f32;
-    if n >= 32 && disc_sd(x, y) > -edge_w {
-        return EDGE;
+/// Whether a point of the mark (mark coordinates) is painted. `cut` is the
+/// width of the ring and wave cut-outs.
+fn mark_at(x: f32, y: f32, cut: f32, wave: &[(f32, f32)]) -> bool {
+    if (x - 256.0).hypot(y - 256.0) > 236.0 {
+        return false;
     }
-    let d = (x - 128.0).hypot(y - 128.0);
-    let (ring_r, ring_w, pupil_r) = if small { (70.0, 38.0, 30.0) } else { (70.0, 30.0, 27.0) };
-    if d <= pupil_r {
-        PUPIL
-    } else if (d - ring_r).abs() <= ring_w / 2.0 {
-        RING
-    } else {
-        NIGHT
+    let (mut dist, mut wave_y) = (f32::MAX, 0.0);
+    for s in wave.windows(2) {
+        let ((ax, ay), (bx, by)) = (s[0], s[1]);
+        if x >= ax && x <= bx {
+            wave_y = ay + (by - ay) * (x - ax) / (bx - ax);
+        }
+        // Only segments close in x can be within the cut.
+        if bx < x - cut || ax > x + cut {
+            continue;
+        }
+        let (dx, dy) = (bx - ax, by - ay);
+        let t = (((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+        dist = dist.min((x - ax - t * dx).hypot(y - ay - t * dy));
     }
+    if dist <= cut / 2.0 {
+        return false;
+    }
+    // Below the wave the ring is not cut.
+    let in_ring = ((x - 256.0).hypot(y - 242.0) - 102.0).abs() <= cut / 2.0;
+    y > wave_y || !in_ring
+}
+
+/// Distance to the edge of the rounded tile, negative inside (512×512 frame).
+fn tile_sd(x: f32, y: f32) -> f32 {
+    let q = |v: f32| (v - 256.0).abs() - (256.0 - TILE_R);
+    let (qx, qy) = (q(x), q(y));
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - TILE_R
 }
 
 /// RGBA pixels (not premultiplied) of an `n`×`n` icon, anti-aliased (4×4 subsamples).
@@ -46,26 +75,31 @@ fn color_at(x: f32, y: f32, n: usize) -> [u8; 3] {
 pub fn icon_rgba(n: usize) -> Vec<u8> {
     /// Subsamples per pixel along each axis.
     const SS: usize = 4;
+    let wave = wave_points();
+    // Small sizes get wider cut-outs so the shape survives the taskbar.
+    let cut = if n <= 20 { 48.0 } else if n <= 32 { 40.0 } else { 34.0 };
     let mut out = vec![0u8; n * n * 4];
-    let scale = 256.0 / n as f32;
+    let scale = 512.0 / n as f32;
     for y in 0..n {
         for x in 0..n {
-            // Sum of the colours of the subsamples inside the disc, and their count.
+            // Sum of the colours of the subsamples inside the tile, and their count.
             let (mut cov, mut sum) = (0.0f32, [0.0f32; 3]);
             for sy in 0..SS {
                 for sx in 0..SS {
                     let px = (x as f32 + (sx as f32 + 0.5) / SS as f32) * scale;
                     let py = (y as f32 + (sy as f32 + 0.5) / SS as f32) * scale;
-                    if disc_sd(px, py) <= 0.0 {
-                        cov += 1.0;
-                        let c = color_at(px, py, n);
-                        for k in 0..3 {
-                            sum[k] += c[k] as f32;
-                        }
+                    if tile_sd(px, py) > 0.0 {
+                        continue;
+                    }
+                    cov += 1.0;
+                    // The mark sits at translate(82 82) scale(0.68) on the tile.
+                    let c = if mark_at((px - 82.0) / 0.68, (py - 82.0) / 0.68, cut, &wave) { MARK } else { NIGHT };
+                    for k in 0..3 {
+                        sum[k] += c[k] as f32;
                     }
                 }
             }
-            // Fully outside the disc: leave the pixel transparent.
+            // Fully outside the tile: leave the pixel transparent.
             if cov == 0.0 {
                 continue;
             }
