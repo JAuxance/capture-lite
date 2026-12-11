@@ -3158,6 +3158,18 @@ impl App {
                                 }
                             });
                         });
+
+                        let support_foot = trf(
+                            "{app} is free and open source. Donations first pay for a code-signing certificate (about €70 a year), which removes the Windows warning at install.",
+                            &[("app", &util::APP_NAME)],
+                        );
+                        theme::group(ui, tr("Support the project"), Some(&support_foot), width, |g| {
+                            g.row(tr("Buy me a coffee"), Some("buymeacoffee.com/auxance"), |ui| {
+                                if theme::button(ui, Kind::Secondary, Some(ic::COFFEE), tr("Donate")).clicked() {
+                                    util::open_url(util::SUPPORT_URL);
+                                }
+                            });
+                        });
                     }
 
                     let found = match &ffmpeg_found {

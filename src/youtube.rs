@@ -110,13 +110,6 @@ fn err_text(e: ureq::Error) -> String {
     }
 }
 
-/// Opens the URL in the default browser (through an absolute System32 path).
-fn open_browser(url: &str) {
-    let mut c = std::process::Command::new(crate::util::system_tool("rundll32.exe"));
-    c.args(["url.dll,FileProtocolHandler", url]);
-    let _ = c.spawn();
-}
-
 /// Signs in to Google in the browser. Blocks until the user finishes (or for
 /// 2 minutes). Result of a sign-in: (refresh_token, channel name).
 pub fn connect(client_id: &str, client_secret: &str) -> Result<(String, String), String> {
@@ -140,7 +133,7 @@ pub fn connect(client_id: &str, client_secret: &str) -> Result<(String, String),
         enc(&redirect),
         enc(SCOPES)
     );
-    open_browser(&url);
+    crate::util::open_url(&url);
 
     // Wait for the redirect (2 min max). A connection without the right
     // `state` (stray tab, other local program) is ignored, not fatal.

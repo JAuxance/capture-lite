@@ -14,6 +14,8 @@ use std::process::Command;
 pub const APP_NAME: &str = "Lookout";
 /// Identifier without spaces: used for folders, the exe name and keys.
 pub const APP_ID: &str = "Lookout"; // no space: folders, exe, keys
+/// Donation page, opened from Settings › General.
+pub const SUPPORT_URL: &str = "https://buymeacoffee.com/auxance";
 
 /// Current time as Unix milliseconds (UTC), the timestamp unit used by the database.
 pub fn now_ms() -> f64 {
@@ -148,6 +150,14 @@ pub fn kind_label(kind: &str) -> &'static str {
 #[allow(dead_code)]
 pub fn open_external(path: &str) {
     let _ = Command::new(system_tool("explorer.exe")).arg(path).spawn();
+}
+
+/// Opens the URL in the user's default browser, whichever it is (through an
+/// absolute System32 path).
+pub fn open_url(url: &str) {
+    let mut c = Command::new(system_tool("rundll32.exe"));
+    c.args(["url.dll,FileProtocolHandler", url]);
+    let _ = c.spawn();
 }
 
 /// Opens Explorer with the file selected.

@@ -13,7 +13,7 @@ Automatic game recording, 100% GPU capture, video library, clips, League of Lege
 ![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6)
 ![Rust](https://img.shields.io/badge/Rust-2021-DEA584)
 
-[Download](https://github.com/JAuxance/capture-lite/releases/latest) · [Features](#features) · [League client](#league-client) · [Build](#building-from-source) · [Architecture](#architecture)
+[Download](https://github.com/JAuxance/capture-lite/releases/latest) · [☕ Support](https://buymeacoffee.com/auxance) · [Features](#features) · [League client](#league-client) · [Build](#building-from-source) · [Architecture](#architecture)
 
 </div>
 
@@ -52,7 +52,14 @@ Automatic game recording, 100% GPU capture, video library, clips, League of Lege
 1. Download `Lookout-Setup.exe` from the [latest release](https://github.com/JAuxance/capture-lite/releases/latest).
 2. Run it: the installation is for the current user, without administrator rights, in `%LOCALAPPDATA%\Programs\Lookout`.
 
-FFmpeg is included with the installer. The binary is not signed: Windows SmartScreen may ask for confirmation on the first launch ("More info" then "Run anyway").
+FFmpeg is included with the installer.
+
+**Windows warnings.** Lookout is not code-signed yet: a signing certificate costs about €70 a year. Until then:
+
+- **SmartScreen** may ask for confirmation on the first launch: "More info", then "Run anyway".
+- **Smart App Control**, if it is on (it is only enabled on some fresh Windows 11 installs), blocks the installer with no way to allow it for one file. Installing requires turning it off in Windows Security › App & browser control › Smart App Control settings. This lowers Windows' protection against every unsigned program, not only Lookout, and on some Windows versions turning it back on requires reinstalling Windows.
+
+[☕ Buying a coffee](https://buymeacoffee.com/auxance) helps pay for the certificate that will remove these warnings.
 
 **Requirements:** 64-bit Windows 10 or 11. An NVIDIA (NVENC), AMD (AMF) or Intel (Quick Sync) GPU is recommended. Without a compatible GPU, encoding is done on the CPU (x264).
 
