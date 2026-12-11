@@ -1,6 +1,6 @@
 [package]
 name = "lookout"
-version = "2.14.0"
+version = "2.14.1"
 edition = "2021"
 description = "Lightweight game recorder and League of Legends companion: automatic recording, library, clips, client automation."
 
