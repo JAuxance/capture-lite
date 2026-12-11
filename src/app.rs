@@ -554,6 +554,11 @@ pub struct App {
     last_mouse_move: Instant,
     /// The delete confirmation dialog is open.
     confirm_delete: bool,
+    /// Library selection mode ("Group delete" in a tile's menu): the uuids
+    /// ticked so far. `None` when the mode is off.
+    select: Option<HashSet<String>>,
+    /// In the trash, the group "Delete" button was clicked once (armed).
+    confirm_group_delete: bool,
     // Settings
     /// Audio output devices, for the settings combo box.
     outputs: Vec<String>,
@@ -703,6 +708,8 @@ impl App {
             player_audio: (1.0, false),
             last_mouse_move: Instant::now(),
             confirm_delete: false,
+            select: None,
+            confirm_group_delete: false,
             outputs: Vec::new(),
             inputs: Vec::new(),
             sound_apps: Vec::new(),
@@ -1487,6 +1494,35 @@ impl App {
         self.view = View::Library;
     }
 
+    /// Deletes the library videos `uuids`: to "Recently deleted", or for good
+    /// when the trash is shown. Leaves selection mode.
+    fn delete_videos(&mut self, uuids: &[String]) {
+        let forever = self.coll == Coll::Trash;
+        let rows: Vec<VideoRow> = self.videos.iter().filter(|v| uuids.contains(&v.uuid)).cloned().collect();
+        for v in &rows {
+            if forever {
+                let _ = self.db.delete_forever(v, false);
+                self.thumbs.remove(&v.uuid);
+            } else {
+                let _ = self.db.set_recycled(&v.uuid, true);
+            }
+        }
+        self.select = None;
+        self.confirm_group_delete = false;
+        if rows.is_empty() {
+            return;
+        }
+        self.reload();
+        let n = rows.len();
+        let msg = match (forever, n) {
+            (false, 1) => tr("Moved to \"Recently deleted\"").to_string(),
+            (false, _) => trf("{n} videos moved to \"Recently deleted\"", &[("n", &n)]),
+            (true, 1) => tr("Video deleted").to_string(),
+            (true, _) => trf("{n} videos deleted", &[("n", &n)]),
+        };
+        self.toast(msg, false);
+    }
+
     /// Opens the settings page with a fresh draft and up-to-date device lists.
     fn open_settings(&mut self) {
         self.close_player();
@@ -1586,6 +1622,11 @@ impl App {
                     {
                         recorder::dispatch_async(&self.shared, Action::ToggleRecord);
                     }
+                    // Selection mode takes the place of the filters.
+                    if self.select.is_some() {
+                        self.selection_bar(ui, &rows);
+                        return;
+                    }
                     if self.coll == Coll::Trash && !rows.is_empty() {
                         if theme::button(ui, Kind::Destructive, None, tr("Delete all")).clicked() {
                             for v in rows.iter() {
@@ -1682,6 +1723,45 @@ impl App {
         let _ = c;
     }
 
+    /// Toolbar controls of selection mode, in a right-to-left layout: delete
+    /// the ticked videos, tick them all, or leave the mode (also Escape).
+    fn selection_bar(&mut self, ui: &mut Ui, rows: &[VideoRow]) {
+        let Some(sel) = &self.select else { return };
+        // Ticked videos still shown (a search may have hidden some).
+        let picked: Vec<String> = rows.iter().filter(|v| sel.contains(&v.uuid)).map(|v| v.uuid.clone()).collect();
+        let n = picked.len();
+        let all = n == rows.len();
+        ui.add_space(4.0);
+        let trash = self.coll == Coll::Trash;
+        let label = if trash && self.confirm_group_delete {
+            trf("Confirm deletion ({n})", &[("n", &n)])
+        } else {
+            trf("Delete ({n})", &[("n", &n)])
+        };
+        let delete = ui.add_enabled_ui(n > 0, |ui| theme::button(ui, Kind::Destructive, Some(ic::TRASH), &label)).inner;
+        if delete.clicked() {
+            // In the trash the deletion is final: the first click only arms it.
+            if trash && !self.confirm_group_delete {
+                self.confirm_group_delete = true;
+            } else {
+                self.delete_videos(&picked);
+                return;
+            }
+        }
+        ui.add_space(4.0);
+        let toggle = if all { tr("Select none") } else { tr("Select all") };
+        if theme::button(ui, Kind::Secondary, None, toggle).clicked() {
+            self.select = Some(if all { HashSet::new() } else { rows.iter().map(|v| v.uuid.clone()).collect() });
+            self.confirm_group_delete = false;
+        }
+        ui.add_space(4.0);
+        let cancel = theme::button(ui, Kind::Secondary, Some(ic::X), tr("Cancel")).clicked();
+        if cancel || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.select = None;
+            self.confirm_group_delete = false;
+        }
+    }
+
     /// Draws the scrolling grid of tiles, grouped by day, with a sticky day
     /// header and the staggered entry animation. Opens the player on click.
     fn grid(&mut self, ui: &mut Ui, rows: &[VideoRow]) {
@@ -1741,7 +1821,16 @@ impl App {
                                     self.tile(ui, v, w, 0.0)
                                 };
                                 if resp.clicked() {
-                                    open = Some(v.clone());
+                                    // Selection mode: the click ticks or unticks the tile.
+                                    match self.select.as_mut() {
+                                        Some(sel) => {
+                                            if !sel.remove(&v.uuid) {
+                                                sel.insert(v.uuid.clone());
+                                            }
+                                            self.confirm_group_delete = false;
+                                        }
+                                        None => open = Some(v.clone()),
+                                    }
                                 }
                             }
                         });
@@ -1835,7 +1924,8 @@ impl App {
         let rr = Rounding::same(6.0);
         Self::paint_image(ui, trect, tex, rr);
         // Video preview: fades in over the thumbnail, with a thin progress bar.
-        let live = if hovered { self.hover_preview(ui.ctx(), v) } else { None };
+        // No preview while ticking tiles: the click selects, it does not play.
+        let live = if hovered && self.select.is_none() { self.hover_preview(ui.ctx(), v) } else { None };
         let pv = theme::anim::flag(ui.ctx(), id.with("pv"), live.is_some(), theme::anim::SLOW);
         if let Some((tid, progress)) = live {
             let mut img = egui::epaint::RectShape::filled(trect, rr, Color32::WHITE.gamma_multiply(pv));
@@ -1954,6 +2044,21 @@ impl App {
         if lift > 0.0 {
             painter.rect_stroke(trect.shrink(0.5), Rounding::same(5.5), Stroke::new(1.0_f32, c.text.gamma_multiply(0.7 * lift)));
         }
+        // Selection mode: a round box in the top-left corner, filled and
+        // ringed in the accent colour once ticked.
+        if let Some(sel) = &self.select {
+            let on = theme::anim::flag(ui.ctx(), id.with("sel"), sel.contains(&v.uuid), theme::anim::FAST);
+            if on > 0.0 {
+                painter.rect_stroke(trect.shrink(1.0), Rounding::same(5.0), Stroke::new(2.0_f32, c.accent.gamma_multiply(on)));
+            }
+            let center = trect.left_top() + vec2(18.0, 18.0);
+            painter.circle_filled(center, 11.0, Color32::from_black_alpha(140));
+            painter.circle_stroke(center, 10.0, Stroke::new(1.5_f32, Color32::WHITE));
+            if on > 0.0 {
+                painter.circle_filled(center, 10.0, c.accent.gamma_multiply(on));
+                painter.text(center, Align2::CENTER_CENTER, ic::CHECK, FontId::proportional(13.0), c.bg.gamma_multiply(on));
+            }
+        }
         // Two lines set as a small table: what it is on the left, the figures
         // on the right. A League game shows champion and score; anything else
         // its title and game.
@@ -1994,11 +2099,22 @@ impl App {
                     self.regenerate_thumbs(std::slice::from_ref(v), false);
                     ui.close_menu();
                 }
+                ui.separator();
+                let label = if self.coll == Coll::Trash { tr("Delete for good") } else { tr("Delete") };
+                if ui.button(format!("{}  {}", ic::TRASH, label)).clicked() {
+                    self.delete_videos(std::slice::from_ref(&v.uuid));
+                    ui.close_menu();
+                }
+                if ui.button(format!("{}  {}", ic::CHECK_SQUARE, tr("Group delete"))).clicked() {
+                    self.select = Some(HashSet::from([v.uuid.clone()]));
+                    self.confirm_group_delete = false;
+                    ui.close_menu();
+                }
             });
         }
         // Remember where the click happened: `open_player` starts the hero
         // animation from this rectangle.
-        if resp.clicked() {
+        if resp.clicked() && self.select.is_none() {
             self.hero_from = Some((trect, tex));
         }
         // Back from the player: the video flies back onto its tile.
@@ -3745,6 +3861,9 @@ impl eframe::App for App {
                 // The very first page is not animated (its start time is put in the past).
                 let first = self.page.is_none();
                 self.page = Some((key, if first { now - 1.0 } else { now }));
+                // The selection belongs to the page it was made on.
+                self.select = None;
+                self.confirm_group_delete = false;
             }
             let t = ((now - self.page.as_ref().map_or(now, |p| p.1)) / 0.2).clamp(0.0, 1.0) as f32;
             if t < 1.0 {
