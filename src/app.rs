@@ -276,6 +276,33 @@ struct BandArt {
     splash: Option<(TextureId, f32)>,
 }
 
+/// Paints `color` over the four corners of `rect` that fall outside a
+/// rounding of `radius`, so square layers drawn on it look rounded.
+fn mask_corners(painter: &egui::Painter, rect: Rect, radius: f32, color: Color32) {
+    const STEPS: usize = 8;
+    let mut mesh = egui::Mesh::default();
+    // Each corner: the square corner point, then the arc that bounds it.
+    for (corner, centre, start) in [
+        (rect.left_top(), rect.left_top() + vec2(radius, radius), std::f32::consts::PI),
+        (rect.right_top(), rect.right_top() + vec2(-radius, radius), -std::f32::consts::FRAC_PI_2),
+        (rect.right_bottom(), rect.right_bottom() + vec2(-radius, -radius), 0.0),
+        (rect.left_bottom(), rect.left_bottom() + vec2(radius, -radius), std::f32::consts::FRAC_PI_2),
+    ] {
+        let base = mesh.vertices.len() as u32;
+        // The corner is pushed half a pixel out so anti-aliased edges are covered.
+        let out = (corner - centre).normalized() * 0.5;
+        mesh.colored_vertex(corner + out, color);
+        for i in 0..=STEPS {
+            let a = start + std::f32::consts::FRAC_PI_2 * i as f32 / STEPS as f32;
+            mesh.colored_vertex(centre + vec2(a.cos(), a.sin()) * radius, color);
+        }
+        for i in 0..STEPS as u32 {
+            mesh.add_triangle(base, base + 1 + i, base + 2 + i);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 /// "Cinema" overlay of a League thumbnail: the splash art of the skin played
 /// comes in from the right, the bottom darkens, and the portrait, champion
 /// name and K/D/A sit on it; the result is a pill in the top-right corner and
@@ -1842,12 +1869,12 @@ impl App {
             img.fill_texture_id = tid;
             img.uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
             ui.painter().add(img);
-            let bar = Rect::from_min_max(pos2(trect.left(), trect.bottom() - 2.5), pos2(trect.left() + trect.width() * progress, trect.bottom()));
-            ui.painter().rect_filled(bar, Rounding::ZERO, c.accent.gamma_multiply(pv));
-        }
-        // Hover: a thin light outline on the picture, nothing that moves.
-        if lift > 0.0 {
-            ui.painter().rect_stroke(trect, rr, Stroke::new(1.0_f32, c.text.gamma_multiply(0.7 * lift)));
+            // The bar is a pill inset from the edges, so it stays inside the
+            // rounded corners of the picture.
+            let track = Rect::from_min_max(pos2(trect.left() + 8.0, trect.bottom() - 7.0), pos2(trect.right() - 8.0, trect.bottom() - 4.0));
+            let bar = Rect::from_min_max(track.min, pos2(track.left() + track.width() * progress.clamp(0.0, 1.0), track.bottom()));
+            ui.painter().rect_filled(track, Rounding::same(1.5), Color32::from_white_alpha(60).gamma_multiply(pv));
+            ui.painter().rect_filled(bar, Rounding::same(1.5), c.accent.gamma_multiply(pv));
         }
         let painter = ui.painter();
         let meta = self.meta_of(v);
@@ -1944,6 +1971,15 @@ impl App {
         if self.yt_urls.contains_key(&v.uuid) {
             let x = if v.favorite { -28.0 } else { -8.0 };
             painter.text(trect.right_top() + vec2(x, 6.0), Align2::RIGHT_TOP, icf::YOUTUBE_LOGO, FontId::new(16.0, theme::fill_family()), Color32::WHITE);
+        }
+        // The League band and the preview are square meshes: the page colour
+        // is painted back over the corners so every layer follows the rounding.
+        mask_corners(painter, trect, 6.0, c.bg);
+        // Hover: a thin light outline on the picture, nothing that moves.
+        // Painted last so the League band does not cover it, and inset by
+        // half its width so it stays inside the picture's rounded edge.
+        if lift > 0.0 {
+            painter.rect_stroke(trect.shrink(0.5), Rounding::same(5.5), Stroke::new(1.0_f32, c.text.gamma_multiply(0.7 * lift)));
         }
         // Two lines set as a small table: what it is on the left, the figures
         // on the right. A League game shows champion and score; anything else
