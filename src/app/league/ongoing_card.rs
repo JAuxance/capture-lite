@@ -228,13 +228,25 @@ fn ranks(ui: &mut Ui, r: &Load<Ranked>) {
     }
 }
 
-/// Small caption over a value.
+/// Height of the caption and of the value of a stat cell.
+const CAPTION_H: f32 = 14.0;
+const VALUE_H: f32 = 20.0;
+
+/// Small caption over a value. Both have a fixed height and the value is
+/// centred in its line, so the three cells of a card share the same two
+/// lines whatever they hold (text, spinner, coloured label).
 fn cell(ui: &mut Ui, w: f32, caption: &str, add: impl FnOnce(&mut Ui)) -> egui::Response {
-    ui.allocate_ui_with_layout(vec2(w, 36.0), egui::Layout::top_down(egui::Align::Min), |ui| {
+    ui.allocate_ui_with_layout(vec2(w, CAPTION_H + VALUE_H), egui::Layout::top_down(egui::Align::Min), |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
         ui.set_width(w);
-        ui.label(theme::secondary(caption, 10.5));
-        add(ui);
+        ui.set_height(CAPTION_H + VALUE_H);
+        let (cap, _) = ui.allocate_exact_size(vec2(w, CAPTION_H), Sense::hover());
+        ui.painter().text(cap.left_center(), Align2::LEFT_CENTER, caption, FontId::proportional(10.5), p().text2);
+        ui.allocate_ui_with_layout(vec2(w, VALUE_H), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_height(VALUE_H);
+            ui.spacing_mut().item_spacing.x = 4.0;
+            add(ui);
+        });
     })
     .response
 }
@@ -242,23 +254,20 @@ fn cell(ui: &mut Ui, w: f32, caption: &str, add: impl FnOnce(&mut Ui)) -> egui::
 /// Win rate, KDA and position.
 fn stats(ui: &mut Ui, v: &View, pl: &Player) {
     let c = p();
-    let w = (ui.available_width() - 12.0) / 3.0;
-    ui.horizontal(|ui| {
+    let w = ((ui.available_width() - 12.0) / 3.0).floor();
+    ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         let a = pl.analysis.as_deref();
         // Win rate.
         let r = cell(ui, w, tr("Win rate"), |ui| match a {
             Some(a) if a.win_loss.cherry.base.count > 0 && v.stage.is_cherry() => {
                 let ch = a.win_loss.cherry;
-                ui.label(RichText::new(format!("{:.0}%", ch.base.win_rate * 100.0)).size(14.0).color(wr_color(ch.base.win_rate)));
+                ui.label(RichText::new(format!("{:.0}%", ch.base.win_rate * 100.0)).font(FontId::new(14.0, theme::bold_family())).color(wr_color(ch.base.win_rate)));
             }
             Some(a) => {
                 let wl = insight::win_loss(a, v.stage.is_cherry());
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    ui.label(RichText::new(format!("{:.0}%", wl.win_rate * 100.0)).font(FontId::new(14.0, theme::bold_family())).color(wr_color(wl.win_rate)));
-                    ui.label(theme::secondary(format!("({})", wl.count), 11.0));
-                });
+                ui.label(RichText::new(format!("{:.0}%", wl.win_rate * 100.0)).font(FontId::new(14.0, theme::bold_family())).color(wr_color(wl.win_rate)));
+                ui.label(theme::secondary(format!("({})", wl.count), 11.0));
             }
             None => placeholder_value(ui, pl),
         });
@@ -309,14 +318,18 @@ fn stats(ui: &mut Ui, v: &View, pl: &Player) {
         }
         // Position.
         let r = cell(ui, w, tr("Position"), |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                if pl.assignment.as_ref().is_some_and(|x| x.autofilled) {
+            {
+                // An autofilled player's position is written in the warning
+                // colour; "Fill" is spelled out only where the cell has the
+                // room (a long word would push the card wider than its row).
+                let autofilled = pl.assignment.as_ref().is_some_and(|x| x.autofilled);
+                let cur = pl.position();
+                let measure = |t: &str, size: f32| ui.painter().layout_no_wrap(t.to_string(), FontId::new(size, theme::bold_family()), c.text).size().x;
+                if autofilled && measure(tr("Fill"), 12.0) + 8.0 + measure(position_short(cur), 14.0) <= w {
                     theme::pill(ui, tr("Fill"), c.yellow);
                 }
-                let cur = pl.position();
                 if !cur.is_empty() {
-                    ui.label(theme::bold(position_short(cur), 13.0));
+                    ui.label(RichText::new(position_short(cur)).font(FontId::new(14.0, theme::bold_family())).color(if autofilled { c.yellow } else { c.text }));
                 }
                 let more = match pl.assignment.as_ref().and_then(|x| x.role.as_ref()) {
                     Some(role) => [role.primary.as_str(), role.secondary.as_str()]
@@ -331,11 +344,11 @@ fn stats(ui: &mut Ui, v: &View, pl: &Player) {
                         .unwrap_or_default(),
                 };
                 if !more.is_empty() {
-                    ui.label(theme::secondary(more.join(" "), 11.0));
+                    ui.add(egui::Label::new(theme::secondary(more.join(" "), 11.0)).truncate());
                 } else if cur.is_empty() {
-                    ui.label(theme::secondary("—", 13.0));
+                    ui.label(theme::secondary("—", 14.0));
                 }
-            });
+            }
         });
         let mut lines: Vec<String> = Vec::new();
         if let Some(x) = &pl.assignment {

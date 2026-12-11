@@ -1,11 +1,10 @@
-//! Match list of a player tab: queue filter, game cards, "Load more", and
-//! the details panel of a clicked game (both teams, stats, damage bars).
+//! Match list of a player tab: queue filter, game cards and "Load more".
+//! A clicked game opens its details (see `history_details.rs`) under its card.
 
-use super::{fmt_ago, fmt_date, fmt_duration, fmt_k, outcome_color, OpenPlayer, PlayerTab};
-use crate::app::league::widgets::asset_image;
-use crate::i18n::{tr, trf, trk};
+use super::{details, fmt_ago, fmt_date, fmt_duration, fmt_k, outcome_color, OpenPlayer, PlayerTab};
+use crate::i18n::{tr, trf};
 use crate::lcu::assets;
-use crate::lcu::history::{self, Game, Participant, QueueFilter};
+use crate::lcu::history::{Game, QueueFilter};
 use crate::theme::{self, p, Kind};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Margin, Rect, RichText, Rounding, Sense, Stroke, Ui};
 use egui_phosphor::regular as ic;
@@ -96,51 +95,16 @@ pub(super) fn ui(ui: &mut Ui, tab: &mut PlayerTab, width: f32, open: &mut Option
     });
 }
 
-/// Icon of a summoner spell (empty when unknown).
-fn spell_icon(id: i64) -> String {
-    assets::data().spells.get(&id).map(|e| e.icon.clone()).unwrap_or_default()
-}
-
-/// Icon of a rune (perk) or rune tree (style).
-fn perk_icon(id: i64) -> String {
-    let d = assets::data();
-    d.perks.get(&id).or_else(|| d.styles.get(&id)).map(|e| e.icon.clone()).unwrap_or_default()
-}
-
-/// Small square icon with a hover name; an empty slot is a dim square.
-fn icon(ui: &mut Ui, path: &str, size: f32, hover: &str) {
-    let r = asset_image(ui, path, size, 4.0);
-    if !hover.is_empty() {
-        r.on_hover_text(hover);
-    }
-}
-
-/// Item slots 0..=6 (the trinket last).
-pub(super) fn items_row(ui: &mut Ui, items: &[i64; 7], size: f32) {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        for &it in items {
-            let name = if it > 0 { history::item_name(it) } else { String::new() };
-            icon(ui, &history::item_icon(it), size, &name);
-        }
-    });
-}
-
-/// Rounded champion icon with the champion level in a corner badge.
-pub(super) fn champion_with_level(ui: &mut Ui, champion: i64, level: i64, size: f32) -> egui::Response {
-    let c = p();
-    let r = asset_image(ui, &assets::champion_icon(champion), size, 8.0);
-    if level > 0 {
-        let g = ui.painter().layout_no_wrap(level.to_string(), FontId::new(10.5, theme::bold_family()), c.text);
-        let badge = Rect::from_min_size(r.rect.right_bottom() - vec2(g.size().x + 8.0, 16.0), vec2(g.size().x + 8.0, 16.0));
-        ui.painter().rect_filled(badge, Rounding::same(5.0), c.bg.gamma_multiply(0.92));
-        let gs = g.size();
-        ui.painter().galley(badge.center() - gs / 2.0, g, c.text);
-    }
-    r.on_hover_text(assets::champion(champion))
-}
+/// Height of a game card.
+const CARD_H: f32 = 72.0;
+/// Distance between the three text lines of a card.
+const CARD_LINE: f32 = 17.0;
 
 /// One game card; a click toggles the details panel below it.
+///
+/// Painted at fixed positions: the three text lines of every block (result,
+/// KDA, farm) sit on the same three heights, and long texts are cut instead
+/// of running into the next block.
 fn game_card(ui: &mut Ui, tab: &mut PlayerTab, g: &Game, width: f32, open: &mut Option<OpenPlayer>) {
     let c = p();
     let Some(me) = g.participant(&tab.puuid).cloned() else {
@@ -148,90 +112,96 @@ fn game_card(ui: &mut Ui, tab: &mut PlayerTab, g: &Game, width: f32, open: &mut 
     };
     let expanded = tab.expanded == Some(g.id);
     let color = outcome_color(me.outcome);
-    let frame = egui::Frame::none()
-        // A list of games: rows under a rule; only the open one is filled.
-        .fill(if expanded { c.selected } else { eframe::egui::Color32::TRANSPARENT })
-        .rounding(Rounding::same(6.0))
-        .inner_margin(Margin { left: 16.0, right: 12.0, top: 10.0, bottom: 10.0 });
-    let resp = frame.show(ui, |ui| {
-        ui.set_width(width - 28.0);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 10.0;
-            champion_with_level(ui, me.champion_id, me.level, 48.0);
-            // Spells and runes.
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 3.0;
-                for s in me.spells {
-                    let name = assets::data().spells.get(&s).map(|e| e.name.clone()).unwrap_or_default();
-                    icon(ui, &spell_icon(s), 21.0, &name);
-                }
-            });
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 3.0;
-                icon(ui, &perk_icon(me.perks.keystone()), 21.0, "");
-                icon(ui, &perk_icon(me.perks.sub_style()), 21.0, "");
-            });
-            // Result, queue, date.
-            ui.allocate_ui_with_layout(vec2(150.0, 50.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    let result = if g.is_cherry() && me.subteam_placement > 0 {
-                        place(me.subteam_placement)
-                    } else {
-                        me.outcome.label().to_string()
-                    };
-                    ui.label(RichText::new(result).font(FontId::new(14.0, theme::bold_family())).color(color));
-                    ui.label(theme::text(assets::queue(g.queue_id), 12.5));
-                    ui.label(theme::secondary(format!("{} · {}", fmt_ago(g.created_ms), fmt_duration(g.duration_s)), 11.5))
-                        .on_hover_text(fmt_date(g.created_ms));
-                });
-            });
-            // KDA.
-            ui.allocate_ui_with_layout(vec2(96.0, 50.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.label(theme::bold(format!("{} / {} / {}", me.kills, me.deaths, me.assists), 14.0));
-                    ui.label(theme::secondary(format!("{:.2} KDA", me.kda), 11.5));
-                    ui.label(theme::secondary(trf("{kp}% KP", &[("kp", &format!("{:.0}", me.kill_participation * 100.0))]), 11.5));
-                });
-            });
-            // CS and gold.
-            ui.allocate_ui_with_layout(vec2(92.0, 50.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    let per_min = me.cs as f64 / (g.duration_s.max(60) as f64 / 60.0);
-                    ui.label(theme::text(format!("{} CS ({per_min:.1})", me.cs), 12.5));
-                    ui.label(theme::text(trf("{gold} gold", &[("gold", &fmt_k(me.gold_earned))]), 12.5));
-                    if let Some(pos) = me.position.as_deref() {
-                        ui.label(theme::secondary(super::position_name(pos), 11.5));
-                    }
-                });
-            });
-            if ui.available_width() > 190.0 {
-                items_row(ui, &me.items, 24.0);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(if expanded { ic::CARET_UP } else { ic::CARET_DOWN }).size(15.0).color(c.text3));
-            });
-        });
-    });
-    // Result colour strip on the left edge.
-    let r = resp.response.rect;
-    ui.painter().rect_filled(
-        Rect::from_min_size(r.min + vec2(0.0, 8.0), vec2(3.0, r.height() - 16.0)),
-        Rounding::ZERO,
-        color.gamma_multiply(0.85),
-    );
-    if !expanded {
-        ui.painter().hline(r.x_range(), r.bottom() + ui.spacing().item_spacing.y / 2.0, eframe::egui::Stroke::new(1.0_f32, c.separator));
+    let (rect, resp) = ui.allocate_exact_size(vec2(width, CARD_H), Sense::click());
+    let id = resp.id;
+    // A list of games: rows under a rule; the open one is filled, the one
+    // under the pointer lightly so.
+    let hov = theme::anim::flag(ui.ctx(), id.with("hov"), ui.rect_contains_pointer(rect), theme::anim::FAST);
+    if expanded {
+        ui.painter().rect_filled(rect, Rounding::same(6.0), c.selected);
+    } else if hov > 0.0 {
+        ui.painter().rect_filled(rect, Rounding::same(6.0), c.text.gamma_multiply(0.035 * hov));
     }
-    let click = resp.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-    if click.clicked() {
+    // Result colour strip on the left edge.
+    ui.painter().rect_filled(Rect::from_min_size(rect.min + vec2(0.0, 8.0), vec2(3.0, rect.height() - 16.0)), Rounding::ZERO, color.gamma_multiply(0.85));
+    if !expanded {
+        ui.painter().hline(rect.x_range(), rect.bottom() + 4.0, Stroke::new(1.0_f32, c.separator));
+    }
+    let cy = rect.center().y;
+    let lines = [cy - CARD_LINE, cy, cy + CARD_LINE];
+    let mut x = rect.left() + 16.0;
+
+    // Champion, then spells and runes as a 2 × 2 block of the same height.
+    details::champion(ui, Rect::from_min_size(pos2(x, cy - 24.0), vec2(48.0, 48.0)), me.champion_id, me.level, id.with("champ"));
+    x += 48.0 + 10.0;
+    let slot = |col: f32, line: f32| Rect::from_min_size(pos2(x + col * 25.0, cy - 24.0 + line * 26.0), vec2(22.0, 22.0));
+    for (i, s) in me.spells.iter().enumerate() {
+        let r = slot(0.0, i as f32);
+        details::image(ui, &details::spell_icon(*s), r, 4.0);
+        if let Some(name) = assets::data().spells.get(s).map(|e| e.name.clone()).filter(|n| !n.is_empty()) {
+            details::tip(ui, r, id.with(("spell", i)), name);
+        }
+    }
+    details::image(ui, &details::perk_icon(me.perks.keystone()), slot(1.0, 0.0), 4.0);
+    details::image(ui, &details::perk_icon(me.perks.sub_style()), slot(1.0, 1.0), 4.0);
+    x += 47.0 + 16.0;
+
+    // The blocks share what is left with the items and the caret; the
+    // result block gives way first on a narrow list.
+    const KDA_W: f32 = 96.0;
+    const FARM_W: f32 = 104.0;
+    const BLOCK_GAP: f32 = 16.0;
+    let right = rect.right() - 40.0;
+    let items_w = details::items_width(24.0);
+    let room = right - x - KDA_W - FARM_W - BLOCK_GAP * 2.0;
+    let with_items = room - items_w - BLOCK_GAP >= 120.0;
+    let result_w = (if with_items { room - items_w - BLOCK_GAP } else { room }).clamp(60.0, 170.0);
+    let line = |x: f32, y: f32, text: String, font: FontId, color: Color32, w: f32| -> Rect {
+        let g = details::truncated(ui, &text, font, color, w);
+        let r = Rect::from_min_size(pos2(x, y - g.size().y / 2.0), g.size());
+        ui.painter().galley(r.min, g, color);
+        r
+    };
+
+    // Result, queue, date.
+    let result = if g.is_cherry() && me.subteam_placement > 0 { place(me.subteam_placement) } else { me.outcome.label().to_string() };
+    line(x, lines[0], result, details::bold(14.0), color, result_w);
+    line(x, lines[1], assets::queue(g.queue_id), details::regular(12.5), c.text, result_w);
+    let when = line(x, lines[2], format!("{} · {}", fmt_ago(g.created_ms), fmt_duration(g.duration_s)), details::regular(11.5), c.text2, result_w);
+    details::tip(ui, when, id.with("when"), fmt_date(g.created_ms));
+    x += result_w + BLOCK_GAP;
+
+    // KDA.
+    line(x, lines[0], format!("{} / {} / {}", me.kills, me.deaths, me.assists), details::bold(14.0), c.text, KDA_W);
+    line(x, lines[1], format!("{:.2} KDA", me.kda), details::regular(11.5), c.text2, KDA_W);
+    line(x, lines[2], trf("{kp}% KP", &[("kp", &format!("{:.0}", me.kill_participation * 100.0))]), details::regular(11.5), c.text2, KDA_W);
+    x += KDA_W + BLOCK_GAP;
+
+    // CS, gold, position.
+    let per_min = me.cs as f64 / (g.duration_s.max(60) as f64 / 60.0);
+    line(x, lines[0], format!("{} CS ({per_min:.1})", me.cs), details::regular(13.0), c.text, FARM_W);
+    line(x, lines[1], trf("{gold} gold", &[("gold", &fmt_k(me.gold_earned))]), details::regular(11.5), c.text2, FARM_W);
+    if let Some(pos) = me.position.as_deref() {
+        line(x, lines[2], super::position_name(pos).to_string(), details::regular(11.5), c.text2, FARM_W);
+    }
+    x += FARM_W + BLOCK_GAP;
+
+    if with_items {
+        details::items(ui, x, cy, 24.0, &me.items, id);
+    }
+    ui.painter().text(pos2(rect.right() - 20.0, cy), Align2::CENTER_CENTER, if expanded { ic::CARET_UP } else { ic::CARET_DOWN }, FontId::proportional(15.0), c.text3);
+
+    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
         tab.expanded = if expanded { None } else { Some(g.id) };
     }
     if expanded {
         ui.add_space(4.0);
-        details(ui, g, &tab.puuid, width, open);
+        egui::Frame::none().fill(c.group).rounding(Rounding::same(6.0)).inner_margin(Margin::symmetric(16.0, 14.0)).show(ui, |ui| {
+            ui.set_width(width - 32.0);
+            details::meta(ui, g, true);
+            ui.add_space(14.0);
+            details::details(ui, g, &tab.puuid, width - 32.0, open);
+        });
     }
 }
 
@@ -245,129 +215,14 @@ fn place(n: i64) -> String {
     }
 }
 
-/// Name of a team identifier.
-fn team_name(key: &str) -> String {
-    match key {
-        "TEAM-100" => tr("Blue team").into(),
-        "TEAM-200" => tr("Red team").into(),
-        k => match k.strip_prefix("CHERRY-") {
-            Some(n) => trf("Team {n}", &[("n", &n)]),
-            None => k.to_string(),
-        },
-    }
-}
-
-/// Details panel: one table per team with stats and damage bars.
-pub(super) fn details(ui: &mut Ui, g: &Game, me: &str, width: f32, open: &mut Option<OpenPlayer>) {
-    let c = p();
-    let max_dmg = g.participants.iter().map(|p| p.damage_to_champions).max().unwrap_or(1).max(1);
-    let max_taken = g.participants.iter().map(|p| p.damage_taken).max().unwrap_or(1).max(1);
-    egui::Frame::none().fill(c.group).rounding(Rounding::same(6.0)).inner_margin(Margin::same(14.0)).show(ui, |ui| {
-        ui.set_width(width - 28.0);
-        ui.horizontal(|ui| {
-            ui.label(theme::secondary(
-                format!("{} · {} · {} · {}", assets::queue(g.queue_id), fmt_date(g.created_ms), fmt_duration(g.duration_s), trf("Game {id}", &[("id", &g.id)])),
-                12.0,
-            ));
-            if !g.version.is_empty() {
-                ui.label(theme::secondary(trf("Patch {version}", &[("version", &g.version.split('.').take(2).collect::<Vec<_>>().join("."))]), 12.0));
-            }
-        });
-        for key in g.team_keys() {
-            ui.add_space(10.0);
-            let members = g.team_members(&key);
-            let Some(first) = members.first() else { continue };
-            let (k, d, a) = members.iter().fold((0, 0, 0), |t, p| (t.0 + p.kills, t.1 + p.deaths, t.2 + p.assists));
-            let gold: i64 = members.iter().map(|p| p.gold_earned).sum();
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(first.outcome.label()).font(FontId::new(13.5, theme::bold_family())).color(outcome_color(first.outcome)));
-                ui.label(theme::bold(team_name(&key), 13.5));
-                ui.label(theme::secondary(trf("{k} / {d} / {a} · {gold} gold", &[("k", &k), ("d", &d), ("a", &a), ("gold", &fmt_k(gold))]), 12.0));
-                if let Some(t) = g.team(first.team_id).filter(|_| !g.is_cherry()) {
-                    ui.label(theme::secondary(
-                        trf("{towers} towers · {dragons} dragons · {barons} barons · {grubs} grubs",
-                            &[("towers", &t.tower.kills), ("dragons", &t.dragon.kills), ("barons", &t.baron.kills), ("grubs", &t.horde.kills)],
-                        ),
-                        12.0,
-                    ));
-                }
-            });
-            if let Some(t) = g.team(first.team_id).filter(|t| !t.bans.is_empty() && !g.is_cherry()) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 3.0;
-                    ui.label(theme::secondary(tr("Bans"), 11.5));
-                    for (champ, _) in &t.bans {
-                        if *champ > 0 {
-                            asset_image(ui, &assets::champion_icon(*champ), 18.0, 4.0).on_hover_text(assets::champion(*champ));
-                        }
-                    }
-                });
-            }
-            ui.add_space(4.0);
-            egui::Grid::new(("details", g.id, key.as_str())).num_columns(8).spacing(vec2(12.0, 4.0)).min_row_height(30.0).show(ui, |ui| {
-                for h in [trk("Player"), "KDA", trk("Damage"), trk("Taken"), trk("Gold"), "CS", trk("Vision"), trk("Items")] {
-                    ui.label(theme::secondary(tr(h), 11.5));
-                }
-                ui.end_row();
-                for p in members {
-                    player_row(ui, p, me, max_dmg, max_taken, open);
-                    ui.end_row();
-                }
-            });
-        }
-    });
-}
-
-/// One row of the details table.
-fn player_row(ui: &mut Ui, p: &Participant, me: &str, max_dmg: i64, max_taken: i64, open: &mut Option<OpenPlayer>) {
-    let c = theme::p();
-    ui.horizontal(|ui| {
-        // Fixed width: a truncated label in a grid cell otherwise shrinks to "…".
-        ui.set_width(190.0);
-        ui.spacing_mut().item_spacing.x = 6.0;
-        champion_with_level(ui, p.champion_id, p.level, 26.0);
-        let name = if p.tag_line.is_empty() { p.game_name.clone() } else { format!("{}#{}", p.game_name, p.tag_line) };
-        let shown = if name.is_empty() { assets::champion(p.champion_id) } else { name.clone() };
-        let is_me = p.puuid == me;
-        let text = RichText::new(shown).size(12.5).color(if is_me { c.accent } else { c.text });
-        let clickable = !is_me && !p.puuid.is_empty() && p.puuid != history::EMPTY_PUUID;
-        let r = ui.add(egui::Label::new(text).sense(if clickable { Sense::click() } else { Sense::hover() }).truncate());
-        if clickable && r.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tr("Open match history")).clicked() {
-            *open = Some(OpenPlayer { puuid: p.puuid.clone(), label: name });
-        }
-    });
-    ui.label(theme::text(format!("{}/{}/{}", p.kills, p.deaths, p.assists), 12.5)).on_hover_text(trf("{kda} KDA · {kp}% KP", &[("kda", &format!("{:.2}", p.kda)), ("kp", &format!("{:.0}", p.kill_participation * 100.0))]));
-    bar(ui, p.damage_to_champions, max_dmg, c.red);
-    bar(ui, p.damage_taken, max_taken, c.teal);
-    ui.label(theme::text(fmt_k(p.gold_earned), 12.5));
-    ui.label(theme::text(p.cs.to_string(), 12.5));
-    ui.label(theme::text(p.vision_score.to_string(), 12.5));
-    items_row(ui, &p.items, 20.0);
-}
-
-/// Horizontal bar of `value / max` with the value written on it.
-fn bar(ui: &mut Ui, value: i64, max: i64, color: Color32) {
-    let c = p();
-    let (rect, resp) = ui.allocate_exact_size(vec2(96.0, 16.0), Sense::hover());
-    ui.painter().rect_filled(rect, Rounding::same(4.0), c.control);
-    let frac = (value as f32 / max.max(1) as f32).clamp(0.0, 1.0);
-    let fill = Rect::from_min_size(rect.min, vec2(rect.width() * frac, rect.height()));
-    ui.painter().rect_filled(fill, Rounding::same(4.0), color.gamma_multiply(0.55));
-    ui.painter().rect_stroke(rect, Rounding::same(4.0), Stroke::new(1.0_f32, c.separator));
-    ui.painter().text(pos2(rect.left() + 6.0, rect.center().y), Align2::LEFT_CENTER, fmt_k(value), FontId::proportional(11.0), c.text);
-    resp.on_hover_text(value.to_string());
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
-    fn ordinals_and_team_names() {
+    fn ordinals() {
         assert_eq!(super::place(1), "1st place");
         assert_eq!(super::place(2), "2nd place");
         assert_eq!(super::place(3), "3rd place");
         assert_eq!(super::place(4), "4th place");
-        assert_eq!(super::team_name("TEAM-200"), "Red team");
-        assert_eq!(super::team_name("CHERRY-3"), "Team 3");
     }
 }
 

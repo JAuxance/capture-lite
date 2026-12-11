@@ -14,6 +14,8 @@
 //!
 //! Ported from League Akari (MIT): `renderer/src-main-window/views/player-tabs`.
 
+#[path = "history_details.rs"]
+mod details;
 #[path = "history_list.rs"]
 mod list;
 #[path = "history_side.rs"]
@@ -234,6 +236,8 @@ pub struct State {
     lookup_error: Option<String>,
     tabs: Vec<PlayerTab>,
     active: usize,
+    /// A sample player is shown without the client (snapshot mode).
+    demo: bool,
     /// PUUID the self tab was opened for (reopened after an account change).
     self_puuid: String,
 }
@@ -283,7 +287,7 @@ pub fn ui(ui: &mut Ui, st: &mut State) {
             go = true;
         }
     });
-    if !super::require_connection(ui) {
+    if !st.demo && !super::require_connection(ui) {
         return;
     }
     if go {
@@ -492,13 +496,152 @@ fn player_header(ui: &mut Ui, tab: &mut PlayerTab) {
     });
 }
 
-/// Details panel of a game (both teams, stats, damage bars), for other
+/// Details of a game (score, both teams, stats, damage bars), for other
 /// pages of the section. `me` is highlighted. Returns the PUUID of a
 /// player whose name was clicked ("Open match history").
 pub(super) fn game_details_panel(ui: &mut Ui, g: &Game, me: &str, width: f32) -> Option<String> {
     let mut open = None;
-    list::details(ui, g, me, width, &mut open);
+    details::details(ui, g, me, width, &mut open);
     open.map(|o: OpenPlayer| o.puuid)
+}
+
+/// Date, length, patch and number of a game on one line, for the title of
+/// a details dialog.
+pub(super) fn game_meta(ui: &mut Ui, g: &Game) {
+    details::meta(ui, g, false);
+}
+
+// ---------------------------------------------------------------- Snapshot samples
+
+/// Sample game for the snapshot scenes. Names and numbers are invented.
+pub(super) fn demo_game() -> Game {
+    use crate::lcu::history::{Objective, Outcome, Participant, Team};
+    // (name, tag, champion, level, k, d, a, damage, taken, gold, cs, vision, items)
+    type Demo = (&'static str, &'static str, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, [i64; 7]);
+    const PLAYERS: [Demo; 10] = [
+        ("Oakshield", "EUW", 86, 18, 7, 6, 6, 36_000, 25_900, 14_700, 276, 16, [6631, 3047, 3053, 3071, 6333, 3026, 3340]),
+        ("Nightglass", "EUW", 64, 18, 12, 5, 11, 43_100, 42_300, 19_100, 274, 31, [6692, 3111, 3071, 3156, 6333, 3026, 3364]),
+        ("Paper Crane", "0001", 103, 16, 8, 7, 6, 36_500, 25_100, 13_500, 202, 36, [6655, 3020, 4645, 3089, 3135, 3157, 3363]),
+        ("Lumen", "4ever", 222, 17, 9, 6, 9, 30_900, 22_700, 17_900, 263, 29, [3031, 3006, 3094, 3036, 3072, 3046, 3363]),
+        ("Tidecaller with a long name", "EUW", 89, 15, 2, 6, 19, 12_400, 25_700, 9_700, 18, 88, [3190, 3111, 3109, 3050, 3860, 2055, 3364]),
+        ("Redwind", "6969", 122, 18, 5, 9, 4, 21_000, 46_200, 12_900, 224, 29, [6630, 3047, 3053, 3742, 3075, 1028, 3340]),
+        ("Velvet", "777", 254, 17, 4, 9, 12, 24_700, 60_400, 14_700, 251, 39, [6692, 3111, 3071, 3053, 3026, 3742, 3364]),
+        ("Starling", "EUW", 134, 17, 7, 7, 5, 31_000, 18_800, 14_500, 206, 11, [6655, 3020, 3089, 3135, 3157, 4645, 3363]),
+        ("Kitsune", "fvh", 145, 17, 13, 7, 4, 36_300, 29_000, 18_300, 285, 10, [3031, 3006, 3094, 3036, 3072, 0, 3363]),
+        ("Anchor", "EUW", 111, 15, 1, 6, 20, 6_500, 27_700, 9_500, 34, 100, [3190, 3111, 3109, 3050, 3860, 0, 3364]),
+    ];
+    let participants = PLAYERS
+        .iter()
+        .enumerate()
+        .map(|(i, &(name, tag, champion_id, level, kills, deaths, assists, damage, taken, gold, cs, vision, items))| {
+            let blue = i < 5;
+            Participant {
+                puuid: format!("p{}", i + 1),
+                participant_id: i as i64 + 1,
+                game_name: name.into(),
+                tag_line: tag.into(),
+                champion_id,
+                team_id: if blue { 100 } else { 200 },
+                team_key: if blue { "TEAM-100" } else { "TEAM-200" }.into(),
+                items,
+                spells: [4, if i % 5 == 1 { 11 } else { 14 }],
+                level,
+                kills,
+                deaths,
+                assists,
+                kda: (kills + assists) as f64 / deaths.max(1) as f64,
+                kill_participation: (kills + assists) as f64 / if blue { 38.0 } else { 30.0 },
+                damage_to_champions: damage,
+                damage_taken: taken,
+                gold_earned: gold,
+                cs,
+                vision_score: vision,
+                win: blue,
+                outcome: if blue { Outcome::Win } else { Outcome::Loss },
+                ..Default::default()
+            }
+        })
+        .collect();
+    let team = |team_id: i64, towers: i64, dragons: i64, barons: i64, grubs: i64, bans: &[i64]| Team {
+        team_id,
+        win: team_id == 100,
+        bans: bans.iter().enumerate().map(|(i, c)| (*c, i as i64 + 1)).collect(),
+        tower: Objective { kills: towers, ..Default::default() },
+        dragon: Objective { kills: dragons, ..Default::default() },
+        baron: Objective { kills: barons, ..Default::default() },
+        horde: Objective { kills: grubs, ..Default::default() },
+        ..Default::default()
+    };
+    Game {
+        id: 8_072_461_760,
+        created_ms: 1_796_935_740_000,
+        duration_s: 1972,
+        queue_id: 420,
+        map_id: 11,
+        version: "16.24.1".into(),
+        participants,
+        teams: vec![team(100, 11, 4, 0, 0, &[157, 238, 555, 84, 91]), team(200, 4, 1, 2, 3, &[119, 67, 412, 53])],
+        ..Default::default()
+    }
+}
+
+impl State {
+    /// Shows a sample player (snapshot scene `league-history-demo`), or goes
+    /// back to the real tabs.
+    pub fn set_demo(&mut self, on: bool) {
+        self.demo = on;
+        self.tabs.retain(|t| t.puuid != "p2");
+        if !on {
+            return;
+        }
+        let base = demo_game();
+        let games: Vec<Arc<Game>> = (0..6)
+            .map(|k| {
+                let mut g = base.clone();
+                g.id += k;
+                g.created_ms = players::now_ms() - (k * 5 + 1) * 3_600_000;
+                // Every other game is lost: both results show up in the list.
+                if k % 2 == 1 {
+                    for p in &mut g.participants {
+                        p.win = !p.win;
+                        p.outcome = if p.win { history::Outcome::Win } else { history::Outcome::Loss };
+                    }
+                }
+                Arc::new(g)
+            })
+            .collect();
+        let mut tab = PlayerTab {
+            puuid: "p2".into(),
+            summoner: Some(Summoner { puuid: "p2".into(), game_name: "Nightglass".into(), tag_line: "EUW".into(), level: 412, ..Default::default() }),
+            summoner_task: None,
+            ranked: Some(Ranked {
+                queues: vec![history::RankedQueue { queue: "RANKED_SOLO_5x5".into(), tier: "DIAMOND".into(), division: "II".into(), lp: 50, wins: 124, losses: 90, ..Default::default() }],
+            }),
+            ranked_task: None,
+            mastery: vec![Mastery { champion_id: 64, level: 37, points: 412_000, ..Default::default() }],
+            mastery_task: None,
+            saved: None,
+            saved_task: None,
+            tag_text: None,
+            filter: QueueFilter::All,
+            analysis: analysis::analyze_games(&games, &HashMap::new(), "p2", analysis::Options::default()),
+            relations: analysis::relationships(&games, "p2"),
+            expanded: games.first().map(|g| g.id),
+            games,
+            next_start: 0,
+            has_more: false,
+            source: Some(Source::Sgp),
+            fallback: None,
+            page_task: None,
+            page_error: None,
+            inspected: None,
+            inspect_task: None,
+            inspect_error: None,
+        };
+        tab.tag_text = Some(String::new());
+        self.tabs.push(tab);
+        self.active = self.tabs.len() - 1;
+    }
 }
 
 // ---------------------------------------------------------------- Shared formatting

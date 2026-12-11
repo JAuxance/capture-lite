@@ -129,6 +129,14 @@ impl App {
                     "toolkit-rewards" => toolkit::Tab::Rewards,
                     _ => toolkit::Tab::Client,
                 };
+                // The match details dialog, on a sample game.
+                self.league.ongoing.close_details();
+                if rest == "details" {
+                    ongoing::demo_details(&mut self.league.ongoing);
+                }
+                // `-demo`: a sample game or player in place of the client's.
+                ongoing::set_demo(&mut self.league.ongoing, rest == "ongoing-demo");
+                self.league.history.set_demo(rest == "history-demo");
                 self.open_client(page);
             }
             // `settings-<tab>`: the suffix picks the settings tab.

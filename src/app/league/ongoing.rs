@@ -85,12 +85,21 @@ pub struct State {
     details: Option<Details>,
     /// Cards whose jungle block shows every champion instead of the current one.
     jungle_all: HashSet<String>,
+    /// Sample game drawn in place of the real one (snapshot mode).
+    demo: Option<Arc<View>>,
 }
 
 /// Takes the pending "Open match history" request (a PUUID).
 #[allow(dead_code)] // Polled by the app shell (page switch).
 pub fn take_open_history(st: &mut State) -> Option<String> {
     st.open_history.take()
+}
+
+impl State {
+    /// Closes the match details dialog.
+    pub fn close_details(&mut self) {
+        self.details = None;
+    }
 }
 
 /// Premade group colours (Akari's palette for dark themes; the last four,
@@ -151,7 +160,7 @@ pub fn columns(width: f32, largest_team: usize) -> usize {
 
 /// Draws the page.
 pub fn ui(ui: &mut Ui, st: &mut State) {
-    let v = ongoing::view();
+    let v = st.demo.clone().unwrap_or_else(ongoing::view);
     let cfg = lcu::config::get().ongoing;
     let mut tab = st.tab;
     super::widgets::header(ui, super::Page::Ongoing, |ui| {
@@ -168,7 +177,16 @@ pub fn ui(ui: &mut Ui, st: &mut State) {
         theme::tab_content(ui, |ui| settings_tab(ui));
         return;
     }
-    if !super::require_connection(ui) {
+    players_tab(ui, st, &v, &cfg);
+    // Dialogs stay open whatever the page shows behind them (the game may
+    // end while one is being read).
+    tag_editor(ui, st);
+    details_window(ui, st);
+}
+
+/// "Players" tab: the teams of the game in progress, or why there is none.
+fn players_tab(ui: &mut Ui, st: &mut State, v: &View, cfg: &ongoing::Config) {
+    if st.demo.is_none() && !super::require_connection(ui) {
         return;
     }
     if !cfg.enabled {
@@ -212,19 +230,17 @@ pub fn ui(ui: &mut Ui, st: &mut State) {
                 if members.is_empty() {
                     continue;
                 }
-                team_header(ui, &v, key);
+                team_header(ui, v, key);
                 ui.add_space(10.0);
-                let order = insight::order(&v, members, cfg.order_by);
-                cards_grid(ui, st, &v, &cfg, &order, cols, width, &mut actions);
+                let order = insight::order(v, members, cfg.order_by);
+                cards_grid(ui, st, v, cfg, &order, cols, width, &mut actions);
                 ui.add_space(26.0);
             }
         });
     });
     for a in actions {
-        apply(st, &v, a);
+        apply(st, v, a);
     }
-    tag_editor(ui, st);
-    details_window(ui, st);
 }
 
 /// Handles a card action.
@@ -509,34 +525,87 @@ fn tag_editor(ui: &mut Ui, st: &mut State) {
     }
 }
 
-/// Match details dialog (the match history page's details panel).
+/// Match details dialog: a title block (queue, date, length, patch) with
+/// the close button, then the details of the match history page.
 fn details_window(ui: &mut Ui, st: &mut State) {
     let Some(d) = st.details.as_ref() else { return };
-    let mut open = true;
+    let mut close = false;
     let mut clicked: Option<String> = None;
-    let max = ui.ctx().screen_rect().size() - vec2(80.0, 80.0);
-    let width = max.x.min(1100.0);
-    egui::Window::new(format!("{}  ·  {}", assets::queue(d.game.queue_id), super::history::fmt_date(d.game.created_ms)))
+    let screen = ui.ctx().screen_rect();
+    // Side padding of the content; the table takes the rest, up to a width
+    // where the eye still follows a row from the name to the items.
+    const SIDE: f32 = 28.0;
+    let width = (screen.width() - 80.0 - SIDE * 2.0).clamp(380.0, 1000.0);
+    // Dim the page: the dialog is the only thing to read.
+    let scrim = theme::anim::appear(ui.ctx(), "ongoing-details");
+    ui.ctx()
+        .layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("ongoing-details-scrim")))
+        .rect_filled(screen, Rounding::ZERO, Color32::from_black_alpha((110.0 * scrim) as u8));
+    let win = egui::Window::new("ongoing-details")
         .id(egui::Id::new("ongoing-details"))
-        .open(&mut open)
+        .title_bar(false)
         .collapsible(false)
-        .resizable(true)
-        .frame(theme::popup_frame())
+        .resizable(false)
+        .order(egui::Order::Foreground)
+        .frame(theme::popup_frame().inner_margin(Margin::same(0.0)))
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
-        .default_size(vec2(width, max.y.min(720.0)))
-        .max_size(max)
+        // Room for the whole game; the window then shrinks to its content.
+        .default_height(screen.height() - 80.0)
         .show(ui.ctx(), |ui| {
-            egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
-                clicked = super::history::game_details_panel(ui, &d.game, &d.puuid, width - 60.0);
+            ui.set_width(width + SIDE * 2.0);
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            egui::Frame::none().inner_margin(Margin { left: SIDE, right: 16.0, top: 18.0, bottom: 16.0 }).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.label(theme::bold(assets::queue(d.game.queue_id), 18.0));
+                        ui.add_space(5.0);
+                        super::history::game_meta(ui, &d.game);
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                        if theme::icon_button(ui, ic::X, false, tr("Close")).clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+            let r = ui.max_rect();
+            theme::separator_h(ui, ui.cursor().top(), r.left()..=r.right());
+            // Tall games (Arena, small windows) scroll under the title.
+            let max_h = (screen.height() - 80.0 - 90.0).max(200.0);
+            egui::ScrollArea::vertical().id_salt("ongoing-details-scroll").max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+                egui::Frame::none().inner_margin(Margin { left: SIDE, right: SIDE, top: 20.0, bottom: 26.0 }).show(ui, |ui| {
+                    clicked = super::history::game_details_panel(ui, &d.game, &d.puuid, width);
+                });
             });
         });
     if let Some(puuid) = clicked {
         st.open_history = Some(puuid);
-        open = false;
+        close = true;
     }
-    if !open || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+    // A click on the dimmed page closes the dialog, like Escape.
+    if win.is_some_and(|w| w.response.clicked_elsewhere()) || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        close = true;
+    }
+    if close {
         st.details = None;
     }
+}
+
+/// Opens the details dialog on a sample game (snapshot scene
+/// `league-details`).
+pub fn demo_details(st: &mut State) {
+    st.details = Some(Details { game: Arc::new(super::history::demo_game()), puuid: "p2".into() });
+}
+
+/// Shows the sample game of the players overlay as cards (snapshot scene
+/// `league-ongoing-demo`); `None` goes back to the real game.
+pub fn set_demo(st: &mut State, on: bool) {
+    st.demo = on.then(|| {
+        let (mut v, _) = super::overlay::demo();
+        v.stage.phase = Phase::InGame;
+        v.stage.map_id = 11;
+        Arc::new(v)
+    });
 }
 
 /// "Settings" tab: the analysis settings card, the card tags card and the

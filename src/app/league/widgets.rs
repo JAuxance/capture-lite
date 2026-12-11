@@ -18,7 +18,9 @@ pub fn asset_image(ui: &mut Ui, path: &str, size: f32, rounding: f32) -> eframe:
             eframe::egui::Image::new(&t).rounding(rounding).paint_at(ui, rect);
         }
         None => {
-            ui.painter().rect_filled(rect, rounding, crate::theme::p().group);
+            // A faint tint of the text colour: visible on any surface (page,
+            // card, popup), unlike a fixed fill that can match the background.
+            ui.painter().rect_filled(rect, rounding, crate::theme::p().text.gamma_multiply(0.07));
         }
     }
     resp
