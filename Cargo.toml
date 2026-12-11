@@ -20,6 +20,7 @@ cpal = "0.15"
 ureq = { version = "2", default-features = false, features = ["native-tls", "json"] }
 native-tls = "0.2"
 sha2 = "0.10"
+flate2 = "1"
 tray-icon = "0.19"
 raw-window-handle = "0.6"
 iroh = "1.6"

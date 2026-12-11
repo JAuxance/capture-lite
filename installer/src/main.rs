@@ -6,8 +6,9 @@
 //! Launched with `--uninstall` (or named uninstall.exe), it uninstalls.
 //!
 //! The app and FFmpeg are embedded, compressed, by `build.rs`. Other modes:
-//! `--update` (started by the app's updater: small progress window, then the
-//! app is relaunched) and `--silent` (no window at all).
+//! `--update` (started by the updater of versions up to 2.14.1: no window,
+//! then the app is relaunched; later versions update themselves) and
+//! `--silent` (no window at all).
 
 // Release builds are GUI apps: no console window.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -342,28 +343,10 @@ fn main() -> eframe::Result<()> {
     let me = std::env::current_exe().ok();
     let uninstall_mode = std::env::args().any(|a| a == "--uninstall")
         || me.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_lowercase().contains("uninstall")).unwrap_or(false);
-    // Update started by the app: small "Updating Lookout" window (the player
-    // knows why the app disappeared), Desktop shortcut kept only if it
-    // existed, then Lookout is relaunched.
+    // Update started by a version from before the app updated itself (up to
+    // 2.14.1): no window, Desktop shortcut kept only if it existed, then
+    // Lookout is relaunched. Newer versions never run the installer again.
     if !uninstall_mode && std::env::args().any(|a| a == "--update") {
-        let n = 64;
-        let icon = egui::IconData { rgba: icon_px::icon_rgba(n), width: n as u32, height: n as u32 };
-        let title = format!("Updating {APP}");
-        let options = eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
-                .with_title(title.as_str())
-                .with_inner_size(ui::WINDOW)
-                .with_resizable(false)
-                .with_maximize_button(false)
-                .with_minimize_button(false)
-                .with_icon(icon),
-            centered: true,
-            ..Default::default()
-        };
-        if eframe::run_native(&title, options, Box::new(|cc| Ok(Box::new(Setup::new_update(cc))))).is_ok() {
-            std::process::exit(0);
-        }
-        // No window possible: silent installation as before.
         let st: Shared = Arc::new(Mutex::new(Phase::Welcome));
         let desktop = has_desktop_lnk();
         let r = install(&st, &None, desktop);

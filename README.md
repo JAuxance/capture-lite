@@ -45,7 +45,7 @@ Automatic game recording, 100% GPU capture, video library, clips, League of Lege
 | **Automatic cleanup** | Space limit, maximum age, emptying of the trash. Favorites are never deleted. |
 | **Coach mode** | A coach watches a player's videos from their own Lookout, remotely, with no storage server. The player gives a code and accepts each new coach. **Watch together** syncs playback, cursors and drawings live. Summary and homework at the end of a review, review requests (the coach is notified right away), player sheet, and videos downloaded ahead of time to review offline. |
 | **English and French** | The interface follows the Windows display language, or the one chosen in Settings › General. League player jargon stays in English. |
-| **Updates** | Automatic and signed: downloaded as soon as they are out, installed outside games, with a window that explains why the app closed. |
+| **Updates** | Silent and signed: only what changed is downloaded, the app is replaced while it runs, and the new version starts with the next launch. |
 
 ## Installation
 
@@ -225,17 +225,16 @@ scripts/           release publishing script
 
 ## Updates
 
-At startup and then every 6 hours (can be turned off in Settings › Updates), the app checks the latest release of this repository. When a newer version is out:
+Updates are silent: nothing is asked and nothing is shown. At startup and then every 6 hours, the app checks the latest release of this repository. When a newer version is out:
 
-1. the app verifies the Ed25519 signature (`Lookout-Setup.exe.sig`) of the version and of the SHA-256 hash, made with a private key that never leaves the publishing PC; an unsigned version is ignored. The installer is then downloaded and its hash compared, then verified again just before launch;
-2. the installation waits until the player is neither in a game nor recording;
-3. if the window is open, a banner warns 20 seconds beforehand ("Install now" or "Later", which postpones by 2 hours); if the app is in the notification area or minimized, it installs directly;
-4. the app finalizes the capture, launches the installer in `--update` mode and closes;
-5. the installer shows a small "Updating Lookout" window while copying, relaunches Lookout and closes. On restart, a message confirms the new version.
+1. the app downloads the release's manifest (`lookout-update.json`), which lists each installed file with its SHA-256 hash, and verifies its Ed25519 signature (`lookout-update.json.sig`), made with a private key that never leaves the publishing PC; an unsigned version is ignored;
+2. only the files whose hash differs from the installed ones are downloaded, compressed (`Lookout.exe.z`, and `ffmpeg.exe.z` when FFmpeg changed), and checked against the manifest;
+3. the new `Lookout.exe` takes the place of the installed one while the app keeps running (Windows lets a running executable be renamed); a new FFmpeg waits next to the old one until the next start;
+4. the new version runs from the next start of the app. If the window is in the notification area or minimized and nothing is in progress (game, recording, export, upload, coach session), the app restarts by itself, unseen. With the window open it is left alone; Settings › General shows the installed version and a "Restart now" button.
 
-With automatic updates turned off, "Install" in the settings does the same thing without a countdown.
+Versions up to 2.14.1 update through the installer (`CaptureLite-Setup.exe --update`), which is still published for them and now runs without a window.
 
-Only files served by this repository's releases are accepted.
+Only files served by this repository's releases are accepted. A development build, or any copy not put in place by the installer, never updates itself. A debug build reads the release files from the folder named by `LOOKOUT_UPDATE_FEED` instead of GitHub, to try an update without publishing one.
 
 ## Building from source
 
@@ -263,7 +262,7 @@ cd installer
 cargo build --release
 ```
 
-Options: `--silent` (installation without a window), `--update` (update started by the app), `--uninstall`.
+Options: `--silent` (installation without a window), `--update` (update started by a version up to 2.14.1: no window, then the app is relaunched), `--uninstall`.
 
 ### Publishing a version
 
@@ -271,7 +270,7 @@ Options: `--silent` (installation without a window), `--update` (update started 
 .\scripts\release.ps1 -Version 1.2.0
 ```
 
-The script updates the version numbers, runs the tests, builds the app and the installer, computes the SHA-256 hash, signs it, commits, creates the tag and publishes the GitHub release with [`gh`](https://cli.github.com). Existing installations then offer it by themselves.
+The script updates the version numbers, runs the tests, builds the app and the installer, computes the SHA-256 hash, signs it, writes the signed update manifest and the compressed files, commits, creates the tag and publishes the GitHub release with [`gh`](https://cli.github.com). Existing installations then install it by themselves.
 
 The signing key is read from `%USERPROFILE%\capture-lite-security\update-signing.key` (or `CL_UPDATE_KEY`). It is never versioned; without it, installations on 1.6.0 and later no longer accept updates.
 
@@ -280,7 +279,7 @@ The signing key is read from `%USERPROFILE%\capture-lite-security\update-signing
 Lookout collects nothing. The only network connections are:
 
 - the local League of Legends API (`127.0.0.1`), during a game;
-- the GitHub API, for updates (can be turned off);
+- the GitHub API, for updates;
 - Google / YouTube, only if you connect an account;
 - Data Dragon (Riot's public images), for the portraits and icons of the LoL assistant;
 - the local League client API (`127.0.0.1`) and, for match history, Riot's servers with the client's own session (or only the client, per the "Match history source" setting);

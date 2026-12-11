@@ -66,9 +66,17 @@ fn main() -> eframe::Result<()> {
     if let Some(code) = signing::cli() {
         std::process::exit(code);
     }
+    // Started by the previous version after an update (`--relaunch <pid>`):
+    // let it finish closing first, it still holds the single-instance lock.
+    let args: Vec<String> = std::env::args().collect();
+    if let Some(pid) = args.iter().position(|a| a == "--relaunch").and_then(|i| args.get(i + 1)?.parse().ok()) {
+        single::wait_for_exit(pid);
+    }
     // Single instance: a 2nd one brings the 1st back to the front, then quits.
     let instance = single::acquire(!std::env::args().any(|a| a == "--minimized"));
     let p = paths::get();
+    // Only now that no other instance runs: its files are no longer in use.
+    updater::finish_pending();
     let db = match db::Db::open(&p.db) {
         Ok(db) => db,
         Err(e) => {

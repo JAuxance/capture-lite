@@ -26,6 +26,11 @@ impl ExportUi {
     fn target(&self) -> u32 {
         if self.target_mb == 20 { 20 } else { 10 }
     }
+
+    /// An export is being encoded.
+    pub(super) fn running(&self) -> bool {
+        self.job.is_some()
+    }
 }
 
 /// Duration as "m:ss" (minutes are not wrapped into hours).

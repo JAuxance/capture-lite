@@ -150,17 +150,6 @@ pub fn open_external(path: &str) {
     let _ = Command::new(system_tool("explorer.exe")).arg(path).spawn();
 }
 
-/// Opens an http(s) link in the default browser (link already checked).
-pub fn open_url(url: &str) {
-    // Only web links are handed to the shell: anything else (file paths,
-    // custom protocols) could launch an arbitrary program.
-    if url.starts_with("https://") || url.starts_with("http://") {
-        let mut c = Command::new(system_tool("rundll32.exe"));
-        c.args(["url.dll,FileProtocolHandler", url]);
-        let _ = c.spawn();
-    }
-}
-
 /// Opens Explorer with the file selected.
 pub fn reveal(path: &str) {
     let mut c = Command::new(system_tool("explorer.exe"));
@@ -201,6 +190,11 @@ const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
 /// Adds the app to / removes it from Windows startup (it then starts minimized).
 pub fn set_autostart(on: bool) {
+    // A test instance (separate data folder) must never take over the
+    // startup entry of the real installation.
+    if std::env::var_os("CAPTURE_LITE_DATA").is_some() {
+        return;
+    }
     // `reg.exe` is used rather than a registry crate: no extra dependency, and
     // HKCU needs no elevation.
     let mut c = Command::new(system_tool("reg.exe"));

@@ -178,10 +178,6 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// Hide the window during a game, show it again on the video afterwards.
     pub hide_during_games: bool,
-    /// Automatic update check (GitHub Releases).
-    pub auto_update: bool,
-    /// Last version launched (drives the "updated" message on the next start).
-    pub last_version: String,
     /// Coach mode: an authorized coach can watch the videos remotely.
     pub coach_enabled: bool,
     /// Suspend playback by coaches while I am in a game.
@@ -284,8 +280,6 @@ impl Default for Settings {
             launch_at_startup: true,
             close_to_tray: true,
             hide_during_games: true,
-            auto_update: true,
-            last_version: String::new(),
             coach_enabled: false,
             coach_pause_in_game: false,
             // The Windows account name is a sensible first display name.

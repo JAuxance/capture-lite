@@ -2991,6 +2991,7 @@ dependencies = [
  "dirs 5.0.1",
  "eframe",
  "egui-phosphor",
+ "flate2",
  "global-hotkey",
  "image",
  "iroh",

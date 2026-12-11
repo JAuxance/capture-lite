@@ -1,15 +1,19 @@
-//! Updates from the repository's GitHub Releases.
+//! Silent, partial updates from the repository's GitHub Releases.
 //!
 //! 1. `check` reads the latest published release and compares its number with
 //!    the app's version.
-//! 2. `download` downloads the installer (`CaptureLite-Setup.exe`) and checks
-//!    its SHA-256 hash published in the same release (`…exe.sha256`), itself
-//!    signed with the release key (`…exe.sig`, see `signing.rs`).
-//! 3. Outside a game and outside a recording, the app finalizes the capture,
-//!    launches the installer in `--update` mode and then closes. The installer
-//!    shows a small "Updating Lookout" window and relaunches the app at the
-//!    end. If the app window is on screen, a countdown warns first
-//!    ("Later" postpones by 2 h).
+//! 2. The release carries a manifest (`lookout-update.json`) listing each
+//!    installed file with its SHA-256 hash, and a signature of that manifest
+//!    made with the release key (`….sig`, see `signing.rs`). Only the files
+//!    whose hash differs from the installed ones are downloaded: usually the
+//!    app alone, FFmpeg only when it changes.
+//! 3. The new executable replaces the installed one while the app runs:
+//!    Windows lets a running executable be renamed, so `Lookout.exe` becomes
+//!    `Lookout.exe.old` and the new file takes its name. Nothing is
+//!    interrupted and nothing is shown.
+//! 4. The new version takes effect the next time the app starts. When the
+//!    window is hidden and nothing is going on, the app relaunches itself
+//!    (see `app::relaunch_watch`); otherwise it simply waits.
 //!
 //! Only files served by this repository's releases are accepted.
 
@@ -20,16 +24,23 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// GitHub repository (owner/name) the releases come from. Data: the repo
 /// still carries the app's former name.
 pub const REPO: &str = "JAuxance/capture-lite";
 /// Version of the running app, from Cargo.toml.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// File name of the installer in a release. Compatibility identifier: older
-/// versions look for exactly this asset, so it keeps the former app name.
-const SETUP_ASSET: &str = "CaptureLite-Setup.exe";
+/// File name of the update manifest in a release.
+const MANIFEST_ASSET: &str = "lookout-update.json";
+/// File name of the installed app.
+const EXE: &str = "Lookout.exe";
+/// File name of the installed FFmpeg.
+const FFMPEG: &str = "ffmpeg.exe";
+/// The only files an update may write (a manifest naming anything else is refused).
+const FILES: [&str; 2] = [EXE, FFMPEG];
+/// "Installed apps" entry written by the installer; its version is kept current.
+const UNINSTALL_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\Lookout";
 /// Automatic check: at startup, then every 6 h.
 const RECHECK: Duration = Duration::from_secs(6 * 3600);
 /// Wait after startup before the first automatic check, so it does not
@@ -41,21 +52,35 @@ const STARTUP_DELAY: Duration = Duration::from_secs(8);
 pub struct Release {
     /// Version number without the leading "v".
     pub version: String,
-    /// Release notes (Markdown body of the GitHub release).
-    pub notes: String,
-    /// URL of the release page, for "see what's new".
-    pub page: String,
-    /// Download URL of the installer.
-    setup_url: String,
-    /// Download URL of the installer's SHA-256 file.
-    sha_url: String,
-    /// Download URL of the signature of (version, hash).
+    /// Download URL of the update manifest.
+    manifest_url: String,
+    /// Download URL of the signature of (version, manifest hash).
     sig_url: String,
-    /// Hash verified at download time, checked again at launch.
-    sha: String,
 }
 
-/// Where the update process currently stands; drives the update UI.
+/// One installed file, as described by the manifest.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+struct FileEntry {
+    /// File name in the install folder.
+    name: String,
+    /// SHA-256 of the file once unpacked, lower-case hexadecimal.
+    sha256: String,
+    /// Size of the file once unpacked, in bytes.
+    size: u64,
+    /// Download URL of the Deflate-compressed file.
+    url: String,
+}
+
+/// Contents of a release: the files of that version.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+struct Manifest {
+    /// Version the manifest describes; must match the release tag.
+    version: String,
+    /// Every file of the installation.
+    files: Vec<FileEntry>,
+}
+
+/// Where the update process currently stands; drives the settings row.
 #[derive(Clone, Debug, PartialEq)]
 pub enum State {
     /// Nothing checked yet.
@@ -64,12 +89,10 @@ pub enum State {
     Checking,
     /// The app is the latest version.
     UpToDate,
-    /// A newer release exists and has not been downloaded.
-    Available(Release),
-    /// Download in progress (0..1).
-    Downloading(Release, f32),
-    /// Installer downloaded and verified, ready to be launched.
-    Ready(Release, PathBuf),
+    /// Download of that version in progress (0..1).
+    Downloading(String, f32),
+    /// That version is in place on disk; it runs from the next start.
+    Pending(String),
     /// The check or the download failed; the message is shown to the user.
     Failed(String),
 }
@@ -128,6 +151,34 @@ fn trusted(url: &str) -> bool {
     url.starts_with(&format!("https://github.com/{REPO}/releases/download/"))
 }
 
+/// Debug builds only: a local folder standing in for the release downloads
+/// (`LOOKOUT_UPDATE_FEED`), to try a whole update without publishing one.
+/// Signatures and hashes are checked exactly as for a real release.
+fn feed() -> Option<PathBuf> {
+    if cfg!(debug_assertions) {
+        std::env::var_os("LOOKOUT_UPDATE_FEED").map(PathBuf::from)
+    } else {
+        None
+    }
+}
+
+/// Opens a release asset for reading (from the local feed in a debug build:
+/// the file with the same name as the asset).
+fn open(a: &ureq::Agent, url: &str) -> Result<Box<dyn Read + Send + Sync>, String> {
+    if let Some(dir) = feed() {
+        let name = url.rsplit('/').next().unwrap_or_default();
+        return std::fs::File::open(dir.join(name)).map(|f| Box::new(f) as _).map_err(|e| e.to_string());
+    }
+    a.get(url).call().map(|r| r.into_reader()).map_err(|e| e.to_string())
+}
+
+/// Reads a small text asset (manifest, signature), refusing anything large.
+fn fetch_text(a: &ureq::Agent, url: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    open(a, url)?.take(1 << 20).read_to_end(&mut out).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
 /// Latest published release, if it is newer than the app.
 pub fn check() -> Result<Option<Release>, String> {
     check_against(VERSION)
@@ -135,6 +186,13 @@ pub fn check() -> Result<Option<Release>, String> {
 
 /// Same as [`check`] against an arbitrary current version (used by tests).
 fn check_against(current: &str) -> Result<Option<Release>, String> {
+    if let Some(dir) = feed() {
+        // The local manifest plays the role of the latest release.
+        let text = std::fs::read_to_string(dir.join(MANIFEST_ASSET)).map_err(|e| e.to_string())?;
+        let version = serde_json::from_str::<Manifest>(&text).map_err(|e| e.to_string())?.version;
+        let base = format!("https://github.com/{REPO}/releases/download/v{version}/{MANIFEST_ASSET}");
+        return Ok(is_newer(&version, current).then(|| Release { version, sig_url: format!("{base}.sig"), manifest_url: base }));
+    }
     let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
     let resp = agent(Duration::from_secs(15))?
         .get(&url)
@@ -162,99 +220,14 @@ fn check_against(current: &str) -> Result<Option<Release>, String> {
             .filter(|u| trusted(u))
             .map(String::from)
     };
-    let setup_url = asset(SETUP_ASSET).ok_or(tr("The release does not contain the installer"))?;
-    let sha_url = asset(&format!("{SETUP_ASSET}.sha256")).ok_or(tr("The release does not contain the SHA-256 hash"))?;
-    let sig_url = asset(&format!("{SETUP_ASSET}.sig")).ok_or(tr("The release is not signed"))?;
-    Ok(Some(Release {
-        version: tag.trim_start_matches(['v', 'V']).to_string(),
-        notes: json["body"].as_str().unwrap_or_default().trim().to_string(),
-        page: json["html_url"].as_str().unwrap_or_default().to_string(),
-        setup_url,
-        sha_url,
-        sig_url,
-        // Filled in by `download` once the installer has been verified.
-        sha: String::new(),
-    }))
+    let manifest_url = asset(MANIFEST_ASSET).ok_or(tr("The release does not contain the update manifest"))?;
+    let sig_url = asset(&format!("{MANIFEST_ASSET}.sig")).ok_or(tr("The release is not signed"))?;
+    Ok(Some(Release { version: tag.trim_start_matches(['v', 'V']).to_string(), manifest_url, sig_url }))
 }
 
-/// First 64-character hexadecimal word (`sha256sum` format or bare value).
-fn parse_sha(text: &str) -> Option<String> {
-    text.split_whitespace()
-        .next()
-        .filter(|s| s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()))
-        .map(|s| s.to_ascii_lowercase())
-}
-
-/// Folder where the installer is downloaded (inside the app's local data).
-fn download_dir() -> PathBuf {
-    // Derived from the paths resolved at startup: calling `migrate_dir` again
-    // here could rename the data folder while the app is using it.
-    let jobs = &crate::paths::get().jobs;
-    jobs.parent().map(Path::to_path_buf).unwrap_or_else(std::env::temp_dir).join("update")
-}
-
-/// Downloads and verifies the installer. `progress` receives 0..1. Returns
-/// the path and the expected SHA-256 hash.
-pub fn download(rel: &Release, mut progress: impl FnMut(f32)) -> Result<(PathBuf, String), String> {
-    // Generous timeout: the installer is large and connections can be slow.
-    let a = agent(Duration::from_secs(600))?;
-    let expected = a
-        .get(&rel.sha_url)
-        .call()
-        .map_err(|e| trf("Hash not found: {e}", &[("e", &e)]))?
-        .into_string()
-        .map_err(|e| e.to_string())
-        .and_then(|t| parse_sha(&t).ok_or_else(|| tr("Invalid SHA-256 hash").to_string()))?;
-    let sig = a
-        .get(&rel.sig_url)
-        .call()
-        .map_err(|e| trf("Signature not found: {e}", &[("e", &e)]))?
-        .into_string()
-        .map_err(|e| e.to_string())?;
-    // Checked before downloading anything: the hash must come from the
-    // release key, not just from GitHub.
-    if !crate::signing::verify(&rel.version, &expected, &sig) {
-        return Err(trf("The update is not signed by {app}: ignored", &[("app", &crate::util::APP_NAME)]));
-    }
-
-    let dir = download_dir();
-    let _ = std::fs::remove_dir_all(&dir); // old installers
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let out = dir.join(format!("{}-Setup-{}.exe", crate::util::APP_ID, rel.version));
-    // Written under a temporary name: a half-downloaded file never looks
-    // like a runnable installer.
-    let part = out.with_extension("part");
-
-    let resp = a.get(&rel.setup_url).call().map_err(|e| trf("Download failed: {e}", &[("e", &e)]))?;
-    let total: Option<u64> = resp.header("Content-Length").and_then(|v| v.parse().ok());
-    let mut reader = resp.into_reader();
-    let mut file = std::fs::File::create(&part).map_err(|e| e.to_string())?;
-    // Hashed while streaming, so the file is not read a second time.
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 256 * 1024];
-    let mut done: u64 = 0;
-    loop {
-        let n = reader.read(&mut buf).map_err(|e| trf("Download interrupted: {e}", &[("e", &e)]))?;
-        if n == 0 {
-            break;
-        }
-        file.write_all(&buf[..n]).map_err(|e| trf("Could not write the file: {e}", &[("e", &e)]))?;
-        hasher.update(&buf[..n]);
-        done += n as u64;
-        // Without a Content-Length there is no meaningful percentage to report.
-        if let Some(t) = total.filter(|t| *t > 0) {
-            progress((done as f32 / t as f32).min(1.0));
-        }
-    }
-    // Close the handle before renaming: Windows refuses to rename an open file.
-    drop(file);
-    let got: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
-    if got != expected {
-        let _ = std::fs::remove_file(&part);
-        return Err(tr("The downloaded installer is corrupted (different SHA-256 hash)").into());
-    }
-    std::fs::rename(&part, &out).map_err(|e| e.to_string())?;
-    Ok((out, expected))
+/// Lower-case hexadecimal SHA-256 of a finished hasher.
+fn hex(h: Sha256) -> String {
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// SHA-256 of a file on disk, as lower-case hexadecimal.
@@ -262,168 +235,328 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut hasher = Sha256::new();
     std::io::copy(&mut f, &mut hasher).map_err(|e| e.to_string())?;
-    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(hex(hasher))
 }
 
-/// Launches the installer in update mode (it closes the remaining app,
-/// installs without a setup window, then relaunches Lookout).
-/// The installer is checked again just before: it may have been replaced on
-/// disk since it was downloaded (hours earlier).
-pub fn launch_installer(rel: &Release, setup: &Path) -> Result<(), String> {
-    // An empty hash means the release never went through `download`.
-    if rel.sha.is_empty() || sha256_file(setup).ok().as_deref() != Some(rel.sha.as_str()) {
-        return Err(tr("The installer was modified after it was downloaded: installation refused").into());
+/// Reads a manifest and checks it describes `version` with nothing but known
+/// files, well-formed hashes and downloads from this repository.
+fn parse_manifest(text: &[u8], version: &str) -> Result<Manifest, String> {
+    let bad = || tr("Invalid update manifest").to_string();
+    let mut m: Manifest = serde_json::from_slice(text).map_err(|_| bad())?;
+    let mut seen = Vec::new();
+    for f in &mut m.files {
+        f.sha256 = f.sha256.to_ascii_lowercase();
+        let hash_ok = f.sha256.len() == 64 && f.sha256.chars().all(|c| c.is_ascii_hexdigit());
+        // The exact names only: a manifest must never pick where a file lands.
+        if !FILES.contains(&f.name.as_str()) || seen.contains(&f.name) || !hash_ok || !trusted(&f.url) {
+            return Err(bad());
+        }
+        seen.push(f.name.clone());
     }
-    let mut cmd = std::process::Command::new(setup);
-    cmd.arg("--update");
-    crate::ffmpeg::no_window(&mut cmd);
-    cmd.spawn().map(|_| ()).map_err(|e| trf("Could not launch the installer: {e}", &[("e", &e)]))
+    if m.version != version || m.files.is_empty() {
+        return Err(bad());
+    }
+    Ok(m)
 }
 
-/// Checks in the background (without touching a download in progress).
+/// Downloads the manifest of a release and checks its signature.
+fn fetch_manifest(a: &ureq::Agent, rel: &Release) -> Result<Manifest, String> {
+    let text = fetch_text(a, &rel.manifest_url).map_err(|e| trf("Manifest not found: {e}", &[("e", &e)]))?;
+    let sig = fetch_text(a, &rel.sig_url).map_err(|e| trf("Signature not found: {e}", &[("e", &e)]))?;
+    let mut hasher = Sha256::new();
+    hasher.update(&text);
+    // Checked before anything is trusted or downloaded: the manifest must
+    // come from the release key, not just from GitHub.
+    if !crate::signing::verify(&rel.version, &hex(hasher), &String::from_utf8_lossy(&sig)) {
+        return Err(trf("The update is not signed by {app}: ignored", &[("app", &crate::util::APP_NAME)]));
+    }
+    parse_manifest(&text, &rel.version)
+}
+
+/// Folder the app is installed in, or `None` when this executable was not put
+/// there by the installer (development build, test copy): those never update
+/// themselves.
+fn install_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    let named = exe.file_name()?.to_string_lossy().eq_ignore_ascii_case(EXE);
+    (named && dir.join("uninstall.exe").exists()).then(|| dir.to_path_buf())
+}
+
+/// Path of a file while it is being downloaded.
+fn part(dir: &Path, name: &str) -> PathBuf {
+    dir.join(format!("{name}.part"))
+}
+
+/// New FFmpeg waiting for the next start (see [`finish_pending`]).
+fn staged_ffmpeg(dir: &Path) -> PathBuf {
+    dir.join(format!("{FFMPEG}.new"))
+}
+
+/// The files of `m` that differ from what is installed in `dir`: the only
+/// ones worth downloading.
+fn plan(m: &Manifest, dir: &Path) -> Vec<FileEntry> {
+    let same = |p: PathBuf, f: &FileEntry| sha256_file(&p).is_ok_and(|h| h == f.sha256);
+    m.files
+        .iter()
+        // An FFmpeg already staged by an earlier, interrupted update counts.
+        .filter(|f| !same(dir.join(&f.name), f) && !(f.name == FFMPEG && same(staged_ffmpeg(dir), f)))
+        .cloned()
+        .collect()
+}
+
+/// Unpacks a Deflate stream into `<dir>\<name>.part` and checks the result
+/// against the manifest. `progress` receives the bytes written so far.
+fn unpack(src: impl Read, f: &FileEntry, dir: &Path, mut progress: impl FnMut(u64)) -> Result<(), String> {
+    // Written under a temporary name: a half-downloaded file never looks
+    // like a runnable program.
+    let out = part(dir, &f.name);
+    let mut reader = flate2::read::DeflateDecoder::new(src);
+    let mut file = std::fs::File::create(&out).map_err(|e| trf("Could not write the file: {e}", &[("e", &e)]))?;
+    // Hashed while streaming, so the file is not read a second time.
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut done: u64 = 0;
+    let res = (|| loop {
+        let n = reader.read(&mut buf).map_err(|e| trf("Download interrupted: {e}", &[("e", &e)]))?;
+        if n == 0 {
+            return Ok(());
+        }
+        done += n as u64;
+        // A stream that unpacks to more than announced is not the signed
+        // file: stop before it fills the disk.
+        if done > f.size {
+            return Err(tr("The downloaded file is corrupted (different SHA-256 hash)").to_string());
+        }
+        file.write_all(&buf[..n]).map_err(|e| trf("Could not write the file: {e}", &[("e", &e)]))?;
+        hasher.update(&buf[..n]);
+        progress(done);
+    })();
+    // Close the handle before renaming or deleting: Windows refuses otherwise.
+    drop(file);
+    let res = res.and_then(|()| if hex(hasher) == f.sha256 { Ok(()) } else { Err(tr("The downloaded file is corrupted (different SHA-256 hash)").to_string()) });
+    if res.is_err() {
+        let _ = std::fs::remove_file(&out);
+    }
+    res
+}
+
+/// Puts the downloaded files (`<name>.part`) in place. FFmpeg is only staged:
+/// the running version keeps the FFmpeg it was built for, and the new one
+/// picks its own up when it starts. The app is swapped by renaming, which
+/// Windows allows on a running executable.
+fn apply(dir: &Path, names: &[String]) -> Result<(), String> {
+    let fail = |file: &str, e: std::io::Error| trf("Could not replace {path}: {e}", &[("path", &file), ("e", &e)]);
+    // FFmpeg first, so a new app never starts without its FFmpeg at hand.
+    if names.iter().any(|n| n == FFMPEG) {
+        std::fs::rename(part(dir, FFMPEG), staged_ffmpeg(dir)).map_err(|e| fail(FFMPEG, e))?;
+    }
+    if names.iter().any(|n| n == EXE) {
+        let (exe, old) = (dir.join(EXE), dir.join(format!("{EXE}.old")));
+        let _ = std::fs::remove_file(&old);
+        std::fs::rename(&exe, &old).map_err(|e| fail(EXE, e))?;
+        if let Err(e) = std::fs::rename(part(dir, EXE), &exe) {
+            // Put the running version back: the app must still start.
+            let _ = std::fs::rename(&old, &exe);
+            return Err(fail(EXE, e));
+        }
+    }
+    Ok(())
+}
+
+/// Downloads what changed in `rel` and puts it in place in `dir`.
+/// `progress` receives 0..1.
+fn install(rel: &Release, dir: &Path, mut progress: impl FnMut(f32)) -> Result<(), String> {
+    // Generous timeout: FFmpeg is large and connections can be slow.
+    let a = agent(Duration::from_secs(900))?;
+    let files = plan(&fetch_manifest(&a, rel)?, dir);
+    let total: u64 = files.iter().map(|f| f.size).sum::<u64>().max(1);
+    let mut before: u64 = 0;
+    for f in &files {
+        let src = open(&a, &f.url).map_err(|e| trf("Download failed: {e}", &[("e", &e)]))?;
+        unpack(src, f, dir, |n| progress(((before + n) as f32 / total as f32).min(1.0)))?;
+        before += f.size;
+    }
+    let names: Vec<String> = files.into_iter().map(|f| f.name).collect();
+    apply(dir, &names)?;
+    // A trial from a local feed must not touch the real installation's entry.
+    if feed().is_some() {
+        return Ok(());
+    }
+    // The Windows "Installed apps" page shows this number.
+    let mut reg = std::process::Command::new(crate::util::system_tool("reg.exe"));
+    crate::ffmpeg::no_window(&mut reg);
+    reg.args(["add", UNINSTALL_KEY, "/v", "DisplayVersion", "/t", "REG_SZ", "/d", &rel.version, "/f"]);
+    let _ = reg.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    Ok(())
+}
+
+/// Called once at startup, when no other instance runs: finishes what the
+/// previous version left (staged FFmpeg, the replaced executable, downloads
+/// of the former installer-based updates).
+pub fn finish_pending() {
+    let Some(dir) = install_dir() else { return };
+    let staged = staged_ffmpeg(&dir);
+    if staged.exists() {
+        // `rename` replaces the file on Windows. On failure the staged file
+        // stays and the next start tries again.
+        let _ = std::fs::rename(&staged, dir.join(FFMPEG));
+    }
+    let _ = std::fs::remove_file(dir.join(format!("{EXE}.old")));
+    for name in FILES {
+        let _ = std::fs::remove_file(part(&dir, name));
+    }
+    // Derived from the paths resolved at startup, like the other data folders.
+    if let Some(local) = crate::paths::get().jobs.parent() {
+        let _ = std::fs::remove_dir_all(local.join("update"));
+    }
+}
+
+/// Checks and, if a version is out, installs it, in the background.
 /// `manual` is true when the user clicked "check": the UI then shows the
 /// "checking" state and any error.
 pub fn check_async(h: &Handle, ctx: &egui::Context, manual: bool) {
     let (h, ctx) = (h.clone(), ctx.clone());
-    std::thread::spawn(move || check_blocking(&h, &ctx, manual));
+    std::thread::spawn(move || update_blocking(&h, &ctx, manual));
 }
 
-/// Runs a check on the current thread and stores the result in `h`.
-fn check_blocking(h: &Handle, ctx: &egui::Context, manual: bool) {
-    {
-        let mut s = h.lock().unwrap();
-        // Never disturb a check, a download or a ready installer.
-        if matches!(*s, State::Checking | State::Downloading(..) | State::Ready(..)) {
-            return;
-        }
-        if manual {
-            *s = State::Checking;
-        }
+/// One whole update on the current thread: check, download, put in place.
+fn update_blocking(h: &Handle, ctx: &egui::Context, manual: bool) {
+    // One update at a time: a click during the automatic one waits for it.
+    static RUN: Mutex<()> = Mutex::new(());
+    let _run = RUN.lock().unwrap_or_else(|e| e.into_inner());
+    // A version already in place only needs a restart: nothing more to do.
+    if matches!(*h.lock().unwrap(), State::Pending(_)) {
+        return;
     }
-    // The lock is released during the network call.
-    let next = match check() {
-        Ok(Some(r)) => State::Available(r),
-        Ok(None) => State::UpToDate,
+    if manual {
+        set(h, State::Checking, ctx);
+    }
+    let rel = match check() {
+        Ok(Some(r)) => r,
+        Ok(None) => return set(h, State::UpToDate, ctx),
         // Automatic check: no error shown when the network is simply absent.
         Err(_) if !manual => return,
-        Err(e) => State::Failed(e),
+        Err(e) => return set(h, State::Failed(e), ctx),
     };
-    let mut s = h.lock().unwrap();
-    // A download may have started meanwhile from another thread: keep it.
-    if !matches!(*s, State::Downloading(..) | State::Ready(..)) {
-        *s = next;
-    }
-    ctx.request_repaint();
-}
-
-/// Downloads the available version in the background.
-pub fn download_async(h: &Handle, ctx: &egui::Context) {
-    let (h, ctx) = (h.clone(), ctx.clone());
-    std::thread::spawn(move || download_blocking(&h, &ctx));
-}
-
-/// Downloads the available version (no effect in any other state).
-fn download_blocking(h: &Handle, ctx: &egui::Context) {
-    // Check and switch to Downloading under one lock, so two threads cannot
-    // both start the same download.
-    let rel = {
-        let mut s = h.lock().unwrap();
-        let rel = match &*s {
-            State::Available(r) => r.clone(),
-            _ => return,
-        };
-        *s = State::Downloading(rel.clone(), 0.0);
-        rel
+    let Some(dir) = install_dir() else {
+        if manual {
+            set(h, State::Failed(trf("Updates only work on an installed copy of {app}", &[("app", &crate::util::APP_NAME)])), ctx);
+        }
+        return;
     };
-    ctx.request_repaint();
+    set(h, State::Downloading(rel.version.clone(), 0.0), ctx);
     let mut last = 0.0;
-    let res = download(&rel, |p| {
+    let res = install(&rel, &dir, |p| {
         // Publish at most one update per percent: each one repaints the UI.
         if p - last >= 0.01 || p >= 1.0 {
             last = p;
-            set(h, State::Downloading(rel.clone(), p), ctx);
+            set(h, State::Downloading(rel.version.clone(), p), ctx);
         }
     });
     match res {
-        Ok((path, sha)) => set(h, State::Ready(Release { sha, ..rel }, path), ctx),
+        Ok(()) => set(h, State::Pending(rel.version), ctx),
         Err(e) => set(h, State::Failed(e), ctx),
     }
 }
 
-/// Automatic updates (if enabled in the settings): check at startup then
-/// every 6 h, and download as soon as a version is out.
-/// Installation waits for games to end (see `app::install_watch`).
-pub fn spawn_auto(h: &Handle, ctx: &egui::Context, enabled: impl Fn() -> bool + Send + 'static) {
+/// Automatic updates: at startup then every 6 h, check, download and put the
+/// new version in place. It starts running at the next launch of the app
+/// (see `app::relaunch_watch`).
+pub fn spawn_auto(h: &Handle, ctx: &egui::Context) {
     let (h, ctx) = (h.clone(), ctx.clone());
     std::thread::spawn(move || {
         std::thread::sleep(STARTUP_DELAY);
         loop {
-            // `enabled` is re-read each time: the setting can change while
-            // the app runs, including during the check itself.
-            if enabled() {
-                check_blocking(&h, &ctx, false);
-                if enabled() {
-                    download_blocking(&h, &ctx);
-                }
-            }
+            update_blocking(&h, &ctx, false);
             std::thread::sleep(RECHECK);
         }
     });
 }
 
-// ---- Installation
+// ---- Relaunch
 
-/// The user explicitly asked to install (skip the countdown).
-static MANUAL: AtomicBool = AtomicBool::new(false);
-/// The installer has been launched (or is being launched) by some thread.
-static LAUNCHED: AtomicBool = AtomicBool::new(false);
-/// Until when automatic installation is postponed ("Later").
-static POSTPONED: Mutex<Option<Instant>> = Mutex::new(None);
+/// The UI has work only it knows about (export, upload, watch-together).
+static UI_BUSY: AtomicBool = AtomicBool::new(false);
+/// A relaunch has been started by some thread.
+static RELAUNCHING: AtomicBool = AtomicBool::new(false);
 
-/// The user asked for the installation: no countdown.
-pub fn set_manual() {
-    MANUAL.store(true, Ordering::Relaxed);
-    // An explicit request overrides an earlier "Later".
-    *POSTPONED.lock().unwrap() = None;
+/// Tells the updater whether the UI has work in progress. Set every frame;
+/// while the window is hidden no frame runs and the last value stands, which
+/// errs on the side of not relaunching.
+pub fn set_ui_busy(busy: bool) {
+    UI_BUSY.store(busy, Ordering::Relaxed);
 }
 
-/// True once the user has asked for the installation.
-pub fn is_manual() -> bool {
-    MANUAL.load(Ordering::Relaxed)
+/// True while the UI reported work in progress.
+pub fn ui_busy() -> bool {
+    UI_BUSY.load(Ordering::Relaxed)
 }
 
-/// "Later": no automatic installation for `d`.
-pub fn postpone(d: Duration) {
-    *POSTPONED.lock().unwrap() = Some(Instant::now() + d);
-}
-
-/// True while a "Later" delay is still running.
-pub fn postponed() -> bool {
-    POSTPONED.lock().unwrap().is_some_and(|t| Instant::now() < t)
-}
-
-/// Installer ready to be launched.
-pub fn ready(h: &Handle) -> Option<(Release, PathBuf)> {
+/// Version put in place on disk and waiting for a restart, if any.
+pub fn pending(h: &Handle) -> Option<String> {
     match &*h.lock().unwrap() {
-        State::Ready(r, p) => Some((r.clone(), p.clone())),
+        State::Pending(v) => Some(v.clone()),
         _ => None,
     }
 }
 
-/// Only one launch of the installer, whichever thread triggers it.
-/// Returns true for the caller that wins and must do the launch.
-pub fn claim_launch() -> bool {
-    !LAUNCHED.swap(true, Ordering::SeqCst)
+/// Only one relaunch, whichever thread triggers it.
+/// Returns true for the caller that wins and must do it.
+pub fn claim_relaunch() -> bool {
+    !RELAUNCHING.swap(true, Ordering::SeqCst)
 }
 
-/// Gives the launch claim back after a failed launch, so it can be retried.
-pub fn release_launch() {
-    LAUNCHED.store(false, Ordering::SeqCst);
+/// Gives the claim back after a failed relaunch, so it can be retried.
+pub fn release_relaunch() {
+    RELAUNCHING.store(false, Ordering::SeqCst);
+}
+
+/// Starts the app again from its install folder (now the new version).
+/// `--relaunch <pid>` makes it wait for this process to end before taking the
+/// single-instance lock. The caller exits right after.
+pub fn relaunch(minimized: bool) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut cmd = std::process::Command::new(&exe);
+    if let Some(dir) = exe.parent() {
+        cmd.current_dir(dir);
+    }
+    if minimized {
+        cmd.arg("--minimized");
+    }
+    cmd.arg("--relaunch").arg(std::process::id().to_string());
+    cmd.spawn().map(|_| ()).map_err(|e| trf("Could not restart {app}: {e}", &[("app", &crate::util::APP_NAME), ("e", &e)]))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fresh folder under the system temp folder.
+    fn temp_dir() -> PathBuf {
+        let d = std::env::temp_dir().join(format!("lookout-updater-test-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// SHA-256 of bytes in memory.
+    fn sha(data: &[u8]) -> String {
+        let mut h = Sha256::new();
+        h.update(data);
+        hex(h)
+    }
+
+    /// Manifest entry for `data` under `name`.
+    fn entry(name: &str, data: &[u8]) -> FileEntry {
+        FileEntry { name: name.into(), sha256: sha(data), size: data.len() as u64, url: format!("https://github.com/{REPO}/releases/download/v9.9.9/{name}.z") }
+    }
+
+    /// Raw Deflate, as the release script produces it.
+    fn deflate(data: &[u8]) -> Vec<u8> {
+        let mut e = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        e.write_all(data).unwrap();
+        e.finish().unwrap()
+    }
 
     #[test]
     fn compares_versions() {
@@ -437,29 +570,94 @@ mod tests {
     }
 
     #[test]
-    fn parses_checksums() {
-        let h = "a".repeat(64);
-        assert_eq!(parse_sha(&format!("{h}  {SETUP_ASSET}\n")), Some(h.clone()));
-        assert_eq!(parse_sha(&h.to_uppercase()), Some(h));
-        assert_eq!(parse_sha("not a hash"), None);
-        assert_eq!(parse_sha(""), None);
+    fn only_trusts_this_repo() {
+        assert!(trusted(&format!("https://github.com/{REPO}/releases/download/v1.1.0/{MANIFEST_ASSET}")));
+        assert!(!trusted("https://github.com/someone/else/releases/download/v1/x.exe"));
+        assert!(!trusted(&format!("http://github.com/{REPO}/releases/download/v1/x.exe")));
+    }
+
+    #[test]
+    fn manifest_must_be_well_formed() {
+        let url = format!("https://github.com/{REPO}/releases/download/v9.9.9/Lookout.exe.z");
+        let make = |version: &str, name: &str, hash: &str, url: &str| {
+            format!(r#"{{"version":"{version}","files":[{{"name":"{name}","sha256":"{hash}","size":3,"url":"{url}"}}]}}"#).into_bytes()
+        };
+        let h = "AB".repeat(32);
+        let m = parse_manifest(&make("9.9.9", EXE, &h, &url), "9.9.9").unwrap();
+        assert_eq!(m.files[0].sha256, "ab".repeat(32), "hash lower-cased");
+        assert!(parse_manifest(&make("9.9.8", EXE, &h, &url), "9.9.9").is_err(), "other version");
+        assert!(parse_manifest(&make("9.9.9", r"..\\evil.exe", &h, &url), "9.9.9").is_err(), "unknown file");
+        assert!(parse_manifest(&make("9.9.9", EXE, "abc", &url), "9.9.9").is_err(), "bad hash");
+        assert!(parse_manifest(&make("9.9.9", EXE, &h, "https://example.com/x.z"), "9.9.9").is_err(), "foreign download");
+        assert!(parse_manifest(br#"{"version":"9.9.9","files":[]}"#, "9.9.9").is_err(), "no file");
+        assert!(parse_manifest(b"not json", "9.9.9").is_err());
+    }
+
+    #[test]
+    fn plans_only_what_changed() {
+        let dir = temp_dir();
+        std::fs::write(dir.join(EXE), b"old app").unwrap();
+        std::fs::write(dir.join(FFMPEG), b"ffmpeg").unwrap();
+        let m = Manifest { version: "9.9.9".into(), files: vec![entry(EXE, b"new app"), entry(FFMPEG, b"ffmpeg")] };
+        let names: Vec<String> = plan(&m, &dir).into_iter().map(|f| f.name).collect();
+        assert_eq!(names, [EXE], "FFmpeg is unchanged");
+        // A new FFmpeg is needed, unless it is already staged.
+        let m = Manifest { version: "9.9.9".into(), files: vec![entry(EXE, b"old app"), entry(FFMPEG, b"ffmpeg 2")] };
+        assert_eq!(plan(&m, &dir).len(), 1);
+        std::fs::write(staged_ffmpeg(&dir), b"ffmpeg 2").unwrap();
+        assert!(plan(&m, &dir).is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn unpacks_and_checks_the_download() {
+        let dir = temp_dir();
+        let data = b"the new executable".repeat(1000);
+        let f = entry(EXE, &data);
+        let mut seen = 0;
+        unpack(&deflate(&data)[..], &f, &dir, |n| seen = n).unwrap();
+        assert_eq!(seen, data.len() as u64);
+        assert_eq!(std::fs::read(part(&dir, EXE)).unwrap(), data);
+        // Other contents, or more than announced: refused and removed.
+        assert!(unpack(&deflate(b"something else")[..], &f, &dir, |_| {}).is_err());
+        assert!(!part(&dir, EXE).exists());
+        let short = FileEntry { size: 10, ..f.clone() };
+        assert!(unpack(&deflate(&data)[..], &short, &dir, |_| {}).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn swaps_the_app_and_stages_ffmpeg() {
+        let dir = temp_dir();
+        std::fs::write(dir.join(EXE), b"old app").unwrap();
+        std::fs::write(dir.join(FFMPEG), b"old ffmpeg").unwrap();
+        std::fs::write(part(&dir, EXE), b"new app").unwrap();
+        std::fs::write(part(&dir, FFMPEG), b"new ffmpeg").unwrap();
+        apply(&dir, &[EXE.to_string(), FFMPEG.to_string()]).unwrap();
+        assert_eq!(std::fs::read(dir.join(EXE)).unwrap(), b"new app");
+        assert_eq!(std::fs::read(dir.join(format!("{EXE}.old"))).unwrap(), b"old app");
+        // The running version keeps its FFmpeg until the next start.
+        assert_eq!(std::fs::read(dir.join(FFMPEG)).unwrap(), b"old ffmpeg");
+        assert_eq!(std::fs::read(staged_ffmpeg(&dir)).unwrap(), b"new ffmpeg");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_swap_keeps_the_running_version() {
+        let dir = temp_dir();
+        std::fs::write(dir.join(EXE), b"old app").unwrap();
+        // No downloaded file: the second rename fails.
+        assert!(apply(&dir, &[EXE.to_string()]).is_err());
+        assert_eq!(std::fs::read(dir.join(EXE)).unwrap(), b"old app");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Against the real release: `cargo test --release -- --ignored`.
     #[test]
     #[ignore]
-    fn finds_and_downloads_latest_release() {
+    fn finds_and_verifies_latest_release() {
         let rel = check_against("0.0.0").expect("GitHub").expect("a published release");
-        let (path, sha) = download(&rel, |_| {}).expect("verified download");
-        assert_eq!(sha256_file(&path).unwrap(), sha);
-        assert!(std::fs::metadata(&path).unwrap().len() > 1_000_000);
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn only_trusts_this_repo() {
-        assert!(trusted(&format!("https://github.com/{REPO}/releases/download/v1.1.0/{SETUP_ASSET}")));
-        assert!(!trusted("https://github.com/someone/else/releases/download/v1/x.exe"));
-        assert!(!trusted(&format!("http://github.com/{REPO}/releases/download/v1/x.exe")));
+        let m = fetch_manifest(&agent(Duration::from_secs(30)).unwrap(), &rel).expect("signed manifest");
+        assert!(m.files.iter().any(|f| f.name == EXE));
     }
 }

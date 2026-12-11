@@ -6,10 +6,14 @@
     1. Updates the version number (app + installer).
     2. Runs the tests, builds the app and then the installer (which embeds the app and FFmpeg).
     3. Writes dist\Lookout-Setup.exe (and a CaptureLite-Setup.exe copy for updates
-       from 1.6.0), their SHA-256 hashes and their signatures.
-    4. Commits, creates the vX.Y.Z tag, pushes, then publishes the release with gh.
+       from versions up to 2.14.1), their SHA-256 hashes and their signatures.
+    4. Writes the files installed apps update themselves from: the signed manifest
+       (lookout-update.json) and each changed file, compressed (Lookout.exe.z, and
+       ffmpeg.exe.z only when FFmpeg changed since the previous release).
+    5. Commits, creates the vX.Y.Z tag, pushes, then publishes the release with gh.
 
-    Existing installations see the release through the GitHub API and offer it.
+    Existing installations see the release through the GitHub API and install it
+    by themselves.
 
 .EXAMPLE
     .\scripts\release.ps1 -Version 1.2.0
@@ -105,14 +109,71 @@ Write-Host "SHA-256: $hash"
 # Update signature: private key outside the repository (see src/signing.rs).
 $signKey = if ($env:CL_UPDATE_KEY) { $env:CL_UPDATE_KEY } else { Join-Path $env:USERPROFILE 'capture-lite-security\update-signing.key' }
 if (-not (Test-Path $signKey)) { throw "Signing key not found: $signKey" }
-Remove-Item "$setup.sig", "$legacySetup.sig" -ErrorAction SilentlyContinue
-# The app is a GUI program with no console: Start-Process -Wait is needed to
-# get its exit code, and it writes any error to a log file in %TEMP%.
-$p = Start-Process -FilePath (Join-Path $target 'lookout.exe') -ArgumentList @('--sign-update', $Version, $hash, "`"$signKey`"", "`"$setup.sig`"") -Wait -PassThru
-if ($p.ExitCode -ne 0 -or -not (Test-Path "$setup.sig")) {
-    throw "Signing failed: $(Get-Content (Join-Path $env:TEMP 'capture-lite-sign.log') -ErrorAction SilentlyContinue)"
+# Signs (version, hash) with the release key and writes the signature to $out.
+function Sign($hash, $out) {
+    Remove-Item $out -ErrorAction SilentlyContinue
+    # The app is a GUI program with no console: Start-Process -Wait is needed to
+    # get its exit code, and it writes any error to a log file in %TEMP%.
+    $p = Start-Process -FilePath (Join-Path $target 'lookout.exe') -ArgumentList @('--sign-update', $Version, $hash, "`"$signKey`"", "`"$out`"") -Wait -PassThru
+    if ($p.ExitCode -ne 0 -or -not (Test-Path $out)) {
+        throw "Signing failed: $(Get-Content (Join-Path $env:TEMP 'capture-lite-sign.log') -ErrorAction SilentlyContinue)"
+    }
 }
+Sign $hash "$setup.sig"
 Copy-Item "$setup.sig" "$legacySetup.sig" -Force
+
+Step 'Update manifest'
+# Installed apps update themselves from these files (see src/updater.rs): a
+# signed manifest listing each installed file with its hash, and the files
+# compressed one by one, so that only what changed is downloaded.
+$repo = 'JAuxance/capture-lite'
+$assets = @()
+# Raw Deflate, the format the app unpacks.
+function Deflate($src, $dst) {
+    $in = [IO.File]::OpenRead($src)
+    $out = [IO.File]::Create($dst)
+    $z = New-Object IO.Compression.DeflateStream($out, [IO.Compression.CompressionLevel]::Optimal)
+    try { $in.CopyTo($z) } finally { $z.Dispose(); $out.Dispose(); $in.Dispose() }
+}
+# Manifest entry of a file published in this release as "<name>.z".
+function Entry($name, $src) {
+    $z = Join-Path $dist "$name.z"
+    Deflate $src $z
+    $script:assets += $z
+    [ordered]@{
+        name   = $name
+        sha256 = (Get-FileHash $src -Algorithm SHA256).Hash.ToLower()
+        size   = (Get-Item $src).Length
+        url    = "https://github.com/$repo/releases/download/$tag/$name.z"
+    }
+}
+$appEntry = Entry 'Lookout.exe' (Join-Path $target 'lookout.exe')
+# FFmpeg rarely changes and is large: when the previous release already
+# points to the same file, its download is reused instead of publishing it
+# again. The link then points into an older release: do not delete a release
+# without checking that no later manifest still uses its ffmpeg.exe.z.
+$ffmpegHash = (Get-FileHash $ffmpeg -Algorithm SHA256).Hash.ToLower()
+$ffmpegEntry = $null
+$previous = Join-Path $dist 'previous-update.json'
+Remove-Item $previous -ErrorAction SilentlyContinue
+try { & gh release download --repo $repo --pattern 'lookout-update.json' --output $previous 2>$null } catch { }
+# No previous manifest is not an error: do not leave gh's exit code behind.
+$global:LASTEXITCODE = 0
+if (Test-Path $previous) {
+    $old = (Get-Content $previous -Raw | ConvertFrom-Json).files | Where-Object { $_.name -eq 'ffmpeg.exe' -and $_.sha256 -eq $ffmpegHash } | Select-Object -First 1
+    if ($old) {
+        $ffmpegEntry = [ordered]@{ name = 'ffmpeg.exe'; sha256 = $old.sha256; size = [long]$old.size; url = $old.url }
+        Write-Host "FFmpeg unchanged: reusing $($old.url)"
+    }
+    Remove-Item $previous
+}
+if (-not $ffmpegEntry) { $ffmpegEntry = Entry 'ffmpeg.exe' $ffmpeg }
+$manifest = Join-Path $dist 'lookout-update.json'
+$json = [ordered]@{ version = $Version; files = @($appEntry, $ffmpegEntry) } | ConvertTo-Json -Depth 4 -Compress
+[IO.File]::WriteAllText($manifest, $json, $utf8)
+# The signature covers the manifest's hash, and through it every file's hash.
+Sign (Get-FileHash $manifest -Algorithm SHA256).Hash.ToLower() "$manifest.sig"
+$assets += $manifest, "$manifest.sig"
 
 if ($SkipPublish) {
     Write-Host "`nBuilt in $dist (not published)." -ForegroundColor Green
@@ -128,6 +189,6 @@ Run git @('push', 'origin', 'main', $tag)
 
 Step 'GitHub release'
 $notes = if ($NotesFile) { @('--notes-file', $NotesFile) } else { @('--generate-notes') }
-Run gh (@('release', 'create', $tag, $setup, "$setup.sha256", "$setup.sig", $legacySetup, "$legacySetup.sha256", "$legacySetup.sig", '--title', "Lookout $Version") + $notes)
+Run gh (@('release', 'create', $tag, $setup, "$setup.sha256", "$setup.sig", $legacySetup, "$legacySetup.sha256", "$legacySetup.sig") + $assets + @('--title', "Lookout $Version") + $notes)
 
 Write-Host "`nVersion $Version published." -ForegroundColor Green

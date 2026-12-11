@@ -583,8 +583,6 @@ pub struct App {
     // Updates
     /// Updater state, shared with its worker thread.
     update: updater::Handle,
-    /// Countdown before an automatic update (while the window is on screen).
-    update_countdown: Option<Instant>,
     /// Notification-area icon; `None` until created.
     tray: Option<window::Tray>,
     /// Coach mode UI state.
@@ -715,7 +713,6 @@ impl App {
             yt_dialog: None,
             yt_connect: None,
             update: updater::new_handle(),
-            update_countdown: None,
             tray: None,
             coach: coach::CoachUi::default(),
             ann: draw::AnnUi::default(),
@@ -753,23 +750,8 @@ impl App {
             Ok(t) => app.tray = Some(t),
             Err(e) => app.toast(trf("Notification area icon unavailable: {e}", &[("e", &e)]), true),
         }
-        {
-            let sh = app.shared.clone();
-            // The closure re-reads the setting each time, so toggling automatic
-            // updates takes effect without restarting the updater thread.
-            updater::spawn_auto(&app.update, &app.ctx, move || sh.lock().unwrap().settings.auto_update);
-            install_watch(app.shared.clone(), app.update.clone());
-        }
-        // First launch of a new version: say so, except on a fresh install
-        // (empty `last_version`), then remember the version.
-        if app.settings.last_version != updater::VERSION {
-            if !app.settings.last_version.is_empty() {
-                app.toast(trf("{app} was updated to version {version}.", &[("app", &util::APP_NAME), ("version", &updater::VERSION)]), false);
-            }
-            app.settings.last_version = updater::VERSION.to_string();
-            app.draft.last_version = app.settings.last_version.clone();
-            let _ = app.db.save_settings(&app.settings);
-        }
+        updater::spawn_auto(&app.update, &app.ctx);
+        relaunch_watch(app.shared.clone(), app.update.clone());
         crate::mini::spawn_watcher();
         match Hotkeys::new(app.shared.clone()) {
             Ok(mut hk) => {
@@ -1329,13 +1311,6 @@ impl App {
 
                 // ---- Bottom (capture status, Settings): its height is needed first,
                 // so the list above can scroll in a short window.
-                let update = self.update.lock().unwrap().clone();
-                let update_label = match &update {
-                    UpdateState::Available(r) => Some(trf("Update {version}", &[("version", &r.version)])),
-                    UpdateState::Downloading(_, p) => Some(trf("Downloading… {pct}%", &[("pct", &format!("{:.0}", p * 100.0))])),
-                    UpdateState::Ready(..) => Some(tr("Update ready").to_string()),
-                    _ => None,
-                };
                 // Based on the actual width, so the layout switches partway
                 // through the collapse animation.
                 let folded = ui.available_width() < 120.0;
@@ -1357,7 +1332,7 @@ impl App {
                 // edge with a spacer.
                 // Collapsed by choice: "Expand sidebar" takes a row of its own.
                 let expand_row = self.settings.sidebar_collapsed && !narrow;
-                let bottom_h = card_h + 8.0 + if update_label.is_some() { 40.0 } else { 0.0 } + if expand_row { 80.0 } else { 40.0 };
+                let bottom_h = card_h + 8.0 + if expand_row { 80.0 } else { 40.0 };
                 // That is an estimate (the coach line, the fonts): the height really
                 // used last frame wins, or Settings ends up below the window edge.
                 let bottom_id = egui::Id::new("side_bottom_h");
@@ -1442,12 +1417,6 @@ impl App {
                     });
                 }
                 ui.add_space(8.0);
-                if let Some(label) = update_label {
-                    let item = side_item(ui, ic::ARROW_CIRCLE_UP, &label, None, false);
-                    if item.clicked() {
-                        self.open_settings_at(SettingsTab::General);
-                    }
-                }
                 // Collapsed: a row of its own to expand again. Hidden while the
                 // window is narrow: the sidebar is folded anyway.
                 let mut toggle_fold = expand_row && side_item(ui, ic::CARET_DOUBLE_RIGHT, tr("Expand sidebar"), None, false).clicked();
@@ -2856,8 +2825,8 @@ impl App {
         let mut yt_start = false;
         let yt_busy = self.yt_connect.is_some();
         let update_state = self.update.lock().unwrap().clone();
-        let update_ok = update_allowed(&self.shared);
-        let mut update_action: Option<bool> = None; // Some(true): install, Some(false): check
+        let update_ok = !capturing(&self.shared);
+        let mut update_action: Option<bool> = None; // Some(true): restart, Some(false): check
         let coach_info = self.coach_settings_info();
         let mut coach_actions = Vec::new();
 
@@ -3157,26 +3126,18 @@ impl App {
                     if tab == SettingsTab::General {
                         let up_foot = trf("Installed version: {version}. Updates come from github.com/{repo}.", &[("version", &updater::VERSION), ("repo", &updater::REPO)]);
                         theme::group(ui, tr("Updates"), Some(&up_foot), width, |g| {
-                            g.row(tr("Automatic updates"), Some(tr("Installed outside of games")), |ui| {
-                                theme::toggle(ui, &mut d.auto_update);
-                            });
                             // Row label and sub-label for each updater state.
                             let (label, sub): (String, Option<String>) = match &update_state {
                                 UpdateState::Idle => (tr("No check done yet").into(), None),
                                 UpdateState::Checking => (tr("Checking…").into(), None),
                                 UpdateState::UpToDate => (trf("{app} is up to date", &[("app", &util::APP_NAME)]), None),
-                                UpdateState::Available(r) => (trf("Version {version} available", &[("version", &r.version)]), notes_line(&r.notes)),
-                                UpdateState::Downloading(r, p) => (
-                                    trf("Downloading version {version}", &[("version", &r.version)]),
+                                UpdateState::Downloading(v, p) => (
+                                    trf("Downloading version {version}", &[("version", &v)]),
                                     Some(format!("{:.0}%", p * 100.0)),
                                 ),
-                                UpdateState::Ready(r, _) if !update_ok => (
-                                    trf("Version {version} ready", &[("version", &r.version)]),
-                                    Some(tr("Will install when the game ends").into()),
-                                ),
-                                UpdateState::Ready(r, _) => (
-                                    trf("Version {version} ready", &[("version", &r.version)]),
-                                    Some(trf("{app} closes for a few seconds, then reopens", &[("app", &util::APP_NAME)])),
+                                UpdateState::Pending(v) => (
+                                    trf("Version {version} installed", &[("version", &v)]),
+                                    Some(trf("Active the next time {app} starts", &[("app", &util::APP_NAME)])),
                                 ),
                                 UpdateState::Failed(e) => (tr("Update failed").into(), Some(util::truncate(e, 70))),
                             };
@@ -3184,17 +3145,10 @@ impl App {
                                 UpdateState::Checking | UpdateState::Downloading(..) => {
                                     ui.add(egui::Spinner::new().size(14.0));
                                 }
-                                UpdateState::Ready(..) => {
-                                    if update_ok && theme::button(ui, Kind::Primary, Some(ic::DOWNLOAD_SIMPLE), tr("Install now")).clicked() {
-                                        updater::set_manual();
-                                    }
-                                }
-                                UpdateState::Available(r) => {
-                                    if theme::button(ui, Kind::Primary, Some(ic::DOWNLOAD_SIMPLE), tr("Install")).clicked() {
+                                UpdateState::Pending(_) => {
+                                    // Not during a game or a recording.
+                                    if update_ok && theme::button(ui, Kind::Secondary, None, tr("Restart now")).clicked() {
                                         update_action = Some(true);
-                                    }
-                                    if !r.page.is_empty() && theme::button(ui, Kind::Plain, None, tr("Notes")).clicked() {
-                                        util::open_url(&r.page);
                                     }
                                 }
                                 _ => {
@@ -3232,8 +3186,12 @@ impl App {
         self.coach_apply(coach_actions);
         match update_action {
             Some(true) => {
-                updater::set_manual();
-                updater::download_async(&self.update, &self.ctx);
+                // Fully closed first, so a failed restart does not leave the
+                // player page without a player.
+                self.close_player();
+                if let Err(e) = relaunch(&self.shared, false) {
+                    self.toast(e, true);
+                }
             }
             Some(false) => updater::check_async(&self.update, &self.ctx, true),
             None => {}
@@ -3423,90 +3381,6 @@ impl App {
         }
     }
 
-    /// Installer ready and window on screen: requested by the user → right
-    /// away; automatic → countdown with "Later". Never during a game or a
-    /// recording. Window hidden or minimized: see `install_watch`.
-    fn maybe_install_update(&mut self, ctx: &egui::Context) {
-        let Some((rel, path)) = updater::ready(&self.update) else {
-            self.update_countdown = None;
-            return;
-        };
-        let manual = updater::is_manual();
-        if !update_allowed(&self.shared) || (!manual && (!self.settings.auto_update || updater::postponed())) {
-            self.update_countdown = None;
-            return;
-        }
-        // Automatic update: show the banner until the countdown runs out or
-        // the user picks an option.
-        if !manual {
-            let start = *self.update_countdown.get_or_insert_with(Instant::now);
-            let left = UPDATE_COUNTDOWN.saturating_sub(start.elapsed());
-            if !left.is_zero() {
-                match self.update_banner(ctx, &rel.version, left) {
-                    Some(true) => {}
-                    Some(false) => {
-                        updater::postpone(Duration::from_secs(2 * 3600));
-                        self.update_countdown = None;
-                        return;
-                    }
-                    None => {
-                        // Keep the displayed seconds ticking.
-                        ctx.request_repaint_after(Duration::from_millis(250));
-                        return;
-                    }
-                }
-            }
-        }
-        // Close the player before handing over to the installer: fully, so a
-        // failed launch does not leave the player page without a player.
-        self.close_player();
-        if let Err(e) = install_update(&self.shared, &self.update, &rel, &path) {
-            self.toast(e, true);
-        }
-    }
-
-    /// Countdown banner. `Some(true)`: install now, `Some(false)`: later,
-    /// `None`: no button clicked this frame.
-    fn update_banner(&mut self, ctx: &egui::Context, version: &str, left: Duration) -> Option<bool> {
-        let c = p();
-        let mut act = None;
-        egui::Area::new(egui::Id::new("update_banner"))
-            .anchor(Align2::CENTER_TOP, vec2(0.0, 16.0))
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                egui::Frame::none()
-                    .fill(theme::popup_fill())
-                    .stroke(Stroke::new(1.0_f32, c.separator))
-                    .rounding(Rounding::same(12.0))
-                    .inner_margin(egui::Margin::symmetric(18.0, 14.0))
-                    .show(ui, |ui| {
-                        ui.set_max_width(420.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(ic::ARROW_CIRCLE_UP).size(22.0).color(c.accent));
-                            ui.vertical(|ui| {
-                                ui.label(theme::bold(trf("{app} update ({version})", &[("app", &util::APP_NAME), ("version", &version)]), 14.0));
-                                // `+ 1` so the countdown ends on 1 rather than
-                                // showing 0 for a whole second.
-                                ui.label(theme::secondary(
-                                    trf("{app} will close for a few seconds to install it, then reopen by itself. In {s} s.", &[("app", &util::APP_NAME), ("s", &(left.as_secs() + 1))]),
-                                    12.5,
-                                ));
-                                ui.add_space(6.0);
-                                ui.horizontal(|ui| {
-                                    if theme::button(ui, Kind::Primary, None, tr("Install now")).clicked() {
-                                        act = Some(true);
-                                    }
-                                    if theme::button(ui, Kind::Secondary, None, tr("Later")).clicked() {
-                                        act = Some(false);
-                                    }
-                                });
-                            });
-                        });
-                    });
-            });
-        act
-    }
-
     // ================================================================ Toasts
 
     /// Draws the toasts in the bottom-right corner and drops the expired ones.
@@ -3569,16 +3443,6 @@ impl App {
 /// proxy, hence an `http://` path instead of a file path).
 fn is_remote(v: &VideoRow) -> bool {
     v.path.starts_with("http://")
-}
-
-/// First useful line of the release notes (Markdown heading and list markers
-/// stripped), truncated to fit a settings row.
-fn notes_line(notes: &str) -> Option<String> {
-    notes
-        .lines()
-        .map(|l| l.trim().trim_start_matches(['#', '-', '*', ' ']).trim())
-        .find(|l| !l.is_empty())
-        .map(|l| util::truncate(l, 70))
 }
 
 /// Largest rectangle with the given aspect ratio (width / height) that fits in
@@ -3716,46 +3580,55 @@ fn days_combo(ui: &mut Ui, id: &str, value: &mut u32, options: &[u32]) {
     });
 }
 
-/// Countdown shown before an automatic update when the window is open.
-const UPDATE_COUNTDOWN: Duration = Duration::from_secs(20);
-
-/// No update during a game or a recording.
-fn update_allowed(sh: &recorder::Shared) -> bool {
+/// A game, a recording, or a video still being written: restarting now would
+/// lose or truncate it.
+fn capturing(sh: &recorder::Shared) -> bool {
     let r = sh.lock().unwrap();
-    // Nor while a video is still being written: exiting would truncate it.
-    r.recording.is_none() && r.current_game.is_none() && !recorder::finalising()
+    r.recording.is_some() || r.current_game.is_some() || recorder::finalising()
 }
 
-/// Finalizes the capture, launches the installer (`--update`) and exits. The
-/// installer shows its own update window, then relaunches Lookout.
-/// On failure the app keeps running and the error is returned.
-fn install_update(sh: &recorder::Shared, update: &updater::Handle, rel: &updater::Release, path: &std::path::Path) -> Result<(), String> {
-    // The UI thread and `install_watch` can both get here: only the first
-    // one to claim the launch goes ahead.
-    if !updater::claim_launch() {
+/// Nothing the user would notice being interrupted: no capture, no video
+/// being slimmed, no coach connected, no download, export or upload.
+fn idle(sh: &recorder::Shared) -> bool {
+    !capturing(sh)
+        && crate::slim::status().current.is_none()
+        && crate::remote::host::sessions().is_empty()
+        && !crate::remote::offline::any_busy()
+        && !updater::ui_busy()
+}
+
+/// Finalizes the capture, starts the app again (the version now on disk) and
+/// exits. On failure the app keeps running and the error is returned.
+fn relaunch(sh: &recorder::Shared, minimized: bool) -> Result<(), String> {
+    // The UI thread and `relaunch_watch` can both get here: only the first
+    // one to claim the relaunch goes ahead.
+    if !updater::claim_relaunch() {
         return Ok(());
     }
+    let was_running = sh.lock().unwrap().is_running();
     recorder::shutdown(sh);
-    match updater::launch_installer(rel, path) {
+    match updater::relaunch(minimized) {
         Ok(()) => std::process::exit(0),
         Err(e) => {
-            *update.lock().unwrap() = UpdateState::Failed(e.clone());
-            updater::release_launch();
+            updater::release_relaunch();
+            // The capture was stopped for nothing: start it again.
+            if was_running {
+                recorder::restart_async(sh);
+            }
             Err(e)
         }
     }
 }
 
-/// Window hidden (notification area) or minimized: egui no longer runs, so this
-/// thread installs the ready update as soon as the player is not in a game.
-fn install_watch(sh: recorder::Shared, update: updater::Handle) {
+/// A new version is in place on disk: switch to it when nobody can notice,
+/// that is with the window hidden (notification area) or minimized and
+/// nothing in progress. With the window on screen the app is left alone; the
+/// new version then starts with the next launch.
+fn relaunch_watch(sh: recorder::Shared, update: updater::Handle) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(5));
-        let Some((rel, path)) = updater::ready(&update) else { continue };
-        let auto = sh.lock().unwrap().settings.auto_update;
-        let wanted = updater::is_manual() || (auto && !updater::postponed());
-        if wanted && !window::on_screen() && update_allowed(&sh) {
-            let _ = install_update(&sh, &update, &rel, &path);
+        if updater::pending(&update).is_some() && !window::on_screen() && idle(&sh) {
+            let _ = relaunch(&sh, true);
         }
     });
 }
@@ -3862,7 +3735,8 @@ impl eframe::App for App {
             self.capturing_hotkey = None;
         }
         self.maybe_restart();
-        self.maybe_install_update(ctx);
+        // Work only the UI knows about, which a silent relaunch must not cut.
+        updater::set_ui_busy(self.export.running() || !self.uploads.is_empty() || self.live.is_some());
         self.export_tick();
         self.inbox_tick();
 

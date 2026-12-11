@@ -434,6 +434,11 @@ pub fn busy(peer: &str) -> bool {
     job(peer).is_some()
 }
 
+/// Some download is in progress, whoever the player.
+pub fn any_busy() -> bool {
+    mgr().jobs.lock().unwrap().values().any(|j| j.running)
+}
+
 /// Ready videos and bytes used for this player.
 pub fn peer_usage(peer: &str) -> (usize, u64) {
     let Some(k) = key(peer) else { return (0, 0) };

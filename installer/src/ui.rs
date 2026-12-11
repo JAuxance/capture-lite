@@ -1,15 +1,15 @@
 //! Installer interface: a classic Windows window (native title bar, light
 //! background, checkboxes, progress bar, buttons at the bottom right).
 //!
-//! The same window serves the installation, the uninstallation and the
-//! automatic update (`--update`), which runs without any button to click.
+//! The same window serves the installation and the uninstallation. Updates
+//! never show it: the app updates itself.
 
-use crate::{has_desktop_lnk, icon_px, install, install_dir, set, uninstall, Phase, Shared, APP, EXE, VERSION};
+use crate::{icon_px, install, install_dir, set, uninstall, Phase, Shared, APP, EXE, VERSION};
 use eframe::egui::{self, vec2, Color32, FontId, Layout, Margin, RichText, Rounding, Stroke};
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Size of the (non-resizable) window, in points.
 pub const WINDOW: [f32; 2] = [480.0, 330.0];
@@ -105,10 +105,6 @@ pub struct Setup {
     icon: egui::TextureHandle,
     /// Preview build: shows a screen without installing anything.
     preview: bool,
-    /// Update started by the app: starts by itself, relaunches the app, closes.
-    update_mode: bool,
-    /// When the update finished, to close the window shortly afterwards.
-    done_at: Option<Instant>,
 }
 
 impl Setup {
@@ -120,31 +116,18 @@ impl Setup {
         let img = egui::ColorImage::from_rgba_unmultiplied([n, n], &icon_px::icon_rgba(n));
         let icon = cc.egui_ctx.load_texture("icon", img, egui::TextureOptions::LINEAR);
         // Preview build only: shows a screen without installing anything.
-        // CL_PREVIEW picks the screen ("working", "done", "failed"), with an
-        // "update-" prefix for the update variant.
+        // CL_PREVIEW picks the screen ("working", "done", "failed").
         let (mut phase, mut preview) = (Phase::Welcome, false);
         if cfg!(feature = "preview") {
             preview = true;
-            let pv = std::env::var("CL_PREVIEW").unwrap_or_default();
-            match pv.trim_start_matches("update-") {
+            match std::env::var("CL_PREVIEW").unwrap_or_default().as_str() {
                 "working" => phase = Phase::Working(0.62, "Copying ffmpeg.exe…".into()),
                 "done" => phase = Phase::Done,
                 "failed" => phase = Phase::Failed("Could not write to the installation folder.".into()),
                 _ => {}
             }
         }
-        let update_mode = preview && std::env::var("CL_PREVIEW").is_ok_and(|v| v.starts_with("update-"));
-        Self { uninstall_mode, phase: Arc::new(Mutex::new(phase)), desktop: true, launch: true, opened: false, wipe: false, icon, preview, update_mode, done_at: None }
-    }
-
-    /// Creates the window state for an automatic update and starts it at once.
-    pub fn new_update(cc: &eframe::CreationContext) -> Self {
-        let mut s = Self::new(cc, false);
-        s.update_mode = true;
-        // Respect the user's choice: no Desktop shortcut if they removed it.
-        s.desktop = has_desktop_lnk();
-        s.start(&cc.egui_ctx);
-        s
+        Self { uninstall_mode, phase: Arc::new(Mutex::new(phase)), desktop: true, launch: true, opened: false, wipe: false, icon, preview }
     }
 
     /// Starts the installation or uninstallation on a worker thread, so the
@@ -182,28 +165,6 @@ impl eframe::App for Setup {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         let close = || ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        if self.update_mode {
-            match &phase {
-                // Relaunch after a failure too: the old version is still in place.
-                Phase::Done | Phase::Failed(_) if !self.opened => {
-                    self.opened = true;
-                    self.open_app();
-                    if matches!(phase, Phase::Done) {
-                        self.done_at = Some(Instant::now());
-                    }
-                }
-                _ => {}
-            }
-            // On success the window closes by itself after a short moment,
-            // long enough to read the message. A failure stays on screen.
-            if let Some(t) = self.done_at {
-                if t.elapsed() >= Duration::from_millis(2500) {
-                    close();
-                }
-                // Nothing else triggers a repaint while waiting for the delay.
-                ctx.request_repaint_after(Duration::from_millis(200));
-            }
-        }
 
         // ---- Bottom: buttons
         // The panels are declared before the central panel, as egui requires.
@@ -221,20 +182,11 @@ impl eframe::App for Setup {
                             self.start(ctx);
                         }
                     }
-                    // Update: no button, just keep the height of the strip.
-                    Phase::Working(..) if self.update_mode => {
-                        ui.add_space(30.0);
-                    }
                     Phase::Working(..) => {
                         ui.add_enabled(false, egui::Button::new(RichText::new("Cancel").size(13.0)).min_size(vec2(96.0, 30.0)));
                     }
                     Phase::Done => {
                         if button(ui, "Finish", true).clicked() {
-                            close();
-                        }
-                    }
-                    Phase::Failed(_) if self.update_mode => {
-                        if button(ui, "Close", true).clicked() {
                             close();
                         }
                     }
@@ -258,9 +210,7 @@ impl eframe::App for Setup {
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.add_space(2.0);
-                        let title = if self.update_mode {
-                            format!("Updating {APP}")
-                        } else if self.uninstall_mode {
+                        let title = if self.uninstall_mode {
                             format!("Uninstalling {APP}")
                         } else {
                             format!("Installing {APP}")
@@ -288,27 +238,13 @@ impl eframe::App for Setup {
                     ui.checkbox(&mut self.launch, text(format!("Launch {APP} when done")));
                 }
                 Phase::Working(f, step) => {
-                    let label = if self.update_mode {
-                        format!("{APP} closed to install its update.")
-                    } else if self.uninstall_mode {
-                        "Uninstalling…".into()
-                    } else {
-                        "Installing…".into()
-                    };
-                    ui.label(text(label));
-                    if self.update_mode {
-                        ui.label(RichText::new("It will reopen by itself in a few seconds.").size(12.5).color(TEXT2));
-                    }
+                    ui.label(text(if self.uninstall_mode { "Uninstalling…" } else { "Installing…" }));
                     ui.add_space(6.0);
                     ui.add(egui::ProgressBar::new(*f).desired_height(14.0).fill(BLUE));
                     ui.add_space(4.0);
                     ui.label(RichText::new(step).size(12.5).color(TEXT2));
                     // Keep polling the shared phase while the worker runs.
                     ctx.request_repaint_after(Duration::from_millis(50));
-                }
-                Phase::Done if self.update_mode => {
-                    ui.label(text(format!("{APP} is up to date (version {VERSION}).")));
-                    ui.label(RichText::new(format!("Reopening {APP}…")).size(12.5).color(TEXT2));
                 }
                 Phase::Done => {
                     let msg = if self.uninstall_mode { format!("{APP} has been uninstalled.") } else { format!("{APP} is installed.") };
@@ -322,11 +258,6 @@ impl eframe::App for Setup {
                             self.open_app();
                         }
                     }
-                }
-                Phase::Failed(e) if self.update_mode => {
-                    ui.label(RichText::new("The update failed.").size(13.0).color(RED));
-                    ui.label(RichText::new(e).size(12.5).color(TEXT2));
-                    ui.label(RichText::new(format!("{APP} was reopened in its previous version.")).size(12.5).color(TEXT2));
                 }
                 Phase::Failed(e) => {
                     ui.label(RichText::new("The operation failed.").size(13.0).color(RED));

@@ -101,6 +101,22 @@ mod imp {
         }
     }
 
+    /// Waits (at most 15 s) for another process to end. Used by the instance
+    /// started after an update: the previous one is still closing and holds
+    /// the lock, which would make this one quit.
+    pub fn wait_for_exit(pid: u32) {
+        /// Access right that only allows waiting on the process.
+        const SYNCHRONIZE: u32 = 0x0010_0000;
+        unsafe {
+            let h = windows_sys::Win32::System::Threading::OpenProcess(SYNCHRONIZE, 0, pid);
+            // Null: the process is already gone (or is not ours to wait on).
+            if !h.is_null() {
+                WaitForSingleObject(h, 15_000);
+                CloseHandle(h);
+            }
+        }
+    }
+
     /// Starts the thread that shows the window each time another instance
     /// signals the event.
     pub fn listen(g: &Guard) {
@@ -131,9 +147,11 @@ mod imp {
     }
     /// Does nothing off Windows.
     pub fn listen(_: &Guard) {}
+    /// Does nothing off Windows.
+    pub fn wait_for_exit(_: u32) {}
 }
 
-pub use imp::{acquire, listen};
+pub use imp::{acquire, listen, wait_for_exit};
 
 /// Folder holding the database, which identifies "this installation".
 fn data_dir() -> &'static Path {
