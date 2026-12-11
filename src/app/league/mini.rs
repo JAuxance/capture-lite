@@ -107,11 +107,16 @@ fn body(ui: &mut Ui) {
         if connected && v.stage.queue_id > 0 && v.stage.phase != Phase::Unavailable {
             sub = format!("{sub}  ·  {}", assets::queue(v.stage.queue_id));
         }
-        ui.label(theme::secondary(if connected { sub } else { tr("Not connected").to_string() }, 12.0));
+        let sub = if connected { sub } else { tr("Not connected").to_string() };
+        // The button first, the subtitle cut to what is left: a long queue
+        // name widened the whole window content past its right edge.
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if theme::icon_button(ui, ic::ARROW_SQUARE_OUT, false, tr("Open Lookout")).clicked() {
                 crate::window::show();
             }
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(theme::secondary(&sub, 12.0)).truncate()).on_hover_text(&sub);
+            });
         });
     });
     ui.add_space(10.0);
@@ -129,7 +134,7 @@ fn body(ui: &mut Ui) {
             ui.horizontal(|ui| {
                 super::widgets::asset_image(ui, &assets::champion_icon(pd.champion), 20.0, 5.0);
                 let text = trf(pd.kind.sentence(), &[("champion", &select::champion_name(pd.champion)), ("s", &format!("{left:.1}"))]);
-                ui.label(theme::text(text, 12.5).color(c.text));
+                ui.add(egui::Label::new(theme::text(text, 12.5).color(c.text)).wrap());
             });
         }
     }
@@ -256,12 +261,19 @@ fn player_row(ui: &mut Ui, v: &View, pl: &Player, icon_size: f32) {
                     let name = pl.riot_id().unwrap_or_else(|| {
                         if pos.is_empty() { tr("Hidden player").to_string() } else { tr(select::groups::position_label(&pos.to_lowercase())).to_string() }
                     });
-                    ui.label(theme::bold(name, 13.0));
                     if is_self {
-                        ui.label(theme::secondary(tr("You"), 11.5));
+                        // "You" kept, the name cut before it.
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(theme::secondary(tr("You"), 11.5));
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.add(egui::Label::new(theme::bold(&name, 13.0)).truncate()).on_hover_text(&name);
+                            });
+                        });
+                    } else {
+                        ui.add(egui::Label::new(theme::bold(&name, 13.0)).truncate()).on_hover_text(&name);
                     }
                 });
-                ui.label(theme::secondary(form_line(v, pl), 11.5));
+                ui.add(egui::Label::new(theme::secondary(form_line(v, pl), 11.5)).truncate());
             });
         });
     });
