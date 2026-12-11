@@ -293,9 +293,38 @@ fn key_code(name: &str) -> Option<i32> {
     })
 }
 
+/// Why the loading screen is over, according to the game's API, or `None`
+/// while it may still be up. `first` is the first game time the API gave
+/// for this game, `live` its latest reading (`None` once it has been silent
+/// for 5 s, see [`crate::lol::live`]).
+///
+/// The API answers as soon as this player has loaded, while the loading
+/// screen stays up for the others with the clock still (at 0). The poller
+/// reads it four times a second during that time, so any of these signs is
+/// seen within about half a second of the start:
+/// - the clock moved since the first reading (a still clock reads the very
+///   same value);
+/// - the game sent its "GameStart" event, with the clock past its start;
+/// - the clock is already well past 0: Lookout started, or the client
+///   reconnected, in a running game;
+/// - the API answered, then went silent: the game is starting (a load spike)
+///   or gone, the stats must not wait for it over the game.
+fn loading_over(first: Option<f64>, live: Option<&crate::lol::LiveSnapshot>) -> Option<&'static str> {
+    let Some(s) = live else { return first.map(|_| "game API silent") };
+    if first.is_some_and(|f| s.game_time - f > 0.1) {
+        Some("clock running")
+    } else if s.game_start && s.game_time >= 0.5 {
+        Some("GameStart event")
+    } else if s.game_time > 3.0 {
+        Some("game already running")
+    } else {
+        None
+    }
+}
+
 /// Watches the gameflow phase: Mini Lookout opens when a champion select
-/// starts (setting) and closes after it if it opened that way; the players
-/// overlay opens during the loading screen (setting) and closes when the
+/// starts (setting) and closes after it if it opened that way; the loading
+/// screen stats show over the game's cards (setting) and close when the
 /// game starts, or when it ends.
 ///
 /// During a game it also reads the shortcut's key state itself (a plain read,
@@ -307,8 +336,11 @@ pub fn spawn_watcher() {
         // The loading screen of this game has not been handled yet.
         let mut loading_armed = false;
         let mut loading_since: Option<Instant> = None;
-        // First game time the game's API gave for this game (see `started`).
+        // First game time the game's API gave for this game (see
+        // `loading_over`).
         let mut first_clock: Option<f64> = None;
+        // The loading screen stats were shown on the last pass.
+        let mut cards_on = false;
         let mut key_down = false;
         let mut slow = Instant::now();
         loop {
@@ -344,48 +376,57 @@ pub fn spawn_watcher() {
             if was_game && !game {
                 PLAYERS.hide();
                 CARDS.hide();
+                cards_on = false;
                 loading_armed = false;
             }
             if game {
                 // The game's API already answers once this player has loaded,
                 // while the loading screen stays up for the others (its clock
-                // stays still). The game has started once its clock runs.
+                // stays still). See `loading_over` for when it is over.
                 let live = crate::lol::live();
                 if let Some(s) = &live {
                     if first_clock.is_none() && loading_armed {
-                        log(&format!("loading screen: game API answers (game time {:.1})", s.game_time));
+                        log(&format!("loading screen: game API answers (game time {:.1}, GameStart {})", s.game_time, s.game_start));
                     }
                     first_clock.get_or_insert(s.game_time);
                 }
-                // As the game gave it: `now()` would move on a still clock.
-                let clock = live.as_ref().map(|s| s.game_time);
-                let started = clock.zip(first_clock).is_some_and(|(now, first)| now - first > 1.5 || now > 3.0);
+                if loading_armed {
+                    if let Some(why) = loading_over(first_clock, live.as_ref()) {
+                        loading_armed = false;
+                        let clock = live.as_ref().map_or("none".to_string(), |s| format!("{:.1}", s.game_time));
+                        log(&format!("game started ({why}, game time {clock}): card stats hidden"));
+                    }
+                }
                 // Loading screen: the client is in game (both teams are known
-                // from there on) and the game's own API is not answering yet.
-                let mut loading = loading_armed && !started && phase == "InProgress" && LOADING.load(Ordering::Relaxed) && cards_ready();
-                // That API is the only sign that the game started: if it
-                // never answers, the panels must not stay over the game.
-                if loading && loading_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(240) {
+                // from there on) and the game has not started yet.
+                let mut loading = loading_armed && phase == "InProgress" && LOADING.load(Ordering::Relaxed) && cards_ready();
+                // The game's API is the only sign that the game started: if
+                // it fails, the stats must not stay over the game. Before it
+                // ever answered, only this player is still loading (the API
+                // comes up as soon as they are done), which is short; after,
+                // the others may take long but the clock will tell.
+                let limit = if first_clock.is_some() { 240 } else { 120 };
+                if loading && loading_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(limit) {
                     loading_armed = false;
                     loading = false;
-                    log("loading screen: no answer from the game after 4 minutes, card stats hidden");
+                    log(&format!("loading screen: still no start from the game's API after {limit} s (answered: {}), card stats hidden", first_clock.is_some()));
                 }
                 // Placed again on every pass: the game window appears late
                 // and changes size once while it starts. Not over the players
                 // table, and not over another program (`show_over_game` is
                 // false when the game is not in front).
-                let was = CARDS.visible();
-                if loading && !PLAYERS.visible() && CARDS.show_over_game() {
-                    if !was {
-                        log("loading screen: card stats shown");
-                    }
-                } else if was {
+                let on = loading && !PLAYERS.visible() && CARDS.show_over_game();
+                if on && !cards_on {
+                    log("loading screen: card stats shown");
+                }
+                // Hidden on every pass where they must not show, not only when
+                // the window says it is visible: showing is asynchronous, a
+                // show still on its way when the game starts would otherwise
+                // land after the last hide.
+                if !on && (cards_on || CARDS.visible()) {
                     CARDS.hide();
                 }
-                if started && loading_armed {
-                    loading_armed = false;
-                    log(&format!("game started (game time {:.1}): card stats hidden", clock.unwrap_or(0.0)));
-                }
+                cards_on = on;
             }
             // The game regularly puts itself back on top of the topmost
             // windows (like the in-game overlay, see `overlay`): re-assert.
@@ -406,6 +447,35 @@ pub fn spawn_watcher() {
             was_game = game;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::loading_over;
+    use crate::lol::LiveSnapshot;
+    use std::time::Instant;
+
+    fn at(game_time: f64, game_start: bool) -> LiveSnapshot {
+        LiveSnapshot { game_time, at: Instant::now(), my_team: String::new(), players: Vec::new(), game_start }
+    }
+
+    /// The loading screen lasts while the clock stays still, and ends on the
+    /// first reading that shows the game running, whatever the sign.
+    #[test]
+    fn loading_ends_on_the_first_sign_of_the_game() {
+        // Not answering yet, or answering on the loading screen.
+        assert_eq!(loading_over(None, None), None);
+        assert_eq!(loading_over(Some(0.0), Some(&at(0.0, false))), None);
+        assert_eq!(loading_over(Some(0.0), Some(&at(0.0, true))), None);
+        // A single reading with the clock running is enough.
+        assert_eq!(loading_over(Some(0.0), Some(&at(0.3, false))), Some("clock running"));
+        // First reading after the start: the event, or a clock well past 0.
+        assert_eq!(loading_over(Some(0.8), Some(&at(0.8, true))), Some("GameStart event"));
+        assert_eq!(loading_over(Some(0.8), Some(&at(0.8, false))), None);
+        assert_eq!(loading_over(Some(912.0), Some(&at(912.0, false))), Some("game already running"));
+        // Answered, then silent: not left waiting over the game.
+        assert_eq!(loading_over(Some(0.0), None), Some("game API silent"));
+    }
 }
 
 #[cfg(windows)]

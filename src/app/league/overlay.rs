@@ -865,7 +865,7 @@ pub fn demo() -> (View, LiveSnapshot) {
         team_stats.insert(k.to_string(), crate::lcu::analysis::TeamAnalysis { games: 250, avg_win_rate: rate, ..Default::default() });
     }
     v.team_stats = team_stats;
-    let snap = LiveSnapshot { game_time: 872.0, at: std::time::Instant::now(), my_team: "ORDER".into(), players: live };
+    let snap = LiveSnapshot { game_time: 872.0, at: std::time::Instant::now(), my_team: "ORDER".into(), players: live, game_start: true };
     (v, snap)
 }
 

@@ -139,6 +139,11 @@ pub struct LiveSnapshot {
     pub my_team: String,
     /// All ten players.
     pub players: Vec<LivePlayer>,
+    /// The game has sent its "GameStart" event. The API already answers
+    /// during the loading screen (with a still clock, see
+    /// `crate::mini::spawn_watcher`): this and a running clock are what
+    /// tell the game from its loading screen.
+    pub game_start: bool,
 }
 
 impl LiveSnapshot {
@@ -242,7 +247,11 @@ pub fn parse_snapshot(data: &Value) -> Option<LiveSnapshot> {
             runes,
         });
     }
-    Some(LiveSnapshot { game_time, at: Instant::now(), my_team, players })
+    let game_start = data
+        .pointer("/events/Events")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|e| str_of(e, "EventName") == "GameStart"));
+    Some(LiveSnapshot { game_time, at: Instant::now(), my_team, players, game_start })
 }
 
 /// "GeneratedTip_SummonerSpell_SummonerFlash_DisplayName" → "SummonerFlash".
@@ -316,6 +325,10 @@ mod tests {
         });
         let s = parse_snapshot(&data).unwrap();
         assert_eq!(s.game_time, 812.5);
+        assert!(s.game_start);
+        // Loading screen: the API answers, its clock is still, no event yet.
+        let loading = serde_json::json!({ "gameData": { "gameTime": 0.0 }, "events": { "Events": [] } });
+        assert!(!parse_snapshot(&loading).unwrap().game_start);
         assert_eq!(s.my_team, "ORDER");
         let e: Vec<_> = s.enemies().collect();
         assert_eq!(e.len(), 1);
@@ -545,7 +558,8 @@ impl Poller {
     }
 }
 
-/// Background thread: polls the API every second while a game is running.
+/// Background thread: polls the API every second while a game is running
+/// (faster at its very start, see the loop).
 pub fn spawn() {
     std::thread::spawn(|| {
         let Some(agent) = agent() else { return };
@@ -572,7 +586,13 @@ pub fn spawn() {
                     }
                 }
             }
-            std::thread::sleep(Duration::from_secs(1));
+            // Four times a second while the clock reads the first seconds:
+            // the API already answers during the loading screen, with a still
+            // clock, and the loading screen stats are hidden on the first
+            // reading that shows it running. This sets how long they can
+            // linger over the game. Once a second afterwards.
+            let starting = live().is_some_and(|s| s.game_time < 5.0);
+            std::thread::sleep(Duration::from_millis(if starting { 250 } else { 1000 }));
         }
     });
 }
