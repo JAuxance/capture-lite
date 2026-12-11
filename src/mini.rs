@@ -167,12 +167,13 @@ fn cards_ready() -> bool {
     crate::lcu::ongoing::view().loading_cards().is_some()
 }
 
-/// The pills drawn over the cards, in pixels of the window: the only parts
-/// of it that are kept. Set by the page on every frame it draws.
-static CUTS: Mutex<Vec<[i32; 4]>> = Mutex::new(Vec::new());
+/// The shapes drawn over the cards, in pixels of the window, as `[x, y,
+/// width, height, corner radius]`: the only parts of it that are kept. Set by
+/// the page on every frame it draws.
+static CUTS: Mutex<Vec<[i32; 5]>> = Mutex::new(Vec::new());
 
-/// Tells the window which rectangles it draws in (see [`CUTS`]).
-pub fn set_card_cuts(cuts: Vec<[i32; 4]>) {
+/// Tells the window which rounded rectangles it draws in (see [`CUTS`]).
+pub fn set_card_cuts(cuts: Vec<[i32; 5]>) {
     *CUTS.lock().unwrap_or_else(|e| e.into_inner()) = cuts;
 }
 
@@ -521,9 +522,9 @@ mod win {
     /// Puts the window on `area` and keeps only `slots` of it (a window
     /// region): everything else of the window is neither drawn nor clickable.
     /// Does nothing when the window is already placed that way.
-    pub fn place_cut(h: isize, area: [i32; 4], slots: &[[i32; 4]]) {
+    pub fn place_cut(h: isize, area: [i32; 4], slots: &[[i32; 5]]) {
         use windows_sys::Win32::Graphics::Gdi::{CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_OR};
-        static LAST: std::sync::Mutex<Option<(isize, [i32; 4], Vec<[i32; 4]>)>> = std::sync::Mutex::new(None);
+        static LAST: std::sync::Mutex<Option<(isize, [i32; 4], Vec<[i32; 5]>)>> = std::sync::Mutex::new(None);
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         // Checked against the real rectangle too: moving to a screen with
         // another scaling makes the window resize itself afterwards.
@@ -538,8 +539,8 @@ mod win {
             SetWindowPos(h as HWND, HWND_TOPMOST, area[0], area[1], area[2], area[3], SWP_NOACTIVATE);
             let all = CreateRectRgn(0, 0, 0, 0);
             for s in slots {
-                // Pills: fully rounded ends.
-                let one = CreateRoundRectRgn(s[0], s[1], s[0] + s[2] + 1, s[1] + s[3] + 1, s[3], s[3]);
+                // The ellipse of a rounded corner is twice its radius.
+                let one = CreateRoundRectRgn(s[0], s[1], s[0] + s[2] + 1, s[1] + s[3] + 1, s[4] * 2, s[4] * 2);
                 CombineRgn(all, all, one, RGN_OR);
                 DeleteObject(one);
             }
@@ -598,7 +599,7 @@ mod win {
     pub fn game_area() -> Option<[i32; 4]> {
         None
     }
-    pub fn place_cut(_: isize, _: [i32; 4], _: &[[i32; 4]]) {}
+    pub fn place_cut(_: isize, _: [i32; 4], _: &[[i32; 5]]) {}
     pub fn key_down(_: i32) -> bool {
         false
     }

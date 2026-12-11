@@ -686,7 +686,7 @@ const APEX: i64 = 7;
 const DIVISIONS: [&str; 4] = ["IV", "III", "II", "I"];
 
 /// Color of a tier.
-fn tier_color(tier: &str) -> Color32 {
+pub(super) fn tier_color(tier: &str) -> Color32 {
     match tier {
         "IRON" => Color32::from_rgb(0x8C, 0x82, 0x7E),
         "BRONZE" => Color32::from_rgb(0xB9, 0x7A, 0x56),
