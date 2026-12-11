@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/brand/lookout-icon.svg" width="96" height="96" alt="Lookout logo">
+
 # Lookout
 
 **Lightweight game recorder for Windows, written in Rust.**
