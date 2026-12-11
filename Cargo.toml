@@ -40,3 +40,9 @@ opt-level = 3
 opt-level = 3
 lto = "thin"
 strip = true
+
+# eframe 0.29.1 with one fix: a hidden window's repaint request kept the event
+# loop polling, a full core while the main window is hidden for a game. See
+# the "Lookout patch" comments in vendor/eframe/src/native/run.rs.
+[patch.crates-io]
+eframe = { path = "vendor/eframe" }
