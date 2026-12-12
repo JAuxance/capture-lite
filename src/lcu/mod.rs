@@ -29,6 +29,7 @@ pub mod mute;
 pub mod ongoing;
 pub mod players;
 pub mod respawn;
+pub mod results;
 pub mod select;
 pub mod sgp;
 pub mod tools;
@@ -39,6 +40,7 @@ use config::Config;
 use discover::Creds;
 use serde_json::json;
 use state::State;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use ws::Event;
@@ -125,6 +127,21 @@ pub fn repaint() {
     }
 }
 
+/// Set when background LCU tasks wrote new game events (such as `meta_result`)
+/// to the database so the UI reloads its cached event list and video metadata.
+static EVENTS_DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// Marks the event cache dirty and wakes the UI.
+pub(crate) fn mark_events_dirty() {
+    EVENTS_DIRTY.store(true, Ordering::Release);
+    repaint();
+}
+
+/// Returns `true` once if new game events were saved by the LCU thread.
+pub fn take_events_dirty() -> bool {
+    EVENTS_DIRTY.swap(false, Ordering::AcqRel)
+}
+
 /// Runs `f` with the API on a short-lived thread (UI buttons). Errors become
 /// a red notification prefixed with `what`.
 pub fn spawn_call(what: &'static str, f: impl FnOnce(&Lcu) -> api::Result<()> + Send + 'static) {
@@ -196,6 +213,7 @@ fn features() -> Vec<Box<dyn Feature>> {
         Box::new(misc::Misc::default()),
         Box::new(mute::Mute::default()),
         Box::new(respawn::Respawn::default()),
+        Box::new(results::Results::default()),
         Box::new(ongoing::Ongoing::default()),
     ]
 }

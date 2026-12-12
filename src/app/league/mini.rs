@@ -124,7 +124,7 @@ fn body(ui: &mut Ui) {
         ui.label(theme::secondary(tr("Start the League client: Lookout connects to it by itself."), 12.5));
         return;
     }
-    switches(ui);
+    switches(ui, snap.phase());
     let status = select::status();
     if status.in_champ_select && !status.pending.is_empty() {
         ui.add_space(10.0);
@@ -151,16 +151,23 @@ fn switch(ui: &mut Ui, label: &str, on: &mut bool) -> bool {
 }
 
 /// Quick switches of the automation (saved in the client settings).
-fn switches(ui: &mut Ui) {
+fn switches(ui: &mut Ui, phase: &str) {
     let cfg = lcu::config::get();
     let status = select::status();
     let group = status.group;
+    let in_game = matches!(phase, "GameStart" | "InProgress" | "Reconnect");
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 6.0;
         let mut accept = cfg.gameflow.auto_accept;
         if switch(ui, tr("Auto accept"), &mut accept) {
             lcu::config::update(|c| c.gameflow.auto_accept = accept);
+        }
+        if !in_game {
+            let mut queue = cfg.gameflow.auto_matchmaking;
+            if switch(ui, tr("Auto queue"), &mut queue) {
+                lcu::config::update(|c| c.gameflow.auto_matchmaking = queue);
+            }
         }
         // Pick and ban settings belong to the game mode of the champion select.
         if let Some(g) = group {

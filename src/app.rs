@@ -843,7 +843,13 @@ impl App {
         let earliest = start - 2.0 * 3_600_000.0;
         let events = self.events_for(v);
         let champion = events.iter().rev().find(|e| e.kind == titles::KIND_CHAMPION && e.ts <= end && e.ts >= earliest).map(|e| e.label.as_str());
-        let result = events.iter().find(|e| e.kind == titles::KIND_RESULT && e.ts >= start && e.ts <= end).map(|e| e.label.as_str());
+        // End-of-game results from the League client can land shortly after the
+        // recording stopped; allow a grace window after `end`.
+        let result_grace = if v.kind == "recording" { 120_000.0 } else { 15_000.0 };
+        let result = events
+            .iter()
+            .find(|e| e.kind == titles::KIND_RESULT && e.ts >= start && e.ts <= end + result_grace)
+            .map(|e| e.label.as_str());
         (champion, result)
     }
 
@@ -1938,7 +1944,7 @@ impl App {
         let painter = ui.painter();
         let meta = self.meta_of(v);
         // A game with stats gets the League band along the bottom edge.
-        let has_band = meta.kda.is_some() || meta.champion.is_some();
+        let has_band = meta.kda.is_some() || meta.champion.is_some() || meta.win.is_some();
         if !has_band {
             // Bottom gradient so the white badges stay readable.
             let band = Rect::from_min_max(pos2(trect.left(), trect.bottom() - 34.0), trect.max);
@@ -2034,6 +2040,12 @@ impl App {
         // The League band and the preview are square meshes: the page colour
         // is painted back over the corners so every layer follows the rounding.
         mask_corners(painter, trect, 6.0, c.bg);
+        // Outcome border (green for Victory, red for Defeat) so the result
+        // stands out immediately while scanning the library.
+        if let Some(win) = meta.win {
+            let col = if win { c.green } else { c.red };
+            painter.rect_stroke(trect.shrink(1.0), Rounding::same(5.0), Stroke::new(2.0_f32, col.gamma_multiply(0.85)));
+        }
         // Hover: a thin light outline on the picture, nothing that moves.
         // Painted last so the League band does not cover it, and inset by
         // half its width so it stays inside the picture's rounded edge.
@@ -3806,6 +3818,10 @@ impl eframe::App for App {
             }
         } else {
             league::mini::forget();
+        }
+        if crate::lcu::take_events_dirty() {
+            self.events = self.db.all_events();
+            self.video_meta.borrow_mut().clear();
         }
         let lcu_toasts = std::mem::take(&mut crate::lcu::shared().toasts);
         for (error, msg) in lcu_toasts {
