@@ -200,6 +200,26 @@ pub fn set_card_cuts(cuts: Vec<[i32; 5]>) {
     *CUTS.lock().unwrap_or_else(|e| e.into_inner()) = cuts;
 }
 
+/// Client phases where Mini Lookout is allowed: lobby (including queue and
+/// ready check) and champion select.
+fn mini_phase_allowed(phase: &str) -> bool {
+    matches!(phase, "Lobby" | "Matchmaking" | "ReadyCheck" | "ChampSelect")
+}
+
+/// Mini Lookout can be on screen right now: in lobby or champion select, and
+/// never while a game is running.
+fn mini_allowed(phase: &str) -> bool {
+    mini_phase_allowed(phase) && !game_running(phase)
+}
+
+/// Shows Mini Lookout if the client is currently in lobby or champion select.
+pub fn show_mini() {
+    let phase = crate::lcu::snapshot().phase().to_string();
+    if mini_enabled() && mini_allowed(&phase) {
+        MINI.show();
+    }
+}
+
 /// A game is running (according to the client).
 fn in_game(phase: &str) -> bool {
     matches!(phase, "GameStart" | "InProgress" | "Reconnect")
@@ -264,8 +284,11 @@ pub fn toggle() {
         panel.hide();
     } else if game {
         PLAYERS.show_centered(PLAYERS_SIZE);
-    } else {
+    } else if mini_allowed(&phase) {
         MINI.show();
+    } else {
+        log(&format!("shortcut: Mini Lookout only shows in lobby or champion select (phase {phase})"));
+        return;
     }
     log(&format!(
         "shortcut: {} phase={phase} game_api={} window_found={found} {}",
@@ -381,8 +404,12 @@ pub fn spawn_watcher() {
             }
             slow = Instant::now();
             let phase = crate::lcu::snapshot().phase().to_string();
-            let in_cs = phase == "ChampSelect";
-            if in_cs != was_cs && mini_enabled() {
+            let game = game_running(&phase);
+            let allowed = mini_phase_allowed(&phase) && !game;
+            let in_cs = phase == "ChampSelect" && !game;
+            if (!mini_enabled() || !allowed) && MINI.visible() {
+                MINI.hide();
+            } else if in_cs != was_cs && mini_enabled() {
                 if in_cs && AUTO_SHOW.load(Ordering::Relaxed) && !MINI.visible() {
                     MINI.show();
                     MINI.auto_shown.store(true, Ordering::Relaxed);
@@ -390,7 +417,6 @@ pub fn spawn_watcher() {
                     MINI.hide();
                 }
             }
-            let game = game_running(&phase);
             if game && !was_game {
                 loading_armed = true;
                 loading_since = None;
@@ -474,7 +500,7 @@ pub fn spawn_watcher() {
 
 #[cfg(test)]
 mod tests {
-    use super::loading_over;
+    use super::{loading_over, mini_phase_allowed};
     use crate::lol::LiveSnapshot;
     use std::time::Instant;
 
@@ -498,6 +524,16 @@ mod tests {
         assert_eq!(loading_over(Some(912.0), Some(&at(912.0, false))), Some("game already running"));
         // Answered, then silent: not left waiting over the game.
         assert_eq!(loading_over(Some(0.0), None), Some("game API silent"));
+    }
+
+    #[test]
+    fn mini_only_allowed_in_lobby_and_champ_select() {
+        for phase in ["Lobby", "Matchmaking", "ReadyCheck", "ChampSelect"] {
+            assert!(mini_phase_allowed(phase), "{phase} should allow Mini Lookout");
+        }
+        for phase in ["", "None", "GameStart", "InProgress", "Reconnect", "WaitingForStats", "PreEndOfGame", "EndOfGame"] {
+            assert!(!mini_phase_allowed(phase), "{phase} should hide Mini Lookout");
+        }
     }
 }
 

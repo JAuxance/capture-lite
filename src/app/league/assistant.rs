@@ -179,7 +179,7 @@ fn mini_lookout(ui: &mut Ui, width: f32, d: &mut Settings) {
                 });
                 g.row(tr("See it now"), None, |ui| {
                     if theme::button(ui, Kind::Secondary, None, tr("Show")).clicked() {
-                        crate::mini::MINI.show();
+                        crate::mini::show_mini();
                     }
                 });
             }
