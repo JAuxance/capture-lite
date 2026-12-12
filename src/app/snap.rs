@@ -79,9 +79,17 @@ impl App {
             // A search that matches nothing shows the empty-library state
             // without touching the data.
             "library-empty" => self.search = "zzzz not found".into(),
-            "player" => {
+            // Paused, the control bar stays over the video; so it does while
+            // trimming.
+            "player" | "player-paused" | "player-trim" => {
                 if let Some(v) = self.videos.iter().find(|v| !v.recycled()).cloned() {
                     self.open_player(v);
+                }
+                if let (Some(pl), true) = (self.player.as_mut(), name != "player") {
+                    let at = pl.duration() / 3.0;
+                    pl.seek(at);
+                    pl.set_paused(true);
+                    self.trim = (name == "player-trim").then_some((at, at * 1.5));
                 }
             }
             "dialog-follow" => self.coach.add = Some((String::new(), None)),

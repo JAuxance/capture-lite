@@ -57,7 +57,8 @@ pub fn shots() -> Vec<String> {
 /// selects the light theme; `settings-<tab>` opens a settings tab and
 /// `league-<page>[-<tab>]` a page of the League section. Further
 /// scenes understood by `App::set_scene` but not captured by default:
-/// `sidebar-collapsed`, `tiles-small`, `tiles-large`.
+/// `sidebar-collapsed`, `tiles-small`, `tiles-large`, `player-paused`,
+/// `player-trim`.
 pub const DEFAULT: &[&str] = &[
     "library",
     "library-empty",

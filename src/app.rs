@@ -617,9 +617,6 @@ pub struct App {
     hero: Option<Hero>,
     /// Last rectangle of the video in the player.
     player_rect: Rect,
-    /// Left and right x of the windowed seek bar's track, so the event lanes
-    /// under it use the same time scale.
-    seek_span: Option<(f32, f32)>,
     /// Video preview of the hovered tile.
     preview: Option<crate::preview::Preview>,
     /// Hovered tile and since when (the preview starts after a short delay).
@@ -735,7 +732,6 @@ impl App {
             hero_from: None,
             hero: None,
             player_rect: Rect::NOTHING,
-            seek_span: None,
             preview: None,
             hover_since: None,
             hover_seen: false,
@@ -2531,13 +2527,12 @@ impl App {
         // 32 px under the card, so it never touches the bottom of the window.
         egui::Frame::none().inner_margin(Margin { left: 30.0, right: right_margin, top: 20.0, bottom: 32.0 }).show(ui, |ui| {
             let avail = ui.available_rect_before_wrap();
-            let controls_h = 44.0;
             let lane_count = event_lanes_of(&evs).len();
-            let lanes_h = if lane_count == 0 { 0.0 } else { 10.0 + lane_count as f32 * LANE_H + LANE_AXIS_H };
-            let card_h = CARD_PAD_TOP + controls_h + lanes_h + CARD_PAD_BOTTOM;
-            // Height of everything under the video; the video gets what is left
-            // (at least 160 px) and keeps its aspect ratio.
-            let chrome_h = 12.0 + card_h;
+            let card_h = CARD_PAD_TOP + lane_count as f32 * LANE_H + LANE_AXIS_H + CARD_PAD_BOTTOM;
+            // Height of everything under the video (nothing without events);
+            // the video gets what is left (at least 160 px) and keeps its
+            // aspect ratio.
+            let chrome_h = if lane_count == 0 { 0.0 } else { 12.0 + card_h };
             let max_video_h = (avail.height() - chrome_h).max(160.0);
             let fitted = fit(Rect::from_min_size(avail.min, vec2(avail.width(), max_video_h)), pl.aspect());
             let v_size = fitted.size();
@@ -2588,21 +2583,40 @@ impl App {
                 pl.toggle_pause();
             }
 
-            // Controls and event lanes share a card aligned with the video (but
-            // at least 360 px wide). The title lives in the page header.
+            // Control bar floating over the bottom of the video, shown while
+            // the mouse moves over it, while paused and during a drag or a
+            // trim. Not while drawing: it would cover the picture.
+            let hovered = ui.rect_contains_pointer(vr) && self.last_mouse_move.elapsed() < Duration::from_millis(2500);
+            let show = !drawing && (hovered || pl.paused || self.scrub.is_some() || self.trim.is_some());
+            let alpha = theme::anim::flag(ui.ctx(), egui::Id::new("player_controls_fade"), show, theme::anim::FAST);
+            if alpha > 0.0 && !drawing {
+                let w = (vr.width() - 24.0).max(440.0).min(avail.width());
+                let bar = Rect::from_center_size(pos2(vr.center().x, vr.bottom() - 12.0 - 24.0), vec2(w, 48.0));
+                // Takes the clicks that fall between the controls, which would
+                // otherwise pause the video behind.
+                ui.interact(bar, ui.id().with("player_controls"), Sense::click_and_drag());
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(12.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
+                child.multiply_opacity(alpha);
+                child.painter().rect_filled(bar, Rounding::same(12.0), c.group.gamma_multiply(0.9));
+                self.controls(&mut child, &mut pl, &v, false);
+            }
+            if show && !pl.paused {
+                // Wake up to hide the bar even when no input arrives.
+                ui.ctx().request_repaint_after(Duration::from_millis(250));
+            }
+
+            // Event lanes in a card aligned with the video (but at least
+            // 360 px wide). The title lives in the page header.
+            if lane_count == 0 {
+                return;
+            }
             let col_w = vr.width().max(360.0).min(avail.width());
             let col_x = (vr.center().x - col_w / 2.0).max(avail.left());
             ui.add_space(12.0);
             let card = Rect::from_min_size(pos2(col_x, ui.cursor().top()), vec2(col_w, card_h));
             ui.painter().rect_filled(card, Rounding::same(12.0), c.group);
-            let inner = card.shrink2(vec2(16.0, 0.0));
-            let controls_rect = Rect::from_min_size(pos2(inner.left(), card.top() + CARD_PAD_TOP), vec2(inner.width(), controls_h));
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(controls_rect).layout(Layout::left_to_right(Align::Center)));
-            self.controls(&mut child, &mut pl, &v, false);
-            if lane_count > 0 {
-                let lanes = Rect::from_min_max(pos2(inner.left(), controls_rect.bottom() + 10.0), pos2(inner.right(), card.bottom() - CARD_PAD_BOTTOM));
-                self.event_lanes(ui, lanes, &mut pl, &evs);
-            }
+            let lanes = Rect::from_min_max(card.min + vec2(16.0, CARD_PAD_TOP), card.max - vec2(16.0, CARD_PAD_BOTTOM));
+            self.event_lanes(ui, lanes, &mut pl, &evs);
             ui.advance_cursor_after_rect(card);
         });
 
@@ -2615,7 +2629,7 @@ impl App {
     }
 
     /// Control bar (play, time, progress or trim bar, volume, speed…).
-    /// `overlay`: fullscreen variant, drawn in white over the video.
+    /// `overlay`: fullscreen variant, drawn in white on black, without trim.
     fn controls(&mut self, ui: &mut Ui, pl: &mut Player, v: &VideoRow, overlay: bool) {
         let c = p();
         let fg = if overlay { Color32::WHITE } else { c.text };
@@ -2638,8 +2652,18 @@ impl App {
         }
         ui.label(RichText::new(util::fmt_dur(pos)).monospace().size(12.0).color(fg));
 
-        // Width reserved for the widgets to the right of the bar.
-        let right_w = if self.trim.is_some() && !overlay { 268.0 } else { 206.0 };
+        // Width of the widgets to the right of the bar, as measured on the
+        // last frame: it depends on the duration and on the language.
+        let trimming = self.trim.is_some() && !overlay;
+        let right_id = egui::Id::new(("player_controls_right", trimming));
+        let right_w = ui.data(|d| d.get_temp::<f32>(right_id)).unwrap_or(if trimming { 240.0 } else { 208.0 });
+        let keep_right_w = |ui: &Ui, bar: Rect| {
+            let w = ui.min_rect().right() - bar.right();
+            if (w - right_w).abs() > 0.5 {
+                ui.data_mut(|d| d.insert_temp(right_id, w));
+                ui.ctx().request_repaint();
+            }
+        };
         let bar_w = (ui.available_width() - right_w).max(80.0);
 
         if let (Some((mut a, mut b)), false) = (self.trim, overlay) {
@@ -2693,6 +2717,7 @@ impl App {
                 self.start_trim(v, a, b);
                 self.trim = None;
             }
+            keep_right_w(ui, rect);
             return;
         }
 
@@ -2706,12 +2731,8 @@ impl App {
         if frac > 0.0 {
             painter.rect_filled(Rect::from_min_size(track.min, vec2((track.width() * frac).max(4.0), 5.0)), Rounding::same(2.5), c.accent);
         }
-        // Game event markers on the timeline: fullscreen only, as the windowed
-        // player shows them in the lanes under this bar.
-        if !overlay {
-            self.seek_span = Some((track.left(), track.right()));
-        }
-        let mut evs = if overlay { self.video_events(v) } else { Vec::new() };
+        // Game event markers on the timeline
+        let mut evs = self.video_events(v);
         evs.sort_by(|a, b| a.0.total_cmp(&b.0));
         let event_x = |t: f64| track.left() + track.width() * (t / dur.max(0.001)).clamp(0.0, 1.0) as f32;
         let is_near = |t: f64| resp.hover_pos().is_some_and(|h| (event_x(t) - h.x).abs() <= 7.0);
@@ -2834,6 +2855,8 @@ impl App {
             self.player_audio = (pl.volume(), pl.muted);
         }
         let mut vol = pl.volume();
+        // The slider's rail is inset already: keep it close to its icon.
+        ui.add_space(-8.0);
         ui.spacing_mut().slider_width = 78.0;
         ui.spacing_mut().interact_size.y = 12.0;
         if theme::slider(ui, &mut vol, 0.0..=1.0, false).changed() {
@@ -2841,7 +2864,8 @@ impl App {
             self.player_audio = (pl.volume(), pl.muted);
         }
         let fs_icon = if self.fullscreen { ic::CORNERS_IN } else { ic::CORNERS_OUT };
-        let (r, fresp) = ui.allocate_exact_size(vec2(30.0, 30.0), Sense::click());
+        // As wide as the play button, so both ends of the bar match.
+        let (r, fresp) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::click());
         if fresp.hovered() {
             ui.painter().rect_filled(r, Rounding::same(8.0), hover_bg);
         }
@@ -2850,6 +2874,7 @@ impl App {
             let on = !self.fullscreen;
             self.set_fullscreen(on);
         }
+        keep_right_w(ui, rect);
     }
 
     /// Cuts `start..end` (seconds) out of video `v` into a new clip, on a
@@ -3968,16 +3993,14 @@ fn event_chip(ui: &mut Ui, e: &GameEvent, t: f64) -> egui::Response {
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Space above the control bar inside the player card.
-const CARD_PAD_TOP: f32 = 6.0;
-/// Space under the last element of the player card.
+/// Space above the event lanes inside their card (the playhead sticks out).
+const CARD_PAD_TOP: f32 = 16.0;
+/// Space under the time axis of the event lanes' card.
 const CARD_PAD_BOTTOM: f32 = 12.0;
-/// Height of one event lane under the control bar.
+/// Height of one event lane under the video.
 const LANE_H: f32 = 24.0;
 /// Height of the time axis under the lanes.
 const LANE_AXIS_H: f32 = 18.0;
-/// Width of the lane names, left of the lanes.
-const LANE_LABEL_W: f32 = 112.0;
 
 /// Events of a video split into lanes: (event kind, lane name, events), in
 /// the order kills, deaths, assists, objectives. Multikills are not a lane:
@@ -4082,7 +4105,7 @@ impl App {
         }
     }
 
-    /// Event lanes under the control bar: one row per kind of event laid
+    /// Event lanes under the video: one row per kind of event laid
     /// along the video, with the playhead across them and a time axis below.
     /// Click a dot to jump 3 s before it, anywhere else on a lane to seek there.
     fn event_lanes(&self, ui: &mut Ui, rect: Rect, pl: &mut Player, evs: &[(f64, GameEvent)]) {
@@ -4101,11 +4124,9 @@ impl App {
             })
             .collect();
         let names_w = names.iter().map(|(n, k)| 14.0 + n.size().x + 6.0 + k.size().x + 12.0).fold(0.0, f32::max);
-        // Same time scale as the seek bar above, when it has been drawn.
-        let (left, right) = self.seek_span.unwrap_or((rect.left() + LANE_LABEL_W, rect.right()));
         let track = Rect::from_min_max(
-            pos2(left.max(rect.left() + names_w), rect.top()),
-            pos2(right.min(rect.right()), rect.top() + lanes.len() as f32 * LANE_H),
+            pos2(rect.left() + names_w, rect.top()),
+            pos2(rect.right(), rect.top() + lanes.len() as f32 * LANE_H),
         );
         let x_of = |t: f64| track.left() + (t / dur).clamp(0.0, 1.0) as f32 * track.width();
 
