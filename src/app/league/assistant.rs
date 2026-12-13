@@ -12,7 +12,7 @@ use super::toolkit::{self, Fetch, Slot};
 use crate::app::{hotkey_row, HOTKEY_MINI};
 use crate::i18n::{tr, trf, trk};
 use crate::lcu::{self, api, respawn, tools};
-use crate::settings::Settings;
+use crate::settings::{MiniShortcut, Settings};
 use crate::theme::{self, Kind};
 use eframe::egui::{self, Margin, Ui};
 use egui_phosphor::regular as ic;
@@ -182,6 +182,53 @@ fn mini_lookout(ui: &mut Ui, width: f32, d: &mut Settings) {
                         crate::mini::show_mini();
                     }
                 });
+                g.row(tr("Shortcuts"), Some(tr("Switches and quick actions shown in Mini Lookout")), |ui| {
+                    if d.mini_shortcuts != MiniShortcut::defaults()
+                        && theme::button(ui, Kind::Secondary, None, tr("Reset")).clicked()
+                    {
+                        d.mini_shortcuts = MiniShortcut::defaults();
+                    }
+                });
+                let len = d.mini_shortcuts.len();
+                let mut move_up: Option<usize> = None;
+                let mut move_down: Option<usize> = None;
+                let mut remove: Option<usize> = None;
+                for (i, item) in d.mini_shortcuts.iter().copied().enumerate() {
+                    let kind_label = if item.is_action() { tr("Action") } else { tr("Switch") };
+                    g.row(item.label(), Some(kind_label), |ui| {
+                        if theme::icon_button(ui, ic::X, false, tr("Remove")).clicked() {
+                            remove = Some(i);
+                        }
+                        if ui.add_enabled_ui(i + 1 < len, |ui| theme::icon_button(ui, ic::ARROW_DOWN, false, tr("Move down"))).inner.clicked() {
+                            move_down = Some(i);
+                        }
+                        if ui.add_enabled_ui(i > 0, |ui| theme::icon_button(ui, ic::ARROW_UP, false, tr("Move up"))).inner.clicked() {
+                            move_up = Some(i);
+                        }
+                    });
+                }
+                if let Some(i) = move_up {
+                    d.mini_shortcuts.swap(i - 1, i);
+                } else if let Some(i) = move_down {
+                    d.mini_shortcuts.swap(i, i + 1);
+                } else if let Some(i) = remove {
+                    d.mini_shortcuts.remove(i);
+                }
+                let available: Vec<MiniShortcut> = MiniShortcut::ALL.iter().copied().filter(|s| !d.mini_shortcuts.contains(s)).collect();
+                if !available.is_empty() {
+                    g.row(tr("Add shortcut"), None, |ui| {
+                        egui::ComboBox::from_id_salt("mini_add_shortcut")
+                            .selected_text(tr("Choose…"))
+                            .show_ui(ui, |ui| {
+                                for item in available {
+                                    let label = format!("{}  {}", item.icon(), item.label());
+                                    if ui.selectable_label(false, label).clicked() {
+                                        d.mini_shortcuts.push(item);
+                                    }
+                                }
+                            });
+                    });
+                }
             }
         },
     );

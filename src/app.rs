@@ -547,6 +547,10 @@ pub struct App {
     opening: Option<(VideoRow, Arc<Mutex<Option<Option<ffmpeg::Probe>>>>)>,
     /// The player is in fullscreen.
     fullscreen: bool,
+    /// Fullscreen pull-down event timeline is expanded.
+    fs_timeline_open: bool,
+    /// Active vertical drag on the fullscreen pull-down handle: open fraction `0.0..=1.0`.
+    fs_timeline_drag: Option<f32>,
     /// Volume and mute last chosen in the player, carried to the next video
     /// (for the session only).
     player_audio: (f32, bool),
@@ -702,6 +706,8 @@ impl App {
             rename: None,
             opening: None,
             fullscreen: false,
+            fs_timeline_open: false,
+            fs_timeline_drag: None,
             player_audio: (1.0, false),
             last_mouse_move: Instant::now(),
             confirm_delete: false,
@@ -759,6 +765,7 @@ impl App {
         }
         updater::spawn_auto(&app.update, &app.ctx);
         relaunch_watch(app.shared.clone(), app.update.clone());
+        crate::mini::bind(app.shared.clone(), app.ctx.clone());
         crate::mini::spawn_watcher();
         match Hotkeys::new(app.shared.clone()) {
             Ok(mut hk) => {
@@ -2263,6 +2270,10 @@ impl App {
     /// Enters or leaves fullscreen (flag + viewport command).
     fn set_fullscreen(&mut self, on: bool) {
         self.fullscreen = on;
+        if !on {
+            self.fs_timeline_open = false;
+            self.fs_timeline_drag = None;
+        }
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
     }
 
@@ -2354,8 +2365,9 @@ impl App {
             }
         }
 
-        // Fullscreen: black background, letterboxed video and a floating
-        // control bar that hides with the cursor after 2.5 s without movement.
+        // Fullscreen: black background, letterboxed video and a floating top
+        // control bar with a pull-down transparent event timeline that auto-hides
+        // with the cursor after 2.5 s without movement.
         if self.fullscreen {
             let full = ui.max_rect();
             ui.painter().rect_filled(full, Rounding::ZERO, Color32::BLACK);
@@ -2366,21 +2378,109 @@ impl App {
             }
             self.annotation_layer(ui, vr, &mut pl, &v, false);
             self.live_frame(ui, vr, &pl, &v);
-            if resp.double_clicked() {
-                self.set_fullscreen(false);
-            } else if resp.clicked() {
-                pl.toggle_pause();
-            }
-            // Never hidden in the middle of a drag of the seek knob.
-            let show = self.last_mouse_move.elapsed() < Duration::from_millis(2500) || pl.paused || self.scrub.is_some();
-            if show {
-                let w = (full.width() - 80.0).min(900.0);
-                let bar = Rect::from_center_size(pos2(full.center().x, full.bottom() - 48.0), vec2(w, 52.0));
-                ui.painter().rect_filled(bar, Rounding::same(12.0), Color32::from_black_alpha(185));
-                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(bar.shrink2(vec2(14.0, 0.0))).layout(Layout::left_to_right(Align::Center)));
+
+            // Never hidden in the middle of a seek scrub or timeline pull-down drag.
+            let show = self.last_mouse_move.elapsed() < Duration::from_millis(2500)
+                || pl.paused
+                || self.scrub.is_some()
+                || self.fs_timeline_drag.is_some();
+            let alpha = theme::anim::flag(ui.ctx(), egui::Id::new("fs_bar_fade"), show, theme::anim::FAST);
+            let mut panel_hit = false;
+            if alpha > 0.0 {
+                let lane_count = event_lanes_of(&evs).len();
+                let has_lanes = lane_count > 0;
+                let lanes_h = if has_lanes {
+                    CARD_PAD_TOP + lane_count as f32 * LANE_H + LANE_AXIS_H + CARD_PAD_BOTTOM
+                } else {
+                    0.0
+                };
+                let handle_h = if has_lanes { 18.0 } else { 0.0 };
+                let anim_t = theme::anim::flag(ui.ctx(), egui::Id::new("fs_timeline_open"), self.fs_timeline_open, theme::anim::FAST);
+                let open_t = self.fs_timeline_drag.unwrap_or(anim_t);
+                let bar_h = 52.0;
+                let w = (full.width() - 48.0).max(440.0);
+                let panel_h = bar_h + lanes_h * open_t + handle_h;
+                let panel = Rect::from_min_size(pos2(full.center().x - w / 2.0, full.top() + 16.0), vec2(w, panel_h));
+                panel_hit = ui.rect_contains_pointer(panel);
+
+                // Semi-transparent dark glass surface over the video.
+                ui.painter().rect(
+                    panel,
+                    Rounding::same(12.0),
+                    Color32::from_black_alpha((170.0 * alpha) as u8),
+                    Stroke::new(1.0_f32, Color32::from_white_alpha((26.0 * alpha) as u8)),
+                );
+
+                // Top controls bar.
+                let bar = Rect::from_min_size(panel.min, vec2(w, bar_h));
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(bar.shrink2(vec2(14.0, 0.0)))
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                child.multiply_opacity(alpha);
                 self.controls(&mut child, &mut pl, &v, true);
-            } else {
+
+                // Pull-down transparent event timeline (kills, deaths, objectives...).
+                if has_lanes && open_t > 0.02 {
+                    let sep_y = bar.bottom();
+                    ui.painter().hline(
+                        (panel.left() + 12.0)..=(panel.right() - 12.0),
+                        sep_y,
+                        Stroke::new(1.0_f32, Color32::from_white_alpha((24.0 * alpha * open_t) as u8)),
+                    );
+                    let clip = Rect::from_min_size(pos2(panel.left(), sep_y), vec2(w, lanes_h * open_t));
+                    let lanes_rect = Rect::from_min_size(
+                        pos2(panel.left() + 16.0, sep_y + CARD_PAD_TOP),
+                        vec2(w - 32.0, (lanes_h - CARD_PAD_TOP - CARD_PAD_BOTTOM).max(0.0)),
+                    );
+                    let mut lchild = ui.new_child(egui::UiBuilder::new().max_rect(lanes_rect));
+                    lchild.set_clip_rect(clip);
+                    lchild.multiply_opacity(alpha * open_t);
+                    self.event_lanes(&mut lchild, lanes_rect, &mut pl, &evs, true);
+                }
+
+                // Bottom pull handle: drag down to open, drag up to close, or click to toggle.
+                if has_lanes {
+                    let handle = Rect::from_min_size(pos2(panel.left(), panel.bottom() - handle_h), vec2(w, handle_h));
+                    let hresp = ui
+                        .interact(handle, ui.id().with("fs_timeline_handle"), Sense::click_and_drag())
+                        .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+                        .on_hover_text(if self.fs_timeline_open {
+                            tr("Drag up or click to hide timeline")
+                        } else {
+                            tr("Drag down or click to show timeline")
+                        });
+                    if hresp.drag_started() {
+                        self.fs_timeline_drag = Some(open_t);
+                    }
+                    if hresp.dragged() {
+                        let dy = hresp.drag_delta().y;
+                        let cur = self.fs_timeline_drag.unwrap_or(open_t);
+                        self.fs_timeline_drag = Some((cur + dy / lanes_h.max(1.0)).clamp(0.0, 1.0));
+                        self.last_mouse_move = Instant::now();
+                    }
+                    if hresp.drag_stopped() {
+                        if let Some(t) = self.fs_timeline_drag.take() {
+                            self.fs_timeline_open = if self.fs_timeline_open { t > 0.65 } else { t > 0.25 };
+                        }
+                    } else if hresp.clicked() {
+                        self.fs_timeline_open = !self.fs_timeline_open;
+                    }
+                    let pill_alpha = if hresp.hovered() || hresp.dragged() { 185.0 } else { 95.0 };
+                    let pill = Rect::from_center_size(handle.center(), vec2(40.0, 4.0));
+                    ui.painter().rect_filled(pill, Rounding::same(2.0), Color32::from_white_alpha((pill_alpha * alpha) as u8));
+                }
+            }
+            if !show {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+            }
+            if !panel_hit {
+                if resp.double_clicked() {
+                    self.set_fullscreen(false);
+                } else if resp.clicked() {
+                    pl.toggle_pause();
+                }
             }
             // Wake up regularly so the bar hides even when no input arrives.
             ui.ctx().request_repaint_after(Duration::from_millis(250));
@@ -2628,7 +2728,7 @@ impl App {
             let card = Rect::from_min_size(pos2(col_x, ui.cursor().top()), vec2(col_w, card_h));
             ui.painter().rect_filled(card, Rounding::same(12.0), c.group);
             let lanes = Rect::from_min_max(card.min + vec2(16.0, CARD_PAD_TOP), card.max - vec2(16.0, CARD_PAD_BOTTOM));
-            self.event_lanes(ui, lanes, &mut pl, &evs);
+            self.event_lanes(ui, lanes, &mut pl, &evs, false);
             ui.advance_cursor_after_rect(card);
         });
 
@@ -3797,6 +3897,28 @@ impl eframe::App for App {
             self.close_player();
             self.view = View::Client(league::Page::Ongoing);
         }
+        // Apply any setting changes triggered from Mini Lookout.
+        let mini_cmds = crate::mini::take_cmds();
+        if !mini_cmds.is_empty() {
+            for cmd in mini_cmds {
+                match cmd {
+                    crate::mini::MiniCmd::SetAutoRecord(v) => self.draft.auto_record = v,
+                    crate::mini::MiniCmd::SetMic(v) => self.draft.mic = v,
+                    crate::mini::MiniCmd::SetMinimapBeep(v) => self.draft.map_beep_enabled = v,
+                    crate::mini::MiniCmd::SetEnemySpells(v) => self.draft.overlay_enabled = v,
+                    crate::mini::MiniCmd::SetCoachMode(v) => self.draft.coach_enabled = v,
+                    crate::mini::MiniCmd::SetShortcuts(list) => self.draft.mini_shortcuts = list,
+                }
+            }
+            self.apply_settings();
+        }
+        {
+            let (recording, buffering) = {
+                let r = self.shared.lock().unwrap();
+                (r.recording.is_some(), r.buffer_started.is_some())
+            };
+            crate::mini::sync_app(&self.settings, recording, buffering, &self.coach.code);
+        }
         // Mini Lookout: the viewport must be kept alive on every frame,
         // minimized ones included (it lives on while this window is hidden).
         crate::mini::configure(self.settings.mini_enabled && self.snap.is_none(), self.settings.mini_auto_show, self.settings.overlay_loading, &self.settings.hotkey_mini);
@@ -4121,11 +4243,18 @@ impl App {
         }
     }
 
-    /// Event lanes under the video: one row per kind of event laid
-    /// along the video, with the playhead across them and a time axis below.
+    /// Event lanes under the video (or inside the fullscreen transparent top
+    /// drawer when `overlay` is true): one row per kind of event laid along
+    /// the video, with the playhead across them and a time axis below.
     /// Click a dot to jump 3 s before it, anywhere else on a lane to seek there.
-    fn event_lanes(&self, ui: &mut Ui, rect: Rect, pl: &mut Player, evs: &[(f64, GameEvent)]) {
+    fn event_lanes(&self, ui: &mut Ui, rect: Rect, pl: &mut Player, evs: &[(f64, GameEvent)], overlay: bool) {
         let c = p();
+        let fg = if overlay { Color32::WHITE } else { c.text };
+        let muted = if overlay { Color32::from_white_alpha(165) } else { c.text3 };
+        let played_bg = if overlay { Color32::from_white_alpha(24) } else { c.control };
+        let sep_col = if overlay { Color32::from_white_alpha(26) } else { c.separator };
+        let dot_ring = if overlay { Color32::from_black_alpha(200) } else { c.group };
+        let playhead_col = if overlay { Color32::WHITE } else { c.accent };
         let lanes = event_lanes_of(evs);
         let dur = pl.duration().max(0.001);
         let painter = ui.painter().clone();
@@ -4134,8 +4263,8 @@ impl App {
         let names: Vec<_> = lanes
             .iter()
             .map(|(_, name, items)| {
-                let name = painter.layout_no_wrap(tr(name).to_string(), FontId::new(12.0, theme::bold_family()), c.text);
-                let count = painter.layout_no_wrap(items.len().to_string(), FontId::proportional(12.0), c.text3);
+                let name = painter.layout_no_wrap(tr(name).to_string(), FontId::new(12.0, theme::bold_family()), fg);
+                let count = painter.layout_no_wrap(items.len().to_string(), FontId::proportional(12.0), muted);
                 (name, count)
             })
             .collect();
@@ -4147,7 +4276,7 @@ impl App {
         let x_of = |t: f64| track.left() + (t / dur).clamp(0.0, 1.0) as f32 * track.width();
 
         // Registered before the dots, so a dot wins where both overlap.
-        let seek = ui.interact(track, ui.id().with("event_lanes"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let seek = ui.interact(track, ui.id().with(("event_lanes", overlay)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
         if seek.clicked() {
             if let Some(at) = seek.interact_pointer_pos() {
                 pl.seek(((at.x - track.left()) / track.width()).clamp(0.0, 1.0) as f64 * dur);
@@ -4157,24 +4286,24 @@ impl App {
         // Played part, as on the seek bar.
         let px = x_of(self.scrub.unwrap_or_else(|| pl.position()));
         let played = Rect::from_min_max(track.min, pos2(px, track.bottom()));
-        painter.rect_filled(played, Rounding { nw: 6.0, sw: 6.0, ne: 0.0, se: 0.0 }, c.control);
+        painter.rect_filled(played, Rounding { nw: 6.0, sw: 6.0, ne: 0.0, se: 0.0 }, played_bg);
 
         for (i, ((kind, _, items), (name, count))) in lanes.iter().zip(names).enumerate() {
             let col = event_color(kind);
             let cy = track.top() + (i as f32 + 0.5) * LANE_H;
             painter.circle_filled(pos2(rect.left() + 4.0, cy), 3.5, col);
             let count_x = rect.left() + 20.0 + name.size().x;
-            painter.galley(pos2(rect.left() + 14.0, cy - name.size().y / 2.0), name, c.text);
-            painter.galley(pos2(count_x, cy - count.size().y / 2.0), count, c.text3);
-            painter.hline(track.left()..=track.right(), track.top() + (i as f32 + 1.0) * LANE_H - 0.5, Stroke::new(1.0_f32, c.separator));
+            painter.galley(pos2(rect.left() + 14.0, cy - name.size().y / 2.0), name, fg);
+            painter.galley(pos2(count_x, cy - count.size().y / 2.0), count, muted);
+            painter.hline(track.left()..=track.right(), track.top() + (i as f32 + 1.0) * LANE_H - 0.5, Stroke::new(1.0_f32, sep_col));
             for (t, e) in items.iter().map(|x| (x.0, &x.1)) {
                 let at = pos2(x_of(t), cy);
                 let dot = ui
-                    .interact(Rect::from_center_size(at, vec2(16.0, 16.0)), ui.id().with(("event_dot", i, (t * 1000.0) as i64)), Sense::click())
+                    .interact(Rect::from_center_size(at, vec2(16.0, 16.0)), ui.id().with(("event_dot", overlay, i, (t * 1000.0) as i64)), Sense::click())
                     .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .on_hover_text(format!("{}  {}", e.label, util::fmt_dur(t)));
                 let radius = if dot.hovered() { 7.0 } else { 6.0 };
-                painter.circle(at, radius, col, Stroke::new(2.0_f32, c.group));
+                painter.circle(at, radius, col, Stroke::new(2.0_f32, dot_ring));
                 if dot.clicked() {
                     pl.seek((t - 3.0).max(0.0));
                     pl.set_paused(false);
@@ -4183,15 +4312,15 @@ impl App {
         }
 
         // Playhead across the lanes.
-        painter.vline(px, (track.top() - 4.0)..=track.bottom(), Stroke::new(2.0_f32, c.accent));
-        painter.circle_filled(pos2(px, track.top() - 4.0), 4.0, c.accent);
+        painter.vline(px, (track.top() - 4.0)..=track.bottom(), Stroke::new(2.0_f32, playhead_col));
+        painter.circle_filled(pos2(px, track.top() - 4.0), 4.0, playhead_col);
 
         // Time axis; the end labels are kept inside the track.
         let step = axis_step(dur);
         let mut t = 0.0;
         while t <= dur {
             let x = x_of(t).clamp(track.left() + 14.0, track.right() - 14.0);
-            painter.text(pos2(x, track.bottom() + 5.0), Align2::CENTER_TOP, util::fmt_dur(t), FontId::monospace(11.0), c.text3);
+            painter.text(pos2(x, track.bottom() + 5.0), Align2::CENTER_TOP, util::fmt_dur(t), FontId::monospace(11.0), muted);
             t += step;
         }
     }

@@ -14,9 +14,133 @@
 //! stops painting, and a hidden egui viewport never shows itself again.
 //! Showing a window repaints it, so the viewport wakes up on its own.
 
+use crate::recorder::{self, Action, Shared as RecorderShared};
+use crate::settings::{MiniShortcut, Settings};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+/// Live snapshot of the app state read by Mini Lookout (which runs in a
+/// deferred viewport and cannot borrow `App`).
+#[derive(Clone, Debug)]
+pub struct AppState {
+    pub shortcuts: Vec<MiniShortcut>,
+    pub auto_record: bool,
+    pub mic: bool,
+    pub map_beep_enabled: bool,
+    pub overlay_enabled: bool,
+    pub coach_enabled: bool,
+    pub recording: bool,
+    pub buffering: bool,
+    pub coach_code: String,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self {
+            shortcuts: MiniShortcut::defaults(),
+            auto_record: true,
+            mic: false,
+            map_beep_enabled: false,
+            overlay_enabled: false,
+            coach_enabled: false,
+            recording: false,
+            buffering: false,
+            coach_code: String::new(),
+        }
+    }
+}
+
+/// Command sent from Mini Lookout to the main `App` to persist a setting change.
+#[derive(Clone, Debug)]
+pub enum MiniCmd {
+    SetAutoRecord(bool),
+    SetMic(bool),
+    SetMinimapBeep(bool),
+    SetEnemySpells(bool),
+    SetCoachMode(bool),
+    SetShortcuts(Vec<MiniShortcut>),
+}
+
+static APP_STATE: Mutex<Option<AppState>> = Mutex::new(None);
+static CMDS: Mutex<Vec<MiniCmd>> = Mutex::new(Vec::new());
+static RECORDER: Mutex<Option<RecorderShared>> = Mutex::new(None);
+static MAIN_CTX: Mutex<Option<eframe::egui::Context>> = Mutex::new(None);
+
+/// Binds the recorder and main egui context once at startup so Mini Lookout
+/// can trigger recordings/clips directly and wake the main window when needed.
+pub fn bind(shared: RecorderShared, ctx: eframe::egui::Context) {
+    *RECORDER.lock().unwrap_or_else(|e| e.into_inner()) = Some(shared);
+    *MAIN_CTX.lock().unwrap_or_else(|e| e.into_inner()) = Some(ctx);
+}
+
+/// Syncs the live app state for Mini Lookout (called every frame by `App`).
+pub fn sync_app(s: &Settings, recording: bool, buffering: bool, coach_code: &str) {
+    // Do not overwrite optimistic local state while commands are still queued.
+    if !CMDS.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        return;
+    }
+    let mut g = APP_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    *g = Some(AppState {
+        shortcuts: s.mini_shortcuts.clone(),
+        auto_record: s.auto_record,
+        mic: s.mic,
+        map_beep_enabled: s.map_beep_enabled,
+        overlay_enabled: s.overlay_enabled,
+        coach_enabled: s.coach_enabled,
+        recording,
+        buffering,
+        coach_code: coach_code.to_string(),
+    });
+}
+
+/// Current snapshot of app state for Mini Lookout.
+pub fn app_state() -> AppState {
+    let mut st = APP_STATE.lock().unwrap_or_else(|e| e.into_inner()).clone().unwrap_or_default();
+    // Always read fresh recording / buffering status straight from the recorder
+    // so it stays accurate even while the main window is hidden.
+    if let Some(rec) = RECORDER.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        if let Ok(r) = rec.lock() {
+            st.recording = r.recording.is_some();
+            st.buffering = r.buffer_started.is_some();
+        }
+    }
+    st
+}
+
+/// Sends a setting command from Mini Lookout to the main `App`, updating the
+/// local mirror immediately so switches respond without lag.
+pub fn send_cmd(cmd: MiniCmd) {
+    {
+        let mut g = APP_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let st = g.get_or_insert_with(AppState::default);
+        match &cmd {
+            MiniCmd::SetAutoRecord(v) => st.auto_record = *v,
+            MiniCmd::SetMic(v) => st.mic = *v,
+            MiniCmd::SetMinimapBeep(v) => st.map_beep_enabled = *v,
+            MiniCmd::SetEnemySpells(v) => st.overlay_enabled = *v,
+            MiniCmd::SetCoachMode(v) => st.coach_enabled = *v,
+            MiniCmd::SetShortcuts(list) => st.shortcuts = list.clone(),
+        }
+    }
+    CMDS.lock().unwrap_or_else(|e| e.into_inner()).push(cmd);
+    if let Some(ctx) = MAIN_CTX.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        ctx.request_repaint();
+    }
+}
+
+/// Drains pending commands from Mini Lookout (called every frame by `App`).
+pub fn take_cmds() -> Vec<MiniCmd> {
+    std::mem::take(&mut *CMDS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Dispatches a recorder action (`ToggleRecord` / `SaveReplay`) directly from
+/// Mini Lookout, even when the main window is hidden.
+pub fn dispatch_recorder(action: Action) {
+    if let Some(shared) = RECORDER.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        recorder::dispatch_async(&shared, action);
+    }
+}
 
 /// A window controlled through Win32.
 pub struct Panel {

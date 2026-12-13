@@ -69,6 +69,127 @@ pub enum CaptureMethod {
     Gdi,
 }
 
+/// One shortcut shown in Mini Lookout: either a quick ON/OFF switch or a
+/// one-click action. Saved in [`Settings::mini_shortcuts`] in display order.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum MiniShortcut {
+    /// Automatically accept match found (lobby).
+    AutoAccept,
+    /// Automatically start matchmaking in lobby.
+    AutoQueue,
+    /// Automatically pick planned champions (champion select).
+    AutoPick,
+    /// Automatically ban planned champions (champion select).
+    AutoBan,
+    /// Mute the other players in champion select.
+    MutePlayers,
+    /// Automatically honor a teammate after a game.
+    AutoHonor,
+    /// Return to lobby automatically after a game.
+    PlayAgain,
+    /// Track respawn timer during a game.
+    RespawnTimer,
+    /// Automatically record games when they start.
+    AutoRecord,
+    /// Record the microphone alongside system audio.
+    RecordMic,
+    /// Regular beep reminding to check the minimap.
+    MinimapBeep,
+    /// Enemy summoner spells overlay in game.
+    EnemySpells,
+    /// Coach mode: let authorized coaches watch your videos.
+    CoachMode,
+    /// Quick action: start or stop a manual recording.
+    ToggleRecord,
+    /// Quick action: save an instant clip.
+    SaveClip,
+    /// Quick action: copy your Coach code to the clipboard.
+    CopyCoachCode,
+    /// Quick action: start or cancel matchmaking search in lobby.
+    FindMatch,
+}
+
+impl MiniShortcut {
+    /// Every available shortcut, switches first, then quick actions.
+    pub const ALL: [MiniShortcut; 17] = [
+        Self::AutoAccept,
+        Self::AutoQueue,
+        Self::AutoPick,
+        Self::AutoBan,
+        Self::MutePlayers,
+        Self::AutoHonor,
+        Self::PlayAgain,
+        Self::RespawnTimer,
+        Self::AutoRecord,
+        Self::RecordMic,
+        Self::MinimapBeep,
+        Self::EnemySpells,
+        Self::CoachMode,
+        Self::ToggleRecord,
+        Self::SaveClip,
+        Self::CopyCoachCode,
+        Self::FindMatch,
+    ];
+
+    /// Default shortcuts for Mini Lookout (matches the original built-in set).
+    pub fn defaults() -> Vec<MiniShortcut> {
+        vec![Self::AutoAccept, Self::AutoQueue, Self::AutoPick, Self::AutoBan, Self::MutePlayers]
+    }
+
+    /// True for one-click actions (rendered as buttons instead of toggles).
+    pub fn is_action(self) -> bool {
+        matches!(self, Self::ToggleRecord | Self::SaveClip | Self::CopyCoachCode | Self::FindMatch)
+    }
+
+    /// UI label of the shortcut (translated).
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AutoAccept => tr("Auto accept"),
+            Self::AutoQueue => tr("Auto queue"),
+            Self::AutoPick => tr("Auto pick"),
+            Self::AutoBan => tr("Auto ban"),
+            Self::MutePlayers => tr("Mute the other players"),
+            Self::AutoHonor => tr("Auto honor"),
+            Self::PlayAgain => tr("Play again"),
+            Self::RespawnTimer => tr("Respawn timer"),
+            Self::AutoRecord => tr("Auto record"),
+            Self::RecordMic => tr("Record microphone"),
+            Self::MinimapBeep => tr("Minimap beep"),
+            Self::EnemySpells => tr("Enemy summoner spells"),
+            Self::CoachMode => tr("Coach mode"),
+            Self::ToggleRecord => tr("Start / stop recording"),
+            Self::SaveClip => tr("Save instant clip"),
+            Self::CopyCoachCode => tr("Copy coach code"),
+            Self::FindMatch => tr("Find match"),
+        }
+    }
+
+    /// Phosphor icon associated with the shortcut.
+    pub fn icon(self) -> &'static str {
+        use egui_phosphor::regular as ic;
+        match self {
+            Self::AutoAccept => ic::CHECK_CIRCLE,
+            Self::AutoQueue => ic::QUEUE,
+            Self::AutoPick => ic::SWORD,
+            Self::AutoBan => ic::PROHIBIT,
+            Self::MutePlayers => ic::SPEAKER_SLASH,
+            Self::AutoHonor => ic::MEDAL,
+            Self::PlayAgain => ic::ARROW_COUNTER_CLOCKWISE,
+            Self::RespawnTimer => ic::TIMER,
+            Self::AutoRecord => ic::RECORD,
+            Self::RecordMic => ic::MICROPHONE,
+            Self::MinimapBeep => ic::BELL_RINGING,
+            Self::EnemySpells => ic::LIGHTNING,
+            Self::CoachMode => ic::USERS_THREE,
+            Self::ToggleRecord => ic::RECORD,
+            Self::SaveClip => ic::SCISSORS,
+            Self::CopyCoachCode => ic::COPY,
+            Self::FindMatch => ic::PLAY,
+        }
+    }
+}
+
 /// Color theme of the interface.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum Appearance {
@@ -225,6 +346,9 @@ pub struct Settings {
     pub hotkey_mini: String,
     /// Last position of the mini window (screen points), once moved.
     pub mini_pos: Option<[f32; 2]>,
+    /// Ordered list of switches and quick actions shown in Mini Lookout.
+    #[serde(default = "MiniShortcut::defaults")]
+    pub mini_shortcuts: Vec<MiniShortcut>,
     /// Interface language.
     pub language: crate::i18n::Language,
     /// Last League account seen ("Name#TAG"), shown at the top of the
@@ -301,6 +425,7 @@ impl Default for Settings {
             overlay_loading: true,
             hotkey_mini: "F7".into(),
             mini_pos: None,
+            mini_shortcuts: MiniShortcut::defaults(),
             tile_size: 1,
             language: crate::i18n::Language::System,
             account_name: String::new(),
@@ -356,6 +481,16 @@ mod tests {
         let s: Settings = serde_json::from_str(json).unwrap();
         assert!(s.overlay_enabled);
         assert_eq!(s.overlay_size, Settings::default().overlay_size);
+        assert_eq!(s.mini_shortcuts, MiniShortcut::defaults());
+    }
+
+    #[test]
+    fn mini_shortcuts_roundtrip() {
+        let mut s = Settings::default();
+        s.mini_shortcuts = vec![MiniShortcut::AutoAccept, MiniShortcut::ToggleRecord, MiniShortcut::CopyCoachCode];
+        let json = serde_json::to_string(&s).unwrap();
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.mini_shortcuts, s.mini_shortcuts);
     }
 }
 

@@ -11,11 +11,18 @@ use crate::i18n::{tr, trf};
 use crate::lcu::ongoing::roster::{self, Phase};
 use crate::lcu::ongoing::{self, Player, View};
 use crate::lcu::{self, assets, select, Conn};
+use crate::mini::{AppState, MiniCmd};
+use crate::recorder::Action;
+use crate::settings::MiniShortcut;
 use crate::theme::{self, p};
 use eframe::egui::{self, vec2, Align, Layout, Margin, Rounding, Sense, Ui};
 use egui_phosphor::regular as ic;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+/// Minimum and maximum inner height (points) for Mini Lookout's auto-sizing.
+const MIN_H: f32 = 110.0;
+const MAX_H: f32 = 720.0;
 
 /// Viewport of the window.
 fn viewport_id() -> egui::ViewportId {
@@ -36,8 +43,8 @@ pub fn keep(ctx: &egui::Context, pos: Option<[f32; 2]>) {
     let pos = *START.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert(pos);
     let mut b = egui::ViewportBuilder::default()
         .with_title(crate::mini::MINI.title)
-        .with_inner_size([340.0, 560.0])
-        .with_min_inner_size([280.0, 220.0])
+        .with_inner_size([340.0, 320.0])
+        .with_min_inner_size([280.0, MIN_H])
         .with_always_on_top()
         .with_taskbar(false)
         .with_minimize_button(false)
@@ -55,15 +62,23 @@ pub fn keep(ctx: &egui::Context, pos: Option<[f32; 2]>) {
 pub fn forget() {
     *START.lock().unwrap_or_else(|e| e.into_inner()) = None;
     *LAST_POS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    *LAST_HEIGHT.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// Last position seen, to report moves only.
 static LAST_POS: Mutex<Option<[f32; 2]>> = Mutex::new(None);
+/// Last inner height requested, to avoid redundant resize commands.
+static LAST_HEIGHT: Mutex<Option<f32>> = Mutex::new(None);
+/// True while the inline shortcut editor is open in Mini Lookout.
+static EDITING: Mutex<bool> = Mutex::new(false);
+/// Timestamp of the last "Copy coach code" click (shows brief "Copied" label).
+static COPIED_AT: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn window(ctx: &egui::Context) {
     // Closing only hides it.
     if ctx.input(|i| i.viewport().close_requested()) {
         ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        *EDITING.lock().unwrap_or_else(|e| e.into_inner()) = false;
         crate::mini::MINI.hide();
     }
     if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
@@ -77,9 +92,24 @@ fn window(ctx: &egui::Context) {
     // Live data (timers, loading players): a few refreshes a second.
     ctx.request_repaint_after(Duration::from_millis(250));
     let c = p();
+    let mut anim_pad = 0.0_f32;
+    let mut content_h = 0.0_f32;
     egui::CentralPanel::default().frame(egui::Frame::none().fill(c.bg).inner_margin(Margin::same(12.0))).show(ctx, |ui| {
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, body);
+        let out = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| body(ui, &mut anim_pad));
+        content_h = out.content_size.y;
     });
+    // Fit the window height to its content (no empty void at the bottom).
+    let target_h = (content_h - anim_pad + 24.0 + 4.0).clamp(MIN_H, MAX_H).round();
+    if let Some(ir) = ctx.input(|i| i.viewport().inner_rect) {
+        let mut last_h = LAST_HEIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        let diff_cur = (target_h - ir.height()).abs();
+        let diff_sent = last_h.map_or(f32::MAX, |h| (target_h - h).abs());
+        if diff_cur > 2.0 && diff_sent > 2.0 {
+            let w = ir.width().max(280.0);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(w, target_h)));
+            *last_h = Some(target_h);
+        }
+    }
 }
 
 /// Text of a gameflow phase. The window is narrow, so it uses shorter
@@ -96,23 +126,30 @@ fn phase_label(phase: &str) -> &'static str {
     }
 }
 
-fn body(ui: &mut Ui) {
+fn body(ui: &mut Ui, anim_pad: &mut f32) {
     let c = p();
     let snap = lcu::snapshot();
     let connected = lcu::shared().conn == Conn::Connected;
     let v = ongoing::view();
+    let app = crate::mini::app_state();
+    let mut editing = *EDITING.lock().unwrap_or_else(|e| e.into_inner());
     ui.horizontal(|ui| {
         ui.label(theme::bold("Lookout", 15.0));
         let mut sub = phase_label(snap.phase()).to_string();
         if connected && v.stage.queue_id > 0 && v.stage.phase != Phase::Unavailable {
-            sub = format!("{sub}  ·  {}", assets::queue(v.stage.queue_id));
+            sub = format!("{sub} — {}", assets::queue(v.stage.queue_id));
         }
         let sub = if connected { sub } else { tr("Not connected").to_string() };
-        // The button first, the subtitle cut to what is left: a long queue
+        // Buttons first, the subtitle cut to what is left: a long queue
         // name widened the whole window content past its right edge.
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
             if theme::icon_button(ui, ic::ARROW_SQUARE_OUT, false, tr("Open Lookout")).clicked() {
                 crate::window::show();
+            }
+            if theme::icon_button(ui, ic::SLIDERS_HORIZONTAL, editing, tr("Customize shortcuts")).clicked() {
+                editing = !editing;
+                *EDITING.lock().unwrap_or_else(|e| e.into_inner()) = editing;
             }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 ui.add(egui::Label::new(theme::secondary(&sub, 12.0)).truncate()).on_hover_text(&sub);
@@ -120,6 +157,10 @@ fn body(ui: &mut Ui) {
         });
     });
     ui.add_space(10.0);
+    if editing {
+        shortcut_editor(ui, &app);
+        return;
+    }
     if !connected {
         ui.label(theme::secondary(tr("Start the League client: Lookout connects to it by itself."), 12.5));
         return;
@@ -130,10 +171,12 @@ fn body(ui: &mut Ui) {
     if appear < 1.0 {
         ui.ctx().request_repaint();
     }
-    ui.add_space(6.0 * (1.0 - appear));
+    let pad = 6.0 * (1.0 - appear);
+    *anim_pad = pad;
+    ui.add_space(pad);
     ui.scope(|ui| {
         ui.multiply_opacity(appear);
-        switches(ui, snap.phase());
+        switches(ui, snap.phase(), &app);
         let status = select::status();
         if status.in_champ_select && !status.pending.is_empty() {
             ui.add_space(10.0);
@@ -160,64 +203,331 @@ fn switch(ui: &mut Ui, label: &str, on: &mut bool) -> bool {
     .inner
 }
 
-/// Quick switches of the automation (saved in the client settings).
-fn switches(ui: &mut Ui, phase: &str) {
+/// One clickable quick-action row inside the Mini Lookout card.
+fn action_row(ui: &mut Ui, icon: &str, label: &str, right_hint: Option<(&str, egui::Color32)>, dot: Option<egui::Color32>, enabled: bool) -> bool {
+    let c = p();
+    let h = 28.0;
+    let w = ui.available_width();
+    let (r, resp) = ui.allocate_exact_size(vec2(w, h), if enabled { Sense::click() } else { Sense::hover() });
+    if enabled && resp.hovered() {
+        ui.painter().rect_filled(r, Rounding::same(6.0), c.control);
+    }
+    let alpha = if enabled { 1.0 } else { 0.45 };
+    let mut x = r.left() + 4.0;
+    if let Some(dc) = dot {
+        ui.painter().circle_filled(egui::pos2(x + 4.0, r.center().y), 3.5, dc);
+        x += 14.0;
+    } else {
+        ui.painter().text(
+            egui::pos2(x + 7.0, r.center().y),
+            egui::Align2::CENTER_CENTER,
+            icon,
+            egui::FontId::new(14.0, egui::FontFamily::Proportional),
+            c.text2.gamma_multiply(alpha),
+        );
+        x += 20.0;
+    }
+    ui.painter().text(
+        egui::pos2(x, r.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::new(13.0, egui::FontFamily::Proportional),
+        c.text.gamma_multiply(alpha),
+    );
+    if let Some((hint, hc)) = right_hint {
+        ui.painter().text(
+            egui::pos2(r.right() - 6.0, r.center().y),
+            egui::Align2::RIGHT_CENTER,
+            hint,
+            egui::FontId::new(11.5, egui::FontFamily::Proportional),
+            hc.gamma_multiply(alpha),
+        );
+    }
+    if enabled {
+        resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+    } else {
+        false
+    }
+}
+
+/// True when `item` is relevant in the current client phase.
+fn shortcut_visible(item: MiniShortcut, phase: &str, has_group: bool) -> bool {
+    let in_cs = phase == "ChampSelect";
+    match item {
+        MiniShortcut::AutoAccept | MiniShortcut::AutoQueue => !in_cs,
+        MiniShortcut::AutoPick | MiniShortcut::AutoBan => has_group,
+        MiniShortcut::FindMatch => matches!(phase, "Lobby" | "Matchmaking"),
+        _ => true,
+    }
+}
+
+/// User's configured switches and quick actions.
+fn switches(ui: &mut Ui, phase: &str, app: &AppState) {
     let cfg = lcu::config::get();
     let status = select::status();
     let group = status.group;
-    let in_cs = phase == "ChampSelect";
+    let visible: Vec<MiniShortcut> = app
+        .shortcuts
+        .iter()
+        .copied()
+        .filter(|&s| shortcut_visible(s, phase, group.is_some()))
+        .collect();
+    if visible.is_empty() {
+        return;
+    }
+    let last_pick_ban_idx = visible.iter().rposition(|s| matches!(s, MiniShortcut::AutoPick | MiniShortcut::AutoBan));
+    let c = p();
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 6.0;
-        if !in_cs {
-            let mut accept = cfg.gameflow.auto_accept;
-            if switch(ui, tr("Auto accept"), &mut accept) {
-                lcu::config::update(|c| c.gameflow.auto_accept = accept);
-            }
-            let mut queue = cfg.gameflow.auto_matchmaking;
-            if switch(ui, tr("Auto queue"), &mut queue) {
-                lcu::config::update(|c| c.gameflow.auto_matchmaking = queue);
-            }
-        }
-        // Pick and ban settings belong to the game mode of the champion select.
-        if let Some(g) = group {
-            let (mut pick, mut ban) = (cfg.select.pick_of(g), cfg.select.ban_of(g));
-            if switch(ui, tr("Auto pick"), &mut pick.enabled) {
-                lcu::config::update(|c| {
-                    c.select.pick.insert(g.to_string(), pick.clone());
-                });
-            }
-            if switch(ui, tr("Auto ban"), &mut ban.enabled) {
-                lcu::config::update(|c| {
-                    c.select.ban.insert(g.to_string(), ban.clone());
-                });
-            }
-            // Pause of the auto pick and ban, for this champion select only.
-            if status.in_champ_select && (pick.enabled || ban.enabled) {
-                ui.horizontal(|ui| {
-                    if status.temporarily_disabled {
-                        ui.label(theme::text(tr("Paused for this champion select"), 13.0).color(p().yellow));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if theme::button(ui, theme::Kind::Primary, Some(ic::PLAY), tr("Re-enable")).clicked() {
-                                select::set_temporarily_disabled(false);
-                            }
-                        });
+        for (idx, item) in visible.iter().copied().enumerate() {
+            match item {
+                MiniShortcut::AutoAccept => {
+                    let mut on = cfg.gameflow.auto_accept;
+                    if switch(ui, tr("Auto accept"), &mut on) {
+                        lcu::config::update(|c| c.gameflow.auto_accept = on);
+                    }
+                }
+                MiniShortcut::AutoQueue => {
+                    let mut on = cfg.gameflow.auto_matchmaking;
+                    if switch(ui, tr("Auto queue"), &mut on) {
+                        lcu::config::update(|c| c.gameflow.auto_matchmaking = on);
+                    }
+                }
+                MiniShortcut::AutoPick => {
+                    if let Some(g) = group {
+                        let mut pick = cfg.select.pick_of(g);
+                        if switch(ui, tr("Auto pick"), &mut pick.enabled) {
+                            lcu::config::update(|c| {
+                                c.select.pick.insert(g.to_string(), pick.clone());
+                            });
+                        }
+                    }
+                }
+                MiniShortcut::AutoBan => {
+                    if let Some(g) = group {
+                        let mut ban = cfg.select.ban_of(g);
+                        if switch(ui, tr("Auto ban"), &mut ban.enabled) {
+                            lcu::config::update(|c| {
+                                c.select.ban.insert(g.to_string(), ban.clone());
+                            });
+                        }
+                    }
+                }
+                MiniShortcut::MutePlayers => {
+                    let mut on = cfg.mute.champ_select;
+                    if switch(ui, tr("Mute the other players"), &mut on) {
+                        lcu::config::update(|c| c.mute.champ_select = on);
+                    }
+                }
+                MiniShortcut::AutoHonor => {
+                    let mut on = cfg.gameflow.auto_honor;
+                    if switch(ui, tr("Auto honor"), &mut on) {
+                        lcu::config::update(|c| c.gameflow.auto_honor = on);
+                    }
+                }
+                MiniShortcut::PlayAgain => {
+                    let mut on = cfg.gameflow.play_again;
+                    if switch(ui, tr("Play again"), &mut on) {
+                        lcu::config::update(|c| c.gameflow.play_again = on);
+                    }
+                }
+                MiniShortcut::RespawnTimer => {
+                    let mut on = cfg.respawn.enabled;
+                    if switch(ui, tr("Respawn timer"), &mut on) {
+                        lcu::config::update(|c| c.respawn.enabled = on);
+                    }
+                }
+                MiniShortcut::AutoRecord => {
+                    let mut on = app.auto_record;
+                    if switch(ui, tr("Auto record"), &mut on) {
+                        crate::mini::send_cmd(MiniCmd::SetAutoRecord(on));
+                    }
+                }
+                MiniShortcut::RecordMic => {
+                    let mut on = app.mic;
+                    if switch(ui, tr("Record microphone"), &mut on) {
+                        crate::mini::send_cmd(MiniCmd::SetMic(on));
+                    }
+                }
+                MiniShortcut::MinimapBeep => {
+                    let mut on = app.map_beep_enabled;
+                    if switch(ui, tr("Minimap beep"), &mut on) {
+                        crate::mini::send_cmd(MiniCmd::SetMinimapBeep(on));
+                    }
+                }
+                MiniShortcut::EnemySpells => {
+                    let mut on = app.overlay_enabled;
+                    if switch(ui, tr("Enemy summoner spells"), &mut on) {
+                        crate::mini::send_cmd(MiniCmd::SetEnemySpells(on));
+                    }
+                }
+                MiniShortcut::CoachMode => {
+                    let mut on = app.coach_enabled;
+                    if switch(ui, tr("Coach mode"), &mut on) {
+                        crate::mini::send_cmd(MiniCmd::SetCoachMode(on));
+                    }
+                }
+                MiniShortcut::ToggleRecord => {
+                    let (label, dot, hint) = if app.recording {
+                        (tr("Stop recording"), Some(c.red), Some((tr("Live"), c.red)))
                     } else {
-                        ui.label(theme::secondary(tr("Only for this champion select"), 12.0));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if theme::button(ui, theme::Kind::Secondary, Some(ic::PAUSE), tr("Pause")).clicked() {
-                                select::set_temporarily_disabled(true);
+                        (tr("Start recording"), None, None)
+                    };
+                    if action_row(ui, item.icon(), label, hint, dot, true) {
+                        crate::mini::dispatch_recorder(Action::ToggleRecord);
+                    }
+                }
+                MiniShortcut::SaveClip => {
+                    let can_clip = app.recording || app.buffering;
+                    let hint = (!can_clip).then_some((tr("Idle"), c.text2));
+                    if action_row(ui, item.icon(), tr("Save instant clip"), hint, None, can_clip) {
+                        crate::mini::dispatch_recorder(Action::SaveReplay);
+                    }
+                }
+                MiniShortcut::CopyCoachCode => {
+                    let copied = COPIED_AT
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
+                    let has_code = !app.coach_code.is_empty();
+                    let hint = if copied { Some((tr("Copied"), c.green)) } else { None };
+                    if action_row(ui, item.icon(), tr("Copy coach code"), hint, None, has_code) {
+                        ui.ctx().copy_text(app.coach_code.clone());
+                        *COPIED_AT.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                    }
+                }
+                MiniShortcut::FindMatch => {
+                    let in_queue = phase == "Matchmaking";
+                    let (icon, label, hint) = if in_queue {
+                        (ic::STOP, tr("Cancel queue"), Some((tr("In queue"), c.yellow)))
+                    } else {
+                        (ic::PLAY, tr("Find match"), None)
+                    };
+                    if action_row(ui, icon, label, hint, None, true) {
+                        if in_queue {
+                            lcu::spawn_call("cancel queue", |api| api.delete("/lol-lobby/v2/lobby/matchmaking/search").map(|_| ()));
+                        } else {
+                            lcu::spawn_call("find match", |api| api.post("/lol-lobby/v2/lobby/matchmaking/search", None).map(|_| ()));
+                        }
+                    }
+                }
+            }
+            // Pause of the auto pick and ban, right below the last pick/ban switch.
+            if Some(idx) == last_pick_ban_idx {
+                if let Some(g) = group {
+                    let (pick, ban) = (cfg.select.pick_of(g), cfg.select.ban_of(g));
+                    if status.in_champ_select && (pick.enabled || ban.enabled) {
+                        ui.horizontal(|ui| {
+                            if status.temporarily_disabled {
+                                ui.label(theme::text(tr("Paused for this champion select"), 13.0).color(p().yellow));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if theme::button(ui, theme::Kind::Primary, Some(ic::PLAY), tr("Re-enable")).clicked() {
+                                        select::set_temporarily_disabled(false);
+                                    }
+                                });
+                            } else {
+                                ui.label(theme::secondary(tr("Only for this champion select"), 12.0));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if theme::button(ui, theme::Kind::Secondary, Some(ic::PAUSE), tr("Pause")).clicked() {
+                                        select::set_temporarily_disabled(true);
+                                    }
+                                });
                             }
                         });
                     }
+                }
+            }
+        }
+    });
+}
+
+/// Inline editor inside Mini Lookout to add, remove and reorder shortcuts.
+fn shortcut_editor(ui: &mut Ui, app: &AppState) {
+    let mut list = app.shortcuts.clone();
+    let mut changed = false;
+    theme::card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.spacing_mut().item_spacing.y = 4.0;
+        ui.horizontal(|ui| {
+            ui.label(theme::bold(tr("Shortcuts"), 13.0));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if theme::button(ui, theme::Kind::Primary, None, tr("Done")).clicked() {
+                    *EDITING.lock().unwrap_or_else(|e| e.into_inner()) = false;
+                }
+                if list != MiniShortcut::defaults()
+                    && theme::button(ui, theme::Kind::Secondary, None, tr("Reset")).clicked()
+                {
+                    list = MiniShortcut::defaults();
+                    changed = true;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        if list.is_empty() {
+            ui.label(theme::secondary(tr("No shortcuts selected."), 12.0));
+        } else {
+            let len = list.len();
+            let mut move_up: Option<usize> = None;
+            let mut move_down: Option<usize> = None;
+            let mut remove: Option<usize> = None;
+            for (i, item) in list.iter().copied().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.label(theme::secondary(item.icon(), 13.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if theme::icon_button(ui, ic::X, false, tr("Remove")).clicked() {
+                            remove = Some(i);
+                        }
+                        if ui.add_enabled_ui(i + 1 < len, |ui| theme::icon_button(ui, ic::ARROW_DOWN, false, tr("Move down"))).inner.clicked() {
+                            move_down = Some(i);
+                        }
+                        if ui.add_enabled_ui(i > 0, |ui| theme::icon_button(ui, ic::ARROW_UP, false, tr("Move up"))).inner.clicked() {
+                            move_up = Some(i);
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(theme::text(item.label(), 12.5)).truncate());
+                        });
+                    });
+                });
+            }
+            if let Some(i) = move_up {
+                list.swap(i - 1, i);
+                changed = true;
+            } else if let Some(i) = move_down {
+                list.swap(i, i + 1);
+                changed = true;
+            } else if let Some(i) = remove {
+                list.remove(i);
+                changed = true;
+            }
+        }
+        let available: Vec<MiniShortcut> = MiniShortcut::ALL.iter().copied().filter(|s| !list.contains(s)).collect();
+        if !available.is_empty() {
+            ui.add_space(6.0);
+            let sep = ui.available_rect_before_wrap();
+            theme::separator_h(ui, sep.top(), sep.left()..=sep.right());
+            ui.add_space(6.0);
+            ui.label(theme::secondary(tr("Add shortcut"), 12.0));
+            for item in available {
+                ui.horizontal(|ui| {
+                    ui.label(theme::secondary(item.icon(), 13.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if theme::icon_button(ui, ic::PLUS, false, tr("Add")).clicked() {
+                            list.push(item);
+                            changed = true;
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(egui::Label::new(theme::text(item.label(), 12.5)).truncate());
+                        });
+                    });
                 });
             }
         }
-        let mut mute = cfg.mute.champ_select;
-        if switch(ui, tr("Mute the other players"), &mut mute) {
-            lcu::config::update(|c| c.mute.champ_select = mute);
-        }
     });
+    if changed {
+        crate::mini::send_cmd(MiniCmd::SetShortcuts(list));
+    }
 }
 
 /// Players of the champion select or game, by team.
