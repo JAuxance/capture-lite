@@ -164,9 +164,9 @@ struct VideoMeta {
     title: String,
     #[allow(dead_code)]
     kda: Option<(usize, usize, usize)>,
-    /// League game: champion played and outcome (`true` = win), when known.
+    /// League game: champion played and outcome, when known.
     champion: Option<String>,
-    win: Option<bool>,
+    result: Option<titles::GameResult>,
     /// Skin played (0 = base skin), for the splash art.
     skin: u32,
     /// Best kill streak of the video, translated ("Triple kill").
@@ -363,8 +363,14 @@ fn paint_game_band(painter: &egui::Painter, trect: Rect, meta: &VideoMeta, art: 
     // Result pill, top right.
     let pad = sz(0.034, 7.0, 20.0);
     let edge = sz(0.026, 6.0, 14.0);
-    if let Some(win) = meta.win {
-        let (label, color) = if win { (tr("Victory"), c.green) } else { (tr("Defeat"), c.red) };
+    if let Some(res) = meta.result {
+        let (label, color) = match res {
+            titles::GameResult::Victory => (tr("Victory"), c.green),
+            titles::GameResult::Defeat => (tr("Defeat"), c.red),
+            titles::GameResult::Remake => (tr("Remake"), Color32::from_rgb(0x9E, 0xA3, 0xAE)),
+            titles::GameResult::Afk => (tr("AFK"), c.yellow),
+            titles::GameResult::Ban => (tr("Ban"), Color32::from_rgb(0xC0, 0x84, 0xFC)),
+        };
         let g = painter.layout_no_wrap(label.to_uppercase(), bold(sz(0.026, 9.0, 13.0)), fade(Color32::from_rgb(0x0C, 0x0B, 0x10)));
         let (px, py) = (sz(0.022, 6.0, 11.0), sz(0.009, 2.0, 5.0));
         let pill = Rect::from_min_size(pos2(trect.right() - edge - g.size().x - 2.0 * px, trect.top() + edge), g.size() + vec2(2.0 * px, 2.0 * py));
@@ -819,7 +825,7 @@ impl App {
             title: self.compute_title(v),
             kda: self.compute_kda(v),
             champion: champion.map(str::to_string),
-            win: result.and_then(titles::is_win),
+            result: result.and_then(titles::parse_result),
             skin: self.skin_of(v),
         };
         self.video_meta.borrow_mut().insert(v.uuid.clone(), m.clone());
@@ -1951,7 +1957,7 @@ impl App {
         let painter = ui.painter();
         let meta = self.meta_of(v);
         // A game with stats gets the League band along the bottom edge.
-        let has_band = meta.kda.is_some() || meta.champion.is_some() || meta.win.is_some();
+        let has_band = meta.kda.is_some() || meta.champion.is_some() || meta.result.is_some();
         if !has_band {
             // Bottom gradient so the white badges stay readable.
             let band = Rect::from_min_max(pos2(trect.left(), trect.bottom() - 34.0), trect.max);
@@ -2047,12 +2053,6 @@ impl App {
         // The League band and the preview are square meshes: the page colour
         // is painted back over the corners so every layer follows the rounding.
         mask_corners(painter, trect, 6.0, c.bg);
-        // Outcome border (green for Victory, red for Defeat) so the result
-        // stands out immediately while scanning the library.
-        if let Some(win) = meta.win {
-            let col = if win { c.green } else { c.red };
-            painter.rect_stroke(trect.shrink(1.0), Rounding::same(5.0), Stroke::new(2.0_f32, col.gamma_multiply(0.85)));
-        }
         // Hover: a thin light outline on the picture, nothing that moves.
         // Painted last so the League band does not cover it, and inset by
         // half its width so it stays inside the picture's rounded edge.

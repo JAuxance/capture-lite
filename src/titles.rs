@@ -26,13 +26,26 @@ pub fn is_meta(kind: &str) -> bool {
     kind.starts_with("meta_")
 }
 
-/// Outcome of a game from its stored result label: `Some(true)` for a win.
-/// The label is in whichever language was active when the game ended, so
-/// the English and French spellings are both recognised.
-pub fn is_win(label: &str) -> Option<bool> {
+/// Outcome of a League game, displayed as a pill on the video thumbnail.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GameResult {
+    Victory,
+    Defeat,
+    Remake,
+    Afk,
+    Ban,
+}
+
+/// Outcome of a game from its stored result label.
+/// The label may be in whichever language was active when the game ended, so
+/// both English and French spellings are recognised.
+pub fn parse_result(label: &str) -> Option<GameResult> {
     match label {
-        "Victory" | "Victoire" => Some(true),
-        "Defeat" | "Défaite" => Some(false),
+        "Victory" | "Victoire" => Some(GameResult::Victory),
+        "Defeat" | "Défaite" => Some(GameResult::Defeat),
+        "Remake" => Some(GameResult::Remake),
+        "AFK" | "Afk" => Some(GameResult::Afk),
+        "Ban" | "Vanguard" => Some(GameResult::Ban),
         _ => None,
     }
 }

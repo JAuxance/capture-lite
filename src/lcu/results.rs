@@ -79,35 +79,60 @@ impl Feature for Results {
     }
 }
 
-/// Parses win/loss from `/lol-end-of-game/v1/eog-stats-block`.
-/// Returns `None` for remakes or unrecognised payloads.
-fn parse_eog_win(v: &Value) -> Option<bool> {
-    if v.get("gameEndedInEarlySurrender").and_then(Value::as_bool) == Some(true) {
-        return None;
+/// Parses the game outcome (`Victory`, `Defeat`, `Remake`, `AFK`, `Ban`)
+/// from `/lol-end-of-game/v1/eog-stats-block`.
+fn parse_eog_result(v: &Value) -> Option<&'static str> {
+    let eog_res = v.get("endOfGameResult").and_then(Value::as_str).unwrap_or("");
+    if eog_res.contains("AntiCheat")
+        || eog_res.contains("Vanguard")
+        || v.get("vanguardTerminated").and_then(Value::as_bool) == Some(true)
+    {
+        return Some("Ban");
+    }
+    let local_leaver = v.pointer("/localPlayer/leaver").and_then(Value::as_bool) == Some(true)
+        || v.pointer("/localPlayer/wasAfk").and_then(Value::as_bool) == Some(true)
+        || v.pointer("/localPlayer/stats/LEAVER").and_then(Value::as_i64).is_some_and(|n| n > 0);
+    if local_leaver {
+        return Some("AFK");
+    }
+    if v.get("gameEndedInEarlySurrender").and_then(Value::as_bool) == Some(true) || eog_res.starts_with("Abort_") {
+        return Some("Remake");
     }
     if let Some(stats) = v.pointer("/localPlayer/stats") {
         if stats.get("WIN").and_then(Value::as_i64).is_some_and(|n| n > 0) {
-            return Some(true);
+            return Some("Victory");
         }
         if stats.get("LOSE").and_then(Value::as_i64).is_some_and(|n| n > 0) {
-            return Some(false);
+            return Some("Defeat");
         }
     }
     let my_team = v.pointer("/localPlayer/teamId").and_then(Value::as_i64)?;
     let teams = v.get("teams")?.as_array()?;
-    teams
+    let win = teams
         .iter()
         .find(|t| t.get("teamId").and_then(Value::as_i64) == Some(my_team))
         .and_then(|t| t.get("isWinningTeam"))
-        .and_then(Value::as_bool)
+        .and_then(Value::as_bool)?;
+    Some(if win { "Victory" } else { "Defeat" })
 }
 
 /// Fetches the end-of-game stats block and saves its result.
 fn sync_eog(api: &Lcu) {
     let Ok(v) = api.get("/lol-end-of-game/v1/eog-stats-block") else { return };
-    let Some(win) = parse_eog_win(&v) else { return };
-    let label = if win { "Victory" } else { "Defeat" };
+    let Some(label) = parse_eog_result(&v) else { return };
     save_results(&[(crate::util::now_ms(), label)]);
+}
+
+/// True when the raw match-history entry marks the local participant as AFK / leaver.
+fn history_participant_afk(entry: &Value, participant_id: i64) -> bool {
+    let Some(ps) = entry.get("participants").and_then(Value::as_array) else { return false };
+    let Some(p) = ps.iter().find(|p| p.get("participantId").and_then(Value::as_i64) == Some(participant_id)).or_else(|| ps.first()) else {
+        return false;
+    };
+    p.get("leaver").and_then(Value::as_bool) == Some(true)
+        || p.get("wasAfk").and_then(Value::as_bool) == Some(true)
+        || p.pointer("/stats/leaver").and_then(Value::as_bool) == Some(true)
+        || p.pointer("/stats/wasAfk").and_then(Value::as_bool) == Some(true)
 }
 
 /// Fetches the player's recent match list (single request) and saves missing results.
@@ -123,10 +148,16 @@ fn sync_history(api: &Lcu, puuid: &str, count: usize) {
             continue;
         }
         let Some(me) = g.participant(puuid).or_else(|| g.participants.first()) else { continue };
-        let label = match me.outcome {
-            Outcome::Win => "Victory",
-            Outcome::Loss => "Defeat",
-            Outcome::Remake | Outcome::Abort => continue,
+        let label = if g.end_of_game_result.contains("AntiCheat") || g.end_of_game_result.contains("Vanguard") {
+            "Ban"
+        } else if history_participant_afk(entry, me.participant_id) {
+            "AFK"
+        } else {
+            match me.outcome {
+                Outcome::Win => "Victory",
+                Outcome::Loss => "Defeat",
+                Outcome::Remake | Outcome::Abort => "Remake",
+            }
         };
         candidates.push((g.ended_ms() as f64, label));
     }
@@ -169,8 +200,8 @@ mod tests {
     fn eog_win_from_stats() {
         let win = json!({ "localPlayer": { "stats": { "WIN": 1 } } });
         let loss = json!({ "localPlayer": { "stats": { "LOSE": 1 } } });
-        assert_eq!(parse_eog_win(&win), Some(true));
-        assert_eq!(parse_eog_win(&loss), Some(false));
+        assert_eq!(parse_eog_result(&win), Some("Victory"));
+        assert_eq!(parse_eog_result(&loss), Some("Defeat"));
     }
 
     #[test]
@@ -182,16 +213,25 @@ mod tests {
                 { "teamId": 200, "isWinningTeam": true }
             ]
         });
-        assert_eq!(parse_eog_win(&v), Some(true));
+        assert_eq!(parse_eog_result(&v), Some("Victory"));
     }
 
     #[test]
-    fn eog_ignores_remake() {
-        let v = json!({
+    fn eog_detects_remake_afk_and_ban() {
+        let remake = json!({
             "gameEndedInEarlySurrender": true,
             "localPlayer": { "stats": { "WIN": 1 } }
         });
-        assert_eq!(parse_eog_win(&v), None);
+        let afk = json!({
+            "localPlayer": { "leaver": true, "stats": { "LOSE": 1 } }
+        });
+        let ban = json!({
+            "endOfGameResult": "Abort_AntiCheatExit",
+            "localPlayer": { "stats": {} }
+        });
+        assert_eq!(parse_eog_result(&remake), Some("Remake"));
+        assert_eq!(parse_eog_result(&afk), Some("AFK"));
+        assert_eq!(parse_eog_result(&ban), Some("Ban"));
     }
 
     #[test]

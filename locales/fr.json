@@ -1516,5 +1516,7 @@
   "Start recording": "Démarrer l'enregistrement",
   "Stop recording": "Arrêter l'enregistrement",
   "Switch": "Interrupteur",
-  "Switches and quick actions shown in Mini Lookout": "Interrupteurs et actions rapides affichés dans Mini Lookout"
+  "Switches and quick actions shown in Mini Lookout": "Interrupteurs et actions rapides affichés dans Mini Lookout",
+  "AFK": "AFK",
+  "Ban": "Ban"
 }
