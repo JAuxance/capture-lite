@@ -98,8 +98,8 @@ fn window(ctx: &egui::Context) {
         let out = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| body(ui, &mut anim_pad));
         content_h = out.content_size.y;
     });
-    // Fit the window height to its content (no empty void at the bottom).
-    let target_h = (content_h - anim_pad + 24.0 + 4.0).clamp(MIN_H, MAX_H).round();
+    // Fit the window height tightly to its content (12 px top + 12 px bottom).
+    let target_h = (content_h - anim_pad + 24.0).clamp(MIN_H, MAX_H).ceil();
     if let Some(ir) = ctx.input(|i| i.viewport().inner_rect) {
         let mut last_h = LAST_HEIGHT.lock().unwrap_or_else(|e| e.into_inner());
         let diff_cur = (target_h - ir.height()).abs();
@@ -137,7 +137,7 @@ fn body(ui: &mut Ui, anim_pad: &mut f32) {
         ui.label(theme::bold("Lookout", 15.0));
         let mut sub = phase_label(snap.phase()).to_string();
         if connected && v.stage.queue_id > 0 && v.stage.phase != Phase::Unavailable {
-            sub = format!("{sub} — {}", assets::queue(v.stage.queue_id));
+            sub = format!("{sub}  ·  {}", assets::queue(v.stage.queue_id));
         }
         let sub = if connected { sub } else { tr("Not connected").to_string() };
         // Buttons first, the subtitle cut to what is left: a long queue
@@ -549,8 +549,13 @@ fn players(ui: &mut Ui, v: &View) {
         };
         ui.label(theme::bold(title, 13.0));
         ui.add_space(4.0);
+        let mut first = true;
         for puuid in members {
             if let Some(pl) = v.players.get(puuid) {
+                if !first {
+                    ui.add_space(4.0);
+                }
+                first = false;
                 player_row(ui, v, pl, 30.0);
             }
         }
@@ -604,7 +609,6 @@ fn player_row(ui: &mut Ui, v: &View, pl: &Player, icon_size: f32) {
             });
         });
     });
-    ui.add_space(4.0);
 }
 
 /// "Solo Gold II · 54% (20) · KDA 3.1", with whatever is loaded.
