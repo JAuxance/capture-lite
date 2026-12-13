@@ -87,6 +87,8 @@ pub struct Session {
     peer: iroh::EndpointId,
     /// Name this coach announces to the player.
     my_name: String,
+    /// Two-way sharing requested when connecting.
+    mutual: bool,
     /// Endpoint used by this session, kept for reconnections.
     endpoint: Mutex<Option<iroh::Endpoint>>,
     /// Number of the current connection attempt (older ones go quiet).
@@ -704,7 +706,7 @@ impl Session {
         }
         *me.conn.lock().unwrap() = Some(conn.clone());
         me.set(Status::Waiting);
-        let hello = Request::Hello { name: me.my_name.clone(), version: crate::updater::VERSION.into() };
+        let hello = Request::Hello { name: me.my_name.clone(), version: crate::updater::VERSION.into(), mutual: me.mutual };
         let t = std::time::Instant::now();
         let reply = tokio::time::timeout(DECISION_TIMEOUT + Duration::from_secs(15), request(&conn, &hello, 64 * 1024)).await;
         // Slow answer: the player must have accepted by hand.
@@ -722,8 +724,18 @@ impl Session {
             Ok(HelloReply::Accepted { name }) => {
                 let name = super::clean_name(&name, "Player");
                 *me.name.lock().unwrap() = name.clone();
-                let (id, n) = (me.id.clone(), name);
-                let _ = tokio::task::spawn_blocking(move || Db::open(&paths::get().db).and_then(|db| db.remember_peer(&id, &n))).await;
+                let (id, n, mutual) = (me.id.clone(), name, me.mutual);
+                let _ = tokio::task::spawn_blocking(move || {
+                    Db::open(&paths::get().db).and_then(|db| {
+                        db.remember_peer(&id, &n)?;
+                        if mutual {
+                            // Update the pre-allowed entry with the peer's real name.
+                            let _ = db.allow_coach(&id, &n);
+                        }
+                        Ok(())
+                    })
+                })
+                .await;
                 me.in_game_warned.store(false, Ordering::Relaxed);
                 me.set(Status::Connected);
                 runtime().spawn(me.clone().live_inbox(conn.clone()));
@@ -852,11 +864,20 @@ fn accept_player_annotation(lib: &Library, a: &crate::annotate::Annotation) -> b
 /// Connects to the player whose code was pasted. The outcome arrives through
 /// `CoachEvent::RemoteChanged` (see `Session::status`).
 pub fn connect(code: &str, my_name: String, notify: Notify) -> Result<Arc<Session>, String> {
+    connect_with(code, my_name, false, notify)
+}
+
+/// Connects to the player with two-way sharing requested.
+pub fn connect_mutual(code: &str, my_name: String, notify: Notify) -> Result<Arc<Session>, String> {
+    connect_with(code, my_name, true, notify)
+}
+
+fn connect_with(code: &str, my_name: String, mutual: bool, notify: Notify) -> Result<Arc<Session>, String> {
     let peer = parse_code(code).ok_or(tr("Invalid code"))?;
     if super::id_string(&peer) == super::my_code() {
         return Err(tr("That's your own code").into());
     }
-    connect_on(super::endpoint, peer, my_name, notify)
+    connect_on_with(super::endpoint, peer, my_name, mutual, notify)
 }
 
 /// Same as `connect`, with the local endpoint to use supplied by `endpoint`
@@ -865,6 +886,16 @@ pub(super) fn connect_on(
     endpoint: impl FnOnce() -> Result<iroh::Endpoint, String> + Send + 'static,
     peer: iroh::EndpointId,
     my_name: String,
+    notify: Notify,
+) -> Result<Arc<Session>, String> {
+    connect_on_with(endpoint, peer, my_name, false, notify)
+}
+
+fn connect_on_with(
+    endpoint: impl FnOnce() -> Result<iroh::Endpoint, String> + Send + 'static,
+    peer: iroh::EndpointId,
+    my_name: String,
+    mutual: bool,
     notify: Notify,
 ) -> Result<Arc<Session>, String> {
     let id = super::id_string(&peer);
@@ -885,6 +916,7 @@ pub(super) fn connect_on(
         notify,
         peer,
         my_name,
+        mutual,
         endpoint: Mutex::new(None),
         gen: AtomicU64::new(0),
         has_library: AtomicBool::new(false),
@@ -1103,7 +1135,7 @@ mod tests {
 
         // The player receives the request and always accepts.
         let id = wait("request", 60, || match rx.try_recv() {
-            Ok(AppEvent::Coach(CoachEvent::Request { id, name })) => {
+            Ok(AppEvent::Coach(CoachEvent::Request { id, name, .. })) => {
                 assert_eq!(name, "Coach");
                 Some(id)
             }

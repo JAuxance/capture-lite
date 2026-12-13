@@ -124,21 +124,31 @@ fn body(ui: &mut Ui) {
         ui.label(theme::secondary(tr("Start the League client: Lookout connects to it by itself."), 12.5));
         return;
     }
-    switches(ui, snap.phase());
-    let status = select::status();
-    if status.in_champ_select && !status.pending.is_empty() {
-        ui.add_space(10.0);
-        let now = Instant::now();
-        for pd in &status.pending {
-            let left = pd.fire_at.saturating_duration_since(now).as_secs_f32();
-            ui.horizontal(|ui| {
-                super::widgets::asset_image(ui, &assets::champion_icon(pd.champion), 20.0, 5.0);
-                let text = trf(pd.kind.sentence(), &[("champion", &select::champion_name(pd.champion)), ("s", &format!("{left:.1}"))]);
-                ui.add(egui::Label::new(theme::text(text, 12.5).color(c.text)).wrap());
-            });
-        }
+    let in_cs = snap.phase() == "ChampSelect";
+    // Smooth fade + gentle slide when switching between lobby and champion select.
+    let appear = theme::anim::appear(ui.ctx(), egui::Id::new(("mini-phase", in_cs)));
+    if appear < 1.0 {
+        ui.ctx().request_repaint();
     }
-    players(ui, &v);
+    ui.add_space(6.0 * (1.0 - appear));
+    ui.scope(|ui| {
+        ui.multiply_opacity(appear);
+        switches(ui, snap.phase());
+        let status = select::status();
+        if status.in_champ_select && !status.pending.is_empty() {
+            ui.add_space(10.0);
+            let now = Instant::now();
+            for pd in &status.pending {
+                let left = pd.fire_at.saturating_duration_since(now).as_secs_f32();
+                ui.horizontal(|ui| {
+                    super::widgets::asset_image(ui, &assets::champion_icon(pd.champion), 20.0, 5.0);
+                    let text = trf(pd.kind.sentence(), &[("champion", &select::champion_name(pd.champion)), ("s", &format!("{left:.1}"))]);
+                    ui.add(egui::Label::new(theme::text(text, 12.5).color(c.text)).wrap());
+                });
+            }
+        }
+        players(ui, &v);
+    });
 }
 
 /// One switch line; returns true when it was flipped.
@@ -155,15 +165,15 @@ fn switches(ui: &mut Ui, phase: &str) {
     let cfg = lcu::config::get();
     let status = select::status();
     let group = status.group;
-    let in_game = matches!(phase, "GameStart" | "InProgress" | "Reconnect");
+    let in_cs = phase == "ChampSelect";
     theme::card().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.spacing_mut().item_spacing.y = 6.0;
-        let mut accept = cfg.gameflow.auto_accept;
-        if switch(ui, tr("Auto accept"), &mut accept) {
-            lcu::config::update(|c| c.gameflow.auto_accept = accept);
-        }
-        if !in_game {
+        if !in_cs {
+            let mut accept = cfg.gameflow.auto_accept;
+            if switch(ui, tr("Auto accept"), &mut accept) {
+                lcu::config::update(|c| c.gameflow.auto_accept = accept);
+            }
             let mut queue = cfg.gameflow.auto_matchmaking;
             if switch(ui, tr("Auto queue"), &mut queue) {
                 lcu::config::update(|c| c.gameflow.auto_matchmaking = queue);

@@ -174,7 +174,7 @@ fn mini_lookout(ui: &mut Ui, width: f32, d: &mut Settings) {
                 theme::toggle(ui, &mut d.mini_enabled);
             });
             if d.mini_enabled {
-                g.row(tr("Show in champion select"), Some(tr("Opens by itself when a champion select starts and closes after it")), |ui| {
+                g.row(tr("Show in lobby and champion select"), Some(tr("Opens by itself in the lobby and champion select, and closes in game")), |ui| {
                     theme::toggle(ui, &mut d.mini_auto_show);
                 });
                 g.row(tr("See it now"), None, |ui| {

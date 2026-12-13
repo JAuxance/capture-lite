@@ -378,7 +378,7 @@ fn loading_over(first: Option<f64>, live: Option<&crate::lol::LiveSnapshot>) -> 
 /// registered hotkey does not always reach us while the game is in front.
 pub fn spawn_watcher() {
     std::thread::spawn(|| {
-        let (mut was_cs, mut was_game) = (false, false);
+        let (mut was_allowed, mut was_game) = (false, false);
         // The loading screen of this game has not been handled yet.
         let mut loading_armed = false;
         let mut loading_since: Option<Instant> = None;
@@ -406,16 +406,11 @@ pub fn spawn_watcher() {
             let phase = crate::lcu::snapshot().phase().to_string();
             let game = game_running(&phase);
             let allowed = mini_phase_allowed(&phase) && !game;
-            let in_cs = phase == "ChampSelect" && !game;
             if (!mini_enabled() || !allowed) && MINI.visible() {
                 MINI.hide();
-            } else if in_cs != was_cs && mini_enabled() {
-                if in_cs && AUTO_SHOW.load(Ordering::Relaxed) && !MINI.visible() {
-                    MINI.show();
-                    MINI.auto_shown.store(true, Ordering::Relaxed);
-                } else if !in_cs && MINI.auto_shown.load(Ordering::Relaxed) {
-                    MINI.hide();
-                }
+            } else if allowed && !was_allowed && mini_enabled() && AUTO_SHOW.load(Ordering::Relaxed) && !MINI.visible() {
+                MINI.show();
+                MINI.auto_shown.store(true, Ordering::Relaxed);
             }
             if game && !was_game {
                 loading_armed = true;
@@ -492,7 +487,7 @@ pub fn spawn_watcher() {
                     win::repaint(h);
                 }
             }
-            was_cs = in_cs;
+            was_allowed = allowed;
             was_game = game;
         }
     });

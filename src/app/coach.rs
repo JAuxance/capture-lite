@@ -23,8 +23,8 @@ pub(super) struct CoachUi {
     pub(super) events: Vec<GameEvent>,
     /// Last link status seen, to react only to actual changes.
     last_status: Option<Link>,
-    /// Player side: access requests waiting for an answer, as (id, name).
-    requests: Vec<(String, String)>,
+    /// Player side: access requests waiting for an answer, as (id, name, mutual).
+    requests: Vec<(String, String, bool)>,
     /// Player side: coaches connected right now, as (id, name).
     sessions: Vec<(String, String)>,
     /// Player side: coaches accepted for good, as (id, name).
@@ -33,8 +33,8 @@ pub(super) struct CoachUi {
     peers: Vec<(String, String)>,
     /// This machine's own code, the one a player gives to a coach.
     pub(super) code: String,
-    /// "Follow a player" dialog: the code typed and the error, if any.
-    pub(super) add: Option<(String, Option<String>)>,
+    /// "Follow a player" dialog: (code typed, two-way sharing, error if any).
+    pub(super) add: Option<(String, bool, Option<String>)>,
     /// "Rename" dialog: (player id, name typed).
     rename: Option<(String, String)>,
     /// The "change my code" button is waiting for confirmation.
@@ -201,6 +201,7 @@ impl App {
     pub(super) fn coach_init(&mut self) {
         self.coach.peers = self.db.coach_peers();
         self.coach.allowed = self.db.coaches_allowed();
+        self.coach.allowed = self.db.coaches_allowed();
         self.coach.code = remote::my_code();
         self.coach_configure();
         self.coaching_reload();
@@ -233,9 +234,9 @@ impl App {
     /// Handles an event coming from the network threads (host or client side).
     pub(super) fn coach_event(&mut self, ev: CoachEvent) {
         match ev {
-            CoachEvent::Request { id, name } => {
-                if !self.coach.requests.iter().any(|(i, _)| *i == id) {
-                    self.coach.requests.push((id, name));
+            CoachEvent::Request { id, name, mutual } => {
+                if !self.coach.requests.iter().any(|(i, _, _)| *i == id) {
+                    self.coach.requests.push((id, name, mutual));
                 }
                 // Window in the background: bring it up, except during a game (the
                 // request then waits for the end of the game, or expires).
@@ -244,7 +245,7 @@ impl App {
                 }
             }
             CoachEvent::RequestClosed { id } => {
-                self.coach.requests.retain(|(i, _)| *i != id);
+                self.coach.requests.retain(|(i, _, _)| *i != id);
                 self.live_request_closed(&id);
             }
             CoachEvent::ReviewChanged { video, by, done } => {
@@ -266,6 +267,7 @@ impl App {
             CoachEvent::SessionsChanged => {
                 self.coach.sessions = host::sessions();
                 self.coach.allowed = self.db.coaches_allowed();
+                self.coach.peers = self.db.coach_peers();
             }
             CoachEvent::RemoteChanged => {
                 self.remote_changed();
@@ -298,6 +300,7 @@ impl App {
         self.coach.events = s.events();
         self.video_meta.borrow_mut().clear();
         self.coach.peers = self.db.coach_peers();
+        self.coach.allowed = self.db.coaches_allowed();
         if self.player_video.as_ref().is_some_and(is_remote) {
             // Video moved to the trash by the player: stop showing it.
             let gone = status == Link::Connected
@@ -332,18 +335,41 @@ impl App {
     }
 
     /// Follows the player whose code is given (or reconnects to them).
-    pub(super) fn follow(&mut self, code: &str) -> Result<(), String> { // 1.6.0 offline: also called by the inbox
+    pub(super) fn follow(&mut self, code: &str) -> Result<(), String> {
+        self.follow_with(code, false)
+    }
+
+    /// Follows the player whose code is given, optionally requesting two-way
+    /// sharing (enables our own host if needed and pre-allows the peer).
+    fn follow_with(&mut self, code: &str, mutual: bool) -> Result<(), String> {
         let id = remote::parse_code(code).map(|k| remote::id_string(&k)).ok_or(tr("Invalid code"))?;
-        // Already following this player over a live link: just show the library.
-        if let Some(s) = &self.coach.remote {
-            if s.id == id && !matches!(s.status(), Link::Lost | Link::Failed(_) | Link::Refused | Link::NoAnswer) {
-                self.go_collection(Coll::Remote);
-                return Ok(());
+        if id == remote::my_code() {
+            return Err(tr("That's your own code").into());
+        }
+        if mutual {
+            if !self.settings.coach_enabled {
+                self.settings.coach_enabled = true;
+                self.draft.coach_enabled = true;
+                let _ = self.db.save_settings(&self.settings);
+                self.coach_configure();
+            }
+            let _ = self.db.allow_coach(&id, &short_code(&id));
+            self.coach.allowed = self.db.coaches_allowed();
+        }
+        // Already following this player over a live link: just show the library
+        // (unless two-way sharing was just requested, which needs a fresh Hello).
+        if !mutual {
+            if let Some(s) = &self.coach.remote {
+                if s.id == id && !matches!(s.status(), Link::Lost | Link::Failed(_) | Link::Refused | Link::NoAnswer) {
+                    self.go_collection(Coll::Remote);
+                    return Ok(());
+                }
             }
         }
         // Session already opened by the students' inbox (downloads): reuse it.
-        let s = match self.inbox_take_session(&id) {
+        let s = match (!mutual).then(|| self.inbox_take_session(&id)).flatten() {
             Some(s) => s,
+            None if mutual => client::connect_mutual(code, self.my_name(), self.notify())?,
             None => client::connect(code, self.my_name(), self.notify())?,
         };
         self.drop_remote();
@@ -466,7 +492,7 @@ impl App {
             });
         }
         if side_item(ui, ic::PLUS, tr("Follow a player"), None, false).clicked() {
-            self.coach.add = Some((String::new(), None));
+            self.coach.add = Some((String::new(), false, None));
         }
         if let Some(id) = open {
             if let Err(e) = self.follow(&id) {
@@ -486,6 +512,7 @@ impl App {
             let _ = self.db.forget_peer(&id);
             self.inbox_forget(&id); // 1.6.0 offline: the player's session and cache
             self.coach.peers = self.db.coach_peers();
+        self.coach.allowed = self.db.coaches_allowed();
         }
     }
 
@@ -630,14 +657,24 @@ impl App {
             return;
         }
         // Access requests are answered one at a time, oldest first.
-        if let Some((id, name)) = self.coach.requests.first().cloned() {
+        if let Some((id, name, mutual)) = self.coach.requests.first().cloned() {
             let mut decision = None;
             sheet(ctx, "coach-request", 400.0, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(theme::bold(trf("{name} wants to see your videos", &[("name", &name)]), 16.0));
+                    let heading = if mutual {
+                        trf("{name} wants to share videos with you", &[("name", &name)])
+                    } else {
+                        trf("{name} wants to see your videos", &[("name", &name)])
+                    };
+                    ui.label(theme::bold(heading, 16.0));
                 });
                 ui.add_space(6.0);
-                ui.label(theme::secondary(tr("They will be able to watch them from their PC, without editing or downloading them."), 12.0));
+                let desc = if mutual {
+                    tr("Two-way sharing: they will see your videos and you will also be able to watch theirs.")
+                } else {
+                    tr("They will be able to watch them from their PC, without editing or downloading them.")
+                };
+                ui.label(theme::secondary(desc, 12.0));
                 ui.add_space(4.0);
                 ui.label(theme::secondary(trf("ID: {id}", &[("id", &short_code(&id))]), 11.0));
                 ui.add_space(16.0);
@@ -659,7 +696,7 @@ impl App {
             }
             if let Some(d) = decision {
                 host::decide(&id, d);
-                self.coach.requests.retain(|(i, _)| *i != id);
+                self.coach.requests.retain(|(i, _, _)| *i != id);
             }
             return;
         }
@@ -699,13 +736,14 @@ impl App {
                     self.toast(trf("Could not rename: {e}", &[("e", &e)]), true);
                 }
                 self.coach.peers = self.db.coach_peers();
+        self.coach.allowed = self.db.coaches_allowed();
             } else if keep {
                 self.coach.rename = Some((id, text));
             }
             return;
         }
 
-        let Some((mut text, error)) = self.coach.add.take() else { return };
+        let Some((mut text, mut mutual, error)) = self.coach.add.take() else { return };
         let c = p();
         let (mut keep, mut go) = (true, false);
         sheet(ctx, "coach-add", 420.0, |ui| {
@@ -722,6 +760,16 @@ impl App {
             if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 go = true;
             }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(theme::text(tr("Two-way sharing"), 13.0));
+                    ui.label(theme::secondary(tr("Also share my videos with them"), 11.5));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    theme::toggle(ui, &mut mutual);
+                });
+            });
             if let Some(e) = &error {
                 ui.add_space(8.0);
                 ui.label(RichText::new(e).size(12.0).color(c.red));
@@ -742,13 +790,13 @@ impl App {
             keep = false;
         }
         if go && !text.trim().is_empty() {
-            match self.follow(&text) {
+            match self.follow_with(&text, mutual) {
                 Ok(()) => {}
                 // Keep the dialog open with the error under the field.
-                Err(e) => self.coach.add = Some((text, Some(e))),
+                Err(e) => self.coach.add = Some((text, mutual, Some(e))),
             }
         } else if keep {
-            self.coach.add = Some((text, error));
+            self.coach.add = Some((text, mutual, error));
         }
     }
 }

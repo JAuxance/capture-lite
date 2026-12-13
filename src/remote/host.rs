@@ -375,10 +375,10 @@ fn remove_if<V>(map: &Mutex<HashMap<String, V>>, id: &str, mine: impl Fn(&V) -> 
 /// Answers one request. Returns the whole reply frame.
 async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
     match req {
-        Request::Hello { name, version } => {
+        Request::Hello { name, version, mutual } => {
             // The version decides which annotation shapes this coach can parse.
             peer.new_shapes.store(at_least(&version, [1, 4, 2]), Ordering::Relaxed);
-            ok_frame(&encode(&hello(peer, clean_name(&name)).await))
+            ok_frame(&encode(&hello(peer, clean_name(&name), mutual).await))
         }
         _ if !peer.accepted.load(Ordering::Relaxed) => err_frame("Access not allowed"),
         // Coach mode switched off in the meantime: nothing more is served (M1).
@@ -709,7 +709,7 @@ fn clean_name(s: &str) -> String {
 
 /// Handles `Hello`: asks the player (unless the coach is already allowed)
 /// and registers the session if accepted.
-async fn hello(peer: &Arc<Peer>, name: String) -> HelloReply {
+async fn hello(peer: &Arc<Peer>, name: String, mutual: bool) -> HelloReply {
     let me = host().name.lock().unwrap().clone();
     let id = peer.id.clone();
     // "Always accepted" coach: the name saved when accepted, never the one
@@ -733,7 +733,7 @@ async fn hello(peer: &Arc<Peer>, name: String) -> HelloReply {
             }
             p.insert(id.clone(), (peer.n, tx));
         }
-        notify(CoachEvent::Request { id: id.clone(), name: name.clone() });
+        notify(CoachEvent::Request { id: id.clone(), name: name.clone(), mutual });
         match tokio::time::timeout(DECISION_TIMEOUT, rx).await {
             Ok(Ok(d)) => d,
             _ => {
@@ -757,6 +757,12 @@ async fn hello(peer: &Arc<Peer>, name: String) -> HelloReply {
             if d == Decision::Always {
                 let (id, name) = (id.clone(), name.clone());
                 let _ = tokio::task::spawn_blocking(move || Db::open(&paths::get().db).and_then(|db| db.allow_coach(&id, &name))).await;
+            }
+            if mutual {
+                // Two-way sharing: remember the caller as a followed player so
+                // they appear in our sidebar right away.
+                let (id, name) = (id.clone(), name.clone());
+                let _ = tokio::task::spawn_blocking(move || Db::open(&paths::get().db).and_then(|db| db.remember_peer(&id, &name))).await;
             }
             // Coach mode may have been switched off while the prompt was open.
             if !host().enabled.load(Ordering::Relaxed) {

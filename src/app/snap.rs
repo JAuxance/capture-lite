@@ -92,7 +92,7 @@ impl App {
                     self.trim = (name == "player-trim").then_some((at, at * 1.5));
                 }
             }
-            "dialog-follow" => self.coach.add = Some((String::new(), None)),
+            "dialog-follow" => self.coach.add = Some((String::new(), false, None)),
             "toast" => {
                 // Sample messages: one regular toast and one error toast.
                 self.toasts.clear();

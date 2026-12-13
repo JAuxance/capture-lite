@@ -59,7 +59,13 @@ pub const DECISION_TIMEOUT: Duration = Duration::from_secs(120);
 pub enum Request {
     /// First request of a connection: the coach introduces itself (display name
     /// and app version) and waits for the player's decision (`HelloReply`).
-    Hello { name: String, version: String },
+    Hello {
+        name: String,
+        version: String,
+        /// Two-way sharing: the caller also allows this peer to view their videos.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        mutual: bool,
+    },
     /// Asks for the whole library (`Library`).
     List,
     /// Asks for the JPEG thumbnail of a video.
@@ -230,7 +236,7 @@ impl Library {
 #[derive(Debug, Clone)]
 pub enum CoachEvent {
     /// Player side: an unknown coach asks for access.
-    Request { id: String, name: String },
+    Request { id: String, name: String, mutual: bool },
     /// Player side: the request no longer waits for an answer (expired, coach gone).
     RequestClosed { id: String },
     /// Player side: a coach connected or disconnected.
@@ -476,7 +482,8 @@ mod tests {
     #[test]
     fn requests_round_trip() {
         for r in [
-            Request::Hello { name: "Coach".into(), version: "1.3.0".into() },
+            Request::Hello { name: "Coach".into(), version: "1.3.0".into(), mutual: false },
+            Request::Hello { name: "Coach".into(), version: "2.19.0".into(), mutual: true },
             Request::List,
             Request::Thumb { uuid: "u".into() },
             Request::Read { uuid: "u".into(), offset: 42, len: 1024 },
