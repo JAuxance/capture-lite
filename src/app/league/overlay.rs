@@ -30,10 +30,10 @@ const ROW_GAP: f32 = 6.0;
 /// Horizontal padding inside a line, and space between its columns.
 const PAD: f32 = 12.0;
 /// Column widths (the player column takes what is left).
-const W_CHAMP: f32 = 100.0;
-const W_RANK: f32 = 132.0;
-const W_STATS: f32 = 118.0;
-const W_FORM: f32 = 106.0;
+const W_CHAMP: f32 = 54.0;
+const W_RANK: f32 = 128.0;
+const W_STATS: f32 = 140.0;
+const W_FORM: f32 = 112.0;
 /// Under this team width the form column is left out.
 const MIN_WITH_FORM: f32 = 660.0;
 
@@ -126,8 +126,8 @@ fn header(ui: &mut Ui, v: &View, live: Option<&LiveSnapshot>, hotkey: &str) {
 /// A player line: a known player, or one whose Riot ID is hidden (only the
 /// live game API knows their champion).
 enum Line<'a> {
-    Known { pl: &'a Player, runes: [i64; 3], position: String },
-    Hidden { champion_id: i64, runes: [i64; 3], position: String },
+    Known { pl: &'a Player, position: String },
+    Hidden { champion_id: i64, position: String },
 }
 
 impl Line<'_> {
@@ -202,11 +202,11 @@ fn teams<'a>(v: &'a View, live: Option<&'a LiveSnapshot>) -> Vec<Team<'a>> {
             } else {
                 lp.map(|l| l.position.to_ascii_uppercase()).unwrap_or_default()
             };
-            lines.push(Line::Known { pl, runes: lp.map(|l| l.runes).unwrap_or_default(), position: pos });
+            lines.push(Line::Known { pl, position: pos });
         }
         if let Some(l) = live.filter(|_| !side.is_empty()) {
             for lp in l.players.iter().filter(|lp| lp.team == side && !matched.iter().any(|m| std::ptr::eq(*m, *lp))) {
-                lines.push(Line::Hidden { champion_id: champion_of(lp), runes: lp.runes, position: lp.position.to_ascii_uppercase() });
+                lines.push(Line::Hidden { champion_id: champion_of(lp), position: lp.position.to_ascii_uppercase() });
             }
         }
         if lines.is_empty() {
@@ -290,11 +290,11 @@ fn team(ui: &mut Ui, v: &View, t: &Team, tags: &TagToggles) {
         x += w + PAD;
     };
     title(tr("Champion"), W_CHAMP);
-    title(tr("Player"), cols.player);
+    title(tr("Player & pool"), cols.player);
     title(tr("Ranked"), W_RANK);
     title(tr("This champion"), W_STATS);
     if cols.form {
-        title(tr("Recent form"), W_FORM);
+        title(tr("Form"), W_FORM);
     }
     ui.add_space(2.0);
     for l in &t.lines {
@@ -308,9 +308,9 @@ fn team(ui: &mut Ui, v: &View, t: &Team, tags: &TagToggles) {
 fn line(ui: &mut Ui, v: &View, l: &Line, cols: &Cols, tags: &TagToggles) {
     let c = p();
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
-    let (pl, runes) = match l {
-        Line::Known { pl, runes, .. } => (Some(*pl), *runes),
-        Line::Hidden { runes, .. } => (None, *runes),
+    let pl = match l {
+        Line::Known { pl, .. } => Some(*pl),
+        Line::Hidden { .. } => None,
     };
     let is_self = pl.is_some_and(|pl| pl.puuid == v.self_puuid);
     // A table, not a stack of cards: rows are told apart by a rule; only
@@ -334,16 +334,16 @@ fn line(ui: &mut Ui, v: &View, l: &Line, cols: &Cols, tags: &TagToggles) {
     let form = cols.form.then(|| cell(W_FORM));
     match l {
         Line::Known { pl, position, .. } => {
-            champion_cell(ui, champ, pl.champion_id, pl.spells, runes);
+            champion_cell(ui, champ, pl.champion_id);
             player_cell(ui, player, v, pl, position, tags);
             ranked_cell(ui, rank, pl);
-            stats_cell(ui, stats, pl);
+            stats_cell(ui, stats, pl, position);
             if let Some(r) = form {
                 form_cell(ui, r, v, pl);
             }
         }
         Line::Hidden { champion_id, position, .. } => {
-            champion_cell(ui, champ, *champion_id, None, runes);
+            champion_cell(ui, champ, *champion_id);
             in_cell(ui, player, |ui| {
                 ui.label(theme::bold(tr("Hidden player"), 14.0).color(c.text2));
                 let mut sub = vec![position_name(position).to_string()];
@@ -372,31 +372,11 @@ fn in_cell(ui: &mut Ui, r: Rect, add: impl FnOnce(&mut Ui)) -> egui::Response {
     ui.interact(r, child.id().with("cell"), Sense::hover())
 }
 
-/// Champion, the two summoner spells, keystone and secondary rune tree.
-fn champion_cell(ui: &mut Ui, r: Rect, champion_id: i64, spells: Option<[i64; 2]>, runes: [i64; 3]) {
-    let c = p();
+/// Champion portrait only (account-focused overlay, no in-game spells or runes).
+fn champion_cell(ui: &mut Ui, r: Rect, champion_id: i64) {
     let y = r.center().y;
     let icon = Rect::from_min_size(pos2(r.left(), y - 24.0), vec2(48.0, 48.0));
     paint_asset(ui, icon, &if champion_id > 0 { assets::champion_icon(champion_id) } else { String::new() }, 9.0);
-    let d = assets::data();
-    let col = |i: usize| r.left() + 54.0 + i as f32 * 24.0;
-    // Spells.
-    for (i, id) in spells.unwrap_or_default().into_iter().enumerate() {
-        let s = Rect::from_min_size(pos2(col(0), y - 23.0 + i as f32 * 24.0), vec2(22.0, 22.0));
-        let path = d.spells.get(&id).map(|e| e.icon.clone()).unwrap_or_default();
-        paint_asset(ui, s, &path, 5.0);
-    }
-    // Keystone, then the secondary tree (smaller, as the client shows it).
-    let perk = |id: i64| d.perks.get(&id).or_else(|| d.styles.get(&id)).map(|e| e.icon.clone()).unwrap_or_default();
-    if runes[0] > 0 {
-        let k = Rect::from_min_size(pos2(col(1), y - 23.0), vec2(22.0, 22.0));
-        ui.painter().circle_filled(k.center(), 11.0, c.control);
-        paint_asset(ui, k, &perk(runes[0]), 11.0);
-    }
-    if runes[2] > 0 {
-        let s = Rect::from_center_size(pos2(col(1) + 11.0, y + 12.0), vec2(16.0, 16.0));
-        paint_asset(ui, s, &perk(runes[2]), 8.0);
-    }
 }
 
 /// Paints a client image in `r`, or a dim square while it loads.
@@ -411,22 +391,39 @@ fn paint_asset(ui: &mut Ui, r: Rect, path: &str, rounding: f32) {
     }
 }
 
-/// Name and tag, position, level, and a few tags.
+/// Name and tag, premade badge, position, level, top-3 champion pool and tags.
 fn player_cell(ui: &mut Ui, r: Rect, v: &View, pl: &Player, pos: &str, tags: &TagToggles) {
     let c = p();
+    let premade = v.premade_of(&pl.puuid).map(|i| (premade_color(i), v.premades.get(i).map_or(2, Vec::len)));
     in_cell(ui, r, |ui| {
-        // Name#tag, the tag dimmed.
+        // Name#tag (tag dimmed) + DUO / TRIO badge when in a premade.
         let (name, tag) = match pl.summoner.get() {
             Some(s) if !s.game_name.is_empty() => (s.game_name.clone(), s.tag_line.clone()),
             _ => (tr("Hidden player").to_string(), String::new()),
         };
-        let mut job = egui::text::LayoutJob::default();
-        let color = v.premade_of(&pl.puuid).map(premade_color).unwrap_or(c.text);
-        job.append(&name, 0.0, egui::TextFormat { font_id: FontId::new(14.0, theme::bold_family()), color, ..Default::default() });
-        if !tag.is_empty() {
-            job.append(&format!("#{tag}"), 0.0, egui::TextFormat { font_id: FontId::proportional(12.0), color: c.text3, ..Default::default() });
-        }
-        ui.add(egui::Label::new(job).truncate());
+        let color = premade.map(|(col, _)| col).unwrap_or(c.text);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            let mut job = egui::text::LayoutJob::default();
+            job.append(&name, 0.0, egui::TextFormat { font_id: FontId::new(13.5, theme::bold_family()), color, ..Default::default() });
+            if !tag.is_empty() {
+                job.append(&format!("#{tag}"), 0.0, egui::TextFormat { font_id: FontId::proportional(11.5), color: c.text3, ..Default::default() });
+            }
+            let badge_w = if premade.is_some() { 38.0 } else { 0.0 };
+            ui.add_sized([((ui.available_width() - badge_w).max(40.0)), 17.0], egui::Label::new(job).truncate());
+            if let Some((col, size)) = premade {
+                let label = match size {
+                    2 => "DUO",
+                    3 => "TRIO",
+                    4 => "4x",
+                    _ => "5x",
+                };
+                let g = ui.painter().layout_no_wrap(label.into(), FontId::new(9.5, theme::bold_family()), col);
+                let (br, _) = ui.allocate_exact_size(g.size() + vec2(8.0, 3.0), Sense::hover());
+                ui.painter().rect_filled(br, Rounding::same(3.0), col.gamma_multiply(0.18));
+                ui.painter().galley(br.min + vec2(4.0, 1.5), g, Color32::PLACEHOLDER);
+            }
+        });
         // Position, autofill, level, you.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -436,10 +433,10 @@ fn player_cell(ui: &mut Ui, r: Rect, v: &View, pl: &Player, pos: &str, tags: &Ta
                     return;
                 }
                 if !first {
-                    ui.label(egui::RichText::new("  ·  ").size(11.5).color(c.text3));
+                    ui.label(egui::RichText::new("  ·  ").size(11.0).color(c.text3));
                 }
                 first = false;
-                ui.label(egui::RichText::new(text).size(11.5).color(color));
+                ui.label(egui::RichText::new(text).size(11.0).color(color));
             };
             part(ui, position_name(pos).to_string(), c.text2);
             if pl.assignment.as_ref().is_some_and(|a| a.autofilled) {
@@ -453,10 +450,17 @@ fn player_cell(ui: &mut Ui, r: Rect, v: &View, pl: &Player, pos: &str, tags: &Ta
             }
         });
         ui.add_space(4.0);
-        // Tags: the overlay's own first, then the ongoing page's.
+        // Bottom row: top-3 recent champion pool icons + key tags.
+        let mut top3: Vec<&ChampionStats> = pl
+            .analysis
+            .as_deref()
+            .map(|a| a.champions.values().filter(|s| s.count > 0).collect())
+            .unwrap_or_default();
+        top3.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.champion_id.cmp(&b.champion_id)));
+        top3.truncate(3);
+
         let mut list: Vec<(String, Color32, Vec<String>)> = own_tags(pl).into_iter().map(|(t, col)| (t, col, Vec::new())).collect();
         for t in insight::player_tags(v, pl, tags) {
-            // Shown elsewhere on the line.
             if matches!(t.kind, TagKind::SelfTag | TagKind::Premade) {
                 continue;
             }
@@ -464,11 +468,27 @@ fn player_cell(ui: &mut Ui, r: Rect, v: &View, pl: &Player, pos: &str, tags: &Ta
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
+            for cs in &top3 {
+                let (ir, resp) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                paint_asset(ui, ir, &assets::champion_icon(cs.champion_id), 4.0);
+                // Small game count in the bottom-right corner of the icon.
+                let g = ui.painter().layout_no_wrap(cs.count.to_string(), FontId::new(8.5, theme::bold_family()), c.text2);
+                let pill = Rect::from_min_size(pos2(ir.right() - g.size().x - 2.0, ir.bottom() - g.size().y), g.size() + vec2(3.0, 1.0));
+                ui.painter().rect_filled(pill, Rounding::same(2.0), c.bg.gamma_multiply(0.88));
+                ui.painter().galley(pill.min + vec2(1.5, 0.5), g, Color32::PLACEHOLDER);
+                resp.on_hover_ui(|ui| {
+                    let wr = cs.win_loss.all.win_rate * 100.0;
+                    ui.label(theme::bold(assets::champion(cs.champion_id), 12.5));
+                    ui.label(theme::secondary(format!("{}  ·  {:.0}%", trf("{n} games", &[("n", &cs.count)]), wr), 11.5));
+                });
+            }
+            if !top3.is_empty() && !list.is_empty() {
+                ui.add_space(2.0);
+            }
             let room = ui.available_width();
             let mut used = 0.0;
-            for (label, color, hint) in list.into_iter().take(3) {
-                // Skip a tag that would be cut by the column edge.
-                let w = ui.fonts(|f| f.layout_no_wrap(label.clone(), FontId::new(11.5, theme::bold_family()), color).size().x) + 18.0;
+            for (label, color, hint) in list.into_iter().take(2) {
+                let w = ui.fonts(|f| f.layout_no_wrap(label.clone(), FontId::new(11.0, theme::bold_family()), color).size().x) + 16.0;
                 if used + w > room {
                     break;
                 }
@@ -602,40 +622,53 @@ pub(super) fn tier_badge(ui: &mut Ui, r: Rect, tier: &str) {
     painter.text(r.center(), egui::Align2::CENTER_CENTER, letter, FontId::new(if letter.len() > 1 { 11.5 } else { 14.0 }, theme::bold_family()), col);
 }
 
-/// Stats on the champion played, over the recent games, and its mastery.
-/// Hover: averages.
-fn stats_cell(ui: &mut Ui, r: Rect, pl: &Player) {
+/// Stats on the champion played: win rate, avg K/D/A, CS/m (or KP% for
+/// Jungle/Support) and mastery. Hover: full averages.
+fn stats_cell(ui: &mut Ui, r: Rect, pl: &Player, pos: &str) {
     let c = p();
     let Some(a) = pl.analysis.as_deref() else {
         return if matches!(pl.history, Load::Failed(_)) { dash(ui, r) } else { spinner(ui, r) };
     };
     let s = a.champions.get(&pl.champion_id).filter(|s| s.count > 0);
+    let mastery = pl.mastery.get().and_then(|l| l.iter().find(|m| m.champion_id == pl.champion_id));
+    let show_kp = matches!(pos.to_ascii_uppercase().as_str(), "JUNGLE" | "UTILITY" | "SUPPORT");
     let resp = in_cell(ui, r, |ui| {
         match s {
             Some(s) => {
                 let wl = &s.win_loss.all;
+                let n = s.count.max(1) as f64;
+                let m = &s.summary;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
-                    ui.label(egui::RichText::new(format!("{:.0}%", wl.win_rate * 100.0)).font(FontId::new(14.0, theme::bold_family())).color(rate_color(wl.win_rate)));
-                    ui.label(theme::secondary(trf("{n} games", &[("n", &s.count)]), 11.5));
+                    ui.label(egui::RichText::new(format!("{:.0}%", wl.win_rate * 100.0)).font(FontId::new(13.5, theme::bold_family())).color(rate_color(wl.win_rate)));
+                    ui.label(theme::secondary(trf("{n} games", &[("n", &s.count)]), 11.0));
                 });
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(egui::RichText::new(format!("{:.2}", s.summary.avg_kda)).font(FontId::new(12.5, theme::bold_family())).color(kda_color(s.summary.avg_kda)));
-                    ui.label(theme::secondary("KDA", 11.5));
-                });
+                ui.label(
+                    egui::RichText::new(format!("{:.1} / {:.1} / {:.1}", m.kills as f64 / n, m.deaths as f64 / n, m.assists as f64 / n))
+                        .size(11.5)
+                        .color(c.text),
+                );
+                let mut sub = if show_kp {
+                    format!("{:.0}% KP", m.avg_kill_participation * 100.0)
+                } else {
+                    format!("{:.1} CS/m", m.avg_cs_per_minute)
+                };
+                if let Some(ma) = mastery {
+                    sub.push_str(&format!("  ·  M{} {}", ma.level, points(ma.points)));
+                }
+                ui.add(egui::Label::new(egui::RichText::new(sub).size(10.5).color(c.text3)).truncate());
             }
             None => {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
-                    ui.label(egui::RichText::new("–").font(FontId::new(14.0, theme::bold_family())).color(c.text3));
-                    ui.label(theme::secondary(trf("{n} games", &[("n", &0)]), 11.5));
+                    ui.label(egui::RichText::new("–").font(FontId::new(13.5, theme::bold_family())).color(c.text3));
+                    ui.label(theme::secondary(trf("{n} games", &[("n", &0)]), 11.0));
                 });
-                ui.label(theme::secondary(tr("No recent game"), 11.5));
+                ui.label(theme::secondary(tr("No recent game"), 11.0));
+                if let Some(ma) = mastery {
+                    ui.label(egui::RichText::new(trf("Mastery {level}  ·  {points}", &[("level", &ma.level), ("points", &points(ma.points))])).size(10.5).color(c.text3));
+                }
             }
-        }
-        if let Some(m) = pl.mastery.get().and_then(|l| l.iter().find(|m| m.champion_id == pl.champion_id)) {
-            ui.label(egui::RichText::new(trf("Mastery {level}  ·  {points}", &[("level", &m.level), ("points", &points(m.points))])).size(11.5).color(c.text3));
         }
     });
     if let Some(s) = s {
@@ -687,7 +720,16 @@ fn form_cell(ui: &mut Ui, r: Rect, v: &View, pl: &Player) {
             }
         }
         ui.add_space(3.0);
-        let (text, color) = if wl.winning_streak >= 3 {
+        let (text, color) = if wl.session_wins + wl.session_losses > 0 {
+            let col = if wl.session_wins >= 3 && wl.session_losses == 0 {
+                c.green
+            } else if wl.session_losses >= 3 && wl.session_wins == 0 {
+                c.red
+            } else {
+                c.text2
+            };
+            (trf("Session {w}W {l}L", &[("w", &wl.session_wins), ("l", &wl.session_losses)]), col)
+        } else if wl.winning_streak >= 3 {
             (trf("{n} wins in a row", &[("n", &wl.winning_streak)]), c.green)
         } else if wl.losing_streak >= 3 {
             (trf("{n} losses in a row", &[("n", &wl.losing_streak)]), c.red)
