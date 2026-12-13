@@ -210,7 +210,14 @@ fn ranks(ui: &mut Ui, r: &Load<Ranked>) {
                         }
                         ui.label(theme::secondary(ranked_queue_name(&q.queue), 12.0));
                         ui.label(theme::text(q.label(), 12.0));
-                        ui.label(theme::secondary(trf("{w}W {l}L · {rate}%", &[("w", &q.wins), ("l", &q.losses), ("rate", &format!("{:.0}", q.win_rate() * 100.0))]), 12.0));
+                        let record = if q.losses > 0 {
+                            trf("{w}W {l}L · {rate}%", &[("w", &q.wins), ("l", &q.losses), ("rate", &format!("{:.0}", q.win_rate() * 100.0))])
+                        } else if q.wins > 0 {
+                            trf("{n} wins", &[("n", &q.wins)])
+                        } else {
+                            String::new()
+                        };
+                        ui.label(theme::secondary(record, 12.0));
                         ui.end_row();
                     }
                 });

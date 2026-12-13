@@ -472,11 +472,13 @@ fn player_header(ui: &mut Ui, tab: &mut PlayerTab) {
                                 ui.vertical(|ui| {
                                     ui.label(theme::secondary(label, 11.5));
                                     ui.label(theme::bold(q.label(), 13.5));
-                                    if q.wins + q.losses > 0 {
+                                    if q.losses > 0 {
                                         ui.label(theme::secondary(
                                             trf("{w}W {l}L · {rate}%", &[("w", &q.wins), ("l", &q.losses), ("rate", &format!("{:.0}", q.win_rate() * 100.0))]),
                                             11.5,
                                         ));
+                                    } else if q.wins > 0 {
+                                        ui.label(theme::secondary(trf("{n} wins", &[("n", &q.wins)]), 11.5));
                                     }
                                 });
                             }

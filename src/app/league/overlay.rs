@@ -126,8 +126,28 @@ fn header(ui: &mut Ui, v: &View, live: Option<&LiveSnapshot>, hotkey: &str) {
 /// A player line: a known player, or one whose Riot ID is hidden (only the
 /// live game API knows their champion).
 enum Line<'a> {
-    Known { pl: &'a Player, runes: [i64; 3] },
+    Known { pl: &'a Player, runes: [i64; 3], position: String },
     Hidden { champion_id: i64, runes: [i64; 3], position: String },
+}
+
+impl Line<'_> {
+    fn position(&self) -> &str {
+        match self {
+            Line::Known { position, .. } | Line::Hidden { position, .. } => position.as_str(),
+        }
+    }
+}
+
+/// Role order for face-to-face alignment: Top, Jungle, Mid, Bot, Support.
+fn role_index(pos: &str) -> Option<usize> {
+    match pos.to_ascii_uppercase().as_str() {
+        "TOP" => Some(0),
+        "JUNGLE" => Some(1),
+        "MIDDLE" | "MID" => Some(2),
+        "BOTTOM" | "ADC" => Some(3),
+        "UTILITY" | "SUPPORT" => Some(4),
+        _ => None,
+    }
 }
 
 /// A team to draw.
@@ -177,16 +197,23 @@ fn teams<'a>(v: &'a View, live: Option<&'a LiveSnapshot>) -> Vec<Team<'a>> {
             let Some(pl) = v.players.get(puuid) else { continue };
             let lp = live_of(pl, side, live);
             matched.extend(lp);
-            lines.push(Line::Known { pl, runes: lp.map(|l| l.runes).unwrap_or_default() });
+            let pos = if !pl.position().is_empty() {
+                pl.position().to_string()
+            } else {
+                lp.map(|l| l.position.to_ascii_uppercase()).unwrap_or_default()
+            };
+            lines.push(Line::Known { pl, runes: lp.map(|l| l.runes).unwrap_or_default(), position: pos });
         }
         if let Some(l) = live.filter(|_| !side.is_empty()) {
             for lp in l.players.iter().filter(|lp| lp.team == side && !matched.iter().any(|m| std::ptr::eq(*m, *lp))) {
-                lines.push(Line::Hidden { champion_id: champion_of(lp), runes: lp.runes, position: lp.position.clone() });
+                lines.push(Line::Hidden { champion_id: champion_of(lp), runes: lp.runes, position: lp.position.to_ascii_uppercase() });
             }
         }
         if lines.is_empty() {
             continue;
         }
+        // Align both teams face-to-face by role (Top, Jungle, Mid, Bot, Support).
+        lines.sort_by_key(|l| role_index(l.position()).unwrap_or(5));
         let mine = members.iter().any(|m| *m == v.self_puuid);
         out.push(Team { key: key.clone(), title: super::ongoing::team_name(key), color: c.text, lines });
         if mine {
@@ -282,7 +309,7 @@ fn line(ui: &mut Ui, v: &View, l: &Line, cols: &Cols, tags: &TagToggles) {
     let c = p();
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::hover());
     let (pl, runes) = match l {
-        Line::Known { pl, runes } => (Some(*pl), *runes),
+        Line::Known { pl, runes, .. } => (Some(*pl), *runes),
         Line::Hidden { runes, .. } => (None, *runes),
     };
     let is_self = pl.is_some_and(|pl| pl.puuid == v.self_puuid);
@@ -306,9 +333,9 @@ fn line(ui: &mut Ui, v: &View, l: &Line, cols: &Cols, tags: &TagToggles) {
     let (champ, player, rank, stats) = (cell(W_CHAMP), cell(cols.player), cell(W_RANK), cell(W_STATS));
     let form = cols.form.then(|| cell(W_FORM));
     match l {
-        Line::Known { pl, .. } => {
+        Line::Known { pl, position, .. } => {
             champion_cell(ui, champ, pl.champion_id, pl.spells, runes);
-            player_cell(ui, player, v, pl, tags);
+            player_cell(ui, player, v, pl, position, tags);
             ranked_cell(ui, rank, pl);
             stats_cell(ui, stats, pl);
             if let Some(r) = form {
@@ -385,7 +412,7 @@ fn paint_asset(ui: &mut Ui, r: Rect, path: &str, rounding: f32) {
 }
 
 /// Name and tag, position, level, and a few tags.
-fn player_cell(ui: &mut Ui, r: Rect, v: &View, pl: &Player, tags: &TagToggles) {
+fn player_cell(ui: &mut Ui, r: Rect, v: &View, pl: &Player, pos: &str, tags: &TagToggles) {
     let c = p();
     in_cell(ui, r, |ui| {
         // Name#tag, the tag dimmed.
@@ -414,7 +441,7 @@ fn player_cell(ui: &mut Ui, r: Rect, v: &View, pl: &Player, tags: &TagToggles) {
                 first = false;
                 ui.label(egui::RichText::new(text).size(11.5).color(color));
             };
-            part(ui, position_name(pl.position()).to_string(), c.text2);
+            part(ui, position_name(pos).to_string(), c.text2);
             if pl.assignment.as_ref().is_some_and(|a| a.autofilled) {
                 part(ui, tr("Autofill").to_string(), c.yellow);
             }
@@ -513,13 +540,18 @@ fn ranked_cell(ui: &mut Ui, r: Rect, pl: &Player) {
                 }
             });
             let games = q.wins + q.losses;
-            if games > 0 {
+            let y = r.bottom() - 18.0;
+            if q.losses > 0 {
+                // Both wins and losses are known: show the real win rate.
                 let rate = q.wins as f64 / games as f64;
-                let y = r.bottom() - 18.0;
                 let g = ui.painter().layout_no_wrap(format!("{:.0}%", rate * 100.0), FontId::new(12.0, theme::bold_family()), rate_color(rate));
                 let w = g.size().x;
                 ui.painter().galley(pos2(r.left(), y - g.size().y / 2.0), g, Color32::PLACEHOLDER);
                 ui.painter().text(pos2(r.left() + w + 5.0, y), egui::Align2::LEFT_CENTER, trf("{n} games", &[("n", &games)]), FontId::proportional(11.5), c.text2);
+            } else if q.wins > 0 {
+                // Riot's LCU ranked-stats endpoint returns `losses: 0`: never
+                // display a bogus 100% win rate.
+                ui.painter().text(pos2(r.left(), y), egui::Align2::LEFT_CENTER, trf("{n} wins", &[("n", &q.wins)]), FontId::proportional(11.5), c.text2);
             }
             let resp = ui.interact(r, ui.id().with(("rank", &pl.puuid)), Sense::hover());
             resp.on_hover_ui(|ui| rank_tooltip(ui, ranked));
@@ -538,9 +570,10 @@ fn rank_tooltip(ui: &mut Ui, ranked: &Ranked) {
         ui.horizontal(|ui| {
             ui.label(theme::bold(name, 12.5));
             ui.label(theme::secondary(q.label(), 12.0));
-            let games = q.wins + q.losses;
-            if games > 0 {
+            if q.losses > 0 {
                 ui.label(theme::secondary(trf("{w}W {l}L", &[("w", &q.wins), ("l", &q.losses)]), 12.0));
+            } else if q.wins > 0 {
+                ui.label(theme::secondary(trf("{n} wins", &[("n", &q.wins)]), 12.0));
             }
         });
     }
@@ -909,5 +942,15 @@ mod tests {
         assert_eq!(kda_color(5.0), c.yellow);
         assert_eq!(points(412_345), "412k");
         assert_eq!(points(1_260_000), "1.3M");
+    }
+
+    #[test]
+    fn role_order_matches_face_to_face() {
+        assert_eq!(role_index("TOP"), Some(0));
+        assert_eq!(role_index("jungle"), Some(1));
+        assert_eq!(role_index("MIDDLE"), Some(2));
+        assert_eq!(role_index("BOTTOM"), Some(3));
+        assert_eq!(role_index("UTILITY"), Some(4));
+        assert_eq!(role_index(""), None);
     }
 }
