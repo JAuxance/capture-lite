@@ -729,18 +729,19 @@ impl Db {
         self.conn.execute("UPDATE coach_review SET seen = 1 WHERE video_uuid = ?1 AND seen = 0", params![video])
     }
 
-    /// Players already followed (coach side), most recent first: (id, name).
+    /// Players already followed (coach side), in stable order: (id, name).
     /// The name is the coach's alias when one was set.
     pub fn coach_peers(&self) -> Vec<(String, String)> {
         self.pairs(
-            "SELECT p.id, COALESCE(a.alias, p.name) FROM coach_peer p LEFT JOIN coach_peer_alias a ON a.id = p.id ORDER BY p.last_ms DESC",
+            "SELECT p.id, COALESCE(a.alias, p.name) FROM coach_peer p LEFT JOIN coach_peer_alias a ON a.id = p.id ORDER BY p.last_ms DESC, p.rowid DESC",
         )
     }
 
-    /// Records (or refreshes) a player the coach connected to.
+    /// Records a player the coach connected to (or refreshes their display
+    /// name without changing their position in the list).
     pub fn remember_peer(&self, id: &str, name: &str) -> rusqlite::Result<()> {
         self.conn.execute(
-            "INSERT OR REPLACE INTO coach_peer(id, name, last_ms) VALUES(?1, ?2, ?3)",
+            "INSERT INTO coach_peer(id, name, last_ms) VALUES(?1, ?2, ?3) ON CONFLICT(id) DO UPDATE SET name = excluded.name",
             params![id, name, now_ms()],
         )?;
         Ok(())
@@ -999,6 +1000,23 @@ mod peer_tests {
         db.forget_peer("p1").unwrap();
         db.remember_peer("p1", "Pseudo").unwrap();
         assert_eq!(db.coach_peers()[0].1, "Pseudo");
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn reconnecting_peer_keeps_its_position() {
+        let path = std::env::temp_dir().join(format!("cl-db-order-{}.sqlite3", std::process::id()));
+        let db = Db::open(&path).unwrap();
+        db.remember_peer("p1", "First").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        db.remember_peer("p2", "Second").unwrap();
+        let before: Vec<String> = db.coach_peers().into_iter().map(|(id, _)| id).collect();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // Clicking / reconnecting to p1 must not move it above p2.
+        db.remember_peer("p1", "First (updated)").unwrap();
+        let after: Vec<String> = db.coach_peers().into_iter().map(|(id, _)| id).collect();
+        assert_eq!(before, after);
         drop(db);
         let _ = std::fs::remove_file(path);
     }

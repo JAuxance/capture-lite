@@ -940,6 +940,25 @@ pub fn popup_frame() -> egui::Frame {
         .shadow(Shadow { offset: vec2(0.0, 14.0), blur: 44.0, spread: 0.0, color: c.shadow })
         .inner_margin(Margin::same(22.0))
 }
+
+/// Restores clean horizontal padding and rounded hover fills inside an egui
+/// context menu (`egui::menu` otherwise zeroes horizontal button padding so
+/// labels touch the left edge of the hover rectangle).
+pub fn menu_style(ui: &mut Ui) {
+    let c = p();
+    let s = ui.style_mut();
+    s.spacing.button_padding = vec2(10.0, 6.0);
+    s.spacing.item_spacing = vec2(0.0, 2.0);
+    for w in [&mut s.visuals.widgets.inactive, &mut s.visuals.widgets.hovered, &mut s.visuals.widgets.active] {
+        w.rounding = Rounding::same(6.0);
+        w.bg_stroke = Stroke::NONE;
+        w.expansion = 0.0;
+    }
+    s.visuals.widgets.hovered.weak_bg_fill = c.control;
+    s.visuals.widgets.hovered.bg_fill = c.control;
+    s.visuals.widgets.active.weak_bg_fill = c.selected;
+    s.visuals.widgets.active.bg_fill = c.selected;
+}
 /// Faint shapes behind every page, in the spirit of the icon: a large
 /// "lookout" disc with two eyes peeking from the bottom-right corner, a thick
 /// rounded stroke and a ring. They sit one small step away from the

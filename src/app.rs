@@ -2110,6 +2110,7 @@ impl App {
         self.offline_tile(ui, &resp, trect, v);
         if !is_remote(v) {
             resp.context_menu(|ui| {
+                theme::menu_style(ui);
                 if ui.button(format!("{}  {}", ic::IMAGE, tr("Regenerate thumbnail"))).clicked() {
                     self.regenerate_thumbs(std::slice::from_ref(v), false);
                     ui.close_menu();

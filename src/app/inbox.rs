@@ -309,6 +309,7 @@ impl App {
             painter.text(trect.center() + vec2(0.0, 4.0), Align2::CENTER_TOP, tr("Not downloaded"), FontId::new(12.0, theme::bold_family()), Color32::from_white_alpha(220));
         }
         resp.context_menu(|ui| {
+            crate::theme::menu_style(ui);
             let busy = offline::progress(&s.id, &v.uuid).is_some() || offline::is_pinned(&s.id, &v.uuid);
             if local {
                 // The copy being played cannot be deleted from under the player.

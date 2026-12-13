@@ -477,6 +477,7 @@ impl App {
             }
             let following = current.as_deref() == Some(id.as_str());
             resp.context_menu(|ui| {
+                theme::menu_style(ui);
                 if following && ui.button(tr("Player profile")).clicked() {
                     profile = true;
                     ui.close_menu();
