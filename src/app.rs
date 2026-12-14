@@ -555,8 +555,10 @@ pub struct App {
     fullscreen: bool,
     /// Fullscreen pull-down event timeline is expanded.
     fs_timeline_open: bool,
-    /// Active vertical drag on the fullscreen pull-down handle: open fraction `0.0..=1.0`.
-    fs_timeline_drag: Option<f32>,
+    /// Current animated/dragged open fraction (`0.0..=1.0`) of the fullscreen timeline.
+    fs_timeline_t: f32,
+    /// True while dragging the fullscreen pull-down handle.
+    fs_timeline_dragging: bool,
     /// Volume and mute last chosen in the player, carried to the next video
     /// (for the session only).
     player_audio: (f32, bool),
@@ -713,7 +715,8 @@ impl App {
             opening: None,
             fullscreen: false,
             fs_timeline_open: false,
-            fs_timeline_drag: None,
+            fs_timeline_t: 0.0,
+            fs_timeline_dragging: false,
             player_audio: (1.0, false),
             last_mouse_move: Instant::now(),
             confirm_delete: false,
@@ -2271,9 +2274,12 @@ impl App {
     /// Enters or leaves fullscreen (flag + viewport command).
     fn set_fullscreen(&mut self, on: bool) {
         self.fullscreen = on;
-        if !on {
+        if on {
+            self.trim = None;
+        } else {
             self.fs_timeline_open = false;
-            self.fs_timeline_drag = None;
+            self.fs_timeline_t = 0.0;
+            self.fs_timeline_dragging = false;
         }
         self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
     }
@@ -2367,9 +2373,10 @@ impl App {
         }
 
         // Fullscreen: black background, letterboxed video and a floating top
-        // control bar with a pull-down transparent event timeline that auto-hides
-        // with the cursor after 2.5 s without movement.
+        // control bar matching the regular player's look, with a compact
+        // pull-down drawer for the event lanes.
         if self.fullscreen {
+            let c = p();
             let full = ui.max_rect();
             ui.painter().rect_filled(full, Rounding::ZERO, Color32::BLACK);
             let vr = fit(full, pl.aspect());
@@ -2380,72 +2387,97 @@ impl App {
             self.annotation_layer(ui, vr, &mut pl, &v, false);
             self.live_frame(ui, vr, &pl, &v);
 
+            let lane_count = event_lanes_of(&evs).len();
+            let has_lanes = lane_count > 0;
+            let lanes_h = if has_lanes {
+                CARD_PAD_TOP + lane_count as f32 * LANE_H + LANE_AXIS_H + CARD_PAD_BOTTOM
+            } else {
+                0.0
+            };
+
+            // Release safety net if the pointer was let go outside the handle.
+            if self.fs_timeline_dragging && !ui.input(|i| i.pointer.primary_down()) {
+                self.fs_timeline_dragging = false;
+                self.fs_timeline_open = if self.fs_timeline_open {
+                    self.fs_timeline_t > 0.65
+                } else {
+                    self.fs_timeline_t > 0.25
+                };
+            }
+
+            // Smooth exponential ease from the current position (never jumps after a drag).
+            if !self.fs_timeline_dragging {
+                let target = if has_lanes && self.fs_timeline_open { 1.0 } else { 0.0 };
+                let diff = target - self.fs_timeline_t;
+                if diff.abs() < 0.002 {
+                    self.fs_timeline_t = target;
+                } else {
+                    let dt = ui.input(|i| i.stable_dt).clamp(0.0, 0.05);
+                    self.fs_timeline_t += diff * (1.0 - (-18.0 * dt).exp());
+                    ui.ctx().request_repaint();
+                }
+            }
+
             // Never hidden in the middle of a seek scrub or timeline pull-down drag.
             let show = self.last_mouse_move.elapsed() < Duration::from_millis(2500)
                 || pl.paused
                 || self.scrub.is_some()
-                || self.fs_timeline_drag.is_some();
+                || self.fs_timeline_dragging;
             let alpha = theme::anim::flag(ui.ctx(), egui::Id::new("fs_bar_fade"), show, theme::anim::FAST);
+            if alpha > 0.0 && alpha < 1.0 {
+                ui.ctx().request_repaint();
+            }
             let mut panel_hit = false;
             if alpha > 0.0 {
-                let lane_count = event_lanes_of(&evs).len();
-                let has_lanes = lane_count > 0;
-                let lanes_h = if has_lanes {
-                    CARD_PAD_TOP + lane_count as f32 * LANE_H + LANE_AXIS_H + CARD_PAD_BOTTOM
-                } else {
-                    0.0
-                };
-                let handle_h = if has_lanes { 18.0 } else { 0.0 };
-                let anim_t = theme::anim::flag(ui.ctx(), egui::Id::new("fs_timeline_open"), self.fs_timeline_open, theme::anim::FAST);
-                let open_t = self.fs_timeline_drag.unwrap_or(anim_t);
-                let bar_h = 52.0;
+                let open_t = self.fs_timeline_t;
+                let bar_h = 48.0;
+                let handle_h = if has_lanes { 8.0 } else { 0.0 };
                 let w = (full.width() - 48.0).max(440.0);
-                let panel_h = bar_h + lanes_h * open_t + handle_h;
-                let panel = Rect::from_min_size(pos2(full.center().x - w / 2.0, full.top() + 16.0), vec2(w, panel_h));
+                let revealed_h = lanes_h * open_t;
+                let panel_h = bar_h + revealed_h + handle_h;
+                let panel = Rect::from_min_size(pos2(full.center().x - w / 2.0, full.top() + 14.0), vec2(w, panel_h));
                 panel_hit = ui.rect_contains_pointer(panel);
 
-                // Semi-transparent dark glass surface over the video.
-                ui.painter().rect(
-                    panel,
-                    Rounding::same(12.0),
-                    Color32::from_black_alpha((170.0 * alpha) as u8),
-                    Stroke::new(1.0_f32, Color32::from_white_alpha((26.0 * alpha) as u8)),
-                );
+                // Same flat dark surface as the non-fullscreen player bar.
+                ui.painter().rect_filled(panel, Rounding::same(12.0), c.group.gamma_multiply(0.9 * alpha));
 
-                // Top controls bar.
+                // Top controls bar (exact same styling as non-fullscreen).
                 let bar = Rect::from_min_size(panel.min, vec2(w, bar_h));
                 let mut child = ui.new_child(
                     egui::UiBuilder::new()
-                        .max_rect(bar.shrink2(vec2(14.0, 0.0)))
+                        .max_rect(bar.shrink2(vec2(12.0, 0.0)))
                         .layout(Layout::left_to_right(Align::Center)),
                 );
                 child.multiply_opacity(alpha);
-                self.controls(&mut child, &mut pl, &v, true);
+                self.controls(&mut child, &mut pl, &v, false);
 
-                // Pull-down transparent event timeline (kills, deaths, objectives...).
-                if has_lanes && open_t > 0.02 {
+                // Pull-down transparent event timeline (slides down cleanly inside the clipped drawer).
+                if has_lanes && open_t > 0.01 {
                     let sep_y = bar.bottom();
                     ui.painter().hline(
                         (panel.left() + 12.0)..=(panel.right() - 12.0),
                         sep_y,
-                        Stroke::new(1.0_f32, Color32::from_white_alpha((24.0 * alpha * open_t) as u8)),
+                        Stroke::new(1.0_f32, c.separator.gamma_multiply(alpha * open_t)),
                     );
-                    let clip = Rect::from_min_size(pos2(panel.left(), sep_y), vec2(w, lanes_h * open_t));
+                    let clip = Rect::from_min_size(pos2(panel.left(), sep_y), vec2(w, revealed_h));
+                    // Anchor lanes to the bottom of the sliding drawer so it reveals like a real drawer.
+                    let slide_top = sep_y + revealed_h - lanes_h + CARD_PAD_TOP;
                     let lanes_rect = Rect::from_min_size(
-                        pos2(panel.left() + 16.0, sep_y + CARD_PAD_TOP),
+                        pos2(panel.left() + 16.0, slide_top),
                         vec2(w - 32.0, (lanes_h - CARD_PAD_TOP - CARD_PAD_BOTTOM).max(0.0)),
                     );
                     let mut lchild = ui.new_child(egui::UiBuilder::new().max_rect(lanes_rect));
-                    lchild.set_clip_rect(clip);
+                    lchild.set_clip_rect(clip.intersect(ui.clip_rect()));
                     lchild.multiply_opacity(alpha * open_t);
-                    self.event_lanes(&mut lchild, lanes_rect, &mut pl, &evs, true);
+                    self.event_lanes(&mut lchild, lanes_rect, &mut pl, &evs, false);
                 }
 
-                // Bottom pull handle: drag down to open, drag up to close, or click to toggle.
+                // Compact bottom pull handle (8 px visual strip, 14 px hit zone).
                 if has_lanes {
-                    let handle = Rect::from_min_size(pos2(panel.left(), panel.bottom() - handle_h), vec2(w, handle_h));
+                    let handle_visual = Rect::from_min_size(pos2(panel.left(), panel.bottom() - handle_h), vec2(w, handle_h));
+                    let handle_hit = Rect::from_min_max(pos2(panel.left(), panel.bottom() - 14.0), panel.max);
                     let hresp = ui
-                        .interact(handle, ui.id().with("fs_timeline_handle"), Sense::click_and_drag())
+                        .interact(handle_hit, ui.id().with("fs_timeline_handle"), Sense::click_and_drag())
                         .on_hover_cursor(egui::CursorIcon::ResizeVertical)
                         .on_hover_text(if self.fs_timeline_open {
                             tr("Drag up or click to hide timeline")
@@ -2453,24 +2485,27 @@ impl App {
                             tr("Drag down or click to show timeline")
                         });
                     if hresp.drag_started() {
-                        self.fs_timeline_drag = Some(open_t);
+                        self.fs_timeline_dragging = true;
                     }
                     if hresp.dragged() {
                         let dy = hresp.drag_delta().y;
-                        let cur = self.fs_timeline_drag.unwrap_or(open_t);
-                        self.fs_timeline_drag = Some((cur + dy / lanes_h.max(1.0)).clamp(0.0, 1.0));
+                        self.fs_timeline_t = (self.fs_timeline_t + dy / lanes_h.max(1.0)).clamp(0.0, 1.0);
                         self.last_mouse_move = Instant::now();
+                        ui.ctx().request_repaint();
                     }
                     if hresp.drag_stopped() {
-                        if let Some(t) = self.fs_timeline_drag.take() {
-                            self.fs_timeline_open = if self.fs_timeline_open { t > 0.65 } else { t > 0.25 };
-                        }
+                        self.fs_timeline_dragging = false;
+                        self.fs_timeline_open = if self.fs_timeline_open {
+                            self.fs_timeline_t > 0.65
+                        } else {
+                            self.fs_timeline_t > 0.25
+                        };
                     } else if hresp.clicked() {
                         self.fs_timeline_open = !self.fs_timeline_open;
                     }
-                    let pill_alpha = if hresp.hovered() || hresp.dragged() { 185.0 } else { 95.0 };
-                    let pill = Rect::from_center_size(handle.center(), vec2(40.0, 4.0));
-                    ui.painter().rect_filled(pill, Rounding::same(2.0), Color32::from_white_alpha((pill_alpha * alpha) as u8));
+                    let pill_col = if hresp.hovered() || hresp.dragged() { c.text2 } else { c.text3 };
+                    let pill = Rect::from_center_size(pos2(handle_visual.center().x, handle_visual.center().y - 1.0), vec2(28.0, 2.5));
+                    ui.painter().rect_filled(pill, Rounding::same(1.25), pill_col.gamma_multiply(alpha));
                 }
             }
             if !show {
