@@ -2445,61 +2445,32 @@ impl App {
                 let w = (full.width() - 48.0).max(440.0);
                 let revealed_h = lanes_h * open_t;
                 let panel_h = bar_h + revealed_h + handle_h;
-                let panel = Rect::from_min_size(pos2(full.center().x - w / 2.0, full.top() + 14.0), vec2(w, panel_h));
+                let panel = Rect::from_min_size(pos2(full.center().x - w / 2.0, full.bottom() - 14.0 - panel_h), vec2(w, panel_h));
                 panel_hit |= ui.rect_contains_pointer(panel);
 
                 // Same flat dark surface as the non-fullscreen player bar.
                 ui.painter().rect_filled(panel, Rounding::same(12.0), c.group.gamma_multiply(0.9 * alpha));
 
-                // Top controls bar (exact same styling as non-fullscreen).
-                let bar = Rect::from_min_size(panel.min, vec2(w, bar_h));
-                let mut child = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(bar.shrink2(vec2(12.0, 0.0)))
-                        .layout(Layout::left_to_right(Align::Center)),
-                );
-                child.multiply_opacity(alpha);
-                self.controls(&mut child, &mut pl, &v, false);
-
-                // Pull-down transparent event timeline (slides down cleanly inside the clipped drawer).
-                if has_lanes && open_t > 0.01 {
-                    let sep_y = bar.bottom();
-                    ui.painter().hline(
-                        (panel.left() + 12.0)..=(panel.right() - 12.0),
-                        sep_y,
-                        Stroke::new(1.0_f32, c.separator.gamma_multiply(alpha * open_t)),
-                    );
-                    let clip = Rect::from_min_size(pos2(panel.left(), sep_y), vec2(w, revealed_h));
-                    // Anchor lanes to the bottom of the sliding drawer so it reveals like a real drawer.
-                    let slide_top = sep_y + revealed_h - lanes_h + CARD_PAD_TOP;
-                    let lanes_rect = Rect::from_min_size(
-                        pos2(panel.left() + 16.0, slide_top),
-                        vec2(w - 32.0, (lanes_h - CARD_PAD_TOP - CARD_PAD_BOTTOM).max(0.0)),
-                    );
-                    let mut lchild = ui.new_child(egui::UiBuilder::new().max_rect(lanes_rect));
-                    lchild.set_clip_rect(clip.intersect(ui.clip_rect()));
-                    lchild.multiply_opacity(alpha * open_t);
-                    self.event_lanes(&mut lchild, lanes_rect, &mut pl, &evs, false);
-                }
-
-                // Compact bottom pull handle (8 px visual strip, 14 px hit zone).
+                // Compact top pull handle (8 px visual strip, 14 px hit zone):
+                // drag up to open the event timeline, drag down to close, or click to toggle.
                 if has_lanes {
-                    let handle_visual = Rect::from_min_size(pos2(panel.left(), panel.bottom() - handle_h), vec2(w, handle_h));
-                    let handle_hit = Rect::from_min_max(pos2(panel.left(), panel.bottom() - 14.0), panel.max);
+                    let handle_visual = Rect::from_min_size(panel.min, vec2(w, handle_h));
+                    let handle_hit = Rect::from_min_size(panel.min, vec2(w, 14.0));
                     let hresp = ui
                         .interact(handle_hit, ui.id().with("fs_timeline_handle"), Sense::click_and_drag())
                         .on_hover_cursor(egui::CursorIcon::ResizeVertical)
                         .on_hover_text(if self.fs_timeline_open {
-                            tr("Drag up or click to hide timeline")
+                            tr("Drag down or click to hide timeline")
                         } else {
-                            tr("Drag down or click to show timeline")
+                            tr("Drag up or click to show timeline")
                         });
                     if hresp.drag_started() {
                         self.fs_timeline_dragging = true;
                     }
                     if hresp.dragged() {
                         let dy = hresp.drag_delta().y;
-                        self.fs_timeline_t = (self.fs_timeline_t + dy / lanes_h.max(1.0)).clamp(0.0, 1.0);
+                        // Dragging upward (dy < 0) opens the drawer.
+                        self.fs_timeline_t = (self.fs_timeline_t - dy / lanes_h.max(1.0)).clamp(0.0, 1.0);
                         self.last_mouse_move = Instant::now();
                         ui.ctx().request_repaint();
                     }
@@ -2514,8 +2485,39 @@ impl App {
                         self.fs_timeline_open = !self.fs_timeline_open;
                     }
                     let pill_col = if hresp.hovered() || hresp.dragged() { c.text2 } else { c.text3 };
-                    let pill = Rect::from_center_size(pos2(handle_visual.center().x, handle_visual.center().y - 1.0), vec2(28.0, 2.5));
+                    let pill = Rect::from_center_size(pos2(handle_visual.center().x, handle_visual.center().y + 1.0), vec2(28.0, 2.5));
                     ui.painter().rect_filled(pill, Rounding::same(1.25), pill_col.gamma_multiply(alpha));
+                }
+
+                // Bottom controls bar (exact same styling as non-fullscreen).
+                let bar = Rect::from_min_size(pos2(panel.left(), panel.bottom() - bar_h), vec2(w, bar_h));
+                let mut child = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(bar.shrink2(vec2(12.0, 0.0)))
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                child.multiply_opacity(alpha);
+                self.controls(&mut child, &mut pl, &v, false);
+
+                // Pull-up transparent event timeline above the controls bar.
+                if has_lanes && open_t > 0.01 {
+                    let sep_y = bar.top();
+                    ui.painter().hline(
+                        (panel.left() + 12.0)..=(panel.right() - 12.0),
+                        sep_y,
+                        Stroke::new(1.0_f32, c.separator.gamma_multiply(alpha * open_t)),
+                    );
+                    let drawer_top = panel.top() + handle_h;
+                    let clip = Rect::from_min_size(pos2(panel.left(), drawer_top), vec2(w, revealed_h));
+                    // Anchor lanes to the rising top of the drawer so it slides up with the handle.
+                    let lanes_rect = Rect::from_min_size(
+                        pos2(panel.left() + 16.0, drawer_top + CARD_PAD_TOP),
+                        vec2(w - 32.0, (lanes_h - CARD_PAD_TOP - CARD_PAD_BOTTOM).max(0.0)),
+                    );
+                    let mut lchild = ui.new_child(egui::UiBuilder::new().max_rect(lanes_rect));
+                    lchild.set_clip_rect(clip.intersect(ui.clip_rect()));
+                    lchild.multiply_opacity(alpha * open_t);
+                    self.event_lanes(&mut lchild, lanes_rect, &mut pl, &evs, false);
                 }
             }
             if !show {
@@ -3059,12 +3061,8 @@ impl App {
             let menu_h = crate::player::SPEEDS.len() as f32 * row_h + 12.0;
             let screen = ui.ctx().screen_rect();
             let mx = (sr.center().x - menu_w / 2.0).clamp(screen.left() + 8.0, screen.right() - menu_w - 8.0);
-            // Below the bar in fullscreen (bar is at the top), above it in normal player.
-            let my = if self.fullscreen {
-                sr.bottom() + 8.0
-            } else {
-                (sr.top() - menu_h - 8.0).max(screen.top() + 8.0)
-            };
+            // Always open above the bottom control bar.
+            let my = (sr.top() - menu_h - 8.0).max(screen.top() + 8.0);
             let mut chosen: Option<f64> = None;
             let area = egui::Area::new(egui::Id::new("player_speed_popup"))
                 .order(egui::Order::Foreground)
