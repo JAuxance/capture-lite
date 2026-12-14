@@ -730,19 +730,27 @@ fn friends_popover(ui: &mut Ui, st: &mut State, anchor: Rect, just_opened: bool)
         .fixed_pos(pos2(x, y))
         .show(ui.ctx(), |ui| {
             theme::popup_frame().inner_margin(Margin::same(12.0)).show(ui, |ui| {
-                ui.set_width(popup_w - 24.0);
+                let inner_w = popup_w - 24.0;
+                ui.set_width(inner_w);
                 ui.horizontal(|ui| {
-                    let sr = theme::search_field(ui, &mut st.friends_filter, popup_w - 60.0);
-                    if st.friends_focus {
-                        sr.request_focus();
-                        st.friends_focus = false;
-                    }
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    // Allocate the refresh button on the right first so it can
+                    // never overlap the search field's rounded border.
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if st.friends_task.as_ref().is_some_and(Task::is_pending) {
-                            ui.add(egui::Spinner::new().size(14.0));
+                            let (r, _) = ui.allocate_exact_size(vec2(32.0, 32.0), Sense::hover());
+                            ui.put(r, egui::Spinner::new().size(14.0));
                         } else if theme::icon_button(ui, ic::ARROW_CLOCKWISE, false, tr("Refresh")).clicked() {
                             st.refresh_friends();
                         }
+                        let search_w = ui.available_width().max(120.0);
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let sr = theme::search_field(ui, &mut st.friends_filter, search_w);
+                            if st.friends_focus {
+                                sr.request_focus();
+                                st.friends_focus = false;
+                            }
+                        });
                     });
                 });
                 ui.add_space(8.0);
