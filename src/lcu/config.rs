@@ -20,6 +20,18 @@ pub struct Config {
     pub respawn: super::respawn::Config,
     pub players: super::players::Config,
     pub ongoing: super::ongoing::Config,
+    /// Player tabs pinned in Match history (restored on startup).
+    pub pinned_players: Vec<PinnedPlayer>,
+}
+
+/// One player tab pinned in Match history.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug, Default)]
+#[serde(default)]
+pub struct PinnedPlayer {
+    pub puuid: String,
+    pub game_name: String,
+    pub tag_line: String,
+    pub profile_icon: i64,
 }
 
 /// How Lookout connects to the League client.

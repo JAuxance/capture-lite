@@ -1518,5 +1518,10 @@
   "Switch": "Interrupteur",
   "Switches and quick actions shown in Mini Lookout": "Interrupteurs et actions rapides affichés dans Mini Lookout",
   "AFK": "AFK",
-  "Ban": "Ban"
+  "Ban": "Ban",
+  "No friends found.": "Aucun ami trouvé.",
+  "No matching friend.": "Aucun ami correspondant.",
+  "Open a friend's stats": "Ouvrir les stats d'un ami",
+  "Pin tab": "Épingler l'onglet",
+  "Unpin tab": "Désépingler l'onglet"
 }

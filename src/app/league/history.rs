@@ -25,12 +25,99 @@ use crate::i18n::{tr, trf};
 use crate::lcu::analysis::{self, Analysis, Relationship};
 use crate::lcu::history::{self, Game, MatchPage, Mastery, QueueFilter, Ranked, Source, Summoner, Task};
 use crate::lcu::players::{self, PlayerWithGames};
-use crate::lcu::{self, assets};
+use crate::lcu::{self, assets, config::PinnedPlayer};
 use crate::theme::{self, p, Kind};
-use eframe::egui::{self, vec2, Margin, RichText, Rounding, Sense, Ui};
-use egui_phosphor::regular as ic;
+use eframe::egui::{self, pos2, vec2, Align, Align2, Color32, FontId, Layout, Margin, Order, Rect, RichText, Rounding, Sense, Stroke, Ui};
+use egui_phosphor::{fill as icf, regular as ic};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// One entry from `/lol-chat/v1/friends` shown in the `+` picker.
+#[derive(Clone, Debug)]
+struct Friend {
+    puuid: String,
+    game_name: String,
+    tag_line: String,
+    icon: i64,
+    availability: String,
+    game_status: String,
+}
+
+impl Friend {
+    fn riot_id(&self) -> String {
+        if self.tag_line.is_empty() {
+            self.game_name.clone()
+        } else {
+            format!("{}#{}", self.game_name, self.tag_line)
+        }
+    }
+
+    fn is_online(&self) -> bool {
+        !matches!(self.availability.as_str(), "offline" | "mobile" | "")
+    }
+
+    fn sort_rank(&self) -> u8 {
+        if !self.is_online() {
+            return if self.availability == "mobile" { 2 } else { 3 };
+        }
+        match self.game_status.as_str() {
+            "inGame" | "champSelect" | "inQueue" => 0,
+            s if s.starts_with("hosting_") => 0,
+            _ => 1,
+        }
+    }
+
+    fn status_badge(&self) -> (&'static str, Color32) {
+        let c = p();
+        if !self.is_online() {
+            return match self.availability.as_str() {
+                "mobile" => (tr("Mobile"), c.text3),
+                _ => (tr("Offline"), c.text3),
+            };
+        }
+        match self.game_status.as_str() {
+            "inGame" => (tr("In game"), Color32::from_rgb(0x4F, 0x9C, 0xF9)),
+            "champSelect" => (tr("Champ select"), c.yellow),
+            "inQueue" => (tr("In queue"), c.yellow),
+            _ => match self.availability.as_str() {
+                "dnd" => (tr("Busy"), c.red),
+                "away" => (tr("Away"), c.yellow),
+                _ => (tr("Online"), c.green),
+            },
+        }
+    }
+}
+
+/// Fetches the connected account's League friends list from the client.
+fn fetch_friends() -> Result<Vec<Friend>, String> {
+    let api = lcu::api().ok_or_else(|| tr("Not connected").to_string())?;
+    let v = api.get("/lol-chat/v1/friends").map_err(|e| e.to_string())?;
+    let mut out: Vec<Friend> = v
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| {
+            let puuid = f.get("puuid").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            if puuid.is_empty() {
+                return None;
+            }
+            let mut game_name = f.get("gameName").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let tag_line = f.get("gameTag").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            if game_name.is_empty() {
+                game_name = f.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            }
+            if game_name.is_empty() {
+                return None;
+            }
+            let icon = f.get("icon").and_then(|x| x.as_i64()).unwrap_or(0);
+            let availability = f.get("availability").and_then(|x| x.as_str()).unwrap_or("offline").to_string();
+            let game_status = f.pointer("/lol/gameStatus").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            Some(Friend { puuid, game_name, tag_line, icon, availability, game_status })
+        })
+        .collect();
+    out.sort_by(|a, b| a.sort_rank().cmp(&b.sort_rank()).then_with(|| a.game_name.to_lowercase().cmp(&b.game_name.to_lowercase())));
+    Ok(out)
+}
 
 /// Games requested per page.
 const PAGE: usize = 20;
@@ -240,6 +327,20 @@ pub struct State {
     demo: bool,
     /// PUUID the self tab was opened for (reopened after an account change).
     self_puuid: String,
+    /// True once persisted pinned tabs have been restored for this session.
+    pins_loaded: bool,
+    /// True while the `+` friends picker popover is open.
+    friends_open: bool,
+    /// Focus the search input inside the friends popover on the next frame.
+    friends_focus: bool,
+    /// Filter text inside the friends popover.
+    friends_filter: String,
+    /// Loaded League friends, sorted online/in-game first.
+    friends: Vec<Friend>,
+    /// In-flight friends fetch.
+    friends_task: Option<Task<Vec<Friend>>>,
+    /// Last friends fetch error, if any.
+    friends_error: Option<String>,
 }
 
 impl State {
@@ -259,6 +360,45 @@ impl State {
         }
         self.tabs.push(PlayerTab::new(puuid.to_string(), summoner));
         self.active = self.tabs.len() - 1;
+    }
+
+    /// Restores pinned player tabs from `client.json` without changing the active tab.
+    fn restore_pinned(&mut self) {
+        if self.pins_loaded {
+            return;
+        }
+        self.pins_loaded = true;
+        let pinned = lcu::config::get().pinned_players;
+        if pinned.is_empty() {
+            return;
+        }
+        let active_puuid = self.tabs.get(self.active).map(|t| t.puuid.clone());
+        let mut insert_at = usize::from(self.tabs.first().is_some_and(|t| t.puuid == self.self_puuid));
+        for pp in pinned {
+            if pp.puuid.is_empty() || pp.puuid == self.self_puuid || self.tabs.iter().any(|t| t.puuid == pp.puuid) {
+                continue;
+            }
+            let sm = (!pp.game_name.is_empty()).then(|| Summoner {
+                puuid: pp.puuid.clone(),
+                game_name: pp.game_name,
+                tag_line: pp.tag_line,
+                profile_icon: pp.profile_icon,
+                ..Default::default()
+            });
+            self.tabs.insert(insert_at, PlayerTab::new(pp.puuid, sm));
+            insert_at += 1;
+        }
+        if let Some(cur) = active_puuid {
+            if let Some(pos) = self.tabs.iter().position(|t| t.puuid == cur) {
+                self.active = pos;
+            }
+        }
+    }
+
+    /// Refreshes the friends list in the background.
+    fn refresh_friends(&mut self) {
+        self.friends_error = None;
+        self.friends_task = Some(Task::spawn(fetch_friends));
     }
 
     /// Starts a Riot ID search.
@@ -323,8 +463,34 @@ pub fn ui(ui: &mut Ui, st: &mut State) {
         st.tabs.insert(0, PlayerTab::new(me.clone(), sm));
         st.active = current.and_then(|p| st.tabs.iter().position(|t| t.puuid == p)).unwrap_or(0);
     }
+    if !st.demo {
+        st.restore_pinned();
+    }
+    if let Some(r) = st.friends_task.as_mut().and_then(Task::poll) {
+        match r {
+            Ok(list) => st.friends = list,
+            Err(e) => st.friends_error = Some(e),
+        }
+    }
     for t in &mut st.tabs {
+        let had = t.summoner.is_some();
         t.poll();
+        // Keep cached name/icon of pinned players up to date for instant display next launch.
+        if !had {
+            if let Some(sm) = &t.summoner {
+                let puuid = t.puuid.clone();
+                let (gn, tl, icon) = (sm.game_name.clone(), sm.tag_line.clone(), sm.profile_icon);
+                if lcu::config::shared().pinned_players.iter().any(|p| p.puuid == puuid) {
+                    lcu::config::update(|c| {
+                        if let Some(p) = c.pinned_players.iter_mut().find(|p| p.puuid == puuid) {
+                            p.game_name = gn;
+                            p.tag_line = tl;
+                            p.profile_icon = icon;
+                        }
+                    });
+                }
+            }
+        }
     }
 
     let mut open: Option<OpenPlayer> = None;
@@ -372,22 +538,71 @@ pub fn ui(ui: &mut Ui, st: &mut State) {
     }
 }
 
-/// Player tabs with close buttons (the self tab cannot be closed).
+/// True when `puuid` is currently pinned in `client.json`.
+fn is_pinned(puuid: &str) -> bool {
+    lcu::config::shared().pinned_players.iter().any(|p| p.puuid == puuid)
+}
+
+/// Toggles pin state for tab `idx`, persisting in `client.json` and keeping
+/// pinned tabs grouped right after the self tab.
+fn toggle_pin(st: &mut State, idx: usize) {
+    let Some(t) = st.tabs.get(idx) else { return };
+    if t.puuid == st.self_puuid {
+        return;
+    }
+    let puuid = t.puuid.clone();
+    let active_puuid = st.tabs.get(st.active).map(|x| x.puuid.clone());
+    if is_pinned(&puuid) {
+        lcu::config::update(|c| c.pinned_players.retain(|p| p.puuid != puuid));
+    } else {
+        let (game_name, tag_line, profile_icon) = t
+            .summoner
+            .as_ref()
+            .map(|s| (s.game_name.clone(), s.tag_line.clone(), s.profile_icon))
+            .unwrap_or_default();
+        lcu::config::update(|c| {
+            if !c.pinned_players.iter().any(|p| p.puuid == puuid) {
+                c.pinned_players.push(PinnedPlayer { puuid: puuid.clone(), game_name, tag_line, profile_icon });
+            }
+        });
+        // Move the newly pinned tab right after the existing pinned tabs.
+        let tab = st.tabs.remove(idx);
+        let pinned_ids: Vec<String> = lcu::config::shared().pinned_players.iter().map(|p| p.puuid.clone()).collect();
+        let mut target = usize::from(st.tabs.first().is_some_and(|x| x.puuid == st.self_puuid));
+        while target < st.tabs.len() && pinned_ids.iter().any(|id| *id == st.tabs[target].puuid) {
+            target += 1;
+        }
+        st.tabs.insert(target, tab);
+    }
+    if let Some(cur) = active_puuid {
+        if let Some(pos) = st.tabs.iter().position(|x| x.puuid == cur) {
+            st.active = pos;
+        }
+    }
+}
+
+/// Player tabs with pin/close buttons and a `+` quick-open friends picker.
 fn tab_strip(ui: &mut Ui, st: &mut State) {
     let c = p();
+    let pinned_set: Vec<String> = lcu::config::shared().pinned_players.iter().map(|p| p.puuid.clone()).collect();
     let mut close = None;
+    let mut pin_toggle = None;
+    let mut plus_rect = Rect::NOTHING;
+    let mut plus_clicked = false;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         for (i, t) in st.tabs.iter().enumerate() {
             let selected = i == st.active;
             let is_self = t.puuid == st.self_puuid;
+            let pinned = !is_self && pinned_set.iter().any(|id| *id == t.puuid);
             let label = if is_self { trf("{name}  ·  You", &[("name", &t.label())]) } else { t.label() };
             let fill = if selected { c.selected } else { c.control };
+            let mut pin_rect = None;
             let mut close_rect = None;
             let r = egui::Frame::none()
                 .fill(fill)
                 .rounding(Rounding::same(8.0))
-                .stroke(egui::Stroke::new(1.0_f32, if selected { c.accent.gamma_multiply(0.6) } else { c.separator }))
+                .stroke(Stroke::new(1.0_f32, if selected { c.accent.gamma_multiply(0.6) } else { c.separator }))
                 .inner_margin(Margin::symmetric(10.0, 5.0))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -401,31 +616,243 @@ fn tab_strip(ui: &mut Ui, st: &mut State) {
                             ui.add(egui::Spinner::new().size(12.0));
                         }
                         if !is_self {
+                            let pin_col = if pinned { c.accent } else { c.text3 };
+                            let pin_glyph = if pinned {
+                                RichText::new(icf::PUSH_PIN).font(FontId::new(12.0, theme::fill_family())).color(pin_col)
+                            } else {
+                                RichText::new(ic::PUSH_PIN).size(12.0).color(pin_col)
+                            };
+                            pin_rect = Some(ui.label(pin_glyph).rect.expand(3.0));
                             close_rect = Some(ui.label(RichText::new(ic::X).size(12.0).color(c.text3)).rect.expand(3.0));
                         }
                     });
                 });
             let tab = r.response.interact(Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
-            // The close button is registered after the tab, so it sits on top
-            // of it and gets the click (a label inside the frame never did).
-            let x = close_rect.map(|rect| ui.interact(rect, egui::Id::new(("player-tab-close", &t.puuid)), Sense::click()));
-            if let Some(x) = &x {
-                if x.hovered() {
-                    ui.painter().text(x.rect.center(), egui::Align2::CENTER_CENTER, ic::X, egui::FontId::proportional(12.0), c.text);
+            if !is_self {
+                tab.context_menu(|ui| {
+                    theme::menu_style(ui);
+                    let pin_label = if pinned { tr("Unpin tab") } else { tr("Pin tab") };
+                    if ui.button(format!("{}  {pin_label}", ic::PUSH_PIN)).clicked() {
+                        pin_toggle = Some(i);
+                        ui.close_menu();
+                    }
+                    if ui.button(format!("{}  {}", ic::X, tr("Close"))).clicked() {
+                        close = Some(i);
+                        ui.close_menu();
+                    }
+                });
+            }
+            // Pin and close buttons are registered after the tab so they sit on top.
+            let pbtn = pin_rect.map(|rect| {
+                ui.interact(rect, egui::Id::new(("player-tab-pin", &t.puuid)), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(if pinned { tr("Unpin tab") } else { tr("Pin tab") })
+            });
+            if let Some(pb) = &pbtn {
+                if pb.hovered() && !pinned {
+                    ui.painter().text(pb.rect.center(), Align2::CENTER_CENTER, ic::PUSH_PIN, FontId::proportional(12.0), c.text);
                 }
             }
-            if x.as_ref().is_some_and(|x| x.clicked()) || (!is_self && tab.middle_clicked()) {
+            let x = close_rect.map(|rect| {
+                ui.interact(rect, egui::Id::new(("player-tab-close", &t.puuid)), Sense::click())
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+            });
+            if let Some(x) = &x {
+                if x.hovered() {
+                    ui.painter().text(x.rect.center(), Align2::CENTER_CENTER, ic::X, FontId::proportional(12.0), c.text);
+                }
+            }
+            if pbtn.as_ref().is_some_and(|p| p.clicked()) {
+                pin_toggle = Some(i);
+            } else if x.as_ref().is_some_and(|x| x.clicked()) || (!is_self && tab.middle_clicked()) {
                 close = Some(i);
             } else if tab.clicked() {
                 st.active = i;
             }
         }
+        // Small `+` button right next to the tabs: opens the League friends picker.
+        if !st.demo {
+            let plus = egui::Frame::none()
+                .fill(if st.friends_open { c.selected } else { c.control })
+                .rounding(Rounding::same(8.0))
+                .stroke(Stroke::new(1.0_f32, if st.friends_open { c.accent.gamma_multiply(0.6) } else { c.separator }))
+                .inner_margin(Margin::symmetric(9.0, 5.0))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(ic::PLUS).size(13.0).color(if st.friends_open { c.text } else { c.text2 }));
+                });
+            let presp = plus
+                .response
+                .interact(Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(tr("Open a friend's stats"));
+            plus_rect = presp.rect;
+            if presp.clicked() {
+                plus_clicked = true;
+            }
+        }
     });
+    if plus_clicked {
+        st.friends_open = !st.friends_open;
+        if st.friends_open {
+            st.friends_filter.clear();
+            st.friends_focus = true;
+            st.refresh_friends();
+        }
+    }
+    if st.friends_open {
+        friends_popover(ui, st, plus_rect, plus_clicked);
+    }
+    if let Some(i) = pin_toggle {
+        toggle_pin(st, i);
+    }
     if let Some(i) = close {
+        let puuid = st.tabs[i].puuid.clone();
+        if is_pinned(&puuid) {
+            lcu::config::update(|c| c.pinned_players.retain(|p| p.puuid != puuid));
+        }
         st.tabs.remove(i);
         if st.active > i || st.active >= st.tabs.len() {
             st.active = st.active.saturating_sub(1);
         }
+    }
+}
+
+/// Floating friends list popover anchored under the `+` tab button.
+fn friends_popover(ui: &mut Ui, st: &mut State, anchor: Rect, just_opened: bool) {
+    let c = p();
+    let popup_w = 304.0;
+    let screen = ui.ctx().screen_rect();
+    let x = anchor.left().min(screen.right() - popup_w - 16.0).max(screen.left() + 12.0);
+    let y = anchor.bottom() + 6.0;
+    let mut pick: Option<Friend> = None;
+    let area = egui::Area::new(egui::Id::new("history_friends_popup"))
+        .order(Order::Foreground)
+        .fixed_pos(pos2(x, y))
+        .show(ui.ctx(), |ui| {
+            theme::popup_frame().inner_margin(Margin::same(12.0)).show(ui, |ui| {
+                ui.set_width(popup_w - 24.0);
+                ui.horizontal(|ui| {
+                    let sr = theme::search_field(ui, &mut st.friends_filter, popup_w - 60.0);
+                    if st.friends_focus {
+                        sr.request_focus();
+                        st.friends_focus = false;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if st.friends_task.as_ref().is_some_and(Task::is_pending) {
+                            ui.add(egui::Spinner::new().size(14.0));
+                        } else if theme::icon_button(ui, ic::ARROW_CLOCKWISE, false, tr("Refresh")).clicked() {
+                            st.refresh_friends();
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                if let Some(err) = &st.friends_error {
+                    ui.label(RichText::new(err).size(12.0).color(c.red));
+                    return;
+                }
+                let q = st.friends_filter.trim().to_lowercase();
+                let filtered: Vec<Friend> = st
+                    .friends
+                    .iter()
+                    .filter(|f| q.is_empty() || f.riot_id().to_lowercase().contains(&q))
+                    .cloned()
+                    .collect();
+                if filtered.is_empty() {
+                    let msg = if st.friends_task.as_ref().is_some_and(Task::is_pending) {
+                        tr("Loading…")
+                    } else if st.friends.is_empty() {
+                        tr("No friends found.")
+                    } else {
+                        tr("No matching friend.")
+                    };
+                    ui.label(theme::secondary(msg, 12.5));
+                    return;
+                }
+                let has_online = filtered.iter().any(Friend::is_online);
+                let has_offline = filtered.iter().any(|f| !f.is_online());
+                let show_headers = has_online && has_offline;
+                egui::ScrollArea::vertical().id_salt("history_friends_scroll").max_height(340.0).auto_shrink([false, true]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let mut in_offline = false;
+                    if show_headers {
+                        ui.label(theme::secondary(tr("Online"), 11.0));
+                        ui.add_space(2.0);
+                    }
+                    for f in &filtered {
+                        if show_headers && !in_offline && !f.is_online() {
+                            in_offline = true;
+                            ui.add_space(6.0);
+                            ui.label(theme::secondary(tr("Offline"), 11.0));
+                            ui.add_space(2.0);
+                        }
+                        let already_open = st.tabs.iter().any(|t| t.puuid == f.puuid);
+                        let (status_text, dot_col) = f.status_badge();
+                        let row_h = 34.0;
+                        let (row, rresp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                        if rresp.hovered() {
+                            ui.painter().rect_filled(row, Rounding::same(6.0), c.control);
+                        }
+                        let icon_rect = Rect::from_min_size(pos2(row.left() + 6.0, row.center().y - 11.0), vec2(22.0, 22.0));
+                        if f.icon > 0 {
+                            let mut ic_ui = ui.new_child(egui::UiBuilder::new().max_rect(icon_rect));
+                            super::widgets::asset_image(&mut ic_ui, &assets::profile_icon(f.icon), 22.0, 11.0);
+                        } else {
+                            ui.painter().circle_filled(icon_rect.center(), 11.0, c.separator);
+                        }
+                        // Status dot overlapping bottom-right of avatar.
+                        let dot_pos = pos2(icon_rect.right() - 2.0, icon_rect.bottom() - 2.0);
+                        ui.painter().circle(dot_pos, 3.8, dot_col, Stroke::new(1.5_f32, c.popup));
+
+                        // Right-side status text.
+                        let status_g = ui.painter().layout_no_wrap(
+                            status_text.to_string(),
+                            FontId::proportional(11.0),
+                            if f.is_online() { dot_col } else { c.text3 },
+                        );
+                        let status_x = row.right() - 8.0 - status_g.size().x;
+                        ui.painter().galley(pos2(status_x, row.center().y - status_g.size().y / 2.0), status_g, Color32::WHITE);
+
+                        // Name#TAG truncated to leave room for the status label.
+                        let name_left = icon_rect.right() + 8.0;
+                        let name_w = (status_x - name_left - 8.0).max(20.0);
+                        let name_rect = Rect::from_min_size(pos2(name_left, row.top()), vec2(name_w, row_h));
+                        let mut nchild = ui.new_child(egui::UiBuilder::new().max_rect(name_rect).layout(Layout::left_to_right(Align::Center)));
+                        nchild.spacing_mut().item_spacing.x = 4.0;
+                        let name_col = if f.is_online() { c.text } else { c.text2 };
+                        nchild.add(egui::Label::new(RichText::new(&f.game_name).size(12.5).color(name_col)).truncate());
+                        if !f.tag_line.is_empty() {
+                            nchild.add(egui::Label::new(RichText::new(format!("#{}", f.tag_line)).size(11.5).color(c.text3)).truncate());
+                        }
+                        if already_open {
+                            nchild.label(RichText::new("•").size(12.0).color(c.accent));
+                        }
+                        if rresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                            pick = Some(f.clone());
+                        }
+                    }
+                });
+            });
+        });
+    if let Some(f) = pick {
+        let sm = Summoner {
+            puuid: f.puuid.clone(),
+            game_name: f.game_name,
+            tag_line: f.tag_line,
+            profile_icon: f.icon,
+            ..Default::default()
+        };
+        st.open(&f.puuid, Some(sm));
+        st.friends_open = false;
+        return;
+    }
+    let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let outside_click = !just_opened
+        && ui.input(|i| i.pointer.any_pressed())
+        && ui
+            .input(|i| i.pointer.interact_pos())
+            .is_some_and(|pos| !area.response.rect.contains(pos) && !anchor.contains(pos));
+    if esc || outside_click {
+        st.friends_open = false;
     }
 }
 
