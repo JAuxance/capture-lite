@@ -364,10 +364,13 @@ fn line(ui: &mut Ui, v: &View, l: &Line, cols: &Cols, tags: &TagToggles) {
 /// Runs `add` in a top-down Ui filling the cell, centered vertically on
 /// three text lines.
 fn in_cell(ui: &mut Ui, r: Rect, add: impl FnOnce(&mut Ui)) -> egui::Response {
-    let inner = Rect::from_min_max(pos2(r.left(), r.top() + 10.0), pos2(r.right(), r.bottom() - 4.0));
+    let inner = Rect::from_min_max(pos2(r.left(), r.top() + 9.0), pos2(r.right(), r.bottom() - 6.0));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)));
     child.set_clip_rect(r.intersect(ui.clip_rect()));
-    child.spacing_mut().item_spacing = vec2(4.0, 1.0);
+    child.spacing_mut().item_spacing = vec2(4.0, 2.0);
+    // Compact row height: the app's default 30 px interact height bloated
+    // every `ui.horizontal` line and pushed the bottom row out of the cell.
+    child.spacing_mut().interact_size.y = 18.0;
     add(&mut child);
     ui.interact(r, child.id().with("cell"), Sense::hover())
 }
@@ -410,7 +413,10 @@ fn player_cell(ui: &mut Ui, r: Rect, v: &View, pl: &Player, pos: &str, tags: &Ta
                 job.append(&format!("#{tag}"), 0.0, egui::TextFormat { font_id: FontId::proportional(11.5), color: c.text3, ..Default::default() });
             }
             let badge_w = if premade.is_some() { 38.0 } else { 0.0 };
-            ui.add_sized([((ui.available_width() - badge_w).max(40.0)), 17.0], egui::Label::new(job).truncate());
+            let name_w = (ui.available_width() - badge_w).max(40.0);
+            ui.allocate_ui_with_layout(vec2(name_w, 18.0), Layout::left_to_right(Align::Center), |ui| {
+                ui.add(egui::Label::new(job).truncate());
+            });
             if let Some((col, size)) = premade {
                 let label = match size {
                     2 => "DUO",
@@ -449,7 +455,7 @@ fn player_cell(ui: &mut Ui, r: Rect, v: &View, pl: &Player, pos: &str, tags: &Ta
                 part(ui, tr("You").to_string(), c.accent);
             }
         });
-        ui.add_space(4.0);
+        ui.add_space(3.0);
         // Bottom row: top-3 recent champion pool icons + key tags.
         let mut top3: Vec<&ChampionStats> = pl
             .analysis
