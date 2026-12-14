@@ -119,6 +119,8 @@ pub struct Player {
     /// Timeline seconds per real second. Equals 1, except for videos from
     /// before the fix, whose timeline contains gaps at the segment junctions.
     stretch: f64,
+    /// User-chosen playback speed multiplier (0.25..=4.0).
+    speed: f64,
     /// Texture holding the frame on screen.
     tex: Option<egui::TextureHandle>,
     /// Current video decoder.
@@ -169,6 +171,29 @@ pub struct Player {
 /// formats do not like odd sizes).
 fn even(x: f64) -> u32 {
     ((x.round() as u32) / 2 * 2).max(2)
+}
+
+/// Supported playback speed presets (slow motion through 4x fast-forward).
+pub const SPEEDS: [f64; 9] = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
+
+/// Builds an FFmpeg `atempo` filter chain for `speed` (each stage stays within
+/// FFmpeg's `0.5..=2.0` range). Returns `None` at normal `1.0x` speed.
+fn atempo_filter(speed: f64) -> Option<String> {
+    if (speed - 1.0).abs() < 0.001 {
+        return None;
+    }
+    let mut rem = speed.clamp(0.25, 4.0);
+    let mut stages: Vec<String> = Vec::new();
+    while rem > 2.0 {
+        stages.push("atempo=2.0".to_string());
+        rem /= 2.0;
+    }
+    while rem < 0.5 {
+        stages.push("atempo=0.5".to_string());
+        rem /= 0.5;
+    }
+    stages.push(format!("atempo={rem:.4}"));
+    Some(stages.join(","))
 }
 
 /// Detects old videos: average frame rate 0.5 to 5 % below the nominal
@@ -226,6 +251,7 @@ impl Player {
             h: even(info.height as f64 * scale),
             fps: fps.clamp(1.0, 60.0),
             stretch,
+            speed: 1.0,
             info,
             tex: None,
             video: None,
@@ -300,9 +326,31 @@ impl Player {
         self.buffering || self.seek_due.is_some()
     }
 
+    /// Current playback speed multiplier (1.0 = normal).
+    pub fn speed(&self) -> f64 {
+        self.speed
+    }
+
+    /// Changes playback speed (0.25..=4.0), restarting decoders seamlessly at
+    /// the current position so video and pitch-corrected audio stay in sync.
+    pub fn set_speed(&mut self, speed: f64) {
+        let speed = speed.clamp(0.25, 4.0);
+        if (speed - self.speed).abs() < 0.001 {
+            return;
+        }
+        let pos = if self.paused { self.shown } else { self.position() };
+        self.speed = speed;
+        self.seek(pos);
+    }
+
+    /// Timeline seconds elapsed per real second (`stretch * speed`).
+    fn effective_rate(&self) -> f64 {
+        self.stretch * self.speed
+    }
+
     /// Current playback position in seconds, from the clock.
     pub fn position(&self) -> f64 {
-        let p = self.clock_base + self.clock_start.map(|t| t.elapsed().as_secs_f64() * self.stretch).unwrap_or(0.0);
+        let p = self.clock_base + self.clock_start.map(|t| t.elapsed().as_secs_f64() * self.effective_rate()).unwrap_or(0.0);
         p.min(self.info.duration)
     }
 
@@ -321,8 +369,9 @@ impl Player {
         // device's output latency.
         let latency = a.latency_us.load(Ordering::Relaxed) as f64 / 1_000_000.0;
         let heard = (played as f64 / (a.rate as f64 * a.ch as f64) - latency).max(0.0);
-        let audio_pos = f.start + heard * self.stretch;
-        let clock = self.clock_base + started.elapsed().as_secs_f64() * self.stretch;
+        let rate = self.effective_rate();
+        let audio_pos = f.start + heard * rate;
+        let clock = self.clock_base + started.elapsed().as_secs_f64() * rate;
         // Correct 5 % of the error per call, capped, so the picture never jumps.
         self.clock_base += ((audio_pos - clock) * 0.05).clamp(-0.002, 0.002);
     }
@@ -467,6 +516,13 @@ impl Player {
         }
         input_args(&mut c, &self.path);
         c.arg("-ss").arg(format!("{t:.3}")).arg("-i").arg(&self.path).args(["-an", "-sn"]);
+        // At >1x speed, thin the source frame rate so the pipe never has to
+        // decode more than 60 real-time frames/s (smooth 2x/3x/4x playback).
+        let out_fps = if self.speed > 1.0 && !preview && self.stretch <= 1.0 {
+            (self.fps / self.speed).clamp(10.0, self.fps)
+        } else {
+            self.fps
+        };
         if preview {
             c.args(["-frames:v", "1", "-vf"]).arg(format!("scale={}:{}:flags=fast_bilinear", self.w, self.h));
         } else if self.stretch > 1.0 {
@@ -475,9 +531,9 @@ impl Player {
             c.args(["-fps_mode", "passthrough", "-vf"])
                 .arg(format!("scale={}:{}:flags=bilinear", self.w, self.h));
         } else {
-            // Constant frame rate: frame n is exactly at t + n / fps, which
+            // Constant frame rate: frame n is exactly at t + n / out_fps, which
             // is how the reader thread timestamps them (raw video carries none).
-            c.arg("-vf").arg(format!("fps={},scale={}:{}:flags=bilinear", self.fps, self.w, self.h));
+            c.arg("-vf").arg(format!("fps={out_fps:.4},scale={}:{}:flags=bilinear", self.w, self.h));
         }
         c.args(["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"])
             .stdout(Stdio::piped())
@@ -490,7 +546,7 @@ impl Player {
         let done = Arc::new(AtomicBool::new(false));
         let done2 = done.clone();
         let (w, h) = (self.w as usize, self.h as usize);
-        let frame_step = self.stretch / self.fps;
+        let frame_step = self.stretch / out_fps;
         std::thread::spawn(move || {
             let mut n: u64 = 0;
             let mut buf = vec![0u8; w * h * 4];
@@ -521,7 +577,11 @@ impl Player {
             .arg(format!("{t:.3}"))
             .arg("-i")
             .arg(&self.path)
-            .args(["-vn", "-sn", "-f", "f32le", "-ac"])
+            .args(["-vn", "-sn"]);
+        if let Some(af) = atempo_filter(self.speed) {
+            c.args(["-af", &af]);
+        }
+        c.args(["-f", "f32le", "-ac"])
             .arg(a.ch.to_string())
             .arg("-ar")
             .arg(a.rate.to_string())
@@ -671,7 +731,7 @@ impl Player {
             self.clock_base = self.info.duration;
         }
         // Next frame: wake up just in time (the display already limits the rate).
-        let next = self.pending.as_ref().map(|f| ((f.0 - pos) / self.stretch).max(0.0)).unwrap_or(0.004);
+        let next = self.pending.as_ref().map(|f| ((f.0 - pos) / self.effective_rate()).max(0.0)).unwrap_or(0.004);
         ctx.request_repaint_after(Duration::from_secs_f64(next.min(0.016)));
     }
 
@@ -878,5 +938,20 @@ mod bench {
         }
         let burst = until_shown(&mut p, &ctx);
         eprintln!("burst of 10 seeks, final frame after: {burst:?} (at {:.2} s)", p.shown);
+    }
+}
+
+#[cfg(test)]
+mod speed_tests {
+    use super::*;
+
+    #[test]
+    fn atempo_chains_cover_full_range() {
+        assert_eq!(atempo_filter(1.0), None);
+        assert_eq!(atempo_filter(0.5).as_deref(), Some("atempo=0.5000"));
+        assert_eq!(atempo_filter(0.25).as_deref(), Some("atempo=0.5,atempo=0.5000"));
+        assert_eq!(atempo_filter(2.0).as_deref(), Some("atempo=2.0000"));
+        assert_eq!(atempo_filter(3.0).as_deref(), Some("atempo=2.0,atempo=1.5000"));
+        assert_eq!(atempo_filter(4.0).as_deref(), Some("atempo=2.0,atempo=2.0000"));
     }
 }

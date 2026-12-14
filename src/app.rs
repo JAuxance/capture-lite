@@ -548,6 +548,10 @@ pub struct App {
     trim_drag: Option<TrimHandle>,
     /// New title being typed (`None` = not renaming).
     rename: Option<String>,
+    /// Request focus on the rename field once when entering rename mode.
+    rename_focus: bool,
+    /// Playback speed popup is open in the player control bar.
+    speed_menu_open: bool,
     /// Coach's video being opened (see `poll_opening`) and the slot its probe
     /// result arrives in.
     opening: Option<(VideoRow, Arc<Mutex<Option<Option<ffmpeg::Probe>>>>)>,
@@ -712,6 +716,8 @@ impl App {
             trim: None,
             trim_drag: None,
             rename: None,
+            rename_focus: false,
+            speed_menu_open: false,
             opening: None,
             fullscreen: false,
             fs_timeline_open: false,
@@ -2230,6 +2236,8 @@ impl App {
                 self.view = View::Player;
                 self.trim = None;
                 self.rename = None;
+                self.rename_focus = false;
+                self.speed_menu_open = false;
                 self.scrub = None;
                 self.confirm_delete = false;
             }
@@ -2274,6 +2282,7 @@ impl App {
     /// Enters or leaves fullscreen (flag + viewport command).
     fn set_fullscreen(&mut self, on: bool) {
         self.fullscreen = on;
+        self.speed_menu_open = false;
         if on {
             self.trim = None;
         } else {
@@ -2304,7 +2313,7 @@ impl App {
 
         // Keyboard. Shortcuts are disabled while a text field has focus.
         // A dialog over the player takes the keyboard: its Esc must not also close the video.
-        let typing = ui.ctx().wants_keyboard_input() || self.modal_open();
+        let typing = ui.ctx().wants_keyboard_input() || self.modal_open() || self.rename.is_some();
         let mut esc_used = false;
         if !typing && !self.fullscreen {
             esc_used = self.drawing_keys(ui, &mut pl, &v);
@@ -2422,12 +2431,13 @@ impl App {
             let show = self.last_mouse_move.elapsed() < Duration::from_millis(2500)
                 || pl.paused
                 || self.scrub.is_some()
-                || self.fs_timeline_dragging;
+                || self.fs_timeline_dragging
+                || self.speed_menu_open;
             let alpha = theme::anim::flag(ui.ctx(), egui::Id::new("fs_bar_fade"), show, theme::anim::FAST);
             if alpha > 0.0 && alpha < 1.0 {
                 ui.ctx().request_repaint();
             }
-            let mut panel_hit = false;
+            let mut panel_hit = self.speed_menu_open;
             if alpha > 0.0 {
                 let open_t = self.fs_timeline_t;
                 let bar_h = 48.0;
@@ -2436,7 +2446,7 @@ impl App {
                 let revealed_h = lanes_h * open_t;
                 let panel_h = bar_h + revealed_h + handle_h;
                 let panel = Rect::from_min_size(pos2(full.center().x - w / 2.0, full.top() + 14.0), vec2(w, panel_h));
-                panel_hit = ui.rect_contains_pointer(panel);
+                panel_hit |= ui.rect_contains_pointer(panel);
 
                 // Same flat dark surface as the non-fullscreen player bar.
                 ui.painter().rect_filled(panel, Rounding::same(12.0), c.group.gamma_multiply(0.9 * alpha));
@@ -2593,7 +2603,13 @@ impl App {
                             self.reload();
                         }
                         if theme::icon_button(ui, ic::PENCIL_SIMPLE, self.rename.is_some(), tr("Rename")).clicked() {
-                            self.rename = if self.rename.is_some() { None } else { Some(self.title_of(&v)) };
+                            if let Some(buf) = self.rename.take() {
+                                self.rename_focus = false;
+                                self.commit_rename(&v, &buf);
+                            } else {
+                                self.rename = Some(self.title_of(&v));
+                                self.rename_focus = true;
+                            }
                         }
                         if theme::icon_button(ui, ic::SCISSORS, self.trim.is_some(), tr("Cut a clip")).clicked() {
                             self.trim = if self.trim.is_some() {
@@ -2735,7 +2751,7 @@ impl App {
             // the mouse moves over it, while paused and during a drag or a
             // trim. Not while drawing: it would cover the picture.
             let hovered = ui.rect_contains_pointer(vr) && self.last_mouse_move.elapsed() < Duration::from_millis(2500);
-            let show = !drawing && (hovered || pl.paused || self.scrub.is_some() || self.trim.is_some());
+            let show = !drawing && (hovered || pl.paused || self.scrub.is_some() || self.trim.is_some() || self.speed_menu_open);
             let alpha = theme::anim::flag(ui.ctx(), egui::Id::new("player_controls_fade"), show, theme::anim::FAST);
             if alpha > 0.0 && !drawing {
                 let w = (vr.width() - 24.0).max(440.0).min(avail.width());
@@ -3010,6 +3026,83 @@ impl App {
         if theme::slider(ui, &mut vol, 0.0..=1.0, false).changed() {
             pl.set_volume(vol);
             self.player_audio = (pl.volume(), pl.muted);
+        }
+        // Playback speed selector (0.25x .. 4x).
+        let cur_speed = pl.speed();
+        let speed_label = fmt_speed(cur_speed);
+        let speed_col = if (cur_speed - 1.0).abs() > 0.001 { c.accent } else { fg };
+        let (sr, sresp) = ui.allocate_exact_size(vec2(44.0, 30.0), Sense::click());
+        if sresp.hovered() || self.speed_menu_open {
+            ui.painter().rect_filled(sr, Rounding::same(8.0), hover_bg);
+        }
+        ui.painter().text(
+            sr.center(),
+            Align2::CENTER_CENTER,
+            &speed_label,
+            FontId::new(12.0, theme::bold_family()),
+            speed_col,
+        );
+        let sresp = sresp
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(tr("Playback speed"));
+        let mut speed_just_opened = false;
+        if sresp.clicked() {
+            self.speed_menu_open = !self.speed_menu_open;
+            speed_just_opened = self.speed_menu_open;
+        } else if sresp.secondary_clicked() || sresp.middle_clicked() {
+            pl.set_speed(1.0);
+            self.speed_menu_open = false;
+        }
+        if self.speed_menu_open {
+            let menu_w = 82.0;
+            let row_h = 26.0;
+            let menu_h = crate::player::SPEEDS.len() as f32 * row_h + 12.0;
+            let screen = ui.ctx().screen_rect();
+            let mx = (sr.center().x - menu_w / 2.0).clamp(screen.left() + 8.0, screen.right() - menu_w - 8.0);
+            // Below the bar in fullscreen (bar is at the top), above it in normal player.
+            let my = if self.fullscreen {
+                sr.bottom() + 8.0
+            } else {
+                (sr.top() - menu_h - 8.0).max(screen.top() + 8.0)
+            };
+            let mut chosen: Option<f64> = None;
+            let area = egui::Area::new(egui::Id::new("player_speed_popup"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(pos2(mx, my))
+                .show(ui.ctx(), |ui| {
+                    theme::popup_frame().inner_margin(Margin::same(6.0)).show(ui, |ui| {
+                        ui.set_width(menu_w - 12.0);
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for &sp in &crate::player::SPEEDS {
+                            let active = (sp - cur_speed).abs() < 0.001;
+                            let (rr, rresp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                            if active {
+                                ui.painter().rect_filled(rr, Rounding::same(6.0), c.selected);
+                            } else if rresp.hovered() {
+                                ui.painter().rect_filled(rr, Rounding::same(6.0), c.control);
+                            }
+                            let txt = fmt_speed(sp);
+                            let font = if active { FontId::new(12.5, theme::bold_family()) } else { FontId::proportional(12.5) };
+                            let col = if active { c.accent } else { c.text };
+                            ui.painter().text(rr.center(), Align2::CENTER_CENTER, txt, font, col);
+                            if rresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                chosen = Some(sp);
+                            }
+                        }
+                    });
+                });
+            if let Some(sp) = chosen {
+                pl.set_speed(sp);
+                self.speed_menu_open = false;
+            } else if ui.input(|i| i.key_pressed(egui::Key::Escape))
+                || (!speed_just_opened
+                    && ui.input(|i| i.pointer.any_pressed())
+                    && ui
+                        .input(|i| i.pointer.interact_pos())
+                        .is_some_and(|pos| !area.response.rect.contains(pos) && !sr.contains(pos)))
+            {
+                self.speed_menu_open = false;
+            }
         }
         let fs_icon = if self.fullscreen { ic::CORNERS_IN } else { ic::CORNERS_OUT };
         // As wide as the play button, so both ends of the bar match.
@@ -4230,7 +4323,30 @@ fn title_badge(ui: &mut Ui, text: &str) -> bool {
     true
 }
 
+/// Formats a playback speed nicely (`0.25×`, `0.5×`, `1×`, `1.5×`, `2×`, `4×`).
+fn fmt_speed(s: f64) -> String {
+    let rounded = (s * 100.0).round() as i64;
+    if rounded % 100 == 0 {
+        format!("{}×", rounded / 100)
+    } else if rounded % 10 == 0 {
+        format!("{:.1}×", s)
+    } else {
+        format!("{:.2}×", s)
+    }
+}
+
 impl App {
+    /// Persists a renamed title for `v` (empty restores the automatic title).
+    fn commit_rename(&mut self, v: &VideoRow, name: &str) {
+        let trimmed = name.trim();
+        let unchanged = v.name.as_deref().map(str::trim) == Some(trimmed)
+            || (v.name.is_none() && trimmed == self.title_of(v));
+        if !unchanged {
+            let _ = self.db.rename(&v.uuid, trimmed);
+            self.reload();
+        }
+    }
+
     /// Title of the open video, in the player header: the rename field while
     /// renaming, else the title (details on hover) and its multikill badges.
     fn player_title(&mut self, ui: &mut Ui, v: &VideoRow, pl: &Player, evs: &[(f64, GameEvent)]) {
@@ -4241,19 +4357,19 @@ impl App {
                     .desired_width((ui.available_width() * 0.8).clamp(200.0, 520.0))
                     .margin(vec2(8.0, 4.0)),
             );
-            // Focus is forced every frame; the edit ends when focus is
-            // lost anyway (Enter, or a click elsewhere).
-            r.request_focus();
-            if r.lost_focus() {
+            if self.rename_focus {
+                r.request_focus();
+                self.rename_focus = false;
+            }
+            let enter = r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if enter || esc || r.lost_focus() {
                 let name = buf.clone();
                 self.rename = None;
-                // Esc cancels; any other loss of focus (Enter, click) commits.
-                let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
-                // Title left unchanged: it stays automatic. Empty: it becomes automatic again.
-                if !cancel && name.trim() != self.title_of(v) {
-                    let _ = self.db.rename(&v.uuid, &name);
+                self.rename_focus = false;
+                if !esc {
+                    self.commit_rename(v, &name);
                 }
-                self.reload();
             }
             return;
         }
@@ -4263,7 +4379,11 @@ impl App {
         facts.push(util::fmt_date_long(v.created_ms));
         facts.push(format!("{}×{}", pl.info.width, pl.info.height));
         facts.push(util::fmt_size(v.size));
-        ui.add(egui::Label::new(theme::bold(&title, 17.0)).truncate()).on_hover_text(facts.join("  ·  "));
+        let lbl = ui.add(egui::Label::new(theme::bold(&title, 17.0)).truncate().sense(Sense::click())).on_hover_text(facts.join("  ·  "));
+        if !is_remote(v) && !v.recycled() && lbl.double_clicked() {
+            self.rename = Some(title.clone());
+            self.rename_focus = true;
+        }
         ui.spacing_mut().item_spacing.x = 6.0;
         ui.add_space(4.0);
         for (label, n) in multikill_badges(evs) {
