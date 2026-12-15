@@ -190,52 +190,6 @@ impl MiniShortcut {
     }
 }
 
-/// Built-in in-game cursor styles, plus `Custom` for a user-imported image.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Debug, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum CursorStyle {
-    /// Crisp pointer arrow with dark outline (hotspot at tip).
-    #[default]
-    Arrow,
-    /// Precision 4-arm crosshair with center dot.
-    Crosshair,
-    /// High-visibility dot with thin dark ring.
-    Dot,
-    /// Crisp ring with pinpoint center dot.
-    Halo,
-    /// Classic golden-style angled pointer.
-    Legacy,
-    /// Sharp hollow chevron pointer.
-    Neon,
-    /// User-imported `.png`, `.cur`, or `.ico` file.
-    Custom,
-}
-
-impl CursorStyle {
-    /// Every built-in preset (excluding `Custom`).
-    pub const PRESETS: [CursorStyle; 6] = [
-        Self::Arrow,
-        Self::Crosshair,
-        Self::Dot,
-        Self::Halo,
-        Self::Legacy,
-        Self::Neon,
-    ];
-
-    /// UI label of the cursor style.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Arrow => tr("Arrow"),
-            Self::Crosshair => tr("Crosshair"),
-            Self::Dot => tr("Dot"),
-            Self::Halo => tr("Halo"),
-            Self::Legacy => tr("Legacy"),
-            Self::Neon => tr("Neon"),
-            Self::Custom => tr("Custom"),
-        }
-    }
-}
-
 /// Color theme of the interface.
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum Appearance {
@@ -376,19 +330,6 @@ pub struct Settings {
     pub overlay_flash_tab_only: bool,
     /// Size of the spell panel: 0 small, 1 medium, 2 large.
     pub overlay_size: usize,
-    // LoL assistant: custom in-game cursor overlay
-    /// Show a custom transparent click-through cursor over League of Legends.
-    pub cursor_enabled: bool,
-    /// Selected built-in cursor preset, or `Custom` for a user image.
-    pub cursor_style: CursorStyle,
-    /// Cursor size in pixels (20..=96).
-    pub cursor_size: u32,
-    /// RGB color of built-in cursor styles.
-    pub cursor_color: [u8; 3],
-    /// Path to a user-imported `.png`, `.ico`, or `.cur` file (`CursorStyle::Custom`).
-    pub cursor_custom_path: String,
-    /// Normalized hotspot `(x, y)` in `0.0..=1.0` for custom cursor images.
-    pub cursor_hotspot: [f32; 2],
     // Interface
     /// Sidebar collapsed to icons.
     pub sidebar_collapsed: bool,
@@ -478,12 +419,6 @@ impl Default for Settings {
             overlay_enabled: false,
             overlay_flash_tab_only: true,
             overlay_size: 1,
-            cursor_enabled: false,
-            cursor_style: CursorStyle::Arrow,
-            cursor_size: 42,
-            cursor_color: [0x00, 0xE5, 0xFF],
-            cursor_custom_path: String::new(),
-            cursor_hotspot: [0.0, 0.0],
             sidebar_collapsed: false,
             mini_enabled: true,
             mini_auto_show: true,
