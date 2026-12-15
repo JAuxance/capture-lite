@@ -2743,30 +2743,37 @@ impl App {
                             self.reload();
                         }
                     } else {
-                        if self.match_game_id_of(&v).is_some()
-                            && theme::icon_button(ui, ic::CHART_BAR, self.match_modal.is_some(), tr("Match stats")).clicked()
-                        {
-                            self.open_match_stats(&v);
-                        }
-                        if theme::icon_button(ui, ic::PENCIL_SIMPLE_LINE, self.ann.drawing.is_some(), tr("Annotate (D)")).clicked() {
-                            toggle_draw = true;
-                        }
-
+                        // Compact layout (added right-to-left):
+                        // [Cut] [Annotate] [Stats] [★]  |  [Share] [⋯]  |  [Side panel]
                         theme::separator_v(ui, 32.0);
 
-                        // Edit group: Trim, Rename, Favorite, Delete (added
-                        // right to left, hence the reversed order below)
-                        if theme::icon_button(ui, ic::TRASH, false, tr("Move to trash")).clicked() {
-                            let _ = self.db.set_recycled(&v.uuid, true);
-                            self.reload();
-                            self.toast(tr("Moved to \"Recently deleted\"").into(), false);
-                            close = true;
+                        // More menu (⋯): Rename, Move to trash.
+                        let more_id = ui.make_persistent_id("player_more_menu");
+                        let more_open = ui.memory(|m| m.is_popup_open(more_id));
+                        let more_resp = theme::icon_button(ui, ic::DOTS_THREE, more_open, tr("More"));
+                        if more_resp.clicked() {
+                            ui.memory_mut(|m| m.toggle_popup(more_id));
                         }
-                        if theme::icon_button(ui, if v.favorite { icf::STAR } else { ic::STAR }, v.favorite, tr("Favorite")).clicked() {
-                            let _ = self.db.set_favorite(&v.uuid, !v.favorite);
-                            self.reload();
-                        }
-                        if theme::icon_button(ui, ic::PENCIL_SIMPLE, self.rename.is_some(), tr("Rename")).clicked() {
+                        let mut do_rename = false;
+                        let mut do_trash = false;
+                        egui::popup_below_widget(ui, more_id, &more_resp, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+                            ui.set_min_width(190.0);
+                            theme::menu_style(ui);
+                            ui.style_mut().visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                            ui.style_mut().visuals.widgets.inactive.bg_fill = Color32::TRANSPARENT;
+                            ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| {
+                                if ui.button(format!("{}  {}", ic::PENCIL_SIMPLE, tr("Rename"))).clicked() {
+                                    do_rename = true;
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
+                                ui.separator();
+                                if ui.button(format!("{}  {}", ic::TRASH, tr("Move to trash"))).clicked() {
+                                    do_trash = true;
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
+                            });
+                        });
+                        if do_rename {
                             if let Some(buf) = self.rename.take() {
                                 self.rename_focus = false;
                                 self.commit_rename(&v, &buf);
@@ -2774,6 +2781,84 @@ impl App {
                                 self.rename = Some(self.title_of(&v));
                                 self.rename_focus = true;
                             }
+                        }
+                        if do_trash {
+                            let _ = self.db.set_recycled(&v.uuid, true);
+                            self.reload();
+                            self.toast(tr("Moved to \"Recently deleted\"").into(), false);
+                            close = true;
+                        }
+
+                        // Share menu: YouTube, Discord export, File Explorer.
+                        let share_id = ui.make_persistent_id("player_share_menu");
+                        let discord_id = ui.make_persistent_id("discord_export");
+                        let share_open = ui.memory(|m| m.is_popup_open(share_id) || m.is_popup_open(discord_id));
+                        let share_resp = theme::icon_button(ui, ic::SHARE_NETWORK, share_open, tr("Share"));
+                        if share_resp.clicked() {
+                            ui.memory_mut(|m| {
+                                if m.is_popup_open(discord_id) {
+                                    m.close_popup();
+                                } else {
+                                    m.toggle_popup(share_id);
+                                }
+                            });
+                        }
+                        let uploading = self.uploads.get(&v.uuid).map(|s| match &*s.lock().unwrap() {
+                            Upload::Running(f) => *f,
+                            _ => 1.0,
+                        });
+                        let yt_url = self.yt_urls.get(&v.uuid).cloned();
+                        let mut open_yt = false;
+                        let mut open_discord = false;
+                        egui::popup_below_widget(ui, share_id, &share_resp, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+                            ui.set_min_width(210.0);
+                            theme::menu_style(ui);
+                            ui.style_mut().visuals.widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                            ui.style_mut().visuals.widgets.inactive.bg_fill = Color32::TRANSPARENT;
+                            ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| {
+                                if let Some(url) = yt_url.as_ref() {
+                                    if ui.button(format!("{}  {}", icf::YOUTUBE_LOGO, tr("Open on YouTube (already published)"))).clicked() {
+                                        util::open_external(url);
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                } else if uploading.is_none() {
+                                    if ui.button(format!("{}  {}", ic::YOUTUBE_LOGO, tr("Publish to YouTube"))).clicked() {
+                                        open_yt = true;
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                }
+                                if ui.button(format!("{}  {}", ic::DISCORD_LOGO, tr("Export for Discord"))).clicked() {
+                                    open_discord = true;
+                                }
+                                ui.separator();
+                                if ui.button(format!("{}  {}", ic::FOLDER_OPEN, tr("Show in File Explorer"))).clicked() {
+                                    util::reveal(&v.path);
+                                    ui.memory_mut(|m| m.close_popup());
+                                }
+                            });
+                        });
+                        if open_yt {
+                            self.open_yt_dialog(&v);
+                        }
+                        if open_discord {
+                            ui.memory_mut(|m| m.open_popup(discord_id));
+                        }
+                        self.export_popup_ui(ui, &mut pl, &v, &share_resp, discord_id);
+
+                        theme::separator_v(ui, 32.0);
+
+                        // Primary quick actions (right-to-left: ★, Stats, Annotate, Cut).
+                        if theme::icon_button(ui, if v.favorite { icf::STAR } else { ic::STAR }, v.favorite, tr("Favorite")).clicked() {
+                            let _ = self.db.set_favorite(&v.uuid, !v.favorite);
+                            self.reload();
+                        }
+                        if self.match_game_id_of(&v).is_some()
+                            && theme::icon_button(ui, ic::CHART_BAR, self.match_modal.is_some(), tr("Match stats")).clicked()
+                        {
+                            self.open_match_stats(&v);
+                        }
+                        if theme::icon_button(ui, ic::PENCIL_SIMPLE_LINE, self.ann.drawing.is_some(), tr("Annotate (D)")).clicked() {
+                            toggle_draw = true;
                         }
                         if theme::icon_button(ui, ic::SCISSORS, self.trim.is_some(), tr("Cut a clip")).clicked() {
                             self.trim = if self.trim.is_some() {
@@ -2788,23 +2873,11 @@ impl App {
                             };
                         }
 
-                        theme::separator_v(ui, 32.0);
-
-                        // Share group: YouTube, Discord, Folder
-                        if theme::icon_button(ui, ic::FOLDER_OPEN, false, tr("Show in File Explorer")).clicked() {
-                            util::reveal(&v.path);
-                        }
-                        self.export_toolbar(ui, &mut pl, &v);
-                        let uploading = self.uploads.get(&v.uuid).map(|s| match &*s.lock().unwrap() { Upload::Running(f) => *f, _ => 1.0 });
+                        // Active background progress (YouTube upload / Discord export).
+                        self.export_status_toolbar(ui, &v);
                         if let Some(f) = uploading {
                             ui.add(egui::Spinner::new().size(14.0));
                             ui.label(theme::secondary(format!("YouTube {:.0}%", f * 100.0), 12.0));
-                        } else if let Some(url) = self.yt_urls.get(&v.uuid).cloned() {
-                            if theme::icon_button(ui, icf::YOUTUBE_LOGO, true, tr("Open on YouTube (already published)")).clicked() {
-                                util::open_external(&url);
-                            }
-                        } else if theme::icon_button(ui, ic::YOUTUBE_LOGO, false, tr("Publish to YouTube")).clicked() {
-                            self.open_yt_dialog(&v);
                         }
 
                         ui.add_space(6.0);

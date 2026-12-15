@@ -43,16 +43,8 @@ impl App {
     /// Buttons of the player toolbar (local video, not in the trash).
     /// The toolbar is laid out right to left: the first one added is the
     /// rightmost.
-    pub(super) fn export_toolbar(&mut self, ui: &mut Ui, pl: &mut Player, v: &VideoRow) {
-        let c = p();
-        let popup_id = ui.make_persistent_id("discord_export");
-        let open = ui.memory(|m| m.is_popup_open(popup_id));
-        let resp = theme::icon_button(ui, ic::DISCORD_LOGO, open, tr("Export for Discord"));
-        if resp.clicked() {
-            ui.memory_mut(|m| m.toggle_popup(popup_id));
-        }
-
-        // Progress (only one export at a time, whichever video is open).
+    /// Inline Discord export progress / "Show export" button in the player toolbar.
+    pub(super) fn export_status_toolbar(&mut self, ui: &mut Ui, v: &VideoRow) {
         if let Some((_, job)) = &self.export.job {
             let job = job.clone();
             if theme::icon_button(ui, ic::X, false, tr("Cancel export")).clicked() {
@@ -70,7 +62,11 @@ impl App {
                 util::reveal(&path.to_string_lossy());
             }
         }
+    }
 
+    /// Discord export options popup anchored below `anchor` (opened from the Share menu).
+    pub(super) fn export_popup_ui(&mut self, ui: &mut Ui, pl: &mut Player, v: &VideoRow, anchor: &egui::Response, popup_id: egui::Id) {
+        let c = p();
         // Options popup under the button.
         // With a trim selection active, only that range is exported.
         let range = self.trim;
@@ -86,7 +82,7 @@ impl App {
         let mut start: Option<discord::Plan> = None;
         // Borrowed apart from `self` so the popup closure can update it.
         let target = &mut self.export.target_mb;
-        egui::popup_below_widget(ui, popup_id, &resp, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
+        egui::popup_below_widget(ui, popup_id, anchor, egui::PopupCloseBehavior::CloseOnClickOutside, |ui| {
             ui.set_min_width(250.0);
             ui.label(theme::bold(tr("Export for Discord"), 13.0));
             let what = if range.is_some() { tr("Selection") } else { tr("Whole video") };
