@@ -24,6 +24,7 @@ mod lol;
 mod lol_config;
 mod mini;
 mod notes;
+mod cursor;
 mod overlay;
 mod paths;
 mod player;
@@ -143,6 +144,7 @@ fn main() -> eframe::Result<()> {
         lol::spawn();
         beep::spawn(shared.clone());
         overlay::spawn(shared.clone());
+        cursor::spawn(shared.clone());
         // FFmpeg check and encoder detection run in the background so
         // startup is instant. Checked first: the encoder list is cached for
         // the session and must come from the FFmpeg that is actually used.

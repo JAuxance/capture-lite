@@ -10,13 +10,15 @@
 
 use super::toolkit::{self, Fetch, Slot};
 use crate::app::{hotkey_row, HOTKEY_MINI};
+use crate::cursor::{self, CursorSpec};
 use crate::i18n::{tr, trf, trk};
 use crate::lcu::{self, api, respawn, tools};
-use crate::settings::{MiniShortcut, Settings};
-use crate::theme::{self, Kind};
-use eframe::egui::{self, Margin, Ui};
+use crate::settings::{CursorStyle, MiniShortcut, Settings};
+use crate::theme::{self, p, Kind};
+use eframe::egui::{self, pos2, vec2, Align2, Color32, Margin, Rect, Rounding, Sense, Stroke, TextureHandle, Ui};
 use egui_phosphor::regular as ic;
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Tabs of the page.
@@ -25,14 +27,17 @@ pub enum Tab {
     /// Windows shown over the game or the client.
     #[default]
     Overlays,
+    /// Custom in-game cursor overlay.
+    Cursor,
     /// Sounds and countdowns.
     Alerts,
     /// Settings of the game itself.
     Game,
 }
 
-const TABS: [(Tab, &str, &str); 3] = [
+const TABS: [(Tab, &str, &str); 4] = [
     (Tab::Overlays, ic::STACK, trk("Overlays")),
+    (Tab::Cursor, ic::CURSOR_CLICK, trk("Cursor")),
     (Tab::Alerts, ic::BELL_RINGING, trk("Alerts")),
     (Tab::Game, ic::GAME_CONTROLLER, trk("Game settings")),
 ];
@@ -44,6 +49,8 @@ pub struct State {
     pub tab: Tab,
     /// Config folder and lock state of the game settings files.
     lock: Fetch<(PathBuf, Option<bool>)>,
+    /// Cached textures for the cursor gallery and custom preview.
+    cursor_tex: HashMap<String, TextureHandle>,
 }
 
 /// Draws the page. `d` is the draft of the app settings; `capturing` is the
@@ -73,6 +80,9 @@ pub fn ui(ui: &mut Ui, st: &mut State, d: &mut Settings, capturing: &mut Option<
                         players_overlay(ui, width, d);
                         spells_panel(ui, width, d, &mut st.tab);
                         mini_lookout(ui, width, d);
+                    }
+                    Tab::Cursor => {
+                        cursor_tab(ui, width, st, d);
                     }
                     Tab::Alerts => {
                         minimap_beep(ui, width, d);
@@ -383,4 +393,221 @@ fn settings_lock(ui: &mut Ui, width: f32, st: &mut State) {
             });
         },
     );
+}
+
+/// Loads or retrieves a cached egui texture for a rendered cursor bitmap.
+fn cursor_texture(ctx: &egui::Context, cache: &mut HashMap<String, TextureHandle>, key: String, render_fn: impl FnOnce() -> cursor::CursorBitmap) -> TextureHandle {
+    if let Some(t) = cache.get(&key) {
+        return t.clone();
+    }
+    if cache.len() > 32 {
+        cache.clear();
+    }
+    let bmp = render_fn();
+    let img = egui::ColorImage::from_rgba_unmultiplied([bmp.width as usize, bmp.height as usize], &bmp.rgba);
+    let tex = ctx.load_texture(&key, img, egui::TextureOptions::LINEAR);
+    cache.insert(key, tex.clone());
+    tex
+}
+
+/// Opens a file dialog to pick a custom `.png`, `.cur`, or `.ico` cursor.
+fn pick_custom_cursor(d: &mut Settings) {
+    let picked = rfd::FileDialog::new()
+        .add_filter(tr("Cursor images"), &["png", "cur", "ico"])
+        .pick_file();
+    if let Some(path) = picked {
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Some(hs) = cursor::parse_cur_hotspot(&bytes) {
+                d.cursor_hotspot = hs;
+            }
+        }
+        d.cursor_custom_path = path.to_string_lossy().to_string();
+        d.cursor_style = CursorStyle::Custom;
+    }
+}
+
+/// Custom in-game cursor tab: enable/preview, preset gallery, size, color, custom file.
+fn cursor_tab(ui: &mut Ui, width: f32, st: &mut State, d: &mut Settings) {
+    let c = p();
+    let previewing = cursor::is_previewing();
+    if previewing {
+        ui.ctx().request_repaint_after(Duration::from_millis(200));
+    }
+    theme::group(
+        ui,
+        tr("In-game cursor"),
+        Some(tr("Draws a custom cursor over League of Legends without modifying the game or injecting into it (Borderless mode only).")),
+        width,
+        |g| {
+            g.row(tr("Enable custom cursor"), Some(tr("Follows your mouse while League of Legends is in focus")), |ui| {
+                theme::toggle(ui, &mut d.cursor_enabled);
+            });
+            g.row(tr("Test on screen"), Some(tr("10 s live preview over your desktop")), |ui| {
+                if previewing {
+                    if theme::button(ui, Kind::Secondary, Some(ic::STOP), tr("Stop")).clicked() {
+                        cursor::stop_preview();
+                    }
+                } else if theme::button(ui, Kind::Secondary, Some(ic::PLAY), tr("Preview")).clicked() {
+                    cursor::preview();
+                }
+            });
+            if d.cursor_enabled && not_borderless() {
+                g.row(tr("LoL is not in Borderless mode"), Some(tr("The cursor overlay cannot show over the game in this window mode.")), |ui| {
+                    if theme::button(ui, Kind::Secondary, None, tr("Game settings")).clicked() {
+                        st.tab = Tab::Game;
+                    }
+                });
+            }
+        },
+    );
+
+    // Built-in cursor gallery + Custom card.
+    ui.add_space(4.0);
+    ui.label(theme::bold(tr("Style"), 14.0));
+    ui.add_space(8.0);
+    let cols = if width >= 560.0 { 4 } else { 3 };
+    let gap = 10.0;
+    let card_w = ((width - gap * (cols - 1) as f32) / cols as f32).floor();
+    let card_h = 88.0;
+    let mut items: Vec<CursorStyle> = CursorStyle::PRESETS.to_vec();
+    items.push(CursorStyle::Custom);
+    let ctx = ui.ctx().clone();
+    for chunk in items.chunks(cols) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for &style in chunk {
+                let selected = d.cursor_style == style;
+                let (rect, resp) = ui.allocate_exact_size(vec2(card_w, card_h), Sense::click());
+                let fill = if selected {
+                    c.selected
+                } else if resp.hovered() {
+                    c.control
+                } else {
+                    c.group
+                };
+                let stroke = if selected { c.accent.gamma_multiply(0.85) } else { c.separator };
+                ui.painter().rect(rect, Rounding::same(10.0), fill, Stroke::new(1.0_f32, stroke));
+                let preview_center = pos2(rect.center().x, rect.top() + 34.0);
+                if style == CursorStyle::Custom && d.cursor_custom_path.is_empty() {
+                    ui.painter().text(preview_center, Align2::CENTER_CENTER, ic::UPLOAD_SIMPLE, egui::FontId::proportional(24.0), c.text2);
+                } else {
+                    let key = if style == CursorStyle::Custom {
+                        format!("cur:custom:{}:44", d.cursor_custom_path)
+                    } else {
+                        format!("cur:{style:?}:{:?}:44", d.cursor_color)
+                    };
+                    let tex = cursor_texture(&ctx, &mut st.cursor_tex, key, || {
+                        if style == CursorStyle::Custom {
+                            let mut sp = CursorSpec::from_settings(d);
+                            sp.size = 44;
+                            cursor::render(&sp)
+                        } else {
+                            cursor::render_preset(style, 44, d.cursor_color)
+                        }
+                    });
+                    let sz = tex.size_vec2();
+                    let ir = Rect::from_center_size(preview_center, sz);
+                    egui::Image::new((tex.id(), sz)).paint_at(ui, ir);
+                }
+                ui.painter().text(
+                    pos2(rect.center().x, rect.bottom() - 16.0),
+                    Align2::CENTER_CENTER,
+                    style.label(),
+                    egui::FontId::new(12.5, if selected { theme::bold_family() } else { egui::FontFamily::Proportional }),
+                    if selected { c.text } else { c.text2 },
+                );
+                if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    d.cursor_style = style;
+                    if style == CursorStyle::Custom && d.cursor_custom_path.is_empty() {
+                        pick_custom_cursor(d);
+                    }
+                }
+            }
+        });
+        ui.add_space(gap);
+    }
+
+    // Appearance: size, color swatches (presets) or file & hotspot (custom).
+    ui.add_space(6.0);
+    theme::group(ui, tr("Appearance"), None, width, |g| {
+        g.row(tr("Size"), None, |ui| {
+            ui.label(theme::secondary(format!("{} px", d.cursor_size), 12.5));
+            theme::slider(ui, &mut d.cursor_size, 20..=96, false);
+        });
+        if d.cursor_style != CursorStyle::Custom {
+            g.row(tr("Color"), None, |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                for &(rgb, _name) in cursor::SWATCHES.iter().rev() {
+                    let active = d.cursor_color == rgb;
+                    let (r, resp) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::click());
+                    let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                    ui.painter().circle_filled(r.center(), 8.5, col);
+                    if active {
+                        ui.painter().circle_stroke(r.center(), 10.5, Stroke::new(1.8_f32, c.text));
+                    } else if resp.hovered() {
+                        ui.painter().circle_stroke(r.center(), 10.0, Stroke::new(1.0_f32, c.text2));
+                    }
+                    if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                        d.cursor_color = rgb;
+                    }
+                }
+            });
+        } else {
+            let file_label = if d.cursor_custom_path.is_empty() {
+                tr("No file selected").to_string()
+            } else {
+                Path::new(&d.cursor_custom_path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| d.cursor_custom_path.clone())
+            };
+            g.row(tr("Custom image"), Some(&file_label), |ui| {
+                if !d.cursor_custom_path.is_empty() && theme::button(ui, Kind::Secondary, None, tr("Clear")).clicked() {
+                    d.cursor_custom_path.clear();
+                }
+                if theme::button(ui, Kind::Secondary, Some(ic::FOLDER_OPEN), tr("Choose…")).clicked() {
+                    pick_custom_cursor(d);
+                }
+            });
+            g.row(tr("Click point"), Some(tr("Exact pixel where clicks register on your custom image")), |ui| {
+                if theme::button(ui, Kind::Secondary, None, tr("Center")).clicked() {
+                    d.cursor_hotspot = [0.5, 0.5];
+                }
+                if theme::button(ui, Kind::Secondary, None, tr("Top-left")).clicked() {
+                    d.cursor_hotspot = [0.0, 0.0];
+                }
+            });
+            g.row(tr("Hotspot X / Y"), None, |ui| {
+                let (box_r, _) = ui.allocate_exact_size(vec2(52.0, 52.0), Sense::hover());
+                ui.painter().rect(box_r, Rounding::same(8.0), c.bg, Stroke::new(1.0_f32, c.separator));
+                if !d.cursor_custom_path.is_empty() {
+                    let key = format!("cur:custom:{}:40", d.cursor_custom_path);
+                    let tex = cursor_texture(&ctx, &mut st.cursor_tex, key, || {
+                        let mut sp = CursorSpec::from_settings(d);
+                        sp.size = 40;
+                        cursor::render(&sp)
+                    });
+                    let sz = tex.size_vec2();
+                    let ir = Rect::from_center_size(box_r.center(), sz);
+                    egui::Image::new((tex.id(), sz)).paint_at(ui, ir);
+                    let hx = ir.left() + d.cursor_hotspot[0].clamp(0.0, 1.0) * ir.width();
+                    let hy = ir.top() + d.cursor_hotspot[1].clamp(0.0, 1.0) * ir.height();
+                    let cross = Stroke::new(1.2_f32, c.red);
+                    ui.painter().hline((hx - 5.0)..=(hx + 5.0), hy, cross);
+                    ui.painter().vline(hx, (hy - 5.0)..=(hy + 5.0), cross);
+                }
+                ui.add_space(6.0);
+                let mut hy_pct = (d.cursor_hotspot[1] * 100.0).round() as u32;
+                let mut hx_pct = (d.cursor_hotspot[0] * 100.0).round() as u32;
+                ui.label(theme::secondary("Y", 12.0));
+                if ui.add(egui::DragValue::new(&mut hy_pct).range(0..=100).suffix("%")).changed() {
+                    d.cursor_hotspot[1] = hy_pct as f32 / 100.0;
+                }
+                ui.label(theme::secondary("X", 12.0));
+                if ui.add(egui::DragValue::new(&mut hx_pct).range(0..=100).suffix("%")).changed() {
+                    d.cursor_hotspot[0] = hx_pct as f32 / 100.0;
+                }
+            });
+        }
+    });
 }
