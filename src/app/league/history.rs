@@ -413,6 +413,17 @@ impl State {
     }
 }
 
+/// Renders the full 10-player match scoreboard (identical to Match history)
+/// inside a standalone container such as the recording stats modal.
+/// Returns `(puuid, label)` if the user clicked a player's name.
+pub fn match_details(ui: &mut Ui, g: &Game, me: &str, width: f32) -> Option<(String, String)> {
+    let mut open: Option<OpenPlayer> = None;
+    details::meta(ui, g, true);
+    ui.add_space(14.0);
+    details::details(ui, g, me, width, &mut open);
+    open.map(|o| (o.puuid, o.label))
+}
+
 /// Draws the page.
 pub fn ui(ui: &mut Ui, st: &mut State) {
     let mut go = false;

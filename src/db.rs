@@ -293,6 +293,14 @@ impl Db {
         }
         // Files of deleted videos that could not be removed yet (still open).
         conn.execute_batch("CREATE TABLE IF NOT EXISTS pending_file_delete(path TEXT PRIMARY KEY)")?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS match_snapshot (
+                game_id  INTEGER PRIMARY KEY,
+                ended_ms REAL NOT NULL,
+                puuid    TEXT NOT NULL,
+                json     TEXT NOT NULL
+            )",
+        )?;
         Ok(Self { conn })
     }
 
@@ -772,6 +780,31 @@ impl Db {
         stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map(|it| it.filter_map(Result::ok).collect()).unwrap_or_default()
     }
 
+    /// Saves a full League match JSON snapshot (for viewing the 10-player
+    /// scoreboard directly from a recording, even when the client is closed).
+    pub fn save_match_snapshot(&self, game_id: i64, ended_ms: f64, puuid: &str, json: &str) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO match_snapshot(game_id, ended_ms, puuid, json) VALUES(?1, ?2, ?3, ?4)",
+            params![game_id, ended_ms, puuid, json],
+        )?;
+        Ok(())
+    }
+
+    /// Lightweight index of saved match snapshots `(ended_ms, game_id)`.
+    pub fn match_snapshot_index(&self) -> Vec<(f64, i64)> {
+        let Ok(mut st) = self.conn.prepare("SELECT ended_ms, game_id FROM match_snapshot") else { return vec![] };
+        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map(|it| it.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    }
+
+    /// Loads the saved match snapshot `(puuid, json)` matching `game_id`.
+    pub fn match_snapshot(&self, game_id: i64) -> Option<(String, String)> {
+        self.conn
+            .query_row("SELECT puuid, json FROM match_snapshot WHERE game_id = ?1", params![game_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .ok()
+    }
+
     /// Sets the user's title for a video; empty goes back to the file name.
     pub fn rename(&self, uuid: &str, name: &str) -> rusqlite::Result<()> {
         let name = name.trim();
@@ -1017,6 +1050,17 @@ mod peer_tests {
         db.remember_peer("p1", "First (updated)").unwrap();
         let after: Vec<String> = db.coach_peers().into_iter().map(|(id, _)| id).collect();
         assert_eq!(before, after);
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn match_snapshot_round_trip() {
+        let path = std::env::temp_dir().join(format!("cl-db-match-{}.sqlite3", std::process::id()));
+        let db = Db::open(&path).unwrap();
+        db.save_match_snapshot(12345, 9_000_000.0, "puuid-me", r#"{"gameId":12345}"#).unwrap();
+        assert_eq!(db.match_snapshot_index(), vec![(9_000_000.0, 12345)]);
+        assert_eq!(db.match_snapshot(12345), Some(("puuid-me".into(), r#"{"gameId":12345}"#.into())));
         drop(db);
         let _ = std::fs::remove_file(path);
     }

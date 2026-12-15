@@ -593,6 +593,10 @@ pub struct App {
     // Game events + YouTube
     /// Game events (kills, deaths…) of the open video.
     events: Vec<GameEvent>,
+    /// Cached `(ended_ms, game_id)` index of full League match snapshots stored in SQLite.
+    match_snapshots: Vec<(f64, i64)>,
+    /// Recording match-stats modal: `(video title, parsed game, player puuid)`.
+    match_modal: Option<(String, Arc<crate::lcu::history::Game>, String)>,
     /// YouTube URL of each uploaded video, by UUID.
     yt_urls: HashMap<String, String>,
     /// Uploads in progress, by video UUID.
@@ -736,6 +740,8 @@ impl App {
             restart_at: None,
             ffmpeg_dirty: false,
             events: Vec::new(),
+            match_snapshots: Vec::new(),
+            match_modal: None,
             yt_urls: HashMap::new(),
             uploads: HashMap::new(),
             yt_dialog: None,
@@ -1052,6 +1058,101 @@ impl App {
         }
     }
 
+    /// Returns the cached Riot `game_id` corresponding to recording `v`, if any.
+    fn match_game_id_of(&self, v: &VideoRow) -> Option<i64> {
+        if is_remote(v) || self.match_snapshots.is_empty() {
+            return None;
+        }
+        if let Some(g) = v.game.as_deref() {
+            if !g.eq_ignore_ascii_case("League of Legends") {
+                return None;
+            }
+        }
+        let start = v.start_ms.unwrap_or(v.created_ms - v.duration * 1000.0);
+        let end = start + v.duration * 1000.0;
+        let lo = start - 120_000.0;
+        let hi = end + 240_000.0;
+        self.match_snapshots
+            .iter()
+            .filter(|&&(ended_ms, _)| ended_ms >= lo && ended_ms <= hi)
+            .min_by(|a, b| (a.0 - end).abs().total_cmp(&(b.0 - end).abs()))
+            .map(|&(_, id)| id)
+    }
+
+    /// Loads the saved match snapshot for `v` from SQLite and opens the stats modal.
+    fn open_match_stats(&mut self, v: &VideoRow) {
+        let Some(game_id) = self.match_game_id_of(v) else { return };
+        let Some((puuid, json)) = self.db.match_snapshot(game_id) else { return };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&json) else { return };
+        let Some(game) = crate::lcu::history::parse_lcu_game(&val) else { return };
+        self.match_modal = Some((self.title_of(v), Arc::new(game), puuid));
+    }
+
+    /// Centered modal showing the full 10-player scoreboard of a recording.
+    fn match_modal_ui(&mut self, ctx: &egui::Context) {
+        let Some((title, game, me)) = self.match_modal.clone() else { return };
+        let mut keep = true;
+        let mut open_player: Option<String> = None;
+        let appear = theme::anim::appear(ctx, egui::Id::new("match-dlg"));
+        // Dimming veil behind the modal; clicking outside closes it.
+        egui::Area::new(egui::Id::new("match-veil"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos2(0.0, 0.0))
+            .show(ctx, |ui| {
+                let r = ctx.screen_rect();
+                ui.painter().rect_filled(r, Rounding::ZERO, Color32::from_black_alpha((128.0 * appear) as u8));
+                if ui.allocate_rect(r, Sense::click()).clicked() {
+                    keep = false;
+                }
+            });
+        // Modal on the same Foreground order (submitted after the veil so it sits
+        // on top), leaving `Order::Tooltip` free for item/rune hover tooltips.
+        let screen = ctx.screen_rect();
+        let modal_w = (screen.width() - 80.0).clamp(640.0, 1140.0);
+        let modal_h = (screen.height() - 80.0).clamp(380.0, 820.0);
+        egui::Area::new(egui::Id::new("match-sheet"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 14.0 * (1.0 - appear)))
+            .show(ctx, |ui| {
+                theme::popup_frame().multiply_with_opacity(appear).show(ui, |ui| {
+                    ui.multiply_opacity(appear);
+                    ui.set_width(modal_w);
+                    ui.set_max_height(modal_h);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(ic::CHART_BAR).size(18.0).color(p().text));
+                        ui.add_space(4.0);
+                        ui.label(theme::bold(&title, 15.0));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if theme::icon_button(ui, ic::X, false, tr("Close")).clicked() {
+                                keep = false;
+                            }
+                        });
+                    });
+                    ui.add_space(10.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("match-modal-scroll")
+                        .max_height((modal_h - 56.0).max(200.0))
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            if let Some((puuid, _label)) = league::history::match_details(ui, &game, &me, modal_w - 14.0) {
+                                open_player = Some(puuid);
+                            }
+                        });
+                });
+            });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            keep = false;
+        }
+        if let Some(puuid) = open_player {
+            self.match_modal = None;
+            self.close_player();
+            self.league.history.open(&puuid, None);
+            self.view = View::Client(league::Page::History);
+        } else if !keep {
+            self.match_modal = None;
+        }
+    }
+
     /// Whether the dark theme should be used, resolving "System" against the
     /// current Windows setting.
     fn wants_dark(s: &Settings) -> bool {
@@ -1083,6 +1184,7 @@ impl App {
         host::library_changed();
         self.videos = self.db.list();
         self.events = self.db.all_events();
+        self.match_snapshots = self.db.match_snapshot_index();
         self.video_meta.borrow_mut().clear();
         self.lib_gen += 1;
         self.reviews = self.db.reviews();
@@ -1503,7 +1605,11 @@ impl App {
 
     /// A dialog is shown over the page (publish, stats link, Coach requests...).
     fn modal_open(&self) -> bool {
-        self.yt_dialog.is_some() || !self.live_requests.is_empty() || self.coach_modal_open() || self.coaching_modal_open()
+        self.yt_dialog.is_some()
+            || self.match_modal.is_some()
+            || !self.live_requests.is_empty()
+            || self.coach_modal_open()
+            || self.coaching_modal_open()
     }
 
     /// True on the pages that edit the settings draft (applied as it changes).
@@ -1844,7 +1950,7 @@ impl App {
                                 } else {
                                     self.tile(ui, v, w, 0.0)
                                 };
-                                if resp.clicked() {
+                                if resp.clicked() && self.match_modal.is_none() {
                                     // Selection mode: the click ticks or unticks the tile.
                                     match self.select.as_mut() {
                                         Some(sel) => {
@@ -1936,9 +2042,10 @@ impl App {
             return resp;
         }
         let tex = self.thumb(v);
-        let hovered = resp.hovered();
         // Animations are keyed by the video (not by its position in the grid).
         let id = egui::Id::new(("tile", &v.uuid));
+        let stats_was_hovered = ui.ctx().memory(|m| m.data.get_temp::<bool>(id.with("stats_hov")).unwrap_or(false));
+        let hovered = resp.hovered() || stats_was_hovered;
         let lift = theme::anim::flag(ui.ctx(), id.with("lift"), hovered, theme::anim::BASE);
         let down = theme::anim::flag(ui.ctx(), id.with("down"), resp.is_pointer_button_down_on(), 0.08);
         // No card around the tile: the picture is the object, its two lines
@@ -2000,6 +2107,7 @@ impl App {
         icons.extend(self.offline_badges(v));
         let dur = painter.layout_no_wrap(util::fmt_dur(v.duration), FontId::new(12.0, theme::bold_family()), Color32::WHITE);
         const ICON_STEP: f32 = 21.0;
+        let mut chip_rect: Option<Rect> = None;
         if has_band {
             // The band fades out while the hover preview plays, like the play button.
             let key = meta.champion.as_deref().map(crate::overlay::icons::champion_key).filter(|k| !k.is_empty());
@@ -2015,6 +2123,7 @@ impl App {
             // chip in the top-left corner.
             let w = icons.len() as f32 * ICON_STEP + dur.size().x;
             let chip = Rect::from_min_size(trect.left_top() + vec2(8.0, 8.0), vec2(w + 14.0, dur.size().y + 6.0));
+            chip_rect = Some(chip);
             painter.rect_filled(chip, Rounding::same(chip.height() / 2.0), Color32::from_black_alpha(150));
             for (i, icon) in icons.iter().enumerate() {
                 painter.text(pos2(chip.left() + 7.0 + i as f32 * ICON_STEP, chip.center().y), Align2::LEFT_CENTER, *icon, FontId::proportional(14.0), Color32::WHITE);
@@ -2068,6 +2177,45 @@ impl App {
         if lift > 0.0 {
             painter.rect_stroke(trect.shrink(0.5), Rounding::same(5.5), Stroke::new(1.0_f32, c.text.gamma_multiply(0.7 * lift)));
         }
+        // Subtle top-left hover pill to inspect the full 10-player scoreboard
+        // without opening the video.
+        let stats_game_id = if !is_remote(v) && self.select.is_none() { self.match_game_id_of(v) } else { None };
+        let mut open_stats = false;
+        if stats_game_id.is_some() {
+            let btn_rect = match chip_rect {
+                Some(chip) => Rect::from_min_size(pos2(chip.right() + 6.0, chip.top()), vec2(chip.height() + 4.0, chip.height())),
+                None => Rect::from_min_size(trect.left_top() + vec2(8.0, 8.0), vec2(26.0, 22.0)),
+            };
+            let btn = ui
+                .interact(btn_rect, id.with("stats_btn"), Sense::click())
+                .on_hover_text(tr("Match stats"))
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
+            ui.ctx().memory_mut(|m| m.data.insert_temp(id.with("stats_hov"), btn.hovered()));
+            let alpha = if btn.hovered() { 1.0 } else { lift };
+            if alpha > 0.01 {
+                let bg = Color32::from_black_alpha(if btn.hovered() { 220 } else { 165 }).gamma_multiply(alpha);
+                ui.painter().rect_filled(btn_rect, Rounding::same(btn_rect.height() / 2.0), bg);
+                if btn.hovered() {
+                    ui.painter().rect_stroke(
+                        btn_rect.shrink(0.5),
+                        Rounding::same(btn_rect.height() / 2.0),
+                        Stroke::new(1.0_f32, Color32::from_white_alpha(120)),
+                    );
+                }
+                ui.painter().text(
+                    btn_rect.center(),
+                    Align2::CENTER_CENTER,
+                    ic::CHART_BAR,
+                    FontId::proportional(13.0),
+                    Color32::WHITE.gamma_multiply(alpha),
+                );
+            }
+            if btn.clicked() {
+                open_stats = true;
+            }
+        } else if stats_was_hovered {
+            ui.ctx().memory_mut(|m| m.data.insert_temp(id.with("stats_hov"), false));
+        }
         // Selection mode: a round box in the top-left corner, filled and
         // ringed in the accent colour once ticked.
         if let Some(sel) = &self.select {
@@ -2120,6 +2268,13 @@ impl App {
         if !is_remote(v) {
             resp.context_menu(|ui| {
                 theme::menu_style(ui);
+                if stats_game_id.is_some() {
+                    if ui.button(format!("{}  {}", ic::CHART_BAR, tr("Match stats"))).clicked() {
+                        open_stats = true;
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                }
                 if ui.button(format!("{}  {}", ic::IMAGE, tr("Regenerate thumbnail"))).clicked() {
                     self.regenerate_thumbs(std::slice::from_ref(v), false);
                     ui.close_menu();
@@ -2139,7 +2294,9 @@ impl App {
         }
         // Remember where the click happened: `open_player` starts the hero
         // animation from this rectangle.
-        if resp.clicked() && self.select.is_none() {
+        if open_stats {
+            self.open_match_stats(v);
+        } else if resp.clicked() && self.select.is_none() {
             self.hero_from = Some((trect, tex));
         }
         // Back from the player: the video flies back onto its tile.
@@ -2586,6 +2743,11 @@ impl App {
                             self.reload();
                         }
                     } else {
+                        if self.match_game_id_of(&v).is_some()
+                            && theme::icon_button(ui, ic::CHART_BAR, self.match_modal.is_some(), tr("Match stats")).clicked()
+                        {
+                            self.open_match_stats(&v);
+                        }
                         if theme::icon_button(ui, ic::PENCIL_SIMPLE_LINE, self.ann.drawing.is_some(), tr("Annotate (D)")).clicked() {
                             toggle_draw = true;
                         }
@@ -4070,6 +4232,7 @@ impl eframe::App for App {
         }
         if crate::lcu::take_events_dirty() {
             self.events = self.db.all_events();
+            self.match_snapshots = self.db.match_snapshot_index();
             self.video_meta.borrow_mut().clear();
         }
         let lcu_toasts = std::mem::take(&mut crate::lcu::shared().toasts);
@@ -4190,6 +4353,7 @@ impl eframe::App for App {
         });
         self.yt_dialog_ui(ctx);
         self.coach_dialogs_ui(ctx);
+        self.match_modal_ui(ctx);
         self.toasts_ui(ctx);
         // A hotkey row clicked during this frame: free the keys right away.
         self.sync_hotkey_suspend();

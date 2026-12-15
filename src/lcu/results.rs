@@ -135,17 +135,24 @@ fn history_participant_afk(entry: &Value, participant_id: i64) -> bool {
         || p.pointer("/stats/wasAfk").and_then(Value::as_bool) == Some(true)
 }
 
-/// Fetches the player's recent match list (single request) and saves missing results.
+/// Fetches the player's recent match list (single request), saves missing
+/// `meta_result` events, and caches full 10-player match snapshots in SQLite
+/// so recordings can display the full scoreboard even offline.
 fn sync_history(api: &Lcu, puuid: &str, count: usize) {
     let end = count.max(1) - 1;
     let url = format!("/lol-match-history/v1/products/lol/{}/matches?begIndex=0&endIndex={end}", api::enc(puuid));
     let Ok(v) = api.get(&url) else { return };
     let Some(list) = v.pointer("/games/games").and_then(Value::as_array) else { return };
     let mut candidates: Vec<(f64, &'static str)> = Vec::new();
+    let mut games_to_cache: Vec<(i64, f64)> = Vec::new();
     for entry in list {
         let Some(g) = history::parse_lcu_game(entry) else { continue };
         if g.created_ms <= 0 || g.duration_s <= 0 {
             continue;
+        }
+        let ended = g.ended_ms() as f64;
+        if g.id > 0 {
+            games_to_cache.push((g.id, ended));
         }
         let Some(me) = g.participant(puuid).or_else(|| g.participants.first()) else { continue };
         let label = if g.end_of_game_result.contains("AntiCheat") || g.end_of_game_result.contains("Vanguard") {
@@ -159,10 +166,39 @@ fn sync_history(api: &Lcu, puuid: &str, count: usize) {
                 Outcome::Remake | Outcome::Abort => "Remake",
             }
         };
-        candidates.push((g.ended_ms() as f64, label));
+        candidates.push((ended, label));
     }
     if !candidates.is_empty() {
         save_results(&candidates);
+    }
+    if !games_to_cache.is_empty() {
+        cache_match_snapshots(api, puuid, &games_to_cache);
+    }
+}
+
+/// Downloads full 10-player details for any recent game not yet stored in
+/// `match_snapshot` and persists them in SQLite.
+fn cache_match_snapshots(api: &Lcu, puuid: &str, games: &[(i64, f64)]) {
+    let Ok(db) = Db::open(&crate::paths::get().db) else { return };
+    let existing: std::collections::HashSet<i64> = db.match_snapshot_index().into_iter().map(|(_, id)| id).collect();
+    let mut saved_any = false;
+    for &(game_id, ended_ms) in games {
+        if existing.contains(&game_id) {
+            continue;
+        }
+        let Ok(full) = api.get(&format!("/lol-match-history/v1/games/{game_id}")) else { continue };
+        // Ensure it parses cleanly before storing.
+        if history::parse_lcu_game(&full).is_none() {
+            continue;
+        }
+        if let Ok(json) = serde_json::to_string(&full) {
+            if db.save_match_snapshot(game_id, ended_ms, puuid, &json).is_ok() {
+                saved_any = true;
+            }
+        }
+    }
+    if saved_any {
+        super::mark_events_dirty();
     }
 }
 
