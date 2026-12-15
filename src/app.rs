@@ -2736,7 +2736,7 @@ impl App {
             // would hide the picture being annotated).
             if pl.paused && !pl.ended && !drawing {
                 ui.painter().circle_filled(vr.center(), 30.0, Color32::from_black_alpha(150));
-                ui.painter().text(vr.center() + vec2(2.0, 0.0), Align2::CENTER_CENTER, icf::PLAY, FontId::new(23.0, theme::fill_family()), Color32::WHITE);
+                ui.painter().text(vr.center(), Align2::CENTER_CENTER, icf::PLAY, FontId::new(23.0, theme::fill_family()), Color32::WHITE);
             }
             self.annotation_layer(ui, vr, &mut pl, &v, true);
             self.live_frame(ui, vr, &pl, &v);

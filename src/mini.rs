@@ -294,8 +294,9 @@ pub fn title_bars(dark: bool) {
 /// lays them out on a 1024 by 768 canvas scaled to the window's height and
 /// centered, whatever the window's width.
 pub fn card_rects(w: f32, h: f32) -> [[f32; 4]; 10] {
-    // Measured on a 2560 by 1440 recording of the loading screen.
-    const LEFT: f32 = -3.0;
+    // Measured on a 2560 by 1440 recording of the loading screen, adjusted so
+    // the stats band stays horizontally centered inside each champion card.
+    const LEFT: f32 = -6.5;
     const PITCH: f32 = 210.5;
     const CARD: [f32; 2] = [186.0, 331.0];
     const ROWS: [f32; 2] = [45.0, 419.0];

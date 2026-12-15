@@ -19,7 +19,56 @@ use crate::lcu::{self, assets};
 use crate::lol::{LivePlayer, LiveSnapshot};
 use crate::theme::{self, p};
 use eframe::egui::{self, pos2, vec2, Align, Color32, FontId, Layout, Margin, Rect, Rounding, Sense, Stroke, Ui};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+
+/// Decodes and caches an embedded PNG icon as an egui texture (loaded once per session).
+fn embedded_icon(ctx: &egui::Context, key: &'static str, bytes: &'static [u8]) -> Option<egui::TextureHandle> {
+    static CACHE: OnceLock<Mutex<HashMap<&'static str, egui::TextureHandle>>> = OnceLock::new();
+    let mut map = CACHE.get_or_init(Default::default).lock().unwrap();
+    if let Some(t) = map.get(key) {
+        return Some(t.clone());
+    }
+    let img = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let ci = egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw());
+    let tex = ctx.load_texture(key, ci, egui::TextureOptions::LINEAR);
+    map.insert(key, tex.clone());
+    Some(tex)
+}
+
+fn lookout_icon(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    embedded_icon(ctx, "brand-lookout", include_bytes!("../../../assets/icons/lookout.png"))
+}
+
+fn rank_icon(ctx: &egui::Context, tier: &str) -> Option<egui::TextureHandle> {
+    let (key, bytes): (&'static str, &'static [u8]) = match tier {
+        "IRON" => ("rank-iron", include_bytes!("../../../assets/icons/rank-iron.png")),
+        "BRONZE" => ("rank-bronze", include_bytes!("../../../assets/icons/rank-bronze.png")),
+        "SILVER" => ("rank-silver", include_bytes!("../../../assets/icons/rank-silver.png")),
+        "GOLD" => ("rank-gold", include_bytes!("../../../assets/icons/rank-gold.png")),
+        "PLATINUM" => ("rank-platinum", include_bytes!("../../../assets/icons/rank-platinum.png")),
+        "EMERALD" => ("rank-emerald", include_bytes!("../../../assets/icons/rank-emerald.png")),
+        "DIAMOND" => ("rank-diamond", include_bytes!("../../../assets/icons/rank-diamond.png")),
+        "MASTER" => ("rank-master", include_bytes!("../../../assets/icons/rank-master.png")),
+        "GRANDMASTER" => ("rank-grandmaster", include_bytes!("../../../assets/icons/rank-grandmaster.png")),
+        "CHALLENGER" => ("rank-challenger", include_bytes!("../../../assets/icons/rank-challenger.png")),
+        _ => return None,
+    };
+    embedded_icon(ctx, key, bytes)
+}
+
+fn role_icon(ctx: &egui::Context, pos: &str) -> Option<egui::TextureHandle> {
+    let (key, bytes): (&'static str, &'static [u8]) = match pos.to_ascii_uppercase().as_str() {
+        "TOP" => ("role-top", include_bytes!("../../../assets/icons/role-top.png")),
+        "JUNGLE" => ("role-jungle", include_bytes!("../../../assets/icons/role-jungle.png")),
+        "MIDDLE" | "MID" => ("role-middle", include_bytes!("../../../assets/icons/role-middle.png")),
+        "BOTTOM" | "ADC" => ("role-bottom", include_bytes!("../../../assets/icons/role-bottom.png")),
+        "UTILITY" | "SUPPORT" => ("role-utility", include_bytes!("../../../assets/icons/role-utility.png")),
+        _ => return None,
+    };
+    embedded_icon(ctx, key, bytes)
+}
 
 /// Height of a player line.
 const ROW_H: f32 = 86.0;
@@ -99,20 +148,18 @@ pub fn body(ui: &mut Ui, v: &View, live: Option<&LiveSnapshot>, hotkey: &str) {
 
 // ---------------------------------------------------------------- Header
 
-fn header(ui: &mut Ui, v: &View, live: Option<&LiveSnapshot>, hotkey: &str) {
+fn header(ui: &mut Ui, v: &View, _live: Option<&LiveSnapshot>, hotkey: &str) {
     let c = p();
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 10.0;
+        ui.spacing_mut().item_spacing.x = 8.0;
+        if let Some(tex) = lookout_icon(ui.ctx()) {
+            let (ir, _) = ui.allocate_exact_size(vec2(22.0, 22.0), Sense::hover());
+            egui::Image::new(&tex).rounding(Rounding::same(5.0)).paint_at(ui, ir);
+        }
         ui.label(theme::bold("Lookout", 17.0).color(c.accent));
-        let mut parts = Vec::new();
         if v.stage.queue_id > 0 {
-            parts.push(assets::queue(v.stage.queue_id));
+            ui.label(theme::secondary(assets::queue(v.stage.queue_id), 13.5));
         }
-        if let Some(l) = live {
-            let s = l.now().max(0.0) as i64;
-            parts.push(format!("{}:{:02}", s / 60, s % 60));
-        }
-        ui.label(theme::secondary(parts.join("  ·  "), 13.5));
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if !hotkey.is_empty() {
                 ui.label(theme::secondary(trf("{key} to hide", &[("key", &hotkey)]), 12.5));
@@ -277,6 +324,10 @@ fn team(ui: &mut Ui, v: &View, t: &Team, tags: &TagToggles) {
             if let Some((tier, div)) = average_rank(&ranks) {
                 let q = RankedQueue { tier: tier.to_string(), division: div.to_string(), ..Default::default() };
                 ui.label(theme::bold(division_label(&q), 12.5).color(tier_color(tier)));
+                if let Some(tex) = rank_icon(ui.ctx(), tier) {
+                    let (ir, _) = ui.allocate_exact_size(vec2(17.0, 17.0), Sense::hover());
+                    egui::Image::new(&tex).paint_at(ui, ir);
+                }
                 ui.label(theme::secondary(tr("Average rank"), 12.5));
             }
         });
@@ -430,9 +481,14 @@ fn player_cell(ui: &mut Ui, r: Rect, v: &View, pl: &Player, pos: &str, tags: &Ta
                 ui.painter().galley(br.min + vec2(4.0, 1.5), g, Color32::PLACEHOLDER);
             }
         });
-        // Position, autofill, level, you.
+        // Position (with official role icon), autofill, level, you.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
+            if let Some(tex) = role_icon(ui.ctx(), pos) {
+                let (ir, _) = ui.allocate_exact_size(vec2(13.0, 13.0), Sense::hover());
+                egui::Image::new(&tex).tint(c.text2).paint_at(ui, ir);
+                ui.add_space(4.0);
+            }
             let mut first = true;
             let mut part = |ui: &mut Ui, text: String, color: Color32| {
                 if text.is_empty() {
@@ -613,19 +669,17 @@ pub(super) fn division_label(q: &RankedQueue) -> String {
     }
 }
 
-/// Square badge of a tier: its initial on a tinted square of its color.
+/// Official Riot rank emblem inside `r` (falls back to a dim `–` badge for unranked).
 pub(super) fn tier_badge(ui: &mut Ui, r: Rect, tier: &str) {
+    if let Some(tex) = rank_icon(ui.ctx(), tier) {
+        egui::Image::new(&tex).paint_at(ui, r);
+        return;
+    }
     let col = tier_color(tier);
-    let rank = TIERS.iter().position(|t| *t == tier);
     let painter = ui.painter();
-    painter.rect_filled(r, Rounding::same(8.0), col.gamma_multiply(if rank.is_some() { 0.20 } else { 0.10 }));
-    painter.rect_stroke(r, Rounding::same(8.0), Stroke::new(1.0_f32, col.gamma_multiply(0.55)));
-    let letter = match tier {
-        "GRANDMASTER" => "GM",
-        t if rank.is_some() => &t[..1],
-        _ => "–",
-    };
-    painter.text(r.center(), egui::Align2::CENTER_CENTER, letter, FontId::new(if letter.len() > 1 { 11.5 } else { 14.0 }, theme::bold_family()), col);
+    painter.rect_filled(r, Rounding::same(8.0), col.gamma_multiply(0.10));
+    painter.rect_stroke(r, Rounding::same(8.0), Stroke::new(1.0_f32, col.gamma_multiply(0.45)));
+    painter.text(r.center(), egui::Align2::CENTER_CENTER, "–", FontId::new(14.0, theme::bold_family()), col);
 }
 
 /// Stats on the champion played: win rate, avg K/D/A, CS/m (or KP% for
