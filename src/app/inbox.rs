@@ -308,8 +308,17 @@ impl App {
             painter.text(trect.center(), Align2::CENTER_BOTTOM, ic::CLOUD_SLASH, FontId::proportional(22.0), Color32::from_white_alpha(220));
             painter.text(trect.center() + vec2(0.0, 4.0), Align2::CENTER_TOP, tr("Not downloaded"), FontId::new(12.0, theme::bold_family()), Color32::from_white_alpha(220));
         }
+        let mut open_stats = false;
+        let has_stats = self.match_game_id_of(v).is_some();
         resp.context_menu(|ui| {
             crate::theme::menu_style(ui);
+            if has_stats {
+                if ui.button(format!("{}  {}", ic::CHART_BAR, tr("Match stats"))).clicked() {
+                    open_stats = true;
+                    ui.close_menu();
+                }
+                ui.separator();
+            }
             let busy = offline::progress(&s.id, &v.uuid).is_some() || offline::is_pinned(&s.id, &v.uuid);
             if local {
                 // The copy being played cannot be deleted from under the player.
@@ -328,6 +337,9 @@ impl App {
                 ui.close_menu();
             }
         });
+        if open_stats {
+            self.open_match_stats(v);
+        }
     }
 
     /// Player toolbar of a remote video: state of the local copy, "Download".

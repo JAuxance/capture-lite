@@ -199,6 +199,7 @@ fn cache_match_snapshots(api: &Lcu, puuid: &str, games: &[(i64, f64)]) {
     }
     if saved_any {
         super::mark_events_dirty();
+        crate::remote::host::library_changed();
     }
 }
 

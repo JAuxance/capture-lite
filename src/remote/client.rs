@@ -9,7 +9,7 @@
 //! The UI is told about every change through `CoachEvent`s.
 
 use super::proxy::{Fetch, Proxy};
-use super::{decode, encode, parse_code, runtime, split_frame, CoachEvent, HelloReply, Library, LiveMsg, Notify, Request, ALPN, DECISION_TIMEOUT, MAX_LIST};
+use super::{decode, encode, parse_code, runtime, split_frame, CoachEvent, HelloReply, Library, LiveMsg, MatchSnapshotReply, Notify, Request, ALPN, DECISION_TIMEOUT, MAX_LIST};
 use crate::db::{Db, GameEvent, VideoRow};
 use crate::i18n::{tr, trf};
 use crate::paths;
@@ -106,6 +106,10 @@ pub struct Session {
     live_uuid: Mutex<Option<String>>,
     /// Channel to the task that sends the online writes in order (see `write`).
     writes: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Write>>>,
+    /// Fetched match snapshots by Riot `game_id` (in-memory cache for this session).
+    match_cache: Mutex<HashMap<i64, Result<MatchSnapshotReply, String>>>,
+    /// `game_id`s currently being fetched from the player.
+    match_inflight: Mutex<std::collections::HashSet<i64>>,
 }
 
 /// Received thumbnail: 256 KiB at most, JPEG only.
@@ -266,6 +270,65 @@ impl Session {
     /// Game events of the player's videos.
     pub fn events(&self) -> Vec<GameEvent> {
         self.library.lock().unwrap().events.clone()
+    }
+
+    /// Cached `(ended_ms, game_id)` index of the player's League match snapshots.
+    pub fn match_snapshots(&self) -> Vec<(f64, i64)> {
+        self.library.lock().unwrap().match_snapshots.clone()
+    }
+
+    /// Returns a cached match snapshot (memory or local disk cache) if available.
+    pub fn poll_match_snapshot(&self, game_id: i64) -> Option<Result<MatchSnapshotReply, String>> {
+        if let Some(res) = self.match_cache.lock().unwrap().get(&game_id).cloned() {
+            return Some(res);
+        }
+        let path = self.thumb_dir().join(format!("match-{game_id}.json"));
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Ok(reply) = serde_json::from_slice::<MatchSnapshotReply>(&bytes) {
+                self.match_cache.lock().unwrap().insert(game_id, Ok(reply.clone()));
+                return Some(Ok(reply));
+            }
+        }
+        None
+    }
+
+    /// Fetches a match snapshot from the player on the background runtime if not
+    /// already cached or in flight; notifies the UI when done.
+    pub fn request_match_snapshot(self: &Arc<Self>, game_id: i64) {
+        if self.poll_match_snapshot(game_id).is_some() {
+            return;
+        }
+        {
+            let mut inflight = self.match_inflight.lock().unwrap();
+            if !inflight.insert(game_id) {
+                return;
+            }
+        }
+        let Some(conn) = self.connection() else {
+            self.match_inflight.lock().unwrap().remove(&game_id);
+            self.match_cache.lock().unwrap().insert(game_id, Err(tr("Not connected to the player").into()));
+            return;
+        };
+        let me = self.clone();
+        runtime().spawn(async move {
+            let res = match request(&conn, &Request::MatchSnapshot { game_id }, 2 * 1024 * 1024).await {
+                Ok(bytes) => match decode::<MatchSnapshotReply>(&bytes) {
+                    Ok(reply) => {
+                        let dir = me.thumb_dir();
+                        let _ = std::fs::create_dir_all(&dir);
+                        if let Ok(raw) = serde_json::to_vec(&reply) {
+                            let _ = std::fs::write(dir.join(format!("match-{game_id}.json")), raw);
+                        }
+                        Ok(reply)
+                    }
+                    Err(e) => Err(e),
+                },
+                Err(e) => Err(e),
+            };
+            me.match_cache.lock().unwrap().insert(game_id, res);
+            me.match_inflight.lock().unwrap().remove(&game_id);
+            me.notify.send(CoachEvent::RemoteChanged);
+        });
     }
 
     /// Annotations of one of the player's videos.
@@ -925,6 +988,8 @@ fn connect_on_with(
         reload_again: AtomicBool::new(false),
         live_uuid: Mutex::new(None),
         writes: Mutex::new(None),
+        match_cache: Mutex::new(HashMap::new()),
+        match_inflight: Mutex::new(std::collections::HashSet::new()),
     });
     // 1.6.0 offline: last known library right away, and a local player that
     // serves the downloaded videos even without the player.

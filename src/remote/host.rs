@@ -429,6 +429,19 @@ async fn handle(peer: &Arc<Peer>, req: Request) -> Vec<u8> {
             }
             None => err_frame("Unknown video"),
         },
+        Request::MatchSnapshot { game_id } => {
+            let res = tokio::task::spawn_blocking(move || {
+                let db = Db::open(&paths::get().db).ok()?;
+                db.match_snapshot(game_id)
+            })
+            .await
+            .ok()
+            .flatten();
+            match res {
+                Some((puuid, json)) => ok_frame(&encode(&super::MatchSnapshotReply { puuid, json })),
+                None => err_frame("No match stats"),
+            }
+        }
         Request::Annotate { mut a } => {
             if file_of(peer, &a.video).is_none() {
                 return err_frame("Unknown video");
@@ -846,7 +859,20 @@ pub fn library() -> Library {
     let reviews = db.reviews().into_iter().filter(|r| served.contains(r.video.as_str())).collect();
     let notes = db.all_notes().into_iter().filter(|n| served.contains(n.video.as_str())).collect();
     let requests = db.review_requests().into_iter().filter(|r| served.contains(r.video.as_str())).collect();
-    Library { videos, events, annotations, reviews, notes, requests }
+    let snap_ranges: Vec<(f64, f64)> = videos
+        .iter()
+        .map(|v| {
+            let start = v.start_ms.unwrap_or(v.created_ms - v.duration * 1000.0);
+            let end = start + v.duration * 1000.0;
+            (start - 120_000.0, end + 240_000.0)
+        })
+        .collect();
+    let match_snapshots = db
+        .match_snapshot_index()
+        .into_iter()
+        .filter(|(ts, _)| snap_ranges.iter().any(|(a, b)| *ts >= *a && *ts <= *b))
+        .collect();
+    Library { videos, events, annotations, reviews, notes, requests, match_snapshots }
 }
 
 /// File of a served video (known uuid, not in the bin), cached per

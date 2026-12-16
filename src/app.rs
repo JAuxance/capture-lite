@@ -479,6 +479,21 @@ struct Status {
     ffmpeg: bool,
 }
 
+/// Recording match-stats modal state (local snapshots open immediately; remote
+/// snapshots fetch on demand over the peer connection).
+#[derive(Clone)]
+struct MatchModal {
+    title: String,
+    state: MatchModalState,
+}
+
+#[derive(Clone)]
+enum MatchModalState {
+    Loading(i64),
+    Ready(Arc<crate::lcu::history::Game>, String),
+    Error(String),
+}
+
 /// State of the main window. See the module header for the overall layout.
 pub struct App {
     /// Snapshot mode (`LOOKOUT_SNAPSHOT`): see `snapshot.rs`.
@@ -595,8 +610,8 @@ pub struct App {
     events: Vec<GameEvent>,
     /// Cached `(ended_ms, game_id)` index of full League match snapshots stored in SQLite.
     match_snapshots: Vec<(f64, i64)>,
-    /// Recording match-stats modal: `(video title, parsed game, player puuid)`.
-    match_modal: Option<(String, Arc<crate::lcu::history::Game>, String)>,
+    /// Recording match-stats modal (local or remote).
+    match_modal: Option<MatchModal>,
     /// YouTube URL of each uploaded video, by UUID.
     yt_urls: HashMap<String, String>,
     /// Uploads in progress, by video UUID.
@@ -1058,11 +1073,9 @@ impl App {
         }
     }
 
-    /// Returns the cached Riot `game_id` corresponding to recording `v`, if any.
-    fn match_game_id_of(&self, v: &VideoRow) -> Option<i64> {
-        if is_remote(v) || self.match_snapshots.is_empty() {
-            return None;
-        }
+    /// Returns the cached Riot `game_id` corresponding to recording `v`, if any
+    /// (works for both local recordings and a connected player's library).
+    pub(super) fn match_game_id_of(&self, v: &VideoRow) -> Option<i64> {
         if let Some(g) = v.game.as_deref() {
             if !g.eq_ignore_ascii_case("League of Legends") {
                 return None;
@@ -1072,25 +1085,75 @@ impl App {
         let end = start + v.duration * 1000.0;
         let lo = start - 120_000.0;
         let hi = end + 240_000.0;
-        self.match_snapshots
-            .iter()
-            .filter(|&&(ended_ms, _)| ended_ms >= lo && ended_ms <= hi)
-            .min_by(|a, b| (a.0 - end).abs().total_cmp(&(b.0 - end).abs()))
-            .map(|&(_, id)| id)
+        let pick = |snaps: &[(f64, i64)]| {
+            snaps
+                .iter()
+                .filter(|&&(ended_ms, _)| ended_ms >= lo && ended_ms <= hi)
+                .min_by(|a, b| (a.0 - end).abs().total_cmp(&(b.0 - end).abs()))
+                .map(|&(_, id)| id)
+        };
+        if is_remote(v) {
+            let snaps = self.coach.remote.as_ref()?.match_snapshots();
+            pick(&snaps)
+        } else {
+            pick(&self.match_snapshots)
+        }
     }
 
-    /// Loads the saved match snapshot for `v` from SQLite and opens the stats modal.
-    fn open_match_stats(&mut self, v: &VideoRow) {
+    /// Loads the saved match snapshot for `v` (from local SQLite or from the
+    /// connected peer) and opens the stats modal.
+    pub(super) fn open_match_stats(&mut self, v: &VideoRow) {
         let Some(game_id) = self.match_game_id_of(v) else { return };
+        let title = self.title_of(v);
+        if is_remote(v) {
+            let Some(session) = self.coach.remote.clone() else { return };
+            let state = match session.poll_match_snapshot(game_id) {
+                Some(Ok(reply)) => match serde_json::from_str::<serde_json::Value>(&reply.json)
+                    .ok()
+                    .and_then(|val| crate::lcu::history::parse_lcu_game(&val))
+                {
+                    Some(game) => MatchModalState::Ready(Arc::new(game), reply.puuid),
+                    None => MatchModalState::Error(tr("Not available").into()),
+                },
+                Some(Err(e)) => MatchModalState::Error(e),
+                None => {
+                    session.request_match_snapshot(game_id);
+                    MatchModalState::Loading(game_id)
+                }
+            };
+            self.match_modal = Some(MatchModal { title, state });
+            return;
+        }
         let Some((puuid, json)) = self.db.match_snapshot(game_id) else { return };
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&json) else { return };
         let Some(game) = crate::lcu::history::parse_lcu_game(&val) else { return };
-        self.match_modal = Some((self.title_of(v), Arc::new(game), puuid));
+        self.match_modal = Some(MatchModal {
+            title,
+            state: MatchModalState::Ready(Arc::new(game), puuid),
+        });
     }
 
     /// Centered modal showing the full 10-player scoreboard of a recording.
     fn match_modal_ui(&mut self, ctx: &egui::Context) {
-        let Some((title, game, me)) = self.match_modal.clone() else { return };
+        let Some(mut modal) = self.match_modal.clone() else { return };
+        // Poll pending remote fetch.
+        if let MatchModalState::Loading(game_id) = modal.state {
+            if let Some(res) = self.coach.remote.as_ref().and_then(|s| s.poll_match_snapshot(game_id)) {
+                modal.state = match res {
+                    Ok(reply) => match serde_json::from_str::<serde_json::Value>(&reply.json)
+                        .ok()
+                        .and_then(|val| crate::lcu::history::parse_lcu_game(&val))
+                    {
+                        Some(game) => MatchModalState::Ready(Arc::new(game), reply.puuid),
+                        None => MatchModalState::Error(tr("Not available").into()),
+                    },
+                    Err(e) => MatchModalState::Error(e),
+                };
+                self.match_modal = Some(modal.clone());
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+        }
         let mut keep = true;
         let mut open_player: Option<String> = None;
         let appear = theme::anim::appear(ctx, egui::Id::new("match-dlg"));
@@ -1121,7 +1184,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(ic::CHART_BAR).size(18.0).color(p().text));
                         ui.add_space(4.0);
-                        ui.label(theme::bold(&title, 15.0));
+                        ui.label(theme::bold(&modal.title, 15.0));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if theme::icon_button(ui, ic::X, false, tr("Close")).clicked() {
                                 keep = false;
@@ -1129,15 +1192,35 @@ impl App {
                         });
                     });
                     ui.add_space(10.0);
-                    egui::ScrollArea::vertical()
-                        .id_salt("match-modal-scroll")
-                        .max_height((modal_h - 56.0).max(200.0))
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            if let Some((puuid, _label)) = league::history::match_details(ui, &game, &me, modal_w - 14.0) {
-                                open_player = Some(puuid);
-                            }
-                        });
+                    match &modal.state {
+                        MatchModalState::Loading(_) => {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(48.0);
+                                ui.add(egui::Spinner::new().size(22.0));
+                                ui.add_space(8.0);
+                                ui.label(theme::secondary(tr("Loading…"), 12.5));
+                                ui.add_space(48.0);
+                            });
+                        }
+                        MatchModalState::Error(msg) => {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(36.0);
+                                ui.label(theme::secondary(msg, 13.0));
+                                ui.add_space(36.0);
+                            });
+                        }
+                        MatchModalState::Ready(game, me) => {
+                            egui::ScrollArea::vertical()
+                                .id_salt("match-modal-scroll")
+                                .max_height((modal_h - 56.0).max(200.0))
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    if let Some((puuid, _label)) = league::history::match_details(ui, game, me, modal_w - 14.0) {
+                                        open_player = Some(puuid);
+                                    }
+                                });
+                        }
+                    }
                 });
             });
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -2178,8 +2261,8 @@ impl App {
             painter.rect_stroke(trect.shrink(0.5), Rounding::same(5.5), Stroke::new(1.0_f32, c.text.gamma_multiply(0.7 * lift)));
         }
         // Subtle top-left hover pill to inspect the full 10-player scoreboard
-        // without opening the video.
-        let stats_game_id = if !is_remote(v) && self.select.is_none() { self.match_game_id_of(v) } else { None };
+        // without opening the video (works for both local and remote libraries).
+        let stats_game_id = if self.select.is_none() { self.match_game_id_of(v) } else { None };
         let mut open_stats = false;
         if stats_game_id.is_some() {
             let btn_rect = match chip_rect {
@@ -2718,6 +2801,11 @@ impl App {
                         theme::separator_v(ui, 32.0);
                         self.offline_toolbar(ui, &v);
                         self.coaching_toolbar(ui, &mut pl, &v);
+                        if self.match_game_id_of(&v).is_some()
+                            && theme::icon_button(ui, ic::CHART_BAR, self.match_modal.is_some(), tr("Match stats")).clicked()
+                        {
+                            self.open_match_stats(&v);
+                        }
                         if theme::icon_button(ui, ic::PENCIL_SIMPLE_LINE, self.ann.drawing.is_some(), tr("Annotate: the player will see your drawings (D)")).clicked() {
                             toggle_draw = true;
                         }

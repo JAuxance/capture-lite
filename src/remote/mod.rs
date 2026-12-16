@@ -92,6 +92,15 @@ pub enum Request {
     Unnote { id: String },
     /// The coach judges the homework of an earlier review: kept or not (1.6.0).
     HomeworkKept { uuid: String, kept: Option<bool> },
+    /// Asks for the cached 10-player match JSON snapshot of a League game (2.25.2).
+    MatchSnapshot { game_id: i64 },
+}
+
+/// Answer to `Request::MatchSnapshot`: the player's PUUID and raw Riot match JSON.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct MatchSnapshotReply {
+    pub puuid: String,
+    pub json: String,
 }
 
 /// Messages of a watch-together session. Coach → player: one `Live` request
@@ -163,6 +172,9 @@ pub struct Library {
     /// Pending review requests (1.6.0).
     #[serde(default)]
     pub requests: Vec<crate::notes::ReviewRequest>,
+    /// Index of cached League match snapshots `(ended_ms, game_id)` (2.25.2).
+    #[serde(default)]
+    pub match_snapshots: Vec<(f64, i64)>,
 }
 
 /// Maximum number of the player's notes sent per video (`LiveMsg::PlayerNotes`).
@@ -229,6 +241,8 @@ impl Library {
         for r in &mut self.reviews {
             r.homework = crate::notes::clean(&r.homework, crate::notes::MAX_QUESTION);
         }
+        self.match_snapshots.retain(|(ts, _)| ts.is_finite());
+        self.match_snapshots.truncate(MAX_LIB_VIDEOS);
     }
 }
 
