@@ -1554,5 +1554,11 @@
   "Plays a short subtle sound when the alert appears": "Joue un petit signal discret à l'apparition de l'alerte",
   "ADC": "ADC",
   "No LP change recorded yet for this period.": "Aucune variation de LP enregistrée sur cette période.",
-  "Connected in Lookout": "Connectés sur Lookout"
+  "Connected in Lookout": "Connectés sur Lookout",
+  "Search…": "Rechercher…",
+  "Search everything (Ctrl+K)": "Tout rechercher (Ctrl+K)",
+  "Search a feature, setting, player or video…": "Rechercher une fonctionnalité, un réglage, un joueur ou une vidéo…",
+  "Open player: {id}": "Ouvrir le joueur : {id}",
+  "Quick action": "Action rapide",
+  "In-game overlay": "Overlay en jeu"
 }

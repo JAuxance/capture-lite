@@ -506,6 +506,8 @@ pub struct App {
     settings_tab: SettingsTab,
     /// UI state of the League client pages.
     league: league::ClientUi,
+    /// Global smart search / command palette (`Ctrl+K`).
+    palette: palette::PaletteState,
     /// egui context, kept so background threads and helpers can request repaints.
     ctx: egui::Context,
     /// Video database.
@@ -698,6 +700,7 @@ mod live;
 mod notes_panel;
 mod snap;
 mod league;
+mod palette;
 
 impl App {
     /// Builds the app: fonts and theme, initial state, then (outside snapshot
@@ -787,6 +790,7 @@ impl App {
             loading_demo: false,
             settings_tab: SettingsTab::General,
             league: Default::default(),
+            palette: Default::default(),
         };
         window::init(cc);
         // Snapshot mode: no tray, updater, hotkeys or network; just load the data.
@@ -1527,7 +1531,9 @@ impl App {
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 self.account_header(ui);
-                ui.add_space(18.0);
+                ui.add_space(10.0);
+                self.sidebar_search_button(ui, fold > 0.5);
+                ui.add_space(12.0);
 
                 // ---- Bottom (capture status, Settings): its height is needed first,
                 // so the list above can scroll in a short window.
@@ -1690,6 +1696,7 @@ impl App {
     fn modal_open(&self) -> bool {
         self.yt_dialog.is_some()
             || self.match_modal.is_some()
+            || self.palette.open
             || !self.live_requests.is_empty()
             || self.coach_modal_open()
             || self.coaching_modal_open()
@@ -4515,6 +4522,7 @@ impl eframe::App for App {
         self.yt_dialog_ui(ctx);
         self.coach_dialogs_ui(ctx);
         self.match_modal_ui(ctx);
+        self.palette_ui(ctx);
         self.toasts_ui(ctx);
         // A hotkey row clicked during this frame: free the keys right away.
         self.sync_hotkey_suspend();

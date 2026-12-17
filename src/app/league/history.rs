@@ -445,6 +445,12 @@ impl State {
         self.friends_task = Some(Task::spawn(fetch_friends));
     }
 
+    /// Starts a Riot ID search from an external caller (e.g. command palette).
+    pub fn search_riot_id(&mut self, query: String) {
+        self.search = query;
+        self.search();
+    }
+
     /// Starts a Riot ID search.
     fn search(&mut self) {
         let q = self.search.trim().to_string();

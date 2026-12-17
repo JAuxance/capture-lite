@@ -26,8 +26,9 @@ const DEDUP_WINDOW_MS: f64 = 180_000.0;
 #[derive(Default)]
 pub struct Results {
     last_phase: String,
-    /// Deferred match-history sync after a game ends (lets Riot's history settle).
+    /// Deferred match-history syncs after a game ends (lets Riot's history settle).
     pending_sync: Option<Instant>,
+    retry_sync: Option<Instant>,
 }
 
 impl Feature for Results {
@@ -52,19 +53,29 @@ impl Feature for Results {
                 let api = cx.api.clone();
                 std::thread::spawn(move || sync_eog(&api));
                 self.pending_sync = Some(cx.now + Duration::from_secs(5));
+                self.retry_sync = Some(cx.now + Duration::from_secs(16));
             }
             _ if matches!(prev.as_str(), "GameStart" | "InProgress" | "Reconnect") => {
                 // Player may have closed the game directly (Alt+F4) and skipped
                 // straight to WaitingForStats / Lobby / None.
                 self.pending_sync = Some(cx.now + Duration::from_secs(6));
+                self.retry_sync = Some(cx.now + Duration::from_secs(18));
             }
             _ => {}
         }
     }
 
     fn tick(&mut self, cx: &Cx) {
-        if self.pending_sync.is_some_and(|at| cx.now >= at) {
+        let fire = if self.pending_sync.is_some_and(|at| cx.now >= at) {
             self.pending_sync = None;
+            true
+        } else if self.retry_sync.is_some_and(|at| cx.now >= at) {
+            self.retry_sync = None;
+            true
+        } else {
+            false
+        };
+        if fire {
             let puuid = cx.st.my_puuid().to_string();
             if !puuid.is_empty() {
                 let api = cx.api.clone();
@@ -76,6 +87,7 @@ impl Feature for Results {
     fn on_disconnect(&mut self) {
         self.last_phase.clear();
         self.pending_sync = None;
+        self.retry_sync = None;
     }
 }
 

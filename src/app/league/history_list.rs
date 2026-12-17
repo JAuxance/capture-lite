@@ -176,12 +176,12 @@ fn game_card(ui: &mut Ui, tab: &mut PlayerTab, g: &Game, width: f32, open: &mut 
         } else {
             c.text2
         };
-        let lp_g = ui.painter().layout_no_wrap(lp_txt, details::bold(11.5), lp_col);
-        let pill_w = lp_g.size().x + 12.0;
-        let pill_h = 19.0;
+        let lp_g = ui.painter().layout_no_wrap(lp_txt, details::bold(12.0), lp_col);
+        let pill_w = lp_g.size().x + 14.0;
+        let pill_h = 22.0;
         // Place right-aligned before the caret when there is room after items;
         // otherwise tuck cleanly beside the Victory/Defeat label.
-        let right_x = rect.right() - 36.0 - pill_w;
+        let right_x = rect.right() - 40.0 - pill_w;
         let after_items = x + result_w + BLOCK_GAP + KDA_W + BLOCK_GAP + FARM_W + BLOCK_GAP + if with_items { items_w + 12.0 } else { 0.0 };
         let pill_pos = if right_x >= after_items {
             Some(pos2(right_x, cy - pill_h / 2.0))
@@ -192,9 +192,9 @@ fn game_card(ui: &mut Ui, tab: &mut PlayerTab, g: &Game, width: f32, open: &mut 
         };
         if let Some(p0) = pill_pos {
             let pr = Rect::from_min_size(p0, vec2(pill_w, pill_h));
-            ui.painter().rect_filled(pr, Rounding::same(5.0), lp_col.gamma_multiply(0.14));
-            ui.painter().rect_stroke(pr, Rounding::same(5.0), Stroke::new(1.0_f32, lp_col.gamma_multiply(0.28)));
-            ui.painter().galley(pos2(pr.left() + 6.0, pr.center().y - lp_g.size().y / 2.0), lp_g, lp_col);
+            ui.painter().rect_filled(pr, Rounding::same(6.0), lp_col.gamma_multiply(0.14));
+            ui.painter().rect_stroke(pr, Rounding::same(6.0), Stroke::new(1.0_f32, lp_col.gamma_multiply(0.32)));
+            ui.painter().galley(pos2(pr.left() + 7.0, pr.center().y - lp_g.size().y / 2.0), lp_g, lp_col);
         }
     }
     line(x, lines[1], assets::queue(g.queue_id), details::regular(12.5), c.text, result_w);

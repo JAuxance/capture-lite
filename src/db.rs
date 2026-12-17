@@ -1027,9 +1027,60 @@ impl Db {
         }
     }
 
+    /// Links any previously recorded `game_id = 0` LP deltas (`delta != 0`) to
+    /// matching games in `ranked_games` once match history catches up (e.g.
+    /// background pinned-player snapshots or EndOfGame race where ranked LP
+    /// updated a few seconds before match history indexed the game).
+    pub fn link_unmatched_lp(
+        &self,
+        puuid: &str,
+        ranked_games: &[(i64, i64, f64, Option<bool>, String)],
+    ) -> bool {
+        if puuid.is_empty() || ranked_games.is_empty() {
+            return false;
+        }
+        let Ok(mut st) = self.conn.prepare(
+            "SELECT id, queue, at_ms, delta FROM lp_history
+             WHERE puuid = ?1 AND game_id = 0 AND delta != 0
+             ORDER BY at_ms DESC LIMIT 20",
+        ) else {
+            return false;
+        };
+        let rows: Vec<(i64, String, f64, i32)> = st
+            .query_map(params![puuid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .map(|it| it.filter_map(Result::ok).collect())
+            .unwrap_or_default();
+        let mut changed = false;
+        for (row_id, queue, at_ms, delta) in rows {
+            let queue_id = if queue == "RANKED_FLEX_SR" { 440 } else { 420 };
+            let want_win = delta > 0;
+            // Pick the closest unlinked game in the same queue whose outcome
+            // matches the sign of `delta` (within 6 hours).
+            let best = ranked_games
+                .iter()
+                .filter(|g| g.1 == queue_id && g.0 > 0 && !self.has_lp_game(puuid, &queue, g.0))
+                .filter(|g| g.3 == Some(want_win) && (at_ms - g.2).abs() <= 6.0 * 3_600_000.0)
+                .min_by(|a, b| (at_ms - a.2).abs().total_cmp(&(at_ms - b.2).abs()));
+            if let Some((gid, _, ended_ms, win, champ)) = best {
+                let w: Option<i64> = win.map(|b| if b { 1 } else { 0 });
+                if self
+                    .conn
+                    .execute(
+                        "UPDATE lp_history SET game_id = ?1, at_ms = ?2, win = ?3, champion = ?4 WHERE id = ?5",
+                        params![gid, ended_ms, w, champ, row_id],
+                    )
+                    .is_ok()
+                {
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     /// Snapshots `ranked` Solo/Duo and Flex LP for `puuid` and records exact
     /// per-game deltas (handling promotions/demotions via `rank_score`).
-    /// Returns `true` if at least one new entry was saved.
+    /// Returns `true` if at least one new or linked entry was saved.
     pub fn record_lp_snapshot(
         &self,
         puuid: &str,
@@ -1040,14 +1091,13 @@ impl Db {
             return false;
         }
         let now = now_ms();
-        let mut changed = false;
+        let mut changed = self.link_unmatched_lp(puuid, ranked_games);
         for (queue, queue_id, q) in [
             ("RANKED_SOLO_5x5", 420_i64, ranked.solo()),
             ("RANKED_FLEX_SR", 440_i64, ranked.flex()),
         ] {
             let Some(new_score) = rank_score(&q.tier, &q.division, q.lp as i32) else { continue };
             let prev = self.last_lp(puuid, queue);
-            let latest = ranked_games.iter().find(|g| g.1 == queue_id);
             match prev {
                 None => {
                     let entry = LpEntry {
@@ -1071,7 +1121,11 @@ impl Db {
                         continue;
                     };
                     let delta = new_score - prev_score;
-                    let fresh_game = latest.filter(|g| !self.has_lp_game(puuid, queue, g.0) && (now - g.2).abs() < 30.0 * 60_000.0);
+                    let want_win = if delta > 0 { Some(true) } else { Some(false) };
+                    let fresh_game = ranked_games
+                        .iter()
+                        .filter(|g| g.1 == queue_id && g.0 > 0 && !self.has_lp_game(puuid, queue, g.0))
+                        .find(|g| g.3 == want_win && (now - g.2).abs() <= 6.0 * 3_600_000.0);
                     if delta != 0 {
                         let (game_id, at_ms, win, champion) = match fresh_game {
                             Some((gid, _, ended_ms, w, champ)) => (*gid, *ended_ms, *w, champ.clone()),
@@ -1093,7 +1147,7 @@ impl Db {
                             changed = true;
                         }
                     } else if let Some((gid, _, ended_ms, Some(false), champ)) = fresh_game {
-                        if q.lp == 0 && (now - ended_ms).abs() < 5.0 * 60_000.0 {
+                        if q.lp == 0 && (now - ended_ms).abs() < 10.0 * 60_000.0 {
                             let entry = LpEntry {
                                 puuid: puuid.to_string(),
                                 queue: queue.to_string(),
@@ -1469,6 +1523,25 @@ mod peer_tests {
         assert!(!db.has_lp_game("me", "RANKED_SOLO_5x5", 1000));
         assert_eq!(db.lp_entries("me", "RANKED_SOLO_5x5", 0.0), vec![e1, e2]);
         assert_eq!(db.lp_deltas_by_game("me").get(&999), Some(&24));
+
+        // Unlinked delta (game_id == 0) is back-linked when the match later appears.
+        let e3 = LpEntry {
+            puuid: "me".into(),
+            queue: "RANKED_SOLO_5x5".into(),
+            game_id: 0,
+            at_ms: 5_000.0,
+            tier: "GOLD".into(),
+            division: "IV".into(),
+            lp: 0,
+            delta: -12,
+            win: None,
+            champion: String::new(),
+        };
+        db.save_lp_entry(&e3).unwrap();
+        assert_eq!(db.lp_deltas_by_game("me").get(&1001), None);
+        assert!(db.link_unmatched_lp("me", &[(1001, 420, 4_500.0, Some(false), "Kalista".into())]));
+        assert_eq!(db.lp_deltas_by_game("me").get(&1001), Some(&-12));
+
         drop(db);
         let _ = std::fs::remove_file(path);
     }
