@@ -235,40 +235,42 @@ fn mini_lookout(ui: &mut Ui, width: f32, d: &mut Settings) {
     );
 }
 
-/// In-game trinket swap reminder settings (Support -> Oracle Lens, ADC -> Farsight).
+/// In-game trinket swap reminder settings for all 5 roles (adapted per champion).
 fn trinket_reminder(ui: &mut Ui, width: f32, cfg: &mut lcu::config::Config) {
     let t = &mut cfg.trinket;
+    let any_on = t.support_oracle || t.adc_farsight || t.jungle_oracle || t.mid || t.top;
     theme::group(
         ui,
         tr("Trinket reminder"),
-        Some(tr("Subtle in-game banner when it is time to swap your yellow ward (hides as soon as you buy it).")),
+        Some(tr("Compact alert at top-left when it is time to swap your yellow ward. Hides as soon as you buy it.")),
         width,
         |g| {
-            g.row(
-                tr("Support — Oracle Lens"),
-                Some(tr("Reminds once your support item quest finishes (repeats once after 2 min if missed)")),
-                |ui| {
-                    theme::toggle(ui, &mut t.support_oracle);
-                },
-            );
-            g.row(
-                tr("ADC — Farsight Alteration (blue trinket)"),
-                Some(tr("Reminds at level 9 (repeats once after 2 min if missed)")),
-                |ui| {
-                    theme::toggle(ui, &mut t.adc_farsight);
-                },
-            );
-            if t.support_oracle || t.adc_farsight {
-                g.row(tr("Beep sound"), Some(tr("Plays a short subtle sound alongside the banner")), |ui| {
+            g.row(tr("Support"), Some(tr("Oracle Lens once your support item quest finishes")), |ui| {
+                theme::toggle(ui, &mut t.support_oracle);
+            });
+            g.row(tr("ADC"), Some(tr("Farsight Alteration at level 9")), |ui| {
+                theme::toggle(ui, &mut t.adc_farsight);
+            });
+            g.row(tr("Jungle"), Some(tr("Oracle Lens before first objectives (skips Lee Sin, Jax and Fiddlesticks)")), |ui| {
+                theme::toggle(ui, &mut t.jungle_oracle);
+            });
+            g.row(tr("Mid"), Some(tr("Oracle Lens on assassins and roamers, Farsight Alteration on mages at level 9")), |ui| {
+                theme::toggle(ui, &mut t.mid);
+            });
+            g.row(tr("Top"), Some(tr("Oracle Lens on flankers, Farsight on tanks and ranged (splitpushers keep yellow)")), |ui| {
+                theme::toggle(ui, &mut t.top);
+            });
+            if any_on {
+                g.row(tr("Beep sound"), Some(tr("Plays a short subtle sound when the alert appears")), |ui| {
                     theme::toggle(ui, &mut t.sound);
                 });
                 #[cfg(windows)]
                 g.row(tr("Preview"), None, |ui| {
-                    if theme::button(ui, Kind::Secondary, None, tr("ADC")).clicked() {
-                        crate::overlay::trinket::preview(crate::overlay::trinket::Kind::AdcFarsight);
+                    if theme::button(ui, Kind::Secondary, None, tr("Farsight Alteration")).clicked() {
+                        crate::overlay::trinket::preview(crate::overlay::trinket::Trinket::Farsight);
                     }
-                    if theme::button(ui, Kind::Secondary, None, tr("Support")).clicked() {
-                        crate::overlay::trinket::preview(crate::overlay::trinket::Kind::SupportOracle);
+                    if theme::button(ui, Kind::Secondary, None, tr("Oracle Lens")).clicked() {
+                        crate::overlay::trinket::preview(crate::overlay::trinket::Trinket::OracleLens);
                     }
                 });
             }

@@ -664,7 +664,8 @@ mod win {
         PANEL.store(panel as isize, Ordering::Relaxed);
         let trinket_win = unsafe { create_trinket_window() };
         let mut trinket_tracker = super::trinket::Tracker::default();
-        let mut trinket_shown: Option<(super::trinket::Kind, i32, i32)> = None;
+        let mut trinket_shown: Option<(super::trinket::Alert, i32, i32)> = None;
+        let mut trinket_canvas: Option<(super::trinket::Alert, super::gfx::Canvas)> = None;
         let mut driver = Driver::new();
         // Scene currently on screen, to repaint only on change.
         let mut shown: Option<Scene> = None;
@@ -708,31 +709,39 @@ mod win {
             unsafe { apply(panel, &scene, shown.as_ref(), &mut images) };
             shown = scene;
 
-            // Trinket reminder banner (click-through, top-center of game or screen on preview).
+            // Trinket reminder banner (click-through, slides in from the top-left edge).
+            let mut trinket_animating = false;
             if !trinket_win.is_null() {
                 let cfg = crate::lcu::config::shared().trinket.clone();
-                let (kind, do_beep) = trinket_tracker.step(live.as_ref(), &cfg, Instant::now());
+                let (frame, do_beep) = trinket_tracker.step(live.as_ref(), &cfg, Instant::now());
                 if do_beep {
                     crate::beep::play_test(0.35);
                 }
                 let area = trinket_area.or_else(|| if live.is_none() { Some(screen) } else { None });
-                if let (Some(k), Some(a)) = (kind, area) {
-                    let tx = a.x + (a.w - super::trinket::WIDTH) / 2;
-                    let ty = a.y + 56;
-                    if trinket_shown != Some((k, tx, ty)) {
-                        if let Some(cv) = super::trinket::paint(k) {
+                if let (Some(f), Some(a)) = (frame, area) {
+                    trinket_animating = f.progress < 0.999;
+                    let start_x = a.x - super::trinket::WIDTH;
+                    let end_x = a.x + 20;
+                    let tx = start_x + ((end_x - start_x) as f32 * f.progress).round() as i32;
+                    let ty = a.y + 60;
+                    if trinket_shown != Some((f.alert, tx, ty)) {
+                        if trinket_canvas.as_ref().map(|(al, _)| *al) != Some(f.alert) {
+                            trinket_canvas = super::trinket::paint(f.alert).map(|cv| (f.alert, cv));
+                        }
+                        if let Some((_, cv)) = &trinket_canvas {
                             cv.present(trinket_win, tx, ty);
                             unsafe { ShowWindow(trinket_win, SW_SHOWNOACTIVATE) };
-                            trinket_shown = Some((k, tx, ty));
+                            trinket_shown = Some((f.alert, tx, ty));
                         }
                     }
                 } else if trinket_shown.take().is_some() {
+                    trinket_canvas = None;
                     unsafe { ShowWindow(trinket_win, SW_HIDE) };
                 }
             }
 
             // Sleep until the next tick or the next window message.
-            let wait = if DRAGGING.load(Ordering::Relaxed) {
+            let wait = if DRAGGING.load(Ordering::Relaxed) || trinket_animating {
                 15
             } else if in_game || trinket_shown.is_some() {
                 // Tab must bring up the panel with no visible delay.

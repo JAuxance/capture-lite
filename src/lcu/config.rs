@@ -30,17 +30,30 @@ pub struct Config {
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
 #[serde(default)]
 pub struct TrinketReminder {
-    /// Remind Support to buy Oracle Lens once the support item quest finishes.
+    /// Support: Oracle Lens once the support item quest finishes.
     pub support_oracle: bool,
-    /// Remind ADC to buy Farsight Alteration at level 9.
+    /// ADC: Farsight Alteration at level 9.
     pub adc_farsight: bool,
+    /// Jungle: Oracle Lens before first objectives (skips ward-hoppers).
+    pub jungle_oracle: bool,
+    /// Mid: Oracle Lens on assassins/roamers, Farsight on mages at level 9.
+    pub mid: bool,
+    /// Top: Oracle Lens on flankers, Farsight on tanks/ranged (splitpushers keep yellow).
+    pub top: bool,
     /// Play a short subtle beep alongside the in-game banner.
     pub sound: bool,
 }
 
 impl Default for TrinketReminder {
     fn default() -> Self {
-        Self { support_oracle: true, adc_farsight: true, sound: true }
+        Self {
+            support_oracle: true,
+            adc_farsight: true,
+            jungle_oracle: true,
+            mid: true,
+            top: true,
+            sound: true,
+        }
     }
 }
 
