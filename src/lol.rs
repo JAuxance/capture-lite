@@ -117,6 +117,10 @@ pub struct LivePlayer {
     pub riot_id: String,
     /// Keystone rune, primary and secondary rune trees (0 when unknown).
     pub runes: [i64; 3],
+    /// True for the local player (`activePlayer`).
+    pub is_me: bool,
+    /// Item IDs currently held (including trinket slot).
+    pub items: Vec<i64>,
 }
 
 /// A player's summoner spell.
@@ -156,6 +160,11 @@ impl LiveSnapshot {
     pub fn enemies(&self) -> impl Iterator<Item = &LivePlayer> {
         let mine = self.my_team.clone();
         self.players.iter().filter(move |p| !mine.is_empty() && p.team != mine)
+    }
+
+    /// The local player, if matched in `allPlayers`.
+    pub fn me(&self) -> Option<&LivePlayer> {
+        self.players.iter().find(|p| p.is_me)
     }
 }
 
@@ -197,8 +206,9 @@ pub fn parse_snapshot(data: &Value) -> Option<LiveSnapshot> {
     for p in data.get("allPlayers").and_then(Value::as_array).into_iter().flatten() {
         let team = str_of(p, "team").to_string();
         let n = names_of(p);
+        let is_me = n.iter().any(|x| me.contains(x));
         // The first player sharing a name with `activePlayer` is the local one.
-        if my_team.is_empty() && n.iter().any(|x| me.contains(x)) {
+        if my_team.is_empty() && is_me {
             my_team = team.clone();
         }
         let spells = ["summonerSpellOne", "summonerSpellTwo"]
@@ -214,10 +224,12 @@ pub fn parse_snapshot(data: &Value) -> Option<LiveSnapshot> {
             .iter()
             .any(|t| p.pointer(&format!("/runes/{t}/id")).and_then(Value::as_i64) == Some(INSPIRATION));
         let level = p.get("level").and_then(Value::as_u64).unwrap_or(1) as u32;
-        let ionian = p
+        let items: Vec<i64> = p
             .get("items")
             .and_then(Value::as_array)
-            .is_some_and(|a| a.iter().any(|i| i.get("itemID").and_then(Value::as_i64) == Some(IONIAN_BOOTS)));
+            .map(|a| a.iter().filter_map(|i| i.get("itemID").and_then(Value::as_i64)).collect())
+            .unwrap_or_default();
+        let ionian = items.contains(&IONIAN_BOOTS);
         // The API says "NONE" in modes without roles (ARAM…).
         let position = match str_of(p, "position") {
             "NONE" => "",
@@ -245,6 +257,8 @@ pub fn parse_snapshot(data: &Value) -> Option<LiveSnapshot> {
             local_name,
             riot_id,
             runes,
+            is_me,
+            items,
         });
     }
     let game_start = data

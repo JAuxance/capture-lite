@@ -25,6 +25,8 @@ pub mod timers;
 mod gfx;
 #[cfg(windows)]
 pub mod setup;
+#[cfg(windows)]
+pub mod trinket;
 
 use crate::i18n;
 use crate::lol::{LivePlayer, LiveSnapshot};
@@ -660,6 +662,9 @@ mod win {
             return;
         }
         PANEL.store(panel as isize, Ordering::Relaxed);
+        let trinket_win = unsafe { create_trinket_window() };
+        let mut trinket_tracker = super::trinket::Tracker::default();
+        let mut trinket_shown: Option<(super::trinket::Kind, i32, i32)> = None;
         let mut driver = Driver::new();
         // Scene currently on screen, to repaint only on change.
         let mut shown: Option<Scene> = None;
@@ -677,12 +682,15 @@ mod win {
             // Read once per tick: every read clones the whole snapshot.
             let live = crate::lol::live();
             let in_game = live.is_some() || previewing();
+            let screen = unsafe { screen_area() };
+            let mut trinket_area = None;
             let scene = if in_game {
                 // The overlay only shows while the game (or the overlay
                 // itself) is the foreground window; the preview shows anyway.
                 let gw = unsafe { game_window(panel) };
                 let visible = gw.area.filter(|_| gw.foreground || previewing());
-                let scene = driver.step(&shared, live.as_ref(), visible, unsafe { screen_area() }, tab_held());
+                trinket_area = visible;
+                let scene = driver.step(&shared, live.as_ref(), visible, screen, tab_held());
                 // No value that changes every second in the status: one log
                 // line per real change, formatted only then.
                 let status = Status::of(&gw, live.as_ref(), &scene);
@@ -695,14 +703,38 @@ mod win {
                 if last_status.take().is_some() {
                     log("game ended");
                 }
-                driver.step(&shared, None, None, unsafe { screen_area() }, false)
+                driver.step(&shared, None, None, screen, false)
             };
             unsafe { apply(panel, &scene, shown.as_ref(), &mut images) };
             shown = scene;
+
+            // Trinket reminder banner (click-through, top-center of game or screen on preview).
+            if !trinket_win.is_null() {
+                let cfg = crate::lcu::config::shared().trinket.clone();
+                let (kind, do_beep) = trinket_tracker.step(live.as_ref(), &cfg, Instant::now());
+                if do_beep {
+                    crate::beep::play_test(0.35);
+                }
+                let area = trinket_area.or_else(|| if live.is_none() { Some(screen) } else { None });
+                if let (Some(k), Some(a)) = (kind, area) {
+                    let tx = a.x + (a.w - super::trinket::WIDTH) / 2;
+                    let ty = a.y + 56;
+                    if trinket_shown != Some((k, tx, ty)) {
+                        if let Some(cv) = super::trinket::paint(k) {
+                            cv.present(trinket_win, tx, ty);
+                            unsafe { ShowWindow(trinket_win, SW_SHOWNOACTIVATE) };
+                            trinket_shown = Some((k, tx, ty));
+                        }
+                    }
+                } else if trinket_shown.take().is_some() {
+                    unsafe { ShowWindow(trinket_win, SW_HIDE) };
+                }
+            }
+
             // Sleep until the next tick or the next window message.
             let wait = if DRAGGING.load(Ordering::Relaxed) {
                 15
-            } else if in_game {
+            } else if in_game || trinket_shown.is_some() {
                 // Tab must bring up the panel with no visible delay.
                 30
             } else {
@@ -741,6 +773,28 @@ mod win {
         // Layered: per-pixel alpha. Topmost: above the borderless game.
         // Tool window: no taskbar button. No-activate: never steals focus.
         let ex = WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        let title = [0u16];
+        CreateWindowExW(ex, class.as_ptr(), title.as_ptr(), WS_POPUP, 0, 0, 10, 10, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null())
+    }
+
+    /// Creates a click-through layered window for the trinket reminder banner.
+    unsafe fn create_trinket_window() -> HWND {
+        let hinst = GetModuleHandleW(std::ptr::null());
+        let class = wide(&format!("{}Trinket", crate::util::APP_ID));
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(DefWindowProcW),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinst,
+            hIcon: std::ptr::null_mut(),
+            hCursor: std::ptr::null_mut(),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class.as_ptr(),
+        };
+        RegisterClassW(&wc);
+        let ex = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
         let title = [0u16];
         CreateWindowExW(ex, class.as_ptr(), title.as_ptr(), WS_POPUP, 0, 0, 10, 10, std::ptr::null_mut(), std::ptr::null_mut(), hinst, std::ptr::null())
     }

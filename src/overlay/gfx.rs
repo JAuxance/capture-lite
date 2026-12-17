@@ -75,7 +75,16 @@ impl Image {
     /// Decodes an image file (the cached Data Dragon PNGs). `None` if it
     /// cannot be read.
     pub fn load(path: &std::path::Path) -> Option<Self> {
-        let img = image::open(path).ok()?.to_rgba8();
+        Self::from_dynamic(image::open(path).ok()?)
+    }
+
+    /// Decodes an image from embedded bytes (PNG/JPEG).
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        Self::from_dynamic(image::load_from_memory(bytes).ok()?)
+    }
+
+    fn from_dynamic(img: image::DynamicImage) -> Option<Self> {
+        let img = img.to_rgba8();
         let (w, h) = img.dimensions();
         let mut px = img.into_raw();
         // The `image` crate yields straight RGBA; GDI+ PARGB wants BGRA with

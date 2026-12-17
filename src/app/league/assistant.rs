@@ -75,6 +75,7 @@ pub fn ui(ui: &mut Ui, st: &mut State, d: &mut Settings, capturing: &mut Option<
                         mini_lookout(ui, width, d);
                     }
                     Tab::Alerts => {
+                        trinket_reminder(ui, width, &mut cfg);
                         minimap_beep(ui, width, d);
                         respawn_timer(ui, width, &mut cfg);
                     }
@@ -229,6 +230,47 @@ fn mini_lookout(ui: &mut Ui, width: f32, d: &mut Settings) {
                             });
                     });
                 }
+            }
+        },
+    );
+}
+
+/// In-game trinket swap reminder settings (Support -> Oracle Lens, ADC -> Farsight).
+fn trinket_reminder(ui: &mut Ui, width: f32, cfg: &mut lcu::config::Config) {
+    let t = &mut cfg.trinket;
+    theme::group(
+        ui,
+        tr("Trinket reminder"),
+        Some(tr("Subtle in-game banner when it is time to swap your yellow ward (hides as soon as you buy it).")),
+        width,
+        |g| {
+            g.row(
+                tr("Support — Oracle Lens"),
+                Some(tr("Reminds once your support item quest finishes (repeats once after 2 min if missed)")),
+                |ui| {
+                    theme::toggle(ui, &mut t.support_oracle);
+                },
+            );
+            g.row(
+                tr("ADC — Farsight Alteration (blue trinket)"),
+                Some(tr("Reminds at level 9 (repeats once after 2 min if missed)")),
+                |ui| {
+                    theme::toggle(ui, &mut t.adc_farsight);
+                },
+            );
+            if t.support_oracle || t.adc_farsight {
+                g.row(tr("Beep sound"), Some(tr("Plays a short subtle sound alongside the banner")), |ui| {
+                    theme::toggle(ui, &mut t.sound);
+                });
+                #[cfg(windows)]
+                g.row(tr("Preview"), None, |ui| {
+                    if theme::button(ui, Kind::Secondary, None, tr("ADC")).clicked() {
+                        crate::overlay::trinket::preview(crate::overlay::trinket::Kind::AdcFarsight);
+                    }
+                    if theme::button(ui, Kind::Secondary, None, tr("Support")).clicked() {
+                        crate::overlay::trinket::preview(crate::overlay::trinket::Kind::SupportOracle);
+                    }
+                });
             }
         },
     );

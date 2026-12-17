@@ -20,8 +20,28 @@ pub struct Config {
     pub respawn: super::respawn::Config,
     pub players: super::players::Config,
     pub ongoing: super::ongoing::Config,
+    /// In-game trinket swap reminders (Support -> Oracle Lens, ADC -> Farsight).
+    pub trinket: TrinketReminder,
     /// Player tabs pinned in Match history (restored on startup).
     pub pinned_players: Vec<PinnedPlayer>,
+}
+
+/// In-game trinket reminder settings (all individually toggleable in Assistant).
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Debug)]
+#[serde(default)]
+pub struct TrinketReminder {
+    /// Remind Support to buy Oracle Lens once the support item quest finishes.
+    pub support_oracle: bool,
+    /// Remind ADC to buy Farsight Alteration at level 9.
+    pub adc_farsight: bool,
+    /// Play a short subtle beep alongside the in-game banner.
+    pub sound: bool,
+}
+
+impl Default for TrinketReminder {
+    fn default() -> Self {
+        Self { support_oracle: true, adc_farsight: true, sound: true }
+    }
 }
 
 /// One player tab pinned in Match history.

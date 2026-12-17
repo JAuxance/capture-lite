@@ -245,6 +245,53 @@ CREATE TABLE IF NOT EXISTS message (
 CREATE INDEX IF NOT EXISTS message_peer ON message(peer, created_ms);
 "#;
 
+/// One LP history point recorded by Lookout after a ranked game (or as a
+/// session baseline when `game_id == 0` and `delta == 0`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LpEntry {
+    pub puuid: String,
+    pub queue: String,
+    pub game_id: i64,
+    pub at_ms: f64,
+    pub tier: String,
+    pub division: String,
+    pub lp: i32,
+    pub delta: i32,
+    pub win: Option<bool>,
+    pub champion: String,
+}
+
+/// Converts a Riot rank `(tier, division, lp)` into a continuous integer score
+/// so promotions and demotions produce exact LP deltas across tiers/divisions.
+/// Returns `None` for unranked / unknown tiers.
+pub fn rank_score(tier: &str, division: &str, lp: i32) -> Option<i32> {
+    let tier_u = tier.trim().to_ascii_uppercase();
+    if tier_u.is_empty() || tier_u == "NONE" || tier_u == "UNRANKED" {
+        return None;
+    }
+    if matches!(tier_u.as_str(), "MASTER" | "GRANDMASTER" | "CHALLENGER") {
+        return Some(7 * 400 + lp);
+    }
+    let t = match tier_u.as_str() {
+        "IRON" => 0,
+        "BRONZE" => 1,
+        "SILVER" => 2,
+        "GOLD" => 3,
+        "PLATINUM" => 4,
+        "EMERALD" => 5,
+        "DIAMOND" => 6,
+        _ => return None,
+    };
+    let d = match division.trim().to_ascii_uppercase().as_str() {
+        "IV" | "4" => 0,
+        "III" | "3" => 1,
+        "II" | "2" => 2,
+        "I" | "1" => 3,
+        _ => 0,
+    };
+    Some(t * 400 + d * 100 + lp)
+}
+
 /// Current time in ms since the Unix epoch (the unit of every `*_ms` /
 /// `*_at` column).
 pub fn now_ms() -> f64 {
@@ -299,7 +346,21 @@ impl Db {
                 ended_ms REAL NOT NULL,
                 puuid    TEXT NOT NULL,
                 json     TEXT NOT NULL
-            )",
+            );
+            CREATE TABLE IF NOT EXISTS lp_history (
+                id       INTEGER PRIMARY KEY AUTOINCREMENT,
+                puuid    TEXT NOT NULL,
+                queue    TEXT NOT NULL,
+                game_id  INTEGER NOT NULL DEFAULT 0,
+                at_ms    REAL NOT NULL,
+                tier     TEXT NOT NULL,
+                division TEXT NOT NULL DEFAULT '',
+                lp       INTEGER NOT NULL,
+                delta    INTEGER NOT NULL DEFAULT 0,
+                win      INTEGER,
+                champion TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS lp_history_puuid_queue ON lp_history(puuid, queue, at_ms);",
         )?;
         Ok(Self { conn })
     }
@@ -805,6 +866,98 @@ impl Db {
             .ok()
     }
 
+    /// Most recent LP entry recorded for `(puuid, queue)`.
+    pub fn last_lp(&self, puuid: &str, queue: &str) -> Option<LpEntry> {
+        self.conn
+            .query_row(
+                "SELECT puuid, queue, game_id, at_ms, tier, division, lp, delta, win, champion
+                 FROM lp_history WHERE puuid = ?1 AND queue = ?2
+                 ORDER BY at_ms DESC, id DESC LIMIT 1",
+                params![puuid, queue],
+                |r| {
+                    let w: Option<i64> = r.get(8)?;
+                    Ok(LpEntry {
+                        puuid: r.get(0)?,
+                        queue: r.get(1)?,
+                        game_id: r.get(2)?,
+                        at_ms: r.get(3)?,
+                        tier: r.get(4)?,
+                        division: r.get(5)?,
+                        lp: r.get(6)?,
+                        delta: r.get(7)?,
+                        win: w.map(|v| v != 0),
+                        champion: r.get(9)?,
+                    })
+                },
+            )
+            .ok()
+    }
+
+    /// True if an LP entry already exists for `(puuid, queue, game_id)`.
+    pub fn has_lp_game(&self, puuid: &str, queue: &str, game_id: i64) -> bool {
+        if game_id <= 0 {
+            return false;
+        }
+        self.conn
+            .query_row(
+                "SELECT 1 FROM lp_history WHERE puuid = ?1 AND queue = ?2 AND game_id = ?3 LIMIT 1",
+                params![puuid, queue, game_id],
+                |_| Ok(()),
+            )
+            .is_ok()
+    }
+
+    /// Appends one LP history entry.
+    pub fn save_lp_entry(&self, e: &LpEntry) -> rusqlite::Result<()> {
+        let win: Option<i64> = e.win.map(|b| if b { 1 } else { 0 });
+        self.conn.execute(
+            "INSERT INTO lp_history(puuid, queue, game_id, at_ms, tier, division, lp, delta, win, champion)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![e.puuid, e.queue, e.game_id, e.at_ms, e.tier, e.division, e.lp, e.delta, win, e.champion],
+        )?;
+        Ok(())
+    }
+
+    /// LP entries for `(puuid, queue)` since `since_ms` (inclusive), oldest first.
+    pub fn lp_entries(&self, puuid: &str, queue: &str, since_ms: f64) -> Vec<LpEntry> {
+        let Ok(mut st) = self.conn.prepare(
+            "SELECT puuid, queue, game_id, at_ms, tier, division, lp, delta, win, champion
+             FROM lp_history WHERE puuid = ?1 AND queue = ?2 AND at_ms >= ?3
+             ORDER BY at_ms ASC, id ASC",
+        ) else {
+            return vec![];
+        };
+        st.query_map(params![puuid, queue, since_ms], |r| {
+            let w: Option<i64> = r.get(8)?;
+            Ok(LpEntry {
+                puuid: r.get(0)?,
+                queue: r.get(1)?,
+                game_id: r.get(2)?,
+                at_ms: r.get(3)?,
+                tier: r.get(4)?,
+                division: r.get(5)?,
+                lp: r.get(6)?,
+                delta: r.get(7)?,
+                win: w.map(|v| v != 0),
+                champion: r.get(9)?,
+            })
+        })
+        .map(|it| it.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+    }
+
+    /// Map of `game_id -> lp_delta` for all recorded ranked games of `puuid`.
+    pub fn lp_deltas_by_game(&self, puuid: &str) -> std::collections::HashMap<i64, i32> {
+        let Ok(mut st) = self.conn.prepare(
+            "SELECT game_id, delta FROM lp_history WHERE puuid = ?1 AND game_id > 0",
+        ) else {
+            return std::collections::HashMap::new();
+        };
+        st.query_map(params![puuid], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i32>(1)?)))
+            .map(|it| it.filter_map(Result::ok).collect())
+            .unwrap_or_default()
+    }
+
     /// Sets the user's title for a video; empty goes back to the file name.
     pub fn rename(&self, uuid: &str, name: &str) -> rusqlite::Result<()> {
         let name = name.trim();
@@ -1079,6 +1232,52 @@ mod peer_tests {
         db.close_review_request("v").unwrap(); // withdrawn by the player: final
         db.reopen_review_request_by("v", "c1").unwrap();
         assert!(db.review_requests().is_empty());
+        drop(db);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn lp_history_round_trip_and_rank_score() {
+        // Promotion across tier boundary: Silver I 88 LP -> Gold IV 12 LP = +24 LP.
+        let before = rank_score("SILVER", "I", 88).unwrap();
+        let after = rank_score("GOLD", "IV", 12).unwrap();
+        assert_eq!(after - before, 24);
+        assert_eq!(rank_score("UNRANKED", "", 0), None);
+        assert_eq!(rank_score("MASTER", "", 150).unwrap() - rank_score("DIAMOND", "I", 95).unwrap(), 155);
+
+        let path = std::env::temp_dir().join(format!("cl-db-lp-{}.sqlite3", std::process::id()));
+        let db = Db::open(&path).unwrap();
+        let e1 = LpEntry {
+            puuid: "me".into(),
+            queue: "RANKED_SOLO_5x5".into(),
+            game_id: 0,
+            at_ms: 1_000.0,
+            tier: "SILVER".into(),
+            division: "I".into(),
+            lp: 88,
+            delta: 0,
+            win: None,
+            champion: String::new(),
+        };
+        let e2 = LpEntry {
+            puuid: "me".into(),
+            queue: "RANKED_SOLO_5x5".into(),
+            game_id: 999,
+            at_ms: 2_000.0,
+            tier: "GOLD".into(),
+            division: "IV".into(),
+            lp: 12,
+            delta: 24,
+            win: Some(true),
+            champion: "Jinx".into(),
+        };
+        db.save_lp_entry(&e1).unwrap();
+        db.save_lp_entry(&e2).unwrap();
+        assert_eq!(db.last_lp("me", "RANKED_SOLO_5x5"), Some(e2.clone()));
+        assert!(db.has_lp_game("me", "RANKED_SOLO_5x5", 999));
+        assert!(!db.has_lp_game("me", "RANKED_SOLO_5x5", 1000));
+        assert_eq!(db.lp_entries("me", "RANKED_SOLO_5x5", 0.0), vec![e1, e2]);
+        assert_eq!(db.lp_deltas_by_game("me").get(&999), Some(&24));
         drop(db);
         let _ = std::fs::remove_file(path);
     }

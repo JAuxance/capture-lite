@@ -18,6 +18,8 @@
 mod details;
 #[path = "history_list.rs"]
 mod list;
+#[path = "history_lp.rs"]
+mod lp;
 #[path = "history_side.rs"]
 mod side;
 
@@ -162,6 +164,16 @@ pub(super) struct PlayerTab {
     pub inspected: Option<Arc<Game>>,
     inspect_task: Option<Task<Arc<Game>>>,
     pub inspect_error: Option<String>,
+    /// LP tracker filter: 0 = Solo/Duo, 1 = Flex.
+    pub(super) lp_queue: u8,
+    /// LP tracker range: 0 = Today, 1 = 7d, 2 = 30d.
+    pub(super) lp_range: u8,
+    /// Cached LP history entries for the selected queue/range.
+    pub(super) lp_entries: Vec<crate::db::LpEntry>,
+    /// Cached `game_id -> lp_delta` map for match row badges.
+    pub(super) lp_by_game: HashMap<i64, i32>,
+    /// Last refresh timestamp for LP data.
+    pub(super) lp_loaded_at: Option<std::time::Instant>,
 }
 
 impl PlayerTab {
@@ -192,6 +204,11 @@ impl PlayerTab {
             inspected: None,
             inspect_task: None,
             inspect_error: None,
+            lp_queue: 0,
+            lp_range: 0,
+            lp_entries: Vec::new(),
+            lp_by_game: HashMap::new(),
+            lp_loaded_at: None,
         };
         t.reload();
         t
@@ -217,6 +234,7 @@ impl PlayerTab {
         self.mastery_task = Some(Task::spawn(move || history::mastery(&p)));
         self.reload_saved();
         self.load_page(true);
+        lp::refresh(self, true);
     }
 
     /// Reloads the local records of the player (tags, games met).
@@ -518,8 +536,11 @@ pub fn ui(ui: &mut Ui, st: &mut State) {
                 return;
             };
             player_header(ui, tab);
-            ui.add_space(16.0);
+            ui.add_space(14.0);
             let width = ui.available_width();
+            if lp::ui(ui, tab, width) {
+                ui.add_space(16.0);
+            }
             // Side column next to the list on wide windows, above it otherwise.
             if width >= 880.0 {
                 let side_w = 310.0;
@@ -1085,6 +1106,11 @@ impl State {
             inspected: None,
             inspect_task: None,
             inspect_error: None,
+            lp_queue: 0,
+            lp_range: 0,
+            lp_entries: Vec::new(),
+            lp_by_game: HashMap::new(),
+            lp_loaded_at: None,
         };
         tab.tag_text = Some(String::new());
         self.tabs.push(tab);
