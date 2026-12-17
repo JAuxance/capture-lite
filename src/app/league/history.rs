@@ -170,8 +170,8 @@ pub(super) struct PlayerTab {
     pub(super) lp_range: u8,
     /// Cached LP history entries for the selected queue/range.
     pub(super) lp_entries: Vec<crate::db::LpEntry>,
-    /// Cached `game_id -> lp_delta` map for match row badges.
-    pub(super) lp_by_game: HashMap<i64, i32>,
+    /// Cached `game_id -> (lp_delta, tier, division, lp)` map for match row LP column.
+    pub(super) lp_by_game: HashMap<i64, (i32, String, String, i32)>,
     /// Last refresh timestamp for LP data.
     pub(super) lp_loaded_at: Option<std::time::Instant>,
 }

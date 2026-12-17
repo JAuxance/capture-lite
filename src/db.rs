@@ -984,14 +984,14 @@ impl Db {
         .unwrap_or_default()
     }
 
-    /// Map of `game_id -> lp_delta` for all recorded ranked games of `puuid`.
-    pub fn lp_deltas_by_game(&self, puuid: &str) -> std::collections::HashMap<i64, i32> {
+    /// Map of `game_id -> (delta, tier, division, lp)` for all recorded ranked games of `puuid`.
+    pub fn lp_deltas_by_game(&self, puuid: &str) -> std::collections::HashMap<i64, (i32, String, String, i32)> {
         let Ok(mut st) = self.conn.prepare(
-            "SELECT game_id, delta FROM lp_history WHERE puuid = ?1 AND game_id > 0",
+            "SELECT game_id, delta, tier, division, lp FROM lp_history WHERE puuid = ?1 AND game_id > 0",
         ) else {
             return std::collections::HashMap::new();
         };
-        st.query_map(params![puuid], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i32>(1)?)))
+        st.query_map(params![puuid], |r| Ok((r.get::<_, i64>(0)?, (r.get::<_, i32>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, i32>(4)?))))
             .map(|it| it.filter_map(Result::ok).collect())
             .unwrap_or_default()
     }
@@ -1522,7 +1522,7 @@ mod peer_tests {
         assert!(db.has_lp_game("me", "RANKED_SOLO_5x5", 999));
         assert!(!db.has_lp_game("me", "RANKED_SOLO_5x5", 1000));
         assert_eq!(db.lp_entries("me", "RANKED_SOLO_5x5", 0.0), vec![e1, e2]);
-        assert_eq!(db.lp_deltas_by_game("me").get(&999), Some(&24));
+        assert_eq!(db.lp_deltas_by_game("me").get(&999).map(|x| x.0), Some(24));
 
         // Unlinked delta (game_id == 0) is back-linked when the match later appears.
         let e3 = LpEntry {
@@ -1540,7 +1540,7 @@ mod peer_tests {
         db.save_lp_entry(&e3).unwrap();
         assert_eq!(db.lp_deltas_by_game("me").get(&1001), None);
         assert!(db.link_unmatched_lp("me", &[(1001, 420, 4_500.0, Some(false), "Kalista".into())]));
-        assert_eq!(db.lp_deltas_by_game("me").get(&1001), Some(&-12));
+        assert_eq!(db.lp_deltas_by_game("me").get(&1001).map(|x| x.0), Some(-12));
 
         drop(db);
         let _ = std::fs::remove_file(path);

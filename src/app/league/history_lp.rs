@@ -42,7 +42,7 @@ fn range_start_ms(range: u8) -> f64 {
 }
 
 /// Formats a tier/division/LP entry cleanly (e.g. `Gold IV · 72 LP` or `Master · 140 LP`).
-fn fmt_rank(tier: &str, div: &str, lp: i32) -> String {
+pub(super) fn fmt_rank(tier: &str, div: &str, lp: i32) -> String {
     let t = match tier.to_ascii_uppercase().as_str() {
         "IRON" => tr("Iron"),
         "BRONZE" => tr("Bronze"),
@@ -61,6 +61,29 @@ fn fmt_rank(tier: &str, div: &str, lp: i32) -> String {
         format!("{t} · {lp} LP")
     } else {
         format!("{t} {div} · {lp} LP")
+    }
+}
+
+/// Compact rank label for the right LP column on match rows (e.g. `Gold IV · 67`).
+pub(super) fn fmt_rank_compact(tier: &str, div: &str, lp: i32) -> String {
+    let t = match tier.to_ascii_uppercase().as_str() {
+        "IRON" => tr("Iron"),
+        "BRONZE" => tr("Bronze"),
+        "SILVER" => tr("Silver"),
+        "GOLD" => tr("Gold"),
+        "PLATINUM" => tr("Platinum"),
+        "EMERALD" => tr("Emerald"),
+        "DIAMOND" => tr("Diamond"),
+        "MASTER" => tr("Master"),
+        "GRANDMASTER" => tr("Grandmaster"),
+        "CHALLENGER" => tr("Challenger"),
+        _ => tier,
+    };
+    let is_apex = matches!(tier.to_ascii_uppercase().as_str(), "MASTER" | "GRANDMASTER" | "CHALLENGER");
+    if is_apex || div.is_empty() || div == "NA" {
+        format!("{t} · {lp}")
+    } else {
+        format!("{t} {div} · {lp}")
     }
 }
 

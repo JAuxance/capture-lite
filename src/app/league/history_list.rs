@@ -151,7 +151,10 @@ fn game_card(ui: &mut Ui, tab: &mut PlayerTab, g: &Game, width: f32, open: &mut 
     const KDA_W: f32 = 96.0;
     const FARM_W: f32 = 104.0;
     const BLOCK_GAP: f32 = 16.0;
-    let right = rect.right() - 40.0;
+    const LP_COL_W: f32 = 82.0;
+    let lp_info = tab.lp_by_game.get(&g.id).cloned();
+    let has_lp_col = !tab.lp_by_game.is_empty();
+    let right = rect.right() - 40.0 - if has_lp_col { LP_COL_W + 8.0 } else { 0.0 };
     let items_w = details::items_width(24.0);
     let room = right - x - KDA_W - FARM_W - BLOCK_GAP * 2.0;
     let with_items = room - items_w - BLOCK_GAP >= 120.0;
@@ -165,38 +168,7 @@ fn game_card(ui: &mut Ui, tab: &mut PlayerTab, g: &Game, width: f32, open: &mut 
 
     // Result, queue, date.
     let result = if g.is_cherry() && me.subteam_placement > 0 { place(me.subteam_placement) } else { me.outcome.label().to_string() };
-    let res_rect = line(x, lines[0], result, details::bold(14.0), color, result_w);
-    // Optional LP delta pill (recorded by Lookout after ranked games).
-    if let Some(&delta) = tab.lp_by_game.get(&g.id) {
-        let lp_txt = super::lp::fmt_delta(delta);
-        let lp_col = if delta > 0 {
-            c.green
-        } else if delta < 0 {
-            c.red
-        } else {
-            c.text2
-        };
-        let lp_g = ui.painter().layout_no_wrap(lp_txt, details::bold(12.0), lp_col);
-        let pill_w = lp_g.size().x + 14.0;
-        let pill_h = 22.0;
-        // Place right-aligned before the caret when there is room after items;
-        // otherwise tuck cleanly beside the Victory/Defeat label.
-        let right_x = rect.right() - 40.0 - pill_w;
-        let after_items = x + result_w + BLOCK_GAP + KDA_W + BLOCK_GAP + FARM_W + BLOCK_GAP + if with_items { items_w + 12.0 } else { 0.0 };
-        let pill_pos = if right_x >= after_items {
-            Some(pos2(right_x, cy - pill_h / 2.0))
-        } else if res_rect.right() + 8.0 + pill_w <= x + result_w {
-            Some(pos2(res_rect.right() + 8.0, lines[0] - pill_h / 2.0))
-        } else {
-            None
-        };
-        if let Some(p0) = pill_pos {
-            let pr = Rect::from_min_size(p0, vec2(pill_w, pill_h));
-            ui.painter().rect_filled(pr, Rounding::same(6.0), lp_col.gamma_multiply(0.14));
-            ui.painter().rect_stroke(pr, Rounding::same(6.0), Stroke::new(1.0_f32, lp_col.gamma_multiply(0.32)));
-            ui.painter().galley(pos2(pr.left() + 7.0, pr.center().y - lp_g.size().y / 2.0), lp_g, lp_col);
-        }
-    }
+    line(x, lines[0], result, details::bold(14.0), color, result_w);
     line(x, lines[1], assets::queue(g.queue_id), details::regular(12.5), c.text, result_w);
     let when = line(x, lines[2], format!("{} · {}", fmt_ago(g.created_ms), fmt_duration(g.duration_s)), details::regular(11.5), c.text2, result_w);
     details::tip(ui, when, id.with("when"), fmt_date(g.created_ms));
@@ -219,6 +191,25 @@ fn game_card(ui: &mut Ui, tab: &mut PlayerTab, g: &Game, width: f32, open: &mut 
 
     if with_items {
         details::items(ui, x, cy, 24.0, &me.items, id);
+    }
+    // Option B: dedicated right-aligned LP column before the caret.
+    if let Some((delta, tier, div, lp_val)) = lp_info {
+        let lp_col = if delta > 0 {
+            c.green
+        } else if delta < 0 {
+            c.red
+        } else {
+            c.text2
+        };
+        let col_r = rect.right() - 40.0;
+        ui.painter().text(pos2(col_r, cy - 8.5), Align2::RIGHT_CENTER, super::lp::fmt_delta(delta), details::bold(14.0), lp_col);
+        ui.painter().text(
+            pos2(col_r, cy + 9.0),
+            Align2::RIGHT_CENTER,
+            super::lp::fmt_rank_compact(&tier, &div, lp_val),
+            details::regular(11.0),
+            c.text3,
+        );
     }
     ui.painter().text(pos2(rect.right() - 20.0, cy), Align2::CENTER_CENTER, if expanded { ic::CARET_UP } else { ic::CARET_DOWN }, FontId::proportional(15.0), c.text3);
 

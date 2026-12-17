@@ -847,6 +847,7 @@ impl Group<'_> {
             + desc.as_ref().map_or(0.0, |g| g.size().y + 2.0);
         let h = (text_h + ROW_PAD_Y * 2.0).max(48.0);
         let (rect, _) = self.ui.allocate_exact_size(vec2(self.width, h), egui::Sense::hover());
+        check_spotlight(self.ui, label, rect);
         let painter = self.ui.painter();
         let mut y = rect.top() + ROW_PAD_Y;
         if let Some(g) = title {
@@ -899,7 +900,7 @@ pub fn group(ui: &mut Ui, title: &str, footer: Option<&str>, width: f32, add: im
         ui.label(bold(title, 14.0));
         ui.add_space(-6.0);
     }
-    ui.horizontal_top(|ui| {
+    let resp = ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         if rail > 0.0 {
             let (r, _) = ui.allocate_exact_size(vec2(rail, 48.0), Sense::hover());
@@ -919,7 +920,65 @@ pub fn group(ui: &mut Ui, title: &str, footer: Option<&str>, width: f32, add: im
             }
         });
     });
+    if !title.is_empty() {
+        check_spotlight(ui, title, resp.response.rect);
+    }
     ui.add_space(22.0);
+}
+
+struct Spotlight {
+    label: String,
+    at: std::time::Instant,
+    scrolled: bool,
+}
+
+fn spotlight_cell() -> &'static std::sync::Mutex<Option<Spotlight>> {
+    static CELL: std::sync::OnceLock<std::sync::Mutex<Option<Spotlight>>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+/// Scrolls to and briefly highlights the setting row or group whose displayed
+/// title matches `label` (used when jumping from the `Ctrl+K` search palette).
+pub fn spotlight(label: impl Into<String>) {
+    *spotlight_cell().lock().unwrap() = Some(Spotlight {
+        label: label.into(),
+        at: std::time::Instant::now(),
+        scrolled: false,
+    });
+}
+
+fn check_spotlight(ui: &mut Ui, label: &str, rect: Rect) {
+    if label.is_empty() {
+        return;
+    }
+    let mut guard = spotlight_cell().lock().unwrap();
+    let Some(sp) = guard.as_mut() else { return };
+    let elapsed = sp.at.elapsed().as_secs_f32();
+    if elapsed >= 2.2 {
+        *guard = None;
+        return;
+    }
+    if sp.label != label {
+        return;
+    }
+    let need_scroll = !sp.scrolled;
+    if need_scroll {
+        sp.scrolled = true;
+    }
+    drop(guard);
+
+    if need_scroll {
+        ui.scroll_to_rect(rect.expand(48.0), Some(egui::Align::Center));
+    }
+    let c = p();
+    let fade = (1.0 - elapsed / 2.2).clamp(0.0, 1.0).powf(1.25);
+    let pulse = fade * (0.72 + 0.28 * (elapsed * 7.5).sin().abs());
+    let hl = rect.expand2(vec2(10.0, 2.0));
+    ui.painter().rect_filled(hl, Rounding::same(8.0), c.accent.gamma_multiply(0.11 * pulse));
+    ui.painter().rect_stroke(hl, Rounding::same(8.0), Stroke::new(1.5_f32, c.accent.gamma_multiply(0.65 * pulse)));
+    let bar = Rect::from_min_size(pos2(hl.left(), hl.top() + 6.0), vec2(3.0, (hl.height() - 12.0).max(8.0)));
+    ui.painter().rect_filled(bar, Rounding::same(1.5), c.accent.gamma_multiply(0.95 * pulse));
+    ui.ctx().request_repaint();
 }
 
 // ---------------------------------------------------------------- Misc
