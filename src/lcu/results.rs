@@ -13,7 +13,7 @@ use super::api::{self, Lcu};
 use super::history::{self, Outcome};
 use super::ws::Event;
 use super::{Cx, Feature};
-use crate::db::{Db, GameEvent, LpEntry};
+use crate::db::{Db, GameEvent};
 use crate::titles;
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -188,91 +188,28 @@ fn sync_history(api: &Lcu, puuid: &str, count: usize) {
 
 /// Snapshots the player's current Solo/Duo and Flex LP from LCU and records
 /// exact per-game LP deltas (handling promotions/demotions via `rank_score`).
+/// Also refreshes LP snapshots for any pinned players in Match History.
 fn sync_lp(api: &Lcu, puuid: &str, ranked_games: &[(i64, i64, f64, Option<bool>, String)]) {
     let Ok(v) = api.get("/lol-ranked/v1/current-ranked-stats") else { return };
     let ranked = history::Ranked::parse(&v);
     let Ok(db) = Db::open(&crate::paths::get().db) else { return };
-    let now = crate::db::now_ms();
-    let mut changed = false;
+    let mut changed = db.record_lp_snapshot(puuid, &ranked, ranked_games);
 
-    for (queue, queue_id, q) in [
-        ("RANKED_SOLO_5x5", 420_i64, ranked.solo()),
-        ("RANKED_FLEX_SR", 440_i64, ranked.flex()),
-    ] {
-        let Some(new_score) = crate::db::rank_score(&q.tier, &q.division, q.lp as i32) else { continue };
-        let prev = db.last_lp(puuid, queue);
-        // Most recent ranked game in this queue (list is newest-first).
-        let latest = ranked_games.iter().find(|g| g.1 == queue_id);
-
-        match prev {
-            None => {
-                let entry = LpEntry {
-                    puuid: puuid.to_string(),
-                    queue: queue.to_string(),
-                    game_id: 0,
-                    at_ms: now,
-                    tier: q.tier.clone(),
-                    division: q.division.clone(),
-                    lp: q.lp as i32,
-                    delta: 0,
-                    win: None,
-                    champion: String::new(),
-                };
-                if db.save_lp_entry(&entry).is_ok() {
-                    changed = true;
-                }
-            }
-            Some(prev_e) => {
-                let Some(prev_score) = crate::db::rank_score(&prev_e.tier, &prev_e.division, prev_e.lp) else {
-                    continue;
-                };
-                let delta = new_score - prev_score;
-                let fresh_game = latest.filter(|g| !db.has_lp_game(puuid, queue, g.0) && (now - g.2).abs() < 30.0 * 60_000.0);
-                if delta != 0 {
-                    let (game_id, at_ms, win, champion) = match fresh_game {
-                        Some((gid, _, ended_ms, w, champ)) => (*gid, *ended_ms, *w, champ.clone()),
-                        None => (0, now, None, String::new()),
-                    };
-                    let entry = LpEntry {
-                        puuid: puuid.to_string(),
-                        queue: queue.to_string(),
-                        game_id,
-                        at_ms,
-                        tier: q.tier.clone(),
-                        division: q.division.clone(),
-                        lp: q.lp as i32,
-                        delta,
-                        win,
-                        champion,
-                    };
-                    if db.save_lp_entry(&entry).is_ok() {
-                        changed = true;
-                    }
-                } else if let Some((gid, _, ended_ms, Some(false), champ)) = fresh_game {
-                    // Demotion shield at 0 LP: record 0 LP loss so the game still appears.
-                    if q.lp == 0 && (now - ended_ms).abs() < 5.0 * 60_000.0 {
-                        let entry = LpEntry {
-                            puuid: puuid.to_string(),
-                            queue: queue.to_string(),
-                            game_id: *gid,
-                            at_ms: *ended_ms,
-                            tier: q.tier.clone(),
-                            division: q.division.clone(),
-                            lp: 0,
-                            delta: 0,
-                            win: Some(false),
-                            champion: champ.clone(),
-                        };
-                        if db.save_lp_entry(&entry).is_ok() {
-                            changed = true;
-                        }
-                    }
-                }
-            }
+    // Also snapshot pinned players' ranked stats so their daily LP updates in the background.
+    let pinned = super::config::shared().pinned_players.clone();
+    for p in pinned {
+        if p.puuid.is_empty() || p.puuid == puuid {
+            continue;
+        }
+        let Ok(rv) = api.get(&format!("/lol-ranked/v1/ranked-stats/{}", api::enc(&p.puuid))) else { continue };
+        let pr = history::Ranked::parse(&rv);
+        if db.record_lp_snapshot(&p.puuid, &pr, &[]) {
+            changed = true;
         }
     }
     if changed {
         super::mark_events_dirty();
+        crate::remote::host::library_changed();
     }
 }
 

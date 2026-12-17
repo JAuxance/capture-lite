@@ -286,6 +286,7 @@ impl PlayerTab {
         }
         if let Some(r) = self.ranked_task.as_mut().and_then(Task::poll) {
             self.ranked = r.ok();
+            self.record_lp_from_tab();
         }
         if let Some(r) = self.mastery_task.as_mut().and_then(Task::poll) {
             self.mastery = r.unwrap_or_default();
@@ -323,9 +324,34 @@ impl PlayerTab {
                     // hundred games, done once per page.
                     self.analysis = analysis::analyze_games(&self.games, &HashMap::new(), &self.puuid, analysis::Options::default());
                     self.relations = analysis::relationships(&self.games, &self.puuid);
+                    self.record_lp_from_tab();
                 }
                 Err(e) => self.page_error = Some(e),
             }
+        }
+    }
+
+    /// Snapshots this tab's current ranked LP into local SQLite so any viewed or
+    /// pinned player builds their own daily LP counter and chart.
+    fn record_lp_from_tab(&mut self) {
+        let Some(ranked) = &self.ranked else { return };
+        let Ok(db) = crate::db::Db::open(&crate::paths::get().db) else { return };
+        let ranked_games: Vec<(i64, i64, f64, Option<bool>, String)> = self
+            .games
+            .iter()
+            .filter(|g| g.id > 0 && matches!(g.queue_id, 420 | 440))
+            .filter_map(|g| {
+                let me = g.participant(&self.puuid)?;
+                let win = match me.outcome {
+                    history::Outcome::Win => Some(true),
+                    history::Outcome::Loss => Some(false),
+                    history::Outcome::Remake | history::Outcome::Abort => None,
+                };
+                Some((g.id, g.queue_id, g.ended_ms() as f64, win, assets::champion(me.champion_id)))
+            })
+            .collect();
+        if db.record_lp_snapshot(&self.puuid, ranked, &ranked_games) {
+            lp::refresh(self, true);
         }
     }
 }
@@ -786,18 +812,35 @@ fn friends_popover(ui: &mut Ui, st: &mut State, anchor: Rect, just_opened: bool)
                     });
                 });
                 ui.add_space(8.0);
-                if let Some(err) = &st.friends_error {
-                    ui.label(RichText::new(err).size(12.0).color(c.red));
-                    return;
-                }
                 let q = st.friends_filter.trim().to_lowercase();
+                // Connected Lookout peers with a linked League account (from local SQLite).
+                let my_puuid = lcu::snapshot().my_puuid().to_string();
+                let peers: Vec<crate::db::PeerAccountRow> = crate::db::Db::open(&crate::paths::get().db)
+                    .map(|db| db.peer_accounts())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|p| !p.puuid.is_empty() && p.puuid != my_puuid)
+                    .filter(|p| {
+                        if q.is_empty() {
+                            return true;
+                        }
+                        let rid = format!("{}#{}", p.game_name, p.tag_line).to_lowercase();
+                        rid.contains(&q) || p.peer_name.to_lowercase().contains(&q)
+                    })
+                    .collect();
+                let peer_puuids: std::collections::HashSet<&str> = peers.iter().map(|p| p.puuid.as_str()).collect();
                 let filtered: Vec<Friend> = st
                     .friends
                     .iter()
+                    .filter(|f| !peer_puuids.contains(f.puuid.as_str()))
                     .filter(|f| q.is_empty() || f.riot_id().to_lowercase().contains(&q))
                     .cloned()
                     .collect();
-                if filtered.is_empty() {
+                if peers.is_empty() && filtered.is_empty() {
+                    if let Some(err) = &st.friends_error {
+                        ui.label(RichText::new(err).size(12.0).color(c.red));
+                        return;
+                    }
                     let msg = if st.friends_task.as_ref().is_some_and(Task::is_pending) {
                         tr("Loading…")
                     } else if st.friends.is_empty() {
@@ -810,11 +853,64 @@ fn friends_popover(ui: &mut Ui, st: &mut State, anchor: Rect, just_opened: bool)
                 }
                 let has_online = filtered.iter().any(Friend::is_online);
                 let has_offline = filtered.iter().any(|f| !f.is_online());
-                let show_headers = has_online && has_offline;
+                let show_headers = (has_online && has_offline) || (!peers.is_empty() && !filtered.is_empty());
                 egui::ScrollArea::vertical().id_salt("history_friends_scroll").max_height(340.0).auto_shrink([false, true]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
+                    if !peers.is_empty() {
+                        ui.label(theme::secondary(tr("Connected in Lookout"), 11.0));
+                        ui.add_space(2.0);
+                        for peer in &peers {
+                            let already_open = st.tabs.iter().any(|t| t.puuid == peer.puuid);
+                            let row_h = 34.0;
+                            let (row, rresp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), Sense::click());
+                            if rresp.hovered() {
+                                ui.painter().rect_filled(row, Rounding::same(6.0), c.control);
+                            }
+                            let icon_rect = Rect::from_min_size(pos2(row.left() + 6.0, row.center().y - 11.0), vec2(22.0, 22.0));
+                            if peer.profile_icon > 0 {
+                                let mut ic_ui = ui.new_child(egui::UiBuilder::new().max_rect(icon_rect));
+                                super::widgets::asset_image(&mut ic_ui, &assets::profile_icon(peer.profile_icon), 22.0, 11.0);
+                            } else {
+                                ui.painter().circle_filled(icon_rect.center(), 11.0, c.separator);
+                            }
+                            let dot_pos = pos2(icon_rect.right() - 2.0, icon_rect.bottom() - 2.0);
+                            ui.painter().circle(dot_pos, 3.8, c.accent, Stroke::new(1.5_f32, c.popup));
+
+                            let badge = if peer.peer_name.is_empty() { "Lookout".to_string() } else { peer.peer_name.clone() };
+                            let status_g = ui.painter().layout_no_wrap(badge, FontId::proportional(11.0), c.text2);
+                            let status_x = row.right() - 8.0 - status_g.size().x;
+                            ui.painter().galley(pos2(status_x, row.center().y - status_g.size().y / 2.0), status_g, Color32::WHITE);
+
+                            let name_left = icon_rect.right() + 8.0;
+                            let name_w = (status_x - name_left - 8.0).max(20.0);
+                            let name_rect = Rect::from_min_size(pos2(name_left, row.top()), vec2(name_w, row_h));
+                            let mut nchild = ui.new_child(egui::UiBuilder::new().max_rect(name_rect).layout(Layout::left_to_right(Align::Center)));
+                            nchild.spacing_mut().item_spacing.x = 4.0;
+                            let display_name = if peer.game_name.is_empty() { &peer.peer_name } else { &peer.game_name };
+                            nchild.add(egui::Label::new(RichText::new(display_name).size(12.5).color(c.text)).truncate());
+                            if !peer.tag_line.is_empty() {
+                                nchild.add(egui::Label::new(RichText::new(format!("#{}", peer.tag_line)).size(11.5).color(c.text3)).truncate());
+                            }
+                            if already_open {
+                                nchild.label(RichText::new("•").size(12.0).color(c.accent));
+                            }
+                            if rresp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                pick = Some(Friend {
+                                    puuid: peer.puuid.clone(),
+                                    game_name: peer.game_name.clone(),
+                                    tag_line: peer.tag_line.clone(),
+                                    icon: peer.profile_icon,
+                                    availability: "chat".into(),
+                                    game_status: String::new(),
+                                });
+                            }
+                        }
+                        if !filtered.is_empty() {
+                            ui.add_space(6.0);
+                        }
+                    }
                     let mut in_offline = false;
-                    if show_headers {
+                    if show_headers && has_online {
                         ui.label(theme::secondary(tr("Online"), 11.0));
                         ui.add_space(2.0);
                     }

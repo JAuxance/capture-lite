@@ -152,6 +152,17 @@ pub enum HelloReply {
     NoAnswer,
 }
 
+/// League account identity of a connected Lookout peer (sent with `Library` so
+/// coaches/friends can open their Match History tab in one click).
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct PeerAccount {
+    pub puuid: String,
+    pub game_name: String,
+    pub tag_line: String,
+    pub profile_icon: i64,
+}
+
 /// Library sent to the coach: videos (without local paths) and the game
 /// events needed for their titles and highlights.
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -175,6 +186,12 @@ pub struct Library {
     /// Index of cached League match snapshots `(ended_ms, game_id)` (2.25.2).
     #[serde(default)]
     pub match_snapshots: Vec<(f64, i64)>,
+    /// Connected player's League account identity (2.28.0).
+    #[serde(default)]
+    pub account: Option<PeerAccount>,
+    /// Recent LP history of the connected player (2.28.0).
+    #[serde(default)]
+    pub lp_history: Vec<crate::db::LpEntry>,
 }
 
 /// Maximum number of the player's notes sent per video (`LiveMsg::PlayerNotes`).
@@ -243,6 +260,23 @@ impl Library {
         }
         self.match_snapshots.retain(|(ts, _)| ts.is_finite());
         self.match_snapshots.truncate(MAX_LIB_VIDEOS);
+        if let Some(a) = &mut self.account {
+            a.puuid = clean(&a.puuid, 96);
+            a.game_name = clean(&a.game_name, 48);
+            a.tag_line = clean(&a.tag_line, 16);
+            if a.puuid.is_empty() {
+                self.account = None;
+            }
+        }
+        self.lp_history.retain(|e| e.at_ms.is_finite() && !e.puuid.is_empty() && !e.queue.is_empty());
+        self.lp_history.truncate(2_000);
+        for e in &mut self.lp_history {
+            e.puuid = clean(&e.puuid, 96);
+            e.queue = clean(&e.queue, 32);
+            e.tier = clean(&e.tier, 24);
+            e.division = clean(&e.division, 8);
+            e.champion = clean(&e.champion, 48);
+        }
     }
 }
 

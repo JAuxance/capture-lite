@@ -247,7 +247,8 @@ CREATE INDEX IF NOT EXISTS message_peer ON message(peer, created_ms);
 
 /// One LP history point recorded by Lookout after a ranked game (or as a
 /// session baseline when `game_id == 0` and `delta == 0`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct LpEntry {
     pub puuid: String,
     pub queue: String,
@@ -259,6 +260,35 @@ pub struct LpEntry {
     pub delta: i32,
     pub win: Option<bool>,
     pub champion: String,
+}
+
+impl Default for LpEntry {
+    fn default() -> Self {
+        Self {
+            puuid: String::new(),
+            queue: String::new(),
+            game_id: 0,
+            at_ms: 0.0,
+            tier: String::new(),
+            division: String::new(),
+            lp: 0,
+            delta: 0,
+            win: None,
+            champion: String::new(),
+        }
+    }
+}
+
+/// League account linked to a connected Lookout peer (used in the Match History
+/// `+` picker to open any connected peer's stats in one click).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerAccountRow {
+    pub peer_id: String,
+    pub peer_name: String,
+    pub puuid: String,
+    pub game_name: String,
+    pub tag_line: String,
+    pub profile_icon: i64,
 }
 
 /// Converts a Riot rank `(tier, division, lp)` into a continuous integer score
@@ -360,7 +390,15 @@ impl Db {
                 win      INTEGER,
                 champion TEXT NOT NULL DEFAULT ''
             );
-            CREATE INDEX IF NOT EXISTS lp_history_puuid_queue ON lp_history(puuid, queue, at_ms);",
+            CREATE INDEX IF NOT EXISTS lp_history_puuid_queue ON lp_history(puuid, queue, at_ms);
+            CREATE TABLE IF NOT EXISTS coach_peer_account (
+                peer_id      TEXT PRIMARY KEY,
+                peer_name    TEXT NOT NULL DEFAULT '',
+                puuid        TEXT NOT NULL,
+                game_name    TEXT NOT NULL DEFAULT '',
+                tag_line     TEXT NOT NULL DEFAULT '',
+                profile_icon INTEGER NOT NULL DEFAULT 0
+            );",
         )?;
         Ok(Self { conn })
     }
@@ -956,6 +994,159 @@ impl Db {
         st.query_map(params![puuid], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i32>(1)?)))
             .map(|it| it.filter_map(Result::ok).collect())
             .unwrap_or_default()
+    }
+
+    /// Merges LP history entries received from a connected Lookout peer,
+    /// deduplicating by `(puuid, queue, game_id)` or close baseline timestamps.
+    pub fn merge_lp_entries(&self, entries: &[LpEntry]) {
+        for e in entries {
+            if e.puuid.is_empty() || e.queue.is_empty() || !e.at_ms.is_finite() {
+                continue;
+            }
+            if e.game_id > 0 {
+                if self.has_lp_game(&e.puuid, &e.queue, e.game_id) {
+                    continue;
+                }
+            } else {
+                let exists: bool = self
+                    .conn
+                    .query_row(
+                        "SELECT 1 FROM lp_history
+                         WHERE puuid = ?1 AND queue = ?2 AND game_id = 0
+                           AND ABS(at_ms - ?3) < 15000.0 AND lp = ?4 AND delta = ?5
+                         LIMIT 1",
+                        params![e.puuid, e.queue, e.at_ms, e.lp, e.delta],
+                        |_| Ok(()),
+                    )
+                    .is_ok();
+                if exists {
+                    continue;
+                }
+            }
+            let _ = self.save_lp_entry(e);
+        }
+    }
+
+    /// Snapshots `ranked` Solo/Duo and Flex LP for `puuid` and records exact
+    /// per-game deltas (handling promotions/demotions via `rank_score`).
+    /// Returns `true` if at least one new entry was saved.
+    pub fn record_lp_snapshot(
+        &self,
+        puuid: &str,
+        ranked: &crate::lcu::history::Ranked,
+        ranked_games: &[(i64, i64, f64, Option<bool>, String)],
+    ) -> bool {
+        if puuid.is_empty() {
+            return false;
+        }
+        let now = now_ms();
+        let mut changed = false;
+        for (queue, queue_id, q) in [
+            ("RANKED_SOLO_5x5", 420_i64, ranked.solo()),
+            ("RANKED_FLEX_SR", 440_i64, ranked.flex()),
+        ] {
+            let Some(new_score) = rank_score(&q.tier, &q.division, q.lp as i32) else { continue };
+            let prev = self.last_lp(puuid, queue);
+            let latest = ranked_games.iter().find(|g| g.1 == queue_id);
+            match prev {
+                None => {
+                    let entry = LpEntry {
+                        puuid: puuid.to_string(),
+                        queue: queue.to_string(),
+                        game_id: 0,
+                        at_ms: now,
+                        tier: q.tier.clone(),
+                        division: q.division.clone(),
+                        lp: q.lp as i32,
+                        delta: 0,
+                        win: None,
+                        champion: String::new(),
+                    };
+                    if self.save_lp_entry(&entry).is_ok() {
+                        changed = true;
+                    }
+                }
+                Some(prev_e) => {
+                    let Some(prev_score) = rank_score(&prev_e.tier, &prev_e.division, prev_e.lp) else {
+                        continue;
+                    };
+                    let delta = new_score - prev_score;
+                    let fresh_game = latest.filter(|g| !self.has_lp_game(puuid, queue, g.0) && (now - g.2).abs() < 30.0 * 60_000.0);
+                    if delta != 0 {
+                        let (game_id, at_ms, win, champion) = match fresh_game {
+                            Some((gid, _, ended_ms, w, champ)) => (*gid, *ended_ms, *w, champ.clone()),
+                            None => (0, now, None, String::new()),
+                        };
+                        let entry = LpEntry {
+                            puuid: puuid.to_string(),
+                            queue: queue.to_string(),
+                            game_id,
+                            at_ms,
+                            tier: q.tier.clone(),
+                            division: q.division.clone(),
+                            lp: q.lp as i32,
+                            delta,
+                            win,
+                            champion,
+                        };
+                        if self.save_lp_entry(&entry).is_ok() {
+                            changed = true;
+                        }
+                    } else if let Some((gid, _, ended_ms, Some(false), champ)) = fresh_game {
+                        if q.lp == 0 && (now - ended_ms).abs() < 5.0 * 60_000.0 {
+                            let entry = LpEntry {
+                                puuid: puuid.to_string(),
+                                queue: queue.to_string(),
+                                game_id: *gid,
+                                at_ms: *ended_ms,
+                                tier: q.tier.clone(),
+                                division: q.division.clone(),
+                                lp: 0,
+                                delta: 0,
+                                win: Some(false),
+                                champion: champ.clone(),
+                            };
+                            if self.save_lp_entry(&entry).is_ok() {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// Saves or updates the League account linked to a connected Lookout peer.
+    pub fn save_peer_account(&self, row: &PeerAccountRow) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO coach_peer_account(peer_id, peer_name, puuid, game_name, tag_line, profile_icon)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+            params![row.peer_id, row.peer_name, row.puuid, row.game_name, row.tag_line, row.profile_icon],
+        )?;
+        Ok(())
+    }
+
+    /// Lists League accounts known for connected Lookout peers.
+    pub fn peer_accounts(&self) -> Vec<PeerAccountRow> {
+        let Ok(mut st) = self.conn.prepare(
+            "SELECT peer_id, peer_name, puuid, game_name, tag_line, profile_icon
+             FROM coach_peer_account ORDER BY LOWER(game_name), LOWER(peer_name)",
+        ) else {
+            return vec![];
+        };
+        st.query_map([], |r| {
+            Ok(PeerAccountRow {
+                peer_id: r.get(0)?,
+                peer_name: r.get(1)?,
+                puuid: r.get(2)?,
+                game_name: r.get(3)?,
+                tag_line: r.get(4)?,
+                profile_icon: r.get(5)?,
+            })
+        })
+        .map(|it| it.filter_map(Result::ok).collect())
+        .unwrap_or_default()
     }
 
     /// Sets the user's title for a video; empty goes back to the file name.

@@ -73,11 +73,16 @@ pub(super) fn fmt_delta(delta: i32) -> String {
     }
 }
 
-/// Draws the LP tracker card right under the player profile header.
-/// Hidden for other players unless local LP history exists for them.
+/// Draws the LP tracker card right under the player profile header (for both
+/// the local player and any viewed/pinned/connected player profile).
 pub(super) fn ui(ui: &mut Ui, tab: &mut PlayerTab, width: f32) -> bool {
     refresh(tab, false);
-    if !tab.is_self() && tab.lp_entries.is_empty() && tab.lp_by_game.is_empty() {
+    // Show whenever the player has ranked data or any recorded LP history.
+    let has_ranked = tab.ranked.as_ref().is_some_and(|r| {
+        db::rank_score(&r.solo().tier, &r.solo().division, r.solo().lp as i32).is_some()
+            || db::rank_score(&r.flex().tier, &r.flex().division, r.flex().lp as i32).is_some()
+    });
+    if !tab.is_self() && !has_ranked && tab.lp_entries.is_empty() && tab.lp_by_game.is_empty() {
         return false;
     }
 
@@ -149,7 +154,12 @@ pub(super) fn ui(ui: &mut Ui, tab: &mut PlayerTab, width: f32) -> bool {
 
             if tab.lp_entries.len() < 2 {
                 ui.add_space(6.0);
-                ui.label(theme::secondary(tr("Play a ranked game to start tracking your LP."), 12.0));
+                let hint = if tab.is_self() {
+                    tr("Play a ranked game to start tracking your LP.")
+                } else {
+                    tr("No LP change recorded yet for this period.")
+                };
+                ui.label(theme::secondary(hint, 12.0));
                 return;
             }
 

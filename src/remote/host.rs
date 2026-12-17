@@ -872,7 +872,29 @@ pub fn library() -> Library {
         .into_iter()
         .filter(|(ts, _)| snap_ranges.iter().any(|(a, b)| *ts >= *a && *ts <= *b))
         .collect();
-    Library { videos, events, annotations, reviews, notes, requests, match_snapshots }
+    let snap = crate::lcu::snapshot();
+    let account = snap.me().and_then(|m| {
+        let puuid = m.get("puuid").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if puuid.is_empty() {
+            return None;
+        }
+        let game_name = m
+            .get("gameName")
+            .or_else(|| m.get("displayName"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let tag_line = m.get("tagLine").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let profile_icon = m.get("profileIconId").and_then(|v| v.as_i64()).unwrap_or(0);
+        Some(super::PeerAccount { puuid, game_name, tag_line, profile_icon })
+    });
+    let mut lp_history = Vec::new();
+    if let Some(acc) = &account {
+        let since = crate::db::now_ms() - 30.0 * 86_400_000.0;
+        lp_history.extend(db.lp_entries(&acc.puuid, "RANKED_SOLO_5x5", since));
+        lp_history.extend(db.lp_entries(&acc.puuid, "RANKED_FLEX_SR", since));
+    }
+    Library { videos, events, annotations, reviews, notes, requests, match_snapshots, account, lp_history }
 }
 
 /// File of a served video (known uuid, not in the bin), cached per

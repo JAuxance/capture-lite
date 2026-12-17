@@ -1552,5 +1552,7 @@
   "Oracle Lens on flankers, Farsight on tanks and ranged (splitpushers keep yellow)": "Brouilleur optique sur flankers, trinket bleue sur tanks et distance (les splitpushers gardent la jaune)",
   "Beep sound": "Bip sonore",
   "Plays a short subtle sound when the alert appears": "Joue un petit signal discret à l'apparition de l'alerte",
-  "ADC": "ADC"
+  "ADC": "ADC",
+  "No LP change recorded yet for this period.": "Aucune variation de LP enregistrée sur cette période.",
+  "Connected in Lookout": "Connectés sur Lookout"
 }

@@ -705,8 +705,28 @@ impl Session {
             sizes.clear();
             sizes.extend(lib.videos.iter().map(|v| (v.uuid.clone(), v.size.max(0) as u64)));
         }
-        *self.library.lock().unwrap() = lib;
+        *self.library.lock().unwrap() = lib.clone();
         self.has_library.store(true, Ordering::Relaxed);
+        // Persist the peer's League identity and merge their LP history into
+        // our local DB so Match History shows their daily LP and lists them in `+`.
+        if lib.account.is_some() || !lib.lp_history.is_empty() {
+            if let Ok(db) = Db::open(&paths::get().db) {
+                if let Some(acc) = &lib.account {
+                    let peer_name = self.name.lock().unwrap().clone();
+                    let _ = db.save_peer_account(&crate::db::PeerAccountRow {
+                        peer_id: self.id.clone(),
+                        peer_name,
+                        puuid: acc.puuid.clone(),
+                        game_name: acc.game_name.clone(),
+                        tag_line: acc.tag_line.clone(),
+                        profile_icon: acc.profile_icon,
+                    });
+                }
+                if !lib.lp_history.is_empty() {
+                    db.merge_lp_entries(&lib.lp_history);
+                }
+            }
+        }
     }
 
     /// New connection attempt on this same session (library, video player and
